@@ -109,7 +109,7 @@ function contextFor(store: TodoStore, overrides: Partial<TodosContextValue> = {}
     setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
     answerEnding: vi.fn(async (input) => store.answerEnding(input)),
     setKeep: (input) => store.setKeep(input),
-    unkeepWithUndo: vi.fn((keep) => store.setKeep({ sessionId: keep.session_id, messageId: keep.message_id, kept: false })),
+    unkeepWithUndo: vi.fn((keep) => store.setKeep({ sessionId: keep.session_id ?? '', messageId: keep.message_id, kept: false })),
     refreshTodos: vi.fn(),
     refreshKeeps: vi.fn(),
     ...overrides,
@@ -352,6 +352,71 @@ describe('KeptList', () => {
     expect(screen.getByText('保留最近两份安装包')).toBeTruthy();
     fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
     expect(ctx.unkeepWithUndo).toHaveBeenCalledWith(item);
+  });
+
+  it('renders one top notice for unavailable archives and renders not_found keeps without broken links', () => {
+    const store = new TodoStore();
+    store.seed({
+      keepsStatus: 'loaded',
+      keepsLoadedOnce: true,
+      keepsArchiveUnavailable: {
+        code: 'archive_unavailable',
+        affected_session_ids: ['ses_old_1', 'ses_old_2'],
+        recovery_action: 'restore_matching_archive',
+      },
+      keeps: [
+        sampleKeep({
+          id: 'keep_missing',
+          message_id: 'm_missing',
+          session_id: null,
+          partner: null,
+          topic: null,
+          title: null,
+          line: null,
+          not_found: true,
+        }),
+        sampleKeep({
+          id: 'keep_archived',
+          message_id: 'm_archived',
+          session_id: 'ses_old_1',
+          title: '旧架构讨论',
+          line: null,
+          archive_unavailable: true,
+        }),
+      ],
+    });
+    const ctx = contextFor(store);
+    const i18n = makeI18n('zh');
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <KeptList finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const notices = document.querySelectorAll('[data-archive-unavailable-notice]');
+    expect(notices.length).toBe(1);
+    expect(notices[0].textContent).toBe(
+      '有 2 段旧对话现在读不到：存放它们的文件不见了或者坏了。可以请伙伴从备份里找回来。',
+    );
+
+    const missingRow = document.querySelector('[data-kept="keep_missing"]')!;
+    expect(missingRow.getAttribute('data-kept-not-found')).toBe('');
+    expect(missingRow.querySelector('a')).toBeNull();
+    expect(missingRow.textContent).toContain('这条收藏的消息现在找不到了。');
+    expect(missingRow.querySelector('[data-kept-unkeep]')).toBeNull();
+
+    const archivedRow = document.querySelector('[data-kept="keep_archived"]')!;
+    expect(archivedRow.getAttribute('data-kept-archive-unavailable')).toBe('');
+    const link = archivedRow.querySelector<HTMLAnchorElement>('a');
+    expect(link?.getAttribute('href')).toBe('/chat/ses_old_1?msg=m_archived');
+    expect(link?.textContent).toBe('旧架构讨论');
   });
 });
 

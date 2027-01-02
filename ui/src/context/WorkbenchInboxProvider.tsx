@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import i18n from 'i18next';
 
 import { ApiError, INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
-import type { InboxFeedResult, InboxFirstLetter, InboxSession } from './ApiContext';
+import type { ArchiveUnavailableSummary, InboxFeedResult, InboxFirstLetter, InboxSession } from './ApiContext';
 import { inboxReadStartedAt } from '../lib/apiClient/domains/sessionsApi';
 import { ToastContext } from './ToastContext';
 import { seenThread } from '../components/workbench/letters/threadsApi';
@@ -315,6 +315,35 @@ type PendingRead = {
  *  broker has no replay) are recovered. The provider value is memoized per
  *  [[feedback_react_context_value_memoize]] so consumer ``useEffect`` hooks that
  *  depend on context functions don't re-fire on every parent render. */
+function mergeArchiveUnavailable(
+  prev: ArchiveUnavailableSummary | null,
+  incoming: ArchiveUnavailableSummary | null | undefined,
+  rereadSessionIds?: ReadonlySet<string>,
+): ArchiveUnavailableSummary | null {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  if (prev?.affected_session_ids) {
+    for (const sid of prev.affected_session_ids) {
+      if (rereadSessionIds?.has(sid) || seen.has(sid)) continue;
+      seen.add(sid);
+      ids.push(sid);
+    }
+  }
+  if (incoming?.affected_session_ids) {
+    for (const sid of incoming.affected_session_ids) {
+      if (seen.has(sid)) continue;
+      seen.add(sid);
+      ids.push(sid);
+    }
+  }
+  if (ids.length === 0) return null;
+  return {
+    code: 'archive_unavailable',
+    affected_session_ids: ids,
+    recovery_action: incoming?.recovery_action ?? prev?.recovery_action ?? 'restore_matching_archive',
+  };
+}
+
 export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) => {
   const api = useApi();
   // Optional: unit tests often mount WorkbenchInboxProvider without ToastProvider.
@@ -326,6 +355,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const { active: feedActive, isActive: isFeedActive, activate: activateFeed } =
     useConsumerActivation();
   const [inboxSessions, setInboxSessions] = useState<InboxSession[]>([]);
+  const [archiveUnavailable, setArchiveUnavailable] = useState<ArchiveUnavailableSummary | null>(null);
   const [firstLetters, setFirstLetters] = useState<InboxFirstLetter[]>([]);
   const [appBadgeFirstLettersCount, setAppBadgeFirstLettersCount] = useState(0);
   const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
@@ -998,6 +1028,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       } else {
         const snapshotsToRevalidate = acceptFeedRows(read, result.sessions, true);
         setInboxSessions(() => mergeTargetedSnapshots(result.sessions));
+        setArchiveUnavailable(result.archive_unavailable ?? null);
         mergeRowCategories(result.sessions);
         markFeedAuthoritative();
         applyNextCursor(result.next_cursor);
@@ -1118,6 +1149,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       const added = result.sessions.filter((row) => !loaded.has(row.session_id));
       acceptFeedRows(read, result.sessions);
       setInboxSessions((prev) => mergeTargetedSnapshots(appendPage(prev, result.sessions)));
+      setArchiveUnavailable((prev) => mergeArchiveUnavailable(prev, result.archive_unavailable));
       mergeRowCategories(result.sessions);
       applyNextCursor(result.next_cursor);
       pursuit.pages += 1;
@@ -1655,6 +1687,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           merged.sort(byActivityDesc);
           return mergeTargetedSnapshots(merged);
         });
+        setArchiveUnavailable((prev) =>
+          mergeArchiveUnavailable(
+            prev,
+            result.archive_unavailable,
+            new Set(result.sessions.map((s) => s.session_id)),
+          ),
+        );
         mergeRowCategories(result.sessions);
         for (const sessionId of snapshotsToRevalidate) reconcileSessionRef.current(sessionId);
         // Cursor: the loaded feed is always a contiguous run from the top, and
@@ -2502,12 +2541,14 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       badgeTotal,
       nextCursor,
       feedStatus,
+      archiveUnavailable,
       loading,
       loadingMore,
       ...actionsValue,
     }),
     [
       actionsValue,
+      archiveUnavailable,
       categoryBySession,
       firstLetters,
       inboxSessions,
@@ -2537,6 +2578,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       badgeTotal,
       nextCursor,
       feedStatus,
+      archiveUnavailable,
       loading,
       loadingMore,
     }),

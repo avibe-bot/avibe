@@ -19,6 +19,7 @@ import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog';
 import { FlipList } from '../../ui/flip-list';
 import { Popover, PopoverContent, PopoverTrigger } from '../../ui/popover';
 import { ConversationRowBody } from '../ConversationRowContent';
+import { ArchiveUnavailableNotice } from '../ArchiveUnavailableNotice';
 import { selectNothingWhileHeld } from '../../../lib/fingerHold';
 import { TopicFace } from '../topics/TopicFace';
 import { TopicRowsSkeleton } from '../topics/TopicRowsSkeleton';
@@ -215,7 +216,7 @@ function TodoRow({
     swipe,
   });
   const crossLabel = ending ? t('todo.stay') : t('todo.cross');
-  const titleText = ending ? (folded ? place : t('todo.endOne', { topic: place })) : todo.line;
+  const titleText = ending ? (folded ? place : t('todo.endOne', { topic: place })) : (todo.line || place);
   const answered = Boolean(todo.answered_at);
   const answeredLabel = todo.answered_by?.kind === 'owner'
     ? t('todo.answeredByOwner')
@@ -239,7 +240,7 @@ function TodoRow({
       >
         <DialogTitle className="flex items-center gap-2.5 pl-3 pr-9 pb-1.5 text-sm font-semibold">
           {face(false)}
-          <span className="min-w-0 truncate">{ending ? t('todo.endOne', { topic: place }) : todo.line}</span>
+          <span className="min-w-0 truncate">{ending ? t('todo.endOne', { topic: place }) : (todo.line || place)}</span>
         </DialogTitle>
         <TodoChoices todo={todo} sheet onStrike={onStrike} onAnswerEnding={onAnswerEnding} onDone={() => setMenu(null)} />
       </DialogContent>
@@ -658,7 +659,7 @@ export function TodoWaitingList({ finePointer, onLeave }: { finePointer: boolean
 
 export function TodoTab({ finePointer, onLeave }: { finePointer: boolean; onLeave?: () => void }) {
   const { t } = useTranslation();
-  const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
+  const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed, todosArchiveUnavailable } = useTodos();
   const { refreshTodos, strikeTodo, putBackTodo, answerEnding } = useTodosContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
@@ -797,6 +798,7 @@ export function TodoTab({ finePointer, onLeave }: { finePointer: boolean; onLeav
   return (
     <div ref={rootRef} data-todo-tab="" className="flex flex-col gap-3">
       {todosRefreshFailed ? <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} /> : null}
+      <ArchiveUnavailableNotice summary={todosArchiveUnavailable} />
       {rows.length === 0 && !single && pale.length === 0 ? (
         <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
           {t('todo.empty')}
@@ -847,15 +849,23 @@ function KeptRow({
 }) {
   const { t } = useTranslation();
   const { botForHandle, botForSession, displayName } = useBots();
-  const partnerBot = keep.partner ? botForHandle(keep.partner) : botForSession(keep.session_id);
+  const sessionId = keep.session_id || null;
+  const isMissing = Boolean(keep.not_found || !sessionId);
+  const partnerBot = keep.partner ? botForHandle(keep.partner) : (sessionId ? botForSession(sessionId) : undefined);
   const partnerName = partnerBot ? displayName(partnerBot) : keep.partner ?? '';
   const summary = keep.topic ?? (partnerName || keep.title || '');
-  const href = hrefOf(keep.session_id, keep.message_id);
-  const opens = useCardOpen(href, () => onOpen(keep));
+  const href = sessionId ? hrefOf(sessionId, keep.message_id) : '';
+  const opens = useCardOpen(href, () => {
+    if (!isMissing) onOpen(keep);
+  });
+  const canUnkeep = Boolean(sessionId && !keep.not_found);
   const { row: swipeRow, sliderRef, actionRef, settling } = useCardSwipe({
-    end: finePointer ? null : { mode: 'commit', onCommit: () => onUnkeep(keep, false) },
+    end: finePointer || !canUnkeep ? null : { mode: 'commit', onCommit: () => onUnkeep(keep, false) },
   });
   const unkeepLabel = t('todo.unkeep');
+  const displayLine = isMissing
+    ? t('todo.keptNotFound')
+    : (keep.line || keep.title || t('workbench.untitledSession'));
 
   const face = partnerBot ? (
     <BotAvatar avatar={partnerBot.avatar} name={partnerName} size={24} inList />
@@ -868,10 +878,10 @@ function KeptRow({
   return (
     <div
       data-flip-id={keep.id}
-      {...swipeRow}
+      {...(canUnkeep ? swipeRow : {})}
       className={clsx('relative', !finePointer && 'touch-pan-y touch-pinch-zoom')}
     >
-      {(!finePointer || settling) && (
+      {canUnkeep && (!finePointer || settling) && (
         <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-clip rounded-lg">
           <div
             data-swipe-side="end"
@@ -888,10 +898,13 @@ function KeptRow({
         <article
           data-kept={keep.id}
           data-kept-message={keep.message_id}
+          data-kept-not-found={isMissing ? '' : undefined}
+          data-kept-archive-unavailable={keep.archive_unavailable ? '' : undefined}
           aria-current={selected ? 'true' : undefined}
-          {...opens.card}
+          {...(isMissing ? {} : opens.card)}
           className={clsx(
-            'group/entry cursor-pointer select-none [-webkit-touch-callout:none]',
+            'group/entry select-none [-webkit-touch-callout:none]',
+            !isMissing && 'cursor-pointer',
             CONVERSATION_ROW_SURFACE_CLASS,
             selected && 'bg-wash',
             '[&:has(button:active)]:[--press-scale:1] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring',
@@ -899,30 +912,36 @@ function KeptRow({
         >
           <ConversationRowBody
             face={face}
-            title={(
-              <Link
-                to={href}
-                {...opens.link}
-                draggable={false}
-                className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground focus-visible:outline-none"
-              >
-                {keep.line}
-              </Link>
-            )}
+            title={
+              isMissing ? (
+                <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-muted">
+                  {displayLine}
+                </span>
+              ) : (
+                <Link
+                  to={href}
+                  {...opens.link}
+                  draggable={false}
+                  className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground focus-visible:outline-none"
+                >
+                  {displayLine}
+                </Link>
+              )
+            }
             summary={summary}
             time={(
               <span
                 data-kept-time=""
                 className={clsx(
                   'shrink-0 text-scope-meta leading-4 text-muted tabular-nums',
-                  finePointer && 'group-hover/entry:hidden group-focus-within/entry:hidden',
+                  finePointer && canUnkeep && 'group-hover/entry:hidden group-focus-within/entry:hidden',
                 )}
               >
                 {formatRelativeTime(keep.at, t)}
               </span>
             )}
             line2End={
-              finePointer ? (
+              finePointer && canUnkeep ? (
                 <button
                   type="button"
                   data-kept-unkeep=""
@@ -935,7 +954,7 @@ function KeptRow({
             }
           />
         </article>
-        {!finePointer ? (
+        {!finePointer && canUnkeep ? (
           <button
             type="button"
             data-kept-unkeep=""
@@ -967,7 +986,7 @@ export function KeptList({
   const navigate = useNavigate();
   const detectedFinePointer = useFinePointerFallback();
   const finePointer = finePointerProp ?? detectedFinePointer;
-  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
+  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed, keepsArchiveUnavailable } = useTodos();
   const { unkeepWithUndo, refreshKeeps } = useTodosContext();
   const sectionRef = useRef<HTMLElement | null>(null);
   const leavingKeepRef = useRef<{ id: string; next: string[]; fallback: HTMLElement | null } | null>(null);
@@ -1006,10 +1025,11 @@ export function KeptList({
     );
   }
 
-  // Loaded and empty (and no refresh failure): heading goes away with the last row.
-  if (keeps.length === 0 && !keepsRefreshFailed) return null;
+  // Loaded and empty (and no refresh failure or archive notice): heading goes away with the last row.
+  if (keeps.length === 0 && !keepsRefreshFailed && !keepsArchiveUnavailable?.affected_session_ids?.length) return null;
 
   const open = (keep: KeepItem) => {
+    if (keep.not_found || !keep.session_id) return;
     if (keep.words && keep.words.stands !== false) {
       lightWhenThere(keep.message_id, keep.words.text, { text: keep.words.text, nth: keep.words.nth });
     }
@@ -1049,6 +1069,7 @@ export function KeptList({
     <section ref={sectionRef} data-kept-list="" onPointerDown={selectNothingWhileHeld} className="flex flex-col gap-1.5 pt-2">
       <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
       {keepsRefreshFailed ? <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} /> : null}
+      <ArchiveUnavailableNotice summary={keepsArchiveUnavailable} />
       {keeps.length > 0 ? (
         <div className={PANEL_CLASS}>
           <FlipList ids={keeps.map((each) => each.id)} group="kept" className="flex flex-col gap-0.5 px-2 py-2">

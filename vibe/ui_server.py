@@ -5135,7 +5135,14 @@ def handle_exception(e):
 
     from storage.session_archive import ArchiveUnavailable
     if isinstance(e, ArchiveUnavailable):
-        return _coded_error_response(e.code, e.code, 503, session_id=e.session_id,
+        from vibe.archive_copy import archive_unavailable_human_message
+
+        message = archive_unavailable_human_message(
+            _request_ui_language(),
+            affected_session_ids=e.affected_session_ids,
+            session_id=e.session_id,
+        )
+        return _coded_error_response(e.code, message, 503, session_id=e.session_id,
                                      affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)

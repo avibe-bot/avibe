@@ -12,6 +12,7 @@ import { Dialog, DialogOverlay, DialogPortal, DialogTitle } from '../../ui/dialo
 import { Input } from '../../ui/input';
 import { Switch } from '../../ui/switch';
 import { AppSearchResultSection } from './AppSearchResults';
+import { ArchiveUnavailableNotice } from '../ArchiveUnavailableNotice';
 import { SearchResultGroup } from './SearchResultGroup';
 import { useAppSearchResults, useOpenSearchApp } from './useAppSearch';
 import type { KeepItem } from '../../../context/ApiContext';
@@ -100,14 +101,14 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
   }, []);
   const { results, loading, error } = useMessageSearch(query, { includeArchived });
   const { results: appResults, loading: appsLoading } = useAppSearchResults(query);
-  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
+  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed, keepsArchiveUnavailable } = useTodos();
   const openSearchApp = useOpenSearchApp();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  const showKept = keeps.length > 0 || keepsRefreshFailed || (!keepsLoadedOnce && keepsStatus === 'failed');
+  const showKept = keeps.length > 0 || keepsRefreshFailed || Boolean(keepsArchiveUnavailable?.affected_session_ids?.length) || (!keepsLoadedOnce && keepsStatus === 'failed');
   const trimmed = query.trim();
-  const hasMessageResults = (results?.sessions.length ?? 0) > 0;
+  const hasMessageResults = (results?.sessions.length ?? 0) > 0 || Boolean(results?.archive_unavailable?.affected_session_ids?.length);
   const hasResults = appResults.length > 0 || hasMessageResults;
   const showError = trimmed.length > 0 && !loading && !!error;
   const showEmpty = trimmed.length > 0 && !loading && !appsLoading && results !== null && !hasResults;
@@ -116,7 +117,9 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
   // One flat navigation order: saved items under an empty query, or Apps then message groups.
   const flatTargets = useMemo(
     () => (showHint
-      ? keeps.map((keep) => ({ kind: 'keep' as const, key: `keep:${keep.id}`, keep }))
+      ? keeps
+          .filter((keep) => !keep.not_found && Boolean(keep.session_id))
+          .map((keep) => ({ kind: 'keep' as const, key: `keep:${keep.id}`, keep }))
       : [
           ...appResults.map((result) => ({ kind: 'app' as const, key: `app:${result.key}`, result })),
           ...(results?.sessions ?? []).flatMap((session) =>
@@ -152,7 +155,7 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
   };
 
   const handleKeepSelect = (keep: KeepItem) => {
-    if (!presented.current) return;
+    if (!presented.current || keep.not_found || !keep.session_id) return;
     if (keep.words && keep.words.stands !== false) {
       lightWhenThere(keep.message_id, keep.words.text, { text: keep.words.text, nth: keep.words.nth });
     }
@@ -293,6 +296,7 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
             )}
             {hasResults && (
               <div className="flex flex-col gap-1.5">
+                <ArchiveUnavailableNotice summary={results?.archive_unavailable} />
                 <AppSearchResultSection
                   results={appResults}
                   selectedKey={selectedTarget?.kind === 'app' ? selectedTarget.result.key : undefined}
