@@ -303,6 +303,106 @@ async def test_a_later_failure_closes_without_speaking_the_failed_sentence(
         assert controller.device_chat.active is None
 
 
+async def disconnect_probe(monkeypatch, chat, runtime):
+    """Proof only: separate controller lifetime from the legacy listener's socket slot."""
+    from avibe_device import server
+    from core import runtime_work
+
+    old = chat.active
+    saving, release_save = asyncio.Event(), asyncio.Event()
+    closing, cleared, release_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    opening, admitted, scope_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    land, close, scope_close = runtime_work.land_step, chat._close, server.ConnectionScope.close
+    begin_open, admit_open = chat.open, chat._open
+
+    async def gated_land(step, **kwargs):
+        if asyncio.current_task() is not old.task:
+            return await land(step, **kwargs)
+
+        async def held():
+            saving.set()
+            await release_save.wait()
+            return await step
+
+        return await land(held(), **kwargs)
+
+    async def observe_close(cid):
+        closing.set()
+        await close(cid)
+        cleared.set()
+        await release_close.wait()
+
+    async def observe_scope(scope):
+        await scope_close(scope)
+        scope_done.set()
+
+    async def observe_open(*args):
+        opening.set()
+        return await begin_open(*args)
+
+    async def observe_admission(*args):
+        admitted.set()
+        return await admit_open(*args)
+
+    monkeypatch.setattr(runtime_work, "land_step", gated_land)
+    monkeypatch.setattr(chat, "_close", observe_close)
+    monkeypatch.setattr(server.ConnectionScope, "close", observe_scope)
+    monkeypatch.setattr(chat, "open", observe_open)
+    monkeypatch.setattr(chat, "_open", observe_admission)
+
+    async def wire(client):
+        with pytest.raises(aiohttp.WSServerHandshakeError) as response:
+            await start_turn(client, runtime)
+        assert response.value.status == 409
+        return response.value.status
+
+    async def probe():
+        next_open = None
+        try:
+            await asyncio.wait_for(saving.wait(), 5)
+            await asyncio.wait_for(closing.wait(), 5)
+            assert chat.active is old and old.closed and old.save_lock.locked() and old.task.cancelling()
+            assert (await runtime.host.call("status"))["conversation_id"] == old.id
+            async with aiohttp.ClientSession() as client:
+                before = await wire(client)
+                next_open = asyncio.create_task(runtime.host.call("open", device_id=old.device_id))
+                await asyncio.wait_for(opening.wait(), 5)
+                assert not admitted.is_set() and not next_open.done()
+                release_save.set()
+                await asyncio.wait_for(cleared.wait(), 5)
+                assert chat.active is None and not admitted.is_set()
+                after = await wire(client)
+                release_close.set()
+                new_id = (await asyncio.wait_for(next_open, 5))["conversation_id"]
+                await asyncio.wait_for(scope_done.wait(), 5)
+                assert new_id != old.id and chat.active.id == new_id
+                assert not chat.active.records and not chat.active.messages
+                await runtime.host.call("close", conversation_id=new_id)
+                saved = chat.history(old.id)
+                turn, = saved["turns"]
+                assert saved["closed"] and turn["request_id"] == old.records[0]["request_id"]
+                assert (turn["status"], turn["playback_status"]) == ("refused", "interrupted")
+                record, = [fields for action, fields in runtime.records if action == "turn"]
+                assert "first_frame_ms" not in record and record["outcome"] == "disconnected"
+                scope_done.clear()
+                replacement, _ = await start_turn(client, runtime)
+                try:
+                    assert chat.active.id not in {old.id, new_id} and chat.active.device_id == old.device_id
+                finally:
+                    await replacement.close()
+                await asyncio.wait_for(scope_done.wait(), 5)
+                assert chat.history(old.id) == saved
+                print(f"wire with old active={before}, with active None={after}, after release=fresh turn; "
+                      "host open queued then fresh; old=one refused interrupted turn, no first frame")
+        finally:
+            release_save.set()
+            release_close.set()
+            if next_open is not None:
+                await asyncio.gather(next_open, return_exceptions=True)
+
+    return probe
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["abort", "disconnect", "deadline"])
 async def test_pipeline_termination_cancels_model_and_synthesis_before_any_late_playback(
@@ -347,6 +447,7 @@ async def test_pipeline_termination_cancels_model_and_synthesis_before_any_late_
                 if end == "abort":
                     await ws.send_json({"type": "abort"})
                 if end == "disconnect":
+                    probe = await disconnect_probe(monkeypatch, controller.device_chat, runtime)
                     await ws.close()
                 else:
                     closed = await ws.receive(timeout=5)
@@ -355,6 +456,10 @@ async def test_pipeline_termination_cancels_model_and_synthesis_before_any_late_
                 await asyncio.wait_for(tts_cancelled.wait(), 5)
             finally:
                 await ws.close()
+        observed_at_assertion = controller.device_chat.active
+        if end == "disconnect":
+            await probe()
+        assert observed_at_assertion is None
         assert controller.device_chat.active is None
         record = next(fields for action, fields in runtime.records if action == "turn")
         assert "first_frame_ms" not in record
