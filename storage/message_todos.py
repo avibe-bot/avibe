@@ -364,6 +364,7 @@ def keeps(conn, context) -> dict:
                 pass  # An orphaned keep names no owner. Never blame all live rooms.
         ids = {r['session_id'] or resolved.get(r['message_id']) for r in rows} - {None}
         chats = _rooms(conn, ids, context, todo=False) if ids else {}
+        archived = session_archive.pointers(db, chats) if db is not None else {}
         with archive_reads.list_projection(conn, chats, failed, kinds={'messages', 'agent_events', 'message_revisions'}):
             for r in rows:
                 mid = r['message_id']
@@ -374,7 +375,10 @@ def keeps(conn, context) -> dict:
                 if sid in failed:
                     result.append(dict(item, session_id=sid, title=chats[sid]['title'], line=None, archive_unavailable=True))
                 elif not sid or not (source := quotes.source(conn, sid, mid, gone=True)):
-                    result.append(dict(item, not_found=True))
+                    # Only an archived chat can have lost sight of its message. Anywhere else it was deleted
+                    # with its chat, and such a keep stays as silent as it always was.
+                    if sid in archived:
+                        result.append(dict(item, not_found=True))
                 elif not json.loads(source['content_json'] or '{}').get('withdrawn'):
                     words = _words(source, r['words_json'])
                     chat = chats[sid]

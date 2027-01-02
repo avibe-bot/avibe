@@ -89,9 +89,8 @@ def test_unknown_message_verifies_counts_without_decoding_and_does_not_delete_it
         assert messages_service.get_message(conn, 'unknown') is None
         assert not seen
         cold.unlink()
-        result = message_todos.keeps(conn, None)
-        assert result['keeps'][0]['message_id'] == 'now' and result['keeps'][0]['not_found']
-        assert SID not in str(result)
+        # Its own chat is not archived: the message was deleted, and that is as silent as it always was.
+        assert message_todos.keeps(conn, None) == {'keeps': []}
         assert conn.exec_driver_sql("SELECT message_id FROM message_keeps").scalar() == 'now'
     engine.dispose()
 
@@ -229,4 +228,21 @@ def test_inbox_ranks_before_loading_archived_sessions_and_isolates_one_bad_frame
         assert page['archive_unavailable']['affected_session_ids'] == ['second']
         assert {r['session_id'] for r in page['sessions']} == {*ids, 'other'}
         assert {r['session_id'] for r in page['sessions'] if r.get('archive_unavailable')} == {'second'}
+    engine.dispose()
+
+
+@pytest.mark.parametrize('witness', [True, False])
+@pytest.mark.parametrize('elsewhere', [True, False])
+def test_a_saved_message_of_a_deleted_chat_is_not_shown(history, witness, elsewhere):
+    if elsewhere:
+        freeze(history)  # Another chat is archived.
+    engine = create_sqlite_engine(history)
+    with engine.begin() as conn:
+        message_todos.change(conn, None, 'active', 'now', {'kept': True}, todo=False)
+        assert [k['message_id'] for k in message_todos.keeps(conn, None)['keeps']] == ['now']
+        conn.exec_driver_sql("DELETE FROM messages WHERE session_id='active'")
+        conn.exec_driver_sql("DELETE FROM agent_sessions WHERE id='active'")
+        if not witness:  # Kept before this version.
+            conn.exec_driver_sql("DELETE FROM state_meta WHERE key='archive.keep:now'")
+        assert message_todos.keeps(conn, None) == {'keeps': []}
     engine.dispose()
