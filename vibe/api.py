@@ -144,6 +144,7 @@ from vibe.upgrade import (
     RUNTIME_PREPARE_AUTOMATIC_ENV,
     should_skip_show_runtime_prepare,
     upgrade_download_help,
+    upgrade_failure_help,
     UPGRADE_INSTALL_TIMEOUT_SECONDS,
     verify_upgrade_candidate,
 )
@@ -9582,6 +9583,8 @@ def get_version_info(*, explicit: bool = False) -> dict:
             announced_only=not explicit,
             listed_only=not explicit,
         )
+        if result.pop("previews_unread", False) and explicit:
+            result["error"] = "the list of previews could not be read"
     result["build"] = build.as_dict()
     if managed_by:
         result["managed_by"] = managed_by
@@ -10082,7 +10085,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "upgrade_result": failed_result,
             "install_failure": _package_failure_code(str(e)),
             "message": str(e),
-            "output": upgrade_download_help(plan.method, _configured_backend_language()),
+            "output": upgrade_failure_help(e, plan.method, _configured_backend_language()),
             "activation_notice": None,
             "restarting": restarting,
         }
