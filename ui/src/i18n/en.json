@@ -4581,7 +4581,7 @@
     "passkey_wrong_credential": "That isn't this vault's passkey. Try again with another one.",
     "passkey_uv_missing": "Verification didn't finish. Try again.",
     "passkey_refused_in_app": "The passkey didn’t come through. Try again. If it keeps happening, quit Avibe and open it again. It doesn’t mean your passkey is broken.",
-    "passkey_app_unconfirmed": "After an update, this Mac has to check Avibe with Apple once. Connect to the internet, wait a moment, then try again. It doesn’t mean your passkey is broken.",
+    "passkey_app_unconfirmed": "Avibe was just updated, and this Mac has to check it with Apple once. Connect to the internet, wait a moment, then try again.",
     "passkey_prf_mismatch": "This device can't open the vault: verification worked, but the passkey gave a different result. Use another of your devices for now.",
     "vault_already_initialized": "The vault just changed elsewhere. Please unlock again.",
     "vault_secret_access_denied": "Only the instance owner can perform this Vault action.",

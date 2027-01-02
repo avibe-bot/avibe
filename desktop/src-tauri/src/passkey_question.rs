@@ -31,9 +31,7 @@ use objc2_authentication_services::{
     ASAuthorizationPlatformPublicKeyCredentialDescriptor, ASAuthorizationPlatformPublicKeyCredentialProvider,
     ASAuthorizationRequest,
 };
-use objc2_foundation::{
-    NSArray, NSData, NSError, NSLocalizedDescriptionKey, NSLocalizedFailureReasonErrorKey, NSObjectProtocol, NSString,
-};
+use objc2_foundation::{NSArray, NSData, NSError, NSObjectProtocol, NSString};
 use objc2_web_kit::{
     WKContentWorld, WKScriptMessage, WKScriptMessageHandlerWithReply, WKUserContentController, WKWebView,
 };
@@ -66,6 +64,12 @@ impl Answer {
             FAILED if domain == DOMAIN => Self::Unconfirmed,
             _ => Self::Unknown,
         }
+    }
+
+    /// Whether macOS said something itself. Where it did not, Foundation makes
+    /// up a description, and that names the error's domain in every language.
+    fn said(reason: Option<&str>, description: &str) -> bool {
+        reason.is_some() || !description.contains(DOMAIN)
     }
 
     fn word(self) -> &'static str {
@@ -129,11 +133,13 @@ define_class!(
 
         #[unsafe(method(authorizationController:didCompleteWithError:))]
         fn failed(&self, controller: &ASAuthorizationController, error: &NSError) {
-            let info = error.userInfo();
-            // SAFETY: both are constants of Foundation.
-            let said = unsafe { [NSLocalizedFailureReasonErrorKey, NSLocalizedDescriptionKey] }
-                .into_iter()
-                .any(|key| info.objectForKey(key).is_some());
+            let said = Answer::said(
+                error
+                    .localizedFailureReason()
+                    .map(|reason| reason.to_string())
+                    .as_deref(),
+                &error.localizedDescription().to_string(),
+            );
             let answer = Answer::from(&error.domain().to_string(), error.code(), said);
             if answer != Answer::Confirmed {
                 eprintln!(
@@ -281,6 +287,17 @@ pub(crate) fn install(webview: &WKWebView, site: &str, mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sentence_of_the_systems_own_is_told_from_one_made_up_for_want_of_it() {
+        // Both as a signed app got them on macOS 26.
+        let nothing_here = "No credentials available for login.";
+        let taken_back =
+            "The operation couldn\u{2019}t be completed. (com.apple.AuthenticationServices.AuthorizationError error 1001.)";
+        assert!(Answer::said(Some(nothing_here), taken_back));
+        assert!(Answer::said(None, nothing_here));
+        assert!(!Answer::said(None, taken_back));
+    }
 
     #[test]
     fn only_the_systems_own_word_that_nothing_is_here_confirms_the_app() {
