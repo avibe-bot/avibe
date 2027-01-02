@@ -1183,7 +1183,7 @@
     "configRestartRefused": "Saved, but the service was not restarted: the Avibe running here could not be confirmed as this desktop app's own.",
     "consoleServerTitle": "Console server",
     "browserExtensionTitle": "Allow the Avibe browser extension to connect",
-    "browserExtensionHint": "Only the instance owner can change this setting. Members and viewers granted access can connect their own signed-in Avibe browser extension. Viewers can’t hand over tabs for an Agent to read. The extension is waiting for review by the Chrome Web Store. A link to install it will be here after that.",
+    "browserExtensionHint": "Only the instance owner can change this setting. Members and viewers granted access can connect their own signed-in Avibe browser extension. Viewers can’t hand over tabs for an Agent to read. <store>Install it from the Chrome Web Store</store>",
     "browserExtensionApplied": "The saved setting is in effect.",
     "browserExtensionRestart": "Saved. To apply this change, choose Restart under Runtime control.",
     "browserExtensionStatusUnknown": "Could not confirm whether the saved setting is in effect. Refresh this page once Avibe is running.",

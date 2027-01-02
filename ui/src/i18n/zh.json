@@ -1183,7 +1183,7 @@
     "configRestartRefused": "已保存，但未重启服务：无法确认此处运行的 Avibe 属于这个桌面应用。",
     "consoleServerTitle": "控制台服务",
     "browserExtensionTitle": "允许浏览器插件连接这台实例",
-    "browserExtensionHint": "只有实例所有者能更改此设置。获准访问的成员和查看者可以连接各自已登录的 Avibe 浏览器插件；查看者不能把标签页交给 Agent 读。插件还在等 Chrome 商店审核，通过后这里会有安装链接。",
+    "browserExtensionHint": "只有实例所有者能更改此设置。获准访问的成员和查看者可以连接各自已登录的 Avibe 浏览器插件；查看者不能把标签页交给 Agent 读。<store>从 Chrome 商店安装插件</store>",
     "browserExtensionApplied": "保存的设置已生效。",
     "browserExtensionRestart": "已保存。请到「运行控制」点「重启」使设置生效。",
     "browserExtensionStatusUnknown": "无法确认保存的设置是否已生效。请在 Avibe 运行后刷新此页。",
