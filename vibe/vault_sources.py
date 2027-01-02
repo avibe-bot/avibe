@@ -291,13 +291,15 @@ def disconnect(engine: Engine, sid: str, *, user_context: Any) -> dict:
 
 
 def _look(engine: Engine, sid: str, reason: str) -> bool:
-    """True only for a committed, non-superseded sync, not a clock reservation."""
+    """True only when this look committed an inventory or connection status change."""
     with engine.begin() as conn:
         look = store.begin_look(conn, sid, reason)
         if not look:
             return False
+        where = (accounts.c.source_id == sid) & (accounts.c.look_id == look)
+        # Compare absolute deadlines, not the countdown returned by summaries().
+        previous = conn.execute(select(accounts.c.last_code, accounts.c.retry_until).where(where)).one()
         current = {v["vault_id"]: v for v in conn.execute(select(vaults).where(vaults.c.source_id == sid)).mappings()}
-    where = (accounts.c.source_id == sid) & (accounts.c.look_id == look)
     try:
         with engine.connect() as conn:
             sealed = store.envelope(conn, sid)
@@ -308,7 +310,8 @@ def _look(engine: Engine, sid: str, reason: str) -> bool:
         for row in rows:
             vid = row["id"]
             if row.get("gone") is True:
-                changes[vid] = None
+                if current[vid]["state"] != "gone":
+                    changes[vid] = None
             else:
                 _require(_number(row.get("content_version")))
                 if row["content_version"] != current[vid]["content_version"]:
@@ -318,17 +321,17 @@ def _look(engine: Engine, sid: str, reason: str) -> bool:
                 return False
             if changes:
                 store.reconcile(conn, sid, changes)
-        return True
+        return bool(changes) or previous != (None, None)
     except Exception as exc:
         from vibe import api
         code = exc.code if isinstance(exc, SourceError) else "failed"
         if isinstance(exc, api.AvaultAuthorizationRequiredError):
             code = "avault_authorization_required"
         retry = exc.retry_after_secs if isinstance(exc, SourceError) else None
+        deadline = int(time.time()) + retry if retry is not None else None
         with engine.begin() as conn:
-            conn.execute(accounts.update().where(where).values(last_code=code, look_id=None,
-                         retry_until=int(time.time()) + retry if retry is not None else None))
-        return False
+            updated = conn.execute(accounts.update().where(where).values(last_code=code, look_id=None, retry_until=deadline))
+        return updated.rowcount == 1 and previous != (code, deadline)
 
 
 def sync(engine: Engine, *, reason: str, user_context: Any = None) -> dict:
@@ -337,11 +340,11 @@ def sync(engine: Engine, *, reason: str, user_context: Any = None) -> dict:
         reason = "miss"
     with engine.connect() as conn:
         sources = store.summaries(conn, user_context=user_context)
-    committed = False
+    changed = False
     for account in sources:
         if _look(engine, account["source_id"], reason):
-            committed = True
-    if committed:
+            changed = True
+    if changed:
         _publish_inventory_update()
     with engine.connect() as conn:
         return {"ok": True, "sources": store.summaries(conn, user_context=user_context)}

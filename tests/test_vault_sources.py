@@ -43,6 +43,7 @@ class Agent:
         self.commands_started = 0
         self.fields = [_field("password"), _field("TOTP_" + A, kind="Totp"), _field(OTHER, "Custom Key")]
         self.failure = None
+        self.retry_after_secs = 11
         self.delivery_failure = None
         self.busy = 0
 
@@ -65,7 +66,7 @@ class Agent:
             return dict(ok=False, requests_by_source={SID: 9}, requests=9, **self.delivery_failure)
         if self.failure and self.failure[0] == verb:
             return dict(ok=False, error="discard-this-diagnostic", statuses=[403, "discard-this-status"],
-                        code=self.failure[1], retry_after_secs=11, requests=7)
+                        code=self.failure[1], retry_after_secs=self.retry_after_secs, requests=7)
         if verb == "source.connect":
             sid = p["source_id"]
             result = dict(source_id=sid, may_write=None,
@@ -232,24 +233,33 @@ async def test_source_commits_invalidate_an_open_vault_reader_once(home, monkeyp
     def inventory(rows):
         return sorted((r["onepassword"]["source_id"], r["onepassword"]["title"]) for r in rows)
 
+    def errors(sources):
+        return [(s["last_code"], s.get("retry_after_secs")) for s in sources if s["last_code"]]
+
     def relay(kind, data, **kwargs):
         # Synchronous relay: a second connection must already see the commit,
         # not just see it later when the notification reaches the reader.
         with engine.connect() as conn:
-            snapshots.append((kind, set(data), inventory(vs.list_secrets(conn))))
+            snapshots.append((kind, set(data), inventory(vs.list_secrets(conn)), errors(store.summaries(conn))))
 
     monkeypatch.setattr("vibe.internal_client.publish_event_sync", relay)
 
-    async def check(expected=None):
+    async def check(expected=None, *failures):
         await asyncio.sleep(0)  # Drain the broker's call_soon_threadsafe callbacks.
         if expected is not None:
-            assert snapshots == [("vaults.updated", {"scope", "_event_id"}, expected)]
+            assert snapshots == [("vaults.updated", {"scope", "_event_id"}, expected, list(failures))]
             snapshots.clear()
             kind, frame = events.get_nowait()
             assert kind == "vaults.updated" and json.loads(frame) == {"type": kind, "data": {"scope": "secret"}}
             listed = reader.get("/api/vault/secrets").get_json()
             assert inventory(listed["secrets"]) == expected
+            assert errors(listed["sources"]) == list(failures)
         assert not snapshots and events.empty()
+
+    def look():
+        response = writer.post(prefix + "sync", headers=headers, json={"force": True})
+        assert response.status_code == 200
+        return response.get_json()["sources"][0]
 
     def connect(sid, replaces=None):
         body = dict(source_id=sid, replace_source_id=replaces)
@@ -273,14 +283,38 @@ async def test_source_commits_invalidate_an_open_vault_reader_once(home, monkeyp
     await check([(SECOND, "Renamed")])
     assert writer.post(prefix + "sync", headers=headers, json={}).status_code == 200  # throttled
     await check()
+    assert look()["last_code"] is None
+    await check()  # Healthy and unchanged.
+
+    now = int(op.time.time())
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(op, "time", clock)
+    monkeypatch.setattr(store, "time", clock)
+    agent.failure = ("source.status", "revoked")
+    agent.retry_after_secs = None
+    assert look()["last_code"] == "revoked"
+    await check([(SECOND, "Renamed")], ("revoked", None))
+    now += 1
+    assert look()["last_code"] == "revoked"
+    await check()  # Same failure, different last_look.
+    agent.failure = None
+    assert look()["last_code"] is None
+    await check([(SECOND, "Renamed")])  # Recovery without any inventory change.
     agent.versions[A] += 1
     agent.entries[A] = [_entry(title="Updated")]
     agent.failure = ("source.list", "unreachable")
-    failed = writer.post(prefix + "sync", headers=headers, json={"force": True}).get_json()
-    assert failed["sources"][0]["last_code"] == "unreachable"
-    await check()
+    agent.retry_after_secs = 11
+    assert look()["last_code"] == "unreachable"
+    await check([(SECOND, "Renamed")], ("unreachable", 11))
+    now += 1
+    agent.retry_after_secs = 10
+    look()
+    await check()  # Countdown alone does not move the deadline.
+    agent.retry_after_secs = 30
+    look()
+    await check([(SECOND, "Renamed")], ("unreachable", 30))
     agent.failure = None
-    assert writer.post(prefix + "sync", headers=headers, json={"force": True}).status_code == 200
+    look()
     await check([(SECOND, "Updated")])
     assert writer.delete(prefix + SID, headers=headers).status_code == 404
     await check()
@@ -288,8 +322,13 @@ async def test_source_commits_invalidate_an_open_vault_reader_once(home, monkeyp
     await check([(SID, "Updated"), (SECOND, "Updated")])
     agent.versions[A] += 1
     agent.entries[A] = [_entry(title="Both")]
-    assert writer.post(prefix + "sync", headers=headers, json={"force": True}).status_code == 200
+    look()
     await check([(SID, "Both"), (SECOND, "Both")])
+    del agent.versions[B]
+    assert look()["vaults"][1]["state"] == "gone"
+    await check([(SID, "Both"), (SECOND, "Both")])
+    look()
+    await check()  # Already gone for both accounts.
     assert writer.delete(prefix + SID, headers=headers).status_code == 200
     await check([(SECOND, "Both")])
     agent.failure = ("source.forget", "agent_required")  # The disconnect still committed.

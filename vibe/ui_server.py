@@ -5154,6 +5154,12 @@ def handle_exception(e):
                                      affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
+    from storage.db import _is_sqlite_busy
+
+    if _is_sqlite_busy(e):
+        # Another writer held the database too long. Its own words are for the log, not for a person.
+        logger.warning("Database busy in UI server method=%s path=%s", request.method, request.path, exc_info=(type(e), e, e.__traceback__))
+        return _coded_error_response("database_busy", t("turn.interrupted.databaseBusy", _request_ui_language()), 503)
     if device_channel_release.SHIPS_V1:
         from core.mobile_health_contract import ChannelRegistryUnavailable
         if isinstance(e, ChannelRegistryUnavailable):
@@ -17543,6 +17549,7 @@ async def sessions_messages_create(session_id: str):
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries, topic_list, turn_speech
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
+        from storage.db import retry_sqlite_write
         from storage.optional_step import StepFailed, optional_step
 
         # Read before the writer reservation, never inside it.
@@ -17558,7 +17565,9 @@ async def sessions_messages_create(session_id: str):
                 certain = message_quotes.passages(conn, session_id, text, passages, authorization)
         letter = _letter_to_quote(session_id, quote)
         with run_update_event_transaction(engine) as conn:
-            reserve_write_lock(conn)
+            # Only the reservation is asked for again: nothing is written yet. A failed commit is not repeated here;
+            # the page sends the same mark, which finds the message first if it is there.
+            retry_sqlite_write(lambda: reserve_write_lock(conn))
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
             if ended and not where.topic:
                 return None
@@ -17801,10 +17810,19 @@ async def sessions_messages_create(session_id: str):
         return result
 
     # Reserve the row FIRST (pending), then decide by the dispatch outcome.
+    from sqlalchemy.exc import OperationalError
+
     from core.backend_failure_retry import RetryUnavailable
+    from storage.db import _is_sqlite_busy
 
     try:
         message = await asyncio.to_thread(_persist_user_row)
+    except OperationalError as exc:
+        if not _is_sqlite_busy(exc):
+            raise
+        logger.warning("The database stayed busy; the message for session=%s was not confirmed", session_id)
+        # A code without a sentence in the catalog: the page then says its own, that the draft is kept.
+        return jsonify({"error": "send_busy"}), 503
     except revision_replies.ReservationFailed as exc:
         logger.error('Revision reservation rolled back: %s', type(exc.__cause__).__name__)
         return _coded_error_response('unavailable', 'unavailable', 503)
