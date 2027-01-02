@@ -204,14 +204,15 @@ def rests_alone(row: Row) -> bool:
     return timedelta(0) <= store._utc_instant(store.turn_now_iso()) - store._utc_instant(history[-1]["at"]) < rest
 
 
-def tries_alone(conn: Connection, turn_id: str, route: tuple[str, str]) -> bool:
-    """Whether this Turn tries again what failed here while others got through, and is no further yet. What refuses it
-    then refuses this one request, and says nothing about the provider."""
+def failed_before(conn: Connection, turn_id: str, route: tuple[str, str]) -> datetime | None:
+    """When the work of this Turn last failed here because its provider was away. None once the Turn is any further:
+    then it asks for something else."""
     from storage import quota_episode
 
     last = [cut for row in store.initial_deliveries_for_turn(conn, turn_id) for cut in cuts(row)[-1:]]
-    return any(cut.get("failed_beside_others") and cut["original_route"] == list(route) for cut in last) and (
-        not quota_episode._progress(conn, {"id": turn_id}, {}, room=True))
+    times = [store._utc_instant(cut["at"]) for cut in last
+             if "failed_beside_others" in cut and cut["original_route"] == list(route)]
+    return max(times) if times and not quota_episode._progress(conn, {"id": turn_id}, {}, room=True) else None
 
 
 def turns_behind(conn: Connection, owner: Row) -> set[str]:
@@ -330,11 +331,12 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         elif not marked and last.get("unanswered"):
             event["unanswered"] = last["unanswered"]
     if cut.get("away"):
-        beside = previous[-1].get("failed_beside_others", 0) if previous and previous[-1]["original_route"] == list(route) else 0
-        # room: the mark that every silent ending in a chat app leaves is no progress.
-        state = store.outage_route_state(conn, route)
-        beside = 0 if quota_episode._progress(conn, turn, cut, room=True) else beside + bool(
-            state.get("verified") or state.get("others_got_through"))
+        beside, state = 0, store.outage_route_state(conn, route)
+        # room: the mark that every silent ending in a chat app leaves is no progress. What the route remembers at a
+        # first failure is from an earlier outage.
+        if previous and previous[-1]["original_route"] == list(route) and not quota_episode._progress(conn, turn, cut, room=True):
+            beside = previous[-1].get("failed_beside_others", 0) + bool(
+                cut.get("alone") or state.get("verified") or state.get("others_got_through"))
         if beside > _TRIES_BESIDE_OTHERS:
             return None
         event["failed_beside_others"] = beside
@@ -398,7 +400,7 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         owner["submitted_at"] = place
     quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
-    if not cut.get("native_channel"):
+    if not cut.get("native_channel") and not cut.get("alone"):  # Who else waits here need not wait for that.
         store.record_quota_distance(conn, route, cut, trial=store.is_outage_trial(accepted[0], turn["id"]),
                                     person=any(p["author"] == "user" for p in payloads))
     return owner["id"]

@@ -6,10 +6,12 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Final, Mapping
 
 if TYPE_CHECKING:
     from .provenance import HopOrigin
+    from .resolver import SourceRecoveryAnnotation
 
 # Caller headers that cross from an agent CLI's request to the local engine.
 # Protocol capability headers select request features. ``user-agent`` keeps
@@ -92,9 +94,9 @@ class OpeningTurn:
     # All are looked up only where a request is turned away: an ordinary one pays nothing.
     # The first two: a person's message may put one question to a resting Source.
     opened_at: Callable[[], float | None]  # ``provenance.turn_clock``
-    began_by_person: Callable[[], Awaitable[bool]]
-    # Backend and model: ``quota_continuations.tries_alone``.
-    tries_alone: Callable[[str, str], Awaitable[bool]]
+    began_by_person: Callable[[], Awaitable[bool | None]]
+    # Of this backend and model: ``quota_continuations.failed_before``.
+    failed_before: Callable[[str, str], Awaitable[datetime | None]]
 
 
 class ModelHubRequest(dict[str, Any]):
@@ -118,9 +120,12 @@ class ModelHubRequest(dict[str, Any]):
         vibey_stream: VibeyStream | None = None,
         short_first_byte: bool = False,
         opening_turn: OpeningTurn | None = None,
+        own_rests: dict[tuple[str, str], SourceRecoveryAnnotation] | None = None,
     ) -> None:
         super().__init__(payload)
         self.opening_turn = opening_turn
+        # Where a Source refuses this request and answers others: a rest nobody else sees (``_refused_alone``).
+        self.own_rests = {} if own_rests is None else own_rests
         self.vibey_stream = vibey_stream
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
         self.protocol = protocol
@@ -164,7 +169,7 @@ class ModelHubRequest(dict[str, Any]):
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
             short_first_byte=self.short_first_byte if short_first_byte is None else short_first_byte,
-            opening_turn=self.opening_turn,
+            opening_turn=self.opening_turn, own_rests=self.own_rests,
         )
 
 

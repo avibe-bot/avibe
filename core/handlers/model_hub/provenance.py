@@ -426,6 +426,8 @@ class QuotaCutEvidence:
     away: bool = False
     # It names its reset in words only, and its Source rests no longer than after a rate limit. So the tries keep their distances.
     paced: bool = False
+    # It refused this request again after it had answered others: the request is the reason, not the provider.
+    alone: bool = False
 
 
 @dataclass(frozen=True)
@@ -446,6 +448,7 @@ class QuotaCutFacts:
     model_output_possible: bool
     away: bool = False
     paced: bool = False
+    alone: bool = False
 
 
 @dataclass(frozen=True)
@@ -1977,6 +1980,7 @@ class TurnCorrelationRegistry:
                 model_output_possible=trace.model_output_possible or evidence.stream_started,
                 away=evidence.away,
                 paced=evidence.paced,
+                alone=evidence.alone,
             )
 
     def recovery_snapshot(self, turn_id: str) -> list[dict]:
