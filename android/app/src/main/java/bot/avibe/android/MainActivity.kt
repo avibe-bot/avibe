@@ -115,18 +115,18 @@ open class MainActivity : Activity() {
         }
         directFixture = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra("fixture_picker", false)
         if (this is CompatibilityActivity && !CompatibilityWebView.prepare(this, intent.getStringExtra(COMPATIBILITY_SCOPE))) {
-            showAccountUnavailable()
+            showCouldNotOpen()
             return
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
         // Asking for the version starts Chromium, so only the process that needs it anyway asks. WebViews with profiles are newer.
         if (isolatedProcess && webViewCannotSignIn(webViewUserAgent())) {
-            showAccountUnavailable()
+            showWebViewTooOld()
             return
         }
         if (!directFixture && !isolatedProcess) {
             if (!prepareLauncherStorage()) {
-                showAccountUnavailable()
+                showStorageUnavailable()
                 return
             }
             if (webFeatures.storage == AccountStorage.PROCESS) {
@@ -329,7 +329,7 @@ open class MainActivity : Activity() {
             if (resultCode == RESULT_FIRST_USER) {
                 CompatibilityWebView.afterProcessExit(this) { ready ->
                     if (!isDestroyed && !isFinishing) {
-                        if (ready) launchCompatibility() else showAccountUnavailable()
+                        if (ready) launchCompatibility() else showCouldNotOpen()
                     }
                 }
             } else finish()
@@ -418,7 +418,16 @@ open class MainActivity : Activity() {
 
     private fun webViewUserAgent() = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
 
-    private fun showAccountUnavailable() {
+    private fun showCouldNotOpen() {
+        screen(R.string.app_name).addView(body(getString(R.string.could_not_open)))
+    }
+
+    /** Only a missing WebView feature is mended by an update; saving or switching the storage is not. */
+    private fun showStorageUnavailable() {
+        if (webFeatures.storage == AccountStorage.UNAVAILABLE) showWebViewTooOld() else showCouldNotOpen()
+    }
+
+    private fun showWebViewTooOld() {
         val content = screen(R.string.app_name)
         content.addView(body(getString(R.string.account_webview_required)))
         webViewStorePage()?.let { page ->
@@ -454,7 +463,7 @@ open class MainActivity : Activity() {
         }
         val expectedStorage = if (isolatedProcess) AccountStorage.PROCESS else AccountStorage.PROFILE
         if (webFeatures.storage != expectedStorage || (isolatedProcess && CompatibilityWebView.retired)) {
-            showAccountUnavailable()
+            showStorageUnavailable()
             return
         }
         val session = account ?: MobileAccountSession.get(this, isolatedProcess).also { account = it }
