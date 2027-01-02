@@ -73,6 +73,7 @@ export type OnePasswordVaultCount = {
   id: string;
   name: string;
   count: number;
+  state?: 'active' | 'gone' | 'too_large';
 };
 
 export type VaultOnePasswordConnectContentProps = {
@@ -160,12 +161,14 @@ export function VaultOnePasswordConnectContent({
             {vaults.map((vault) => (
               <li
                 key={vault.id}
-                className="flex items-center gap-3 rounded-xl border border-edge bg-surface-2 px-3.5 py-3 shadow-elevation-0"
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-edge bg-surface-2 px-3.5 py-3 shadow-elevation-0"
               >
                 <Link2 className="size-4 shrink-0 text-accent-ink" />
                 <span className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{vault.name}</span>
                 <span className="text-xs tabular-nums text-muted">
-                  {t('vaults.onepassword.vaultEntries', { count: vault.count })}
+                  {vault.state === 'too_large'
+                    ? t('vaults.onepassword.errors.list_too_large')
+                    : t('vaults.onepassword.vaultEntries', { count: vault.count })}
                 </span>
               </li>
             ))}
@@ -472,6 +475,7 @@ export function VaultOnePasswordConnectPanel({
         id: v.id,
         name: labels.get(`${connectedSource!.source_id}:${v.id}`) ?? v.title,
         count: v.active_items,
+        state: v.state,
       }));
       setVaults(nextVaults);
       setPhase('connected');

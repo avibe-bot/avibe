@@ -271,9 +271,9 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
 export type VaultOnePasswordGroupProps = {
   /** Vault label shown after `1Password · ` (disambiguated as `Avibe · 2` across accounts). */
   vaultLabel: string;
-  /** Number shown in the group header badge (omitted when `state === 'gone'`). */
+  /** Number shown in the group header badge (omitted when `state` is `gone` or `too_large`). */
   count: number;
-  state: 'active' | 'gone';
+  state: 'active' | 'gone' | 'too_large';
   /** True when the parent account is in trouble; dims entries without deleting them. */
   dim?: boolean;
   entries: VaultSecret[];
@@ -398,6 +398,10 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
       {state === 'gone' ? (
         <p role="status" className="rounded-xl border border-edge bg-surface px-4 py-3 text-sm text-muted">
           {t('vaults.onepassword.vaultGone')}
+        </p>
+      ) : state === 'too_large' ? (
+        <p role="status" className="rounded-xl border border-edge bg-surface px-4 py-3 text-sm text-muted">
+          {t('vaults.onepassword.errors.list_too_large')}
         </p>
       ) : renderedEntries.length > 0 ? (
         <>

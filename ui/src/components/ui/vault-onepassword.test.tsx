@@ -397,6 +397,110 @@ describe('VaultOnePasswordConnectDialog (Item 2 client sealing)', () => {
     expect(screen.getByLabelText('vaults.envImport.pasteLabel')).toBeTruthy();
   });
 
+  it('ends connected when a vault returns state too_large on connect and shows list_too_large on that vault row', async () => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: true,
+      source: {
+        source_id: '2'.repeat(32),
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [
+          { id: 'v1', title: 'Avibe', state: 'active', content_version: 1, active_items: 4 },
+          { id: 'v2', title: 'Archive', state: 'too_large', content_version: null, active_items: 0 },
+        ],
+      },
+    });
+    const onConnected = vi.fn();
+
+    render(<VaultOnePasswordConnectDialog open onOpenChange={vi.fn()} onConnected={onConnected} />);
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_fake_mixed_too_large' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.connectedStatus')).toBeTruthy();
+    });
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Avibe')).toBeTruthy();
+    expect(screen.getByText('vaults.onepassword.vaultEntries:4')).toBeTruthy();
+    expect(screen.getByText('Archive')).toBeTruthy();
+    expect(screen.getByText('vaults.onepassword.errors.list_too_large')).toBeTruthy();
+    expect(screen.queryByText('vaults.onepassword.vaultEntries:0')).toBeNull();
+  });
+
+  it('empties secret text immediately when .env import closes at step 2 while keeping the list of names shown', () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <VaultEnvImportDialog
+        open
+        onOpenChange={onOpenChange}
+        existingSecrets={[]}
+        canUpdateExisting
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+
+    const textarea = screen.getByLabelText('vaults.envImport.pasteLabel') as HTMLTextAreaElement;
+    fireEvent.change(textarea, {
+      target: { value: 'DATABASE_URL=postgres://user:supersecret@db\nAPI_KEY=sk_live_secret_999' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.envImport.nextReview:2' }));
+
+    expect(screen.getByText('database_url')).toBeTruthy();
+    expect(screen.getByText('api_key')).toBeTruthy();
+
+    // Trigger close without flipping `open` yet (simulating the close fade window):
+    // variable names stay visible (fails if `setRawText('')` empties the displayed list),
+    // while secret text and prefix/suffix value snippets are dropped immediately.
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.dialog.cancel' }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(screen.getByText('database_url')).toBeTruthy();
+    expect(screen.getByText('api_key')).toBeTruthy();
+    const dialogText = screen.getByRole('dialog').textContent ?? '';
+    expect(dialogText).not.toContain('supersecret');
+    expect(dialogText).not.toContain('sk_live');
+    expect(dialogText).not.toContain('post');
+    // Stepping back confirms rawText was genuinely cleared immediately on close.
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.envImport.back' }));
+    expect((screen.getByLabelText('vaults.envImport.pasteLabel') as HTMLTextAreaElement).value).toBe('');
+
+    // Reopening starts fresh at step 1 with an empty textarea.
+    rerender(
+      <VaultEnvImportDialog
+        open={false}
+        onOpenChange={onOpenChange}
+        existingSecrets={[]}
+        canUpdateExisting
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+    rerender(
+      <VaultEnvImportDialog
+        open
+        onOpenChange={onOpenChange}
+        existingSecrets={[]}
+        canUpdateExisting
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+    expect((screen.getByLabelText('vaults.envImport.pasteLabel') as HTMLTextAreaElement).value).toBe('');
+  });
+
   it('aborts before connectVaultSource if challenge fingerprint does not match public_key', async () => {
     const v = externalSourceVector.blind_box;
     apiMock.createVaultSourceChallenge.mockResolvedValue({
@@ -968,5 +1072,40 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     expect(hostileBdis).toHaveLength(2);
     expect(hostileBdis[0].textContent).toBe('Avibe');
     expect(hostileBdis[1].textContent).toBe(hostileTitle);
+    cleanup();
+
+    // Two accounts with duplicate vault name "Avibe": vault_display_title tells them apart.
+    const makeDupReq = (displayTitle?: string) => ({
+      ...makeReq('淘宝', 'Avibe'),
+      card: {
+        request_type: 'access',
+        secret_name: 'TAOBAO_COM',
+        grant_options: [
+          {
+            member_fields: [
+              {
+                name: 'TAOBAO_COM',
+                onepassword: {
+                  title: '淘宝',
+                  vault_title: 'Avibe',
+                  ...(displayTitle ? { vault_display_title: displayTitle } : {}),
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    render(<VaultRequestCard request={makeDupReq('Avibe')} onResolved={vi.fn()} />);
+    expect(document.querySelectorAll('bdi')[0]?.textContent).toBe('Avibe');
+    cleanup();
+
+    render(<VaultRequestCard request={makeDupReq('Avibe · 2')} onResolved={vi.fn()} />);
+    expect(document.querySelectorAll('bdi')[0]?.textContent).toBe('Avibe · 2');
+    cleanup();
+
+    // Fallback to vault_title when vault_display_title is absent.
+    render(<VaultRequestCard request={makeDupReq()} onResolved={vi.fn()} />);
+    expect(document.querySelectorAll('bdi')[0]?.textContent).toBe('Avibe');
   });
 });

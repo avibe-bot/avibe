@@ -1793,5 +1793,49 @@ describe('a Protected key signs content or a bare digest (vault/sign-any/*)', ()
     // Multi-secret row wrapper allows wrapping so a long vault name never overflows the card.
     const originSpan = multiBdis[0].parentElement?.parentElement;
     expect(originSpan?.parentElement?.className).toContain('flex-wrap');
+    cleanup();
+
+    // 4. Two accounts with the same vault name ("Avibe"): vault_display_title distinguishes them.
+    const duplicateVaultMultiReq: VaultRequest = {
+      ...makeSingleReq('淘宝', 'Avibe'),
+      id: 'vrq_op_dup_vaults',
+      secret_name: null,
+      card: {
+        request_type: 'access',
+        secret_names: ['TAOBAO_ONE', 'TAOBAO_TWO'],
+        kind: 'static',
+        protection: 'standard',
+        grant_options: [
+          {
+            grant_id: 'grt_op_dup',
+            default_ttl_seconds: 300,
+            session_binding_default: true,
+            member_count: 2,
+            member_snapshot: ['TAOBAO_ONE', 'TAOBAO_TWO'],
+            member_fields: [
+              {
+                name: 'TAOBAO_ONE',
+                default_field: 'password',
+                fields: ['password'],
+                onepassword: { title: '淘宝', vault_title: 'Avibe', vault_display_title: 'Avibe' },
+              },
+              {
+                name: 'TAOBAO_TWO',
+                default_field: 'password',
+                fields: ['password'],
+                onepassword: { title: '淘宝', vault_title: 'Avibe', vault_display_title: 'Avibe · 2' },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={duplicateVaultMultiReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    const dupBdis = Array.from(document.querySelectorAll('bdi')).map((el) => el.textContent);
+    expect(dupBdis).toEqual(['Avibe', '淘宝', 'Avibe · 2', '淘宝']);
   });
 });

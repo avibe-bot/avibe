@@ -861,6 +861,9 @@ export function VaultEnvImportDialog({
 
   const [step, setStep] = useState<EnvImportStep>(1);
   const [rawText, setRawText] = useState('');
+  // Redacted step-2 entry names kept only while closing so clearing raw secret text
+  // immediately does not blank the visible variable list during the close fade.
+  const [closingEntries, setClosingEntries] = useState<ParsedEnvEntry[] | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [mode, setMode] = useState<EnvImportMode>('create');
   const [secretName, setSecretName] = useState('APP_ENV');
@@ -888,6 +891,7 @@ export function VaultEnvImportDialog({
       setOnePasswordSubmitting(false);
       setStep(1);
       setRawText('');
+      setClosingEntries(null);
       setFileName(null);
       setMode('create');
       setSecretName('APP_ENV');
@@ -903,7 +907,15 @@ export function VaultEnvImportDialog({
       setDone(null);
       setCopiedCommand(false);
     } else {
-      // Drop sensitive plaintext draft immediately on close without changing visible tab/step.
+      // Snapshot non-secret names if closing on step 2, then drop plaintext draft immediately.
+      if (step === 2 && !closingEntries && rawText) {
+        const snapshot = parseEnvContent(rawText).entries.map((entry) => ({
+          ...entry,
+          value: '',
+          maskedValue: entry.isEmpty ? '' : '••••',
+        }));
+        if (snapshot.length > 0) setClosingEntries(snapshot);
+      }
       setRawText('');
     }
   }
@@ -930,10 +942,21 @@ export function VaultEnvImportDialog({
   const handleOpenChange = useCallback(
     (next: boolean) => {
       if (!next && (submitting || onePasswordSubmitting)) return;
-      if (!next) setRawText('');
+      if (!next) {
+        if (step === 2 && parsed.entries.length > 0) {
+          setClosingEntries(
+            parsed.entries.map((entry) => ({
+              ...entry,
+              value: '',
+              maskedValue: entry.isEmpty ? '' : '••••',
+            })),
+          );
+        }
+        setRawText('');
+      }
       onOpenChange(next);
     },
-    [onOpenChange, onePasswordSubmitting, submitting],
+    [onOpenChange, onePasswordSubmitting, parsed.entries, step, submitting],
   );
 
   const applySelectionForMode = useCallback(
@@ -983,6 +1006,7 @@ export function VaultEnvImportDialog({
   const handleStepChange = useCallback(
     (nextStep: EnvImportStep) => {
       setError(null);
+      setClosingEntries(null);
       if (nextStep === 2) {
         if (parsed.entries.length === 0) {
           setError(t('vaults.envImport.errors.noEntries'));
@@ -1348,7 +1372,7 @@ export function VaultEnvImportDialog({
       }
       rawText={rawText}
       fileName={fileName}
-      entries={parsed.entries}
+      entries={closingEntries ?? parsed.entries}
       commentLines={parsed.commentLines}
       ignoredLines={parsed.ignoredLines}
       unterminatedQuoteLine={parsed.unterminatedQuoteLine}
@@ -1376,8 +1400,14 @@ export function VaultEnvImportDialog({
         ) : null
       }
       avaultAuthorizationNotice={needsAvaultAuthorization ? <AvaultAuthorizationNotice forceVisible /> : null}
-      onRawTextChange={setRawText}
-      onFileSelected={handleFileSelected}
+      onRawTextChange={(next) => {
+        setClosingEntries(null);
+        setRawText(next);
+      }}
+      onFileSelected={(file) => {
+        setClosingEntries(null);
+        handleFileSelected(file);
+      }}
       onStepChange={handleStepChange}
       onModeChange={handleModeChange}
       onSecretNameChange={(next) => {

@@ -306,4 +306,71 @@ for (const [label, current] of [
   expect(check.faults).toEqual([]);
   expect(check.vaultLines).toBeGreaterThan(1);
   expect(observed.errors).toEqual([]);
+  await context.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+// Chat request card (`VaultRequestCard`): a 60-letter unbroken vault name wraps inside the card at
+// phone width without cutting or overflowing, both for one secret and for several secrets (+1).
+for (const [label, current] of [
+  ['one 1Password secret', opApprovalRequest([{ name: 'TAOBAO_COM', default_field: 'password', fields: ['username', 'password'], onepassword: { title: opTitle, vault_title: longOpVault } }])],
+  ['several secrets including 1Password', opApprovalRequest([
+    { name: 'TAOBAO_COM', default_field: 'password', fields: ['username', 'password'], onepassword: { title: opTitle, vault_title: longOpVault } },
+    { name: 'OPENAI_API_KEY', default_field: 'value', fields: ['value'] },
+  ])],
+] as const) test(`request card in chat of ${label} wraps a 60-letter vault name at phone width without cutting`, async ({ context, page }) => {
+  expect(longOpVault).toHaveLength(60);
+  const origin = 'http://192.0.2.1:5123';
+  const observed = await harness(context, page, origin, current);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${origin}${fixturePath}?lang=en&surface=request-card`);
+  const card = page.getByTestId('request-card-host').locator('> div').first();
+  await expect(card.getByText(longOpVault, { exact: true })).toBeVisible();
+  await expect(card.getByText(opTitle, { exact: true })).toBeVisible();
+  if ((current.card.secret_names?.length ?? 0) > 1) {
+    await expect(card.getByText(`+${current.card.secret_names!.length - 1}`, { exact: true })).toBeVisible();
+  }
+
+  const check = await card.evaluate((element, expectedVault) => {
+    const edge = element.getBoundingClientRect();
+    const bdis = Array.from(element.querySelectorAll('bdi'));
+    const vaultBdi = bdis.find((node) => node.textContent === expectedVault);
+    const titleBdi = bdis.find((node) => node !== vaultBdi);
+    const faults: string[] = [];
+    if (!vaultBdi) faults.push('missing-vault-bdi');
+    if (!titleBdi) faults.push('missing-title-bdi');
+    if (vaultBdi && titleBdi && !(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      faults.push('vault-not-before-title');
+    }
+    if (element.scrollWidth > element.clientWidth + 1) {
+      faults.push(`card-overflow:${element.scrollWidth}>${element.clientWidth}`);
+    }
+    const boxes: { node: Node; text: string; rect: DOMRect }[] = [];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent?.trim();
+      const parent = node.parentElement!;
+      if (!text || parent.closest('.sr-only')) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.left < edge.left - 0.5 || rect.right > edge.right + 0.5) faults.push(`outside: ${text}`);
+        for (const other of boxes) {
+          const width = Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left);
+          const height = Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top);
+          if (other.node !== node && width > 1 && height > 4) faults.push(`overlap: ${other.text} / ${text}`);
+        }
+        boxes.push({ node, text, rect });
+      }
+      if (getComputedStyle(parent).overflowX === 'hidden' && parent.scrollWidth > parent.clientWidth) {
+        faults.push(`cut: ${text}`);
+      }
+    }
+    const vaultLines = vaultBdi ? Array.from(vaultBdi.getClientRects()).length : 0;
+    return { faults: [...new Set(faults)], vaultLines };
+  }, longOpVault);
+
+  expect(check.faults).toEqual([]);
+  expect(check.vaultLines).toBeGreaterThan(1);
+  expect(observed.errors).toEqual([]);
+  await context.unrouteAll({ behavior: 'ignoreErrors' });
 });
