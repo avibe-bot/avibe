@@ -123,6 +123,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20270102_0168',  # Matter scans require session_waits.waiting_since, even when old rows have no value.
     '20270102_0170',  # Head admission requires the tables of the device passkeys in model metadata.
     '20270102_0171',  # Vault list/find and delivery require the source tables even on homes with no connections.
+    '20270103_0172',  # Every read of a known device names its road column.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

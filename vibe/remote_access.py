@@ -78,6 +78,8 @@ SESSION_COOKIE_MAX_VALUE_BYTES = 3800
 _SESSION_AUTHORIZATION_REFERENCE_KEY = "authorization_ref"
 _SESSION_AUTHORIZATION_REFERENCE_RE = re.compile(r"\A[A-Za-z0-9_-]{24,64}\Z")
 _SESSION_BROWSER_ID_KEY = "browser_session_id"
+# Private to this process, like ``_device_binding``: never read from a cookie, never written into one.
+SESSION_ROAD_KEY = "_road"
 _SESSION_BROWSER_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{24,64}\Z")
 OAUTH_ID_TOKEN_CLOCK_LEEWAY_SECONDS = 30
 _INSTANCE_ACCESS_SOURCES = frozenset(
@@ -9029,13 +9031,15 @@ def signed_out_session(config: V2Config, cookie_value: str | None) -> dict[str, 
     return {"sid": sid, "valid_until": valid_until}
 
 
-def same_browser_session(config: V2Config, cookie_value: str | None, subject: str) -> dict[str, Any] | None:
+def same_browser_session(config: V2Config, cookie_value: str | None, subject: str, *,
+                         road: str | None = None) -> dict[str, Any] | None:
     """The session this request's own cookie proves the browser holds, for the same account.
 
     Only the cookie proves it: no name, user agent, address, device id, or sign-in link. A cookie
-    of another account, a revoked or expired one, or one signed before a re-pair is not a match.
+    of another account, a revoked or expired one, one signed before a re-pair, or one that does
+    not count on the road of this request (``road``) is not a match.
     """
-    identity = parse_session_identity(config, cookie_value)
+    identity = parse_session_identity(config, cookie_value, road=road)
     if identity is None or identity.get("sub") != subject or not session_identity_is_current(identity):
         return None
     sid = identity.get(_SESSION_BROWSER_ID_KEY)
@@ -9208,6 +9212,7 @@ def _browser_session_is_revoked(
         return remote_access_authorization_service.browser_session_is_revoked(
             session_id, now=now, binding=payload.get('_device_binding', ''),
             subject=payload.get('sub', ''), auth_time=_session_auth_time(payload) or 0,
+            road=payload.get(SESSION_ROAD_KEY),
         )
     except Exception:
         # A session check that cannot be read never admits the request; callers
@@ -9231,10 +9236,13 @@ def parse_session_identity(
     cookie_value: str | None,
     *,
     allow_revoked: bool = False,
+    road: str | None = None,
 ) -> dict[str, Any] | None:
     """Verify browser identity without evaluating current authorization.
 
     ``allow_revoked`` skips the sign-out lookup, for the sign-out itself.
+    ``road``: the transport key the cookie came by on this very connection, None by any other way. It stays
+    with the identity, so that whatever asks again later (a stream, a queued Turn) asks for the same road.
     """
 
     if not cookie_value or "." not in cookie_value:
@@ -9303,6 +9311,8 @@ def parse_session_identity(
         _SESSION_AUTHORIZATION_REFERENCE_KEY: authorization_reference,
         "_device_binding": device_binding(config),
     }
+    if road is not None:
+        cleaned[SESSION_ROAD_KEY] = road
     claims_issued_at = _positive_int(payload.get("claims_issued_at"))
     if claims_issued_at is not None:
         cleaned["claims_issued_at"] = claims_issued_at

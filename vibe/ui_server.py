@@ -1157,6 +1157,22 @@ def _is_direct_ingress_request() -> bool:
     return getattr(request, "direct_ingress", None) is not None
 
 
+def _road(ingress: Any) -> str | None:
+    """The transport key a request or socket came by: the ingress's own label for the stream, None by any other way."""
+    from vibe.direct_rendezvous import is_endpoint_id
+
+    peer = (ingress or {}).get("peer")
+    return peer if is_endpoint_id(peer) else None
+
+
+def _request_road() -> str | None:
+    return _road(getattr(request, "direct_ingress", None))
+
+
+def _websocket_road(websocket: Any) -> str | None:
+    return _road((getattr(websocket, "scope", None) or {}).get(DIRECT_INGRESS_SCOPE_KEY))
+
+
 def _is_loopback_origin_proxy_request() -> bool:
     if _is_direct_ingress_request():
         return False
@@ -1899,6 +1915,7 @@ def _resolved_remote_session_payload(config: V2Config) -> dict[str, Any] | None:
     identity = remote_access.parse_session_identity(
         config,
         request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+        road=_request_road(),
     )
     if identity is None:
         return None
@@ -3212,10 +3229,10 @@ def enforce_remote_access_cookie():
 
         try:
             if workbench_stream:
-                fence = InstanceStreamFence.admit(cookie, _effective_normalized_host())
+                fence = InstanceStreamFence.admit(cookie, _effective_normalized_host(), road=_request_road())
                 g.workbench_stream_fence = fence
             else:
-                fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host())
+                fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host(), road=_request_road())
                 g.show_stream_fence = fence
             identity, resolution = fence.identity, fence.resolution
         except ShowAccessEnded as exc:
@@ -3223,7 +3240,7 @@ def enforce_remote_access_cookie():
         except Exception:
             identity, resolution = None, remote_access.AuthorizationResolution("unavailable")
     else:
-        identity = remote_access.parse_session_identity(config, cookie, allow_revoked=True)
+        identity = remote_access.parse_session_identity(config, cookie, allow_revoked=True, road=_request_road())
         resolution = remote_access.resolve_current_authorization(config, identity) if identity else None
     if resolution is not None:
         if resolution.state == "revoked":
@@ -4931,7 +4948,7 @@ def _observe_device_proof(response, config, *, session_cookie=None, identity=Non
         if cloud.instance_kind != "personal":
             return
         if session_cookie is not None:
-            identity = remote_access.parse_session_identity(config, session_cookie, allow_revoked=True)
+            identity = remote_access.parse_session_identity(config, session_cookie, allow_revoked=True, road=_request_road())
         if identity is None or identity['_device_binding'] != remote_access.device_binding(config):
             return
         value = device_proofs.observe(cloud, identity, request.cookies.get(device_proofs.COOKIE), request.headers,
@@ -5510,8 +5527,8 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
 
         try:
             fence = await asyncio.to_thread(
-                ShowFence.remote, session_id, websocket.cookies.get(remote_access.SESSION_COOKIE_NAME),
-                _websocket_normalized_host(websocket),
+                functools.partial(ShowFence.remote, road=_websocket_road(websocket)), session_id,
+                websocket.cookies.get(remote_access.SESSION_COOKIE_NAME), _websocket_normalized_host(websocket),
             )
         except ShowAccessEnded as exc:
             await _close_websocket_for_authorization(websocket, exc.state, subprotocol="vite-hmr")
@@ -5703,8 +5720,8 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
 
         try:
             fence = await asyncio.to_thread(
-                InstanceStreamFence.admit, getattr(websocket, "cookies", {}).get(remote_access.SESSION_COOKIE_NAME),
-                _websocket_normalized_host(websocket),
+                functools.partial(InstanceStreamFence.admit, road=_websocket_road(websocket)),
+                getattr(websocket, "cookies", {}).get(remote_access.SESSION_COOKIE_NAME), _websocket_normalized_host(websocket),
             )
             remote_payload = fence.resolution.payload
             if not _websocket_context_authorized(context_from_session_payload(remote_payload), minimum_role="member"):
@@ -5996,6 +6013,7 @@ def _remote_access_websocket_session_claims(websocket: Any, config: V2Config | N
     identity = remote_access.parse_session_identity(
         config,
         websocket.cookies.get(remote_access.SESSION_COOKIE_NAME),
+        road=_websocket_road(websocket),
     )
     if identity is None:
         return None
@@ -11045,6 +11063,7 @@ def remote_access_login():
         config,
         request.cookies.get(remote_access.SESSION_COOKIE_NAME),
         allow_revoked=True,
+        road=_request_road(),
     )
     if identity is not None:
         resolution = remote_access.resolve_current_authorization(
@@ -11172,7 +11191,8 @@ def remote_access_auth_callback():
             account_enroll_before=callback_started + remote_access.OAUTH_HANDSHAKE_TTL_SECONDS,
             # The session this browser already holds, proved only by its own cookie on this request.
             previous=remote_access.same_browser_session(
-                config, request.cookies.get(remote_access.SESSION_COOKIE_NAME), str(claims.get("sub", ""))),
+                config, request.cookies.get(remote_access.SESSION_COOKIE_NAME), str(claims.get("sub", "")),
+                road=_request_road()),
             # The signed-out session this browser's own cookie names: an owner sign-out to finish.
             owner_signed_out=remote_access.signed_out_session(
                 config, request.cookies.get(remote_access.SESSION_COOKIE_NAME)),
@@ -12709,7 +12729,7 @@ def devices_passkeys():
     with engine.connect() if reads else engine.begin() as conn:
         conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
         now = int(time.time())
-        if not _guard_owner(conn, viewer) or viewer[3] and not device_guard.holds(conn, viewer[3]):
+        if not _guard_owner(conn, viewer) or viewer[3] and not device_guard.holds(conn, viewer[3], _request_road()):
             return jsonify({'error': 'owner_required'}), 403
         his = device_guard.owner_of(conn) if at is not None and device_guard.is_on(conn) else None
         if his is None:
@@ -12949,6 +12969,7 @@ def api_session():
             config,
             request.cookies.get(remote_access.SESSION_COOKIE_NAME),
             allow_revoked=True,
+            road=_request_road(),
         )
         if identity is None:
             response = jsonify({"remote": True, "authenticated": False})
@@ -13053,7 +13074,7 @@ def api_cloud_token():
     if config is None:
         return jsonify({"error": "cloud_unavailable"}), 503
     cookie_value = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-    identity = remote_access.parse_session_identity(config, cookie_value, allow_revoked=True)
+    identity = remote_access.parse_session_identity(config, cookie_value, allow_revoked=True, road=_request_road())
     resolution = remote_access.resolve_current_authorization(config, identity) if identity is not None else None
     if resolution is None or resolution.state == "invalid_identity":
         # Local-origin requests never carry the avibe.bot session cookie, so a
@@ -13127,6 +13148,7 @@ def remote_access_logout():
             config,
             session_cookie,
             allow_revoked=True,
+            road=_request_road(),
         )
         if config is not None and not custody_unavailable
         else None
@@ -17093,6 +17115,7 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
     from storage import message_deliveries, resource_access_service
     from storage.agent_session_rows import visible_bot_session_agent_id
     from vibe.input_source import resolve_input
+    from vibe.remote_access import SESSION_ROAD_KEY
 
     metadata = resource_access_service.metadata_with_resource_user_context(
         {**given, "_web_push_user_key": web_push_user_key}, getattr(g, "authorization_context", None),
@@ -17104,7 +17127,7 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
             key: identity[key]
             for key in (
                 "sub", "browser_session_id", "authorization_ref", "_device_binding",
-                "exp", "auth_time", "claims_issued_at", "iat",
+                "exp", "auth_time", "claims_issued_at", "iat", SESSION_ROAD_KEY,
             )
             if key in identity
         }

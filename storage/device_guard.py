@@ -51,11 +51,16 @@ def owner_of(conn) -> str | None:
         return None
 
 
-def holds(conn, session_id: str) -> bool:
+def holds(conn, session_id: str, road: str | None) -> bool:
     """Whether this session may be used as far as the switch goes: it is off, or the device is confirmed.
 
+    ``road``: the transport key the request came by, None by any other way. A device that has a road of its own is
+    confirmed only there: the same entry says both. Nothing is written here, whatever the answer.
     Every request asks this. By the session alone: with the standing beside it SQLite walks all confirmed devices instead."""
-    return not is_on(conn) or KNOWN in conn.scalars(select(known.c.standing).where(known.c.session_id == session_id)).all()
+    if not is_on(conn):
+        return True
+    rows = conn.execute(select(known.c.standing, known.c.road).where(known.c.session_id == session_id)).all()
+    return any(standing == KNOWN and own in (None, road) for standing, own in rows)
 
 
 def reaches():

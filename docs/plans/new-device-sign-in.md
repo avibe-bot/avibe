@@ -67,6 +67,10 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 
 - **The rule** (`storage/device_guard.py`). With the switch on, a session counts only while its device is `known`.
   `holds` stands in the one check that requests, streams and sockets share, so it does not matter who wrote the session.
+  A device's entry may carry a transport key of its own (`road`). With one, the session counts only where the request, the
+  stream or the socket came by that key on the direct ingress; the same entry must say both, confirmed and that key. The
+  road stays with the identity that was read on that connection, so whatever asks again later asks for the same one. A
+  refusal writes nothing. Nothing records a road yet; without one every way counts, as before.
 - **Notices** need no session, so they ask the same (`device_guard.reaches`): message text goes to confirmed devices only. An
   old subscription that names no device is silent until that device has been here again. Limit: the channel of an
   iPhone app that was linked before goes on; it carries alarms and reminders with their titles, and health requests, no
