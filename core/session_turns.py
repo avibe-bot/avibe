@@ -246,9 +246,9 @@ def _as_backend_activity_item(item: dict[str, Any]) -> dict[str, Any]:
 # provenance; user metadata cannot establish it.
 SCHEDULED_PROVENANCE_KEY = "scheduled_provenance"
 SCHEDULED_QUEUE_MERGE_WINDOW_SECONDS = 60
-# The width sweep in docs/plans/turn-start-lots.md chose one automatic
-# start at a time. This is an orphan bound, not the pacing interval.
-_START_LOT_SECONDS = 15.0
+# Release on first writes, or let the next automatic start through if this
+# one is slow or orphaned. See the sweeps in docs/plans/turn-start-lots.md.
+_START_LOT_SECONDS = 3.0
 SCHEDULED_QUEUE_BURST_HINT_THRESHOLD = 3
 SCHEDULED_QUEUE_FULL_DETAIL_LIMIT = 3
 _SHOW_CHECKPOINT_DEFERRED_START_KEY = "_avibe_show_git_deferred_start"
@@ -3424,6 +3424,20 @@ class SessionTurnManager:
         self._schedule_delivery_recovery_recheck()
         return True
 
+    @staticmethod
+    def _starts_for_person(conn: Connection, rows: list[dict[str, Any]], *, preview: bool = False) -> bool:
+        # A continuation may keep a question in context even when every
+        # queued row belongs to a Run. Only the writer assembles the batch.
+        if rows[0].get('continues_person_words') or any(delivery_store.person_words(conn, row) for row in rows):
+            return True
+        if preview and rows[0]['id'].endswith('~carry'):
+            from storage.session_delegations import turn_took_person_input
+
+            carry = delivery_store.turn_carry(rows[0]) or {}
+            if carry.get('context_input'):
+                return turn_took_person_input(conn, carry['source_turn_id'])
+        return False
+
     def _waiting_for_start(self, conn: Connection) -> bool:
         pending = self._automatic_start
         if pending is None:
@@ -3603,7 +3617,7 @@ class SessionTurnManager:
         # Charge automatic starts, not steers, manual promotions, a replay
         # tied to an existing attempt, or a backend reporting live work.
         automatic = not (already_running or replaying_start or explicit_retry) and (
-            outage_trial is not None or not any(delivery_store.new_person_input(conn, row) for row in deliveries)
+            outage_trial is not None or not self._starts_for_person(conn, deliveries)
         )
         if automatic and self._waiting_for_start(conn):
             for row in deliveries:
@@ -12536,14 +12550,14 @@ class SessionTurnManager:
             for row in open_rows:
                 row["outage_route"] = delivery_store.outage_route(conn, row)
                 if (
-                    row["outage_route"] is not None and row["delivery_id"] in deferred_outage_ids
+                    row["outage_route"] is not None and (full or row["delivery_id"] in deferred_outage_ids)
                     or row["outage_route"] is None and delivery_store.waiting_for_external_input(row)
                 ):
                     ordinary = delivery_store.claimable_fifo_head(conn, str(row["session_id"]))
                     if ordinary is None:
                         # The FIFO probe already proved there is nothing to drain.
                         # Keep the key for pagination, not a one-second retry.
-                        row["awaits_input"] = row["outage_route"] is None
+                        row["awaits_input"] = full or row["outage_route"] is None
                     else:
                         row.update(
                             delivery_id=ordinary["id"], delivery_state=ordinary["state"],
@@ -12554,7 +12568,7 @@ class SessionTurnManager:
                         )
                 if full and not row.get('awaits_input'):
                     head = delivery_store.get_delivery(conn, row['delivery_id'])
-                    if head and not delivery_store.new_person_input(conn, head):
+                    if head and not self._starts_for_person(conn, [head], preview=True):
                         row['awaits_input'] = True
 
             # The inclusive lower bound covers every NOT NULL text key, including
