@@ -1837,7 +1837,7 @@ final class AppModel: ObservableObject {
         guard let origin = WebOrigin.parseConfigured(target.origin) else {
             isAccountHealthConnecting = false
             accountHealthSheet = nil
-            healthSync?.notice = "health.connection_failed"
+            healthSync?.connectionFailed()
             finishAccountHealthSheet()
             return
         }
@@ -1864,7 +1864,7 @@ final class AppModel: ObservableObject {
             )
             if !opened {
                 pendingAccountHealthConnect = nil
-                healthSync?.notice = "health.connection_failed"
+                healthSync?.connectionFailed()
             }
             return
         }
@@ -1959,10 +1959,10 @@ final class AppModel: ObservableObject {
                 )
                 if !opened {
                     pendingAccountHealthConnect = nil
-                    healthSync?.notice = "health.connection_failed"
+                    healthSync?.connectionFailed()
                 }
             } else {
-                healthSync?.notice = "health.connection_failed"
+                healthSync?.connectionFailed()
             }
         case .forbidden, .unavailable:
             if fromAccountSheet {
@@ -1970,7 +1970,7 @@ final class AppModel: ObservableObject {
                 accountHealthSheet = nil
                 finishAccountHealthSheet()
             }
-            healthSync?.notice = "health.connection_failed"
+            healthSync?.connectionFailed()
         }
     }
 
