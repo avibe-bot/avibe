@@ -10,7 +10,7 @@ const script = readFileSync(new URL('../app/src/main/assets/native-bridge.js', i
   .replace('__AVIBE_ORIGIN__', JSON.stringify(origin))
   .replace('__AVIBE_METADATA__', JSON.stringify(metadata));
 
-function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true, logError = () => {}, documentKey = null } = {}) {
+function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true, logError = () => {}, documentKey = null, push = false } = {}) {
   const messages = [];
   const events = new EventTarget();
   const window = {
@@ -21,7 +21,8 @@ function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true, lo
     avibeNativePort: hasPort ? { postMessage: (data) => messages.push(JSON.parse(data)) } : undefined,
   };
   window.top = mainFrame ? window : {};
-  runInNewContext(script.replace('__AVIBE_DOCUMENT__', JSON.stringify(documentKey)),
+  const source = push ? script.replace(JSON.stringify(metadata), JSON.stringify({ ...metadata, capabilities: { ...metadata.capabilities, push: 2 } })) : script;
+  runInNewContext(source.replace('__AVIBE_DOCUMENT__', JSON.stringify(documentKey)),
     { window, Event, location: { origin: pageOrigin }, console: { error: logError } });
   return { window, messages, events, send: (reply) => window.avibeNativePort.onmessage({ data: JSON.stringify(reply) }) };
 }
@@ -140,4 +141,39 @@ test('a late route listener re-registers only the existing Android document subs
     send({ event, payload: status });
     assert.deepEqual(JSON.parse(JSON.stringify(heard)), [status]);
   }
+});
+
+test('old pages receive and acknowledge pending taps on both Android bridges without an extra Web call', async () => {
+  for (const documentKey of [null, 'current-document']) {
+    const { window, messages, send } = documentFor({ documentKey, push: true });
+    const native = documentKey ? window.avibeAndroidVoice : window.avibeNative;
+    const heard = [];
+    native.on('push.opened', payload => heard.push(payload.url));
+    native.on('push.opened', () => {});
+    const doc = documentKey ? { document: documentKey } : {};
+    assert.deepEqual(messages.filter(m => m.method), [{ id: '1', method: 'push.openedReady', params: {}, ...doc }]);
+    const event = { event: 'push.opened', payload: { id: 'tap', url: '/chat/ses_main' } };
+    send(event);
+    send({ id: '1', ok: true, result: {} });
+    send(event);
+    assert.deepEqual(heard, ['/chat/ses_main']);
+    assert.deepEqual(messages.at(-1), { id: '2', method: 'push.openedAck', params: { id: 'tap' }, ...doc });
+    send({ id: '2', ok: true, result: {} });
+  }
+});
+
+test('a failed push handler leaves the tap retryable; a removed handler cannot acknowledge it', () => {
+  const { window, messages, send } = documentFor({ push: true });
+  const event = { event: 'push.opened', payload: { id: 'tap', url: '/inbox' } };
+  const stop = window.avibeNative.on(event.event, () => { throw new Error('failed'); });
+  send({ id: '1', ok: true, result: {} });
+  send(event);
+  stop();
+  send(event);
+  assert.equal(messages.length, 1);
+  window.avibeNative.on(event.event, () => {});
+  send({ id: '2', ok: true, result: {} });
+  send(event);
+  assert.equal(messages.at(-1).method, 'push.openedAck');
+  send({ id: '3', ok: true, result: {} });
 });

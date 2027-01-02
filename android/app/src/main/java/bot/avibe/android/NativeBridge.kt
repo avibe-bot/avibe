@@ -41,7 +41,7 @@ internal class NativeBridge(
             .put("localNotifications", 1)
             .put("localNotificationSettings", 1)
             .put("documentSave", 1)
-        if (push != null) put("push", 1).put("notifications", 1)
+        if (push != null) put("push", 2).put("notifications", 1)
         if (!compatibility) put("app", 1).put("badge", 1)
         if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
@@ -178,7 +178,10 @@ internal class NativeBridge(
                     val value = result.getOrNull()
                     if (value == null) send(error("unavailable", "Push is unavailable."))
                     else {
-                        if (method == "push.openedReady" && sourceDocument == document && value.has("url")) emit("push.opened", value)
+                        if (method == "push.openedReady" && sourceDocument == document && value.has("url")) {
+                            // The first listener can mount before the standard bridge's pageshow subscription.
+                            reply.postMessage(JSONObject().put("event", "push.opened").put("payload", value).toString())
+                        }
                         send(if (method == "push.openedReady") success() else success(value))
                     }
                 }
