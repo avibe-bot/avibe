@@ -754,7 +754,8 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                 assert client.get('/').text == 'shell'
                 assert client.get('/assets/app.js').text == 'asset'
                 remote = {'Host': 'fixture.example.test', 'Cookie': f'{remote_access.SESSION_COOKIE_NAME}=unverified'}
-                assert client.get('/', headers=remote).text == 'shell'
+                remote_shell = client.get('/', headers=remote).text
+                assert remote_shell.endswith('shell') and 'name="avibe-home-mark"' in remote_shell
                 private = client.get('/ready', headers=remote)
                 assert private.status_code == 503 and 'X-Avibe-Migration-Step' not in private.headers
                 assert not entered.wait(.12) and not cutover.may_dispatch(engine, old)

@@ -46,6 +46,8 @@ internal class NavigationPolicy(
             ?: return if (isExternalContactUrl(url)) Destination.EXTERNAL else Destination.BLOCKED
         return when {
             origin == instance -> Destination.INSTANCE
+            // Reading these must not replace a half-filled sign-in page, which Back cannot restore.
+            origin == website && parseUri(url)?.path?.trimEnd('/') in legalPages -> Destination.EXTERNAL
             origin in authentication -> Destination.AUTHENTICATION
             usesUnsupportedSignIn(origin, url) -> Destination.UNSUPPORTED_SIGN_IN
             else -> Destination.EXTERNAL
@@ -98,6 +100,9 @@ internal class NavigationPolicy(
             "agents", "apps", "balance", "chat", "contacts", "harness", "inbox", "projects", "search", "settings",
             "skills", "vaults",
         )
+
+        private val website = requireNotNull(WebOrigin.configured("https://avibe.bot"))
+        private val legalPages = setOf("/terms", "/privacy")
 
         val productionAuthentication = setOf(
             "https://avibe.bot",

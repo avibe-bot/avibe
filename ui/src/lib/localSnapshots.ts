@@ -268,12 +268,14 @@ export async function forgetLocalSnapshots(): Promise<void> {
   // so forget listeners (e.g. sessionDraftPersistence.discardAll) know which
   // home+person's marked drafts to remove without touching other homes' data.
   const departingOwner = principal;
-  // Every tab's pending writes were captured under the old generation.
-  bumpSignOutGeneration();
+  const departingParsed = parseOwnerKey(departingOwner);
+  // Every tab's pending writes were captured under the old generation. Tag the
+  // bump with the departing homeMark so open tabs of OTHER homes on the same
+  // browser origin do not delete their own marked drafts on cross-tab sign-out.
+  bumpSignOutGeneration(departingParsed?.homeMark ?? null);
   // Advance the departing home's voice sign-out generation here (always loaded)
   // so signing out on a non-chat page before the lazy voice store loads still
   // invalidates that home's retained audio without touching other homes.
-  const departingParsed = parseOwnerKey(departingOwner);
   if (departingParsed) {
     bumpHomeVoiceSignOutGeneration(departingParsed.homeMark);
   }

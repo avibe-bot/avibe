@@ -56,6 +56,7 @@ class DeviceStorageState:
         if self.state == 'waiting':
             if key := self.waiting_notice_key():
                 result['next'] = t(key, language)
+                result['key'] = key
         elif self.state == 'unusable':
             from vibe.binding_admission import reset_in_progress
             if not reset_in_progress():

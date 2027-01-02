@@ -1507,6 +1507,10 @@ class ScheduledTaskService:
             from core import device_channel_release
 
             def pairing_changed(event, data):
+                if (event == DEFINITIONS_UPDATED_EVENT and device_channel_release.SHIPS_V1
+                        and data == {'definition_type': 'binding-handover'}):
+                    loop.call_soon_threadsafe(self._handover_published)
+                    return
                 channel_changed = device_channel_release.SHIPS_V1 and data == {"definition_type": "device-channel"}
                 if event == DEFINITIONS_UPDATED_EVENT and (data == {"definition_type": "mobile-health"} or channel_changed):
                     # Every Health commit that may owe a continuation publishes this hint.
@@ -1629,6 +1633,10 @@ class ScheduledTaskService:
             self.scheduler.add_job(self._device_channel_wake, 'date', run_date=datetime.fromtimestamp(due, timezone.utc),
                                    id=_DEVICE_CHANNEL_WAKE, replace_existing=True, misfire_grace_time=None)
 
+    def _handover_published(self):
+        self._retired_device_retry_after = 0
+        self._request_mobile_probe()
+
     async def _retry_retired_device_cleanup(self) -> None:
         from storage.device_pool_erase import cleanup
 
@@ -1637,11 +1645,25 @@ class ScheduledTaskService:
             return
         self._retired_device_retry_after = now + 60
         try:
+            from storage.device_health_handover import reconcile
+            await self._run_runtime_sync(reconcile)
+        except Exception:
+            # A missing proof cannot strand an already isolated directory.
+            logger.warning('device handover check unavailable')
+        try:
             await self._run_runtime_sync(cleanup)
         except Exception:
             # A committed receipt survives restarts. Never let an erasure failure
             # disable unrelated dispatch or open the current generation's store.
             logger.warning('retired device storage cleanup unavailable')
+        try:
+            from vibe.mail_identity import finish_handover
+            if await self._run_runtime_sync(finish_handover):
+                exchange = getattr(self.controller, 'mail_exchange', None)
+                if exchange is not None:
+                    exchange.wake()
+        except Exception:
+            logger.warning('retired receive key cleanup unavailable')
 
     async def _retry_device_notices(self) -> None:
         from storage.device_legacy_notice import retry_pending

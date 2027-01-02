@@ -56,6 +56,9 @@ async def dial(route):
             logger=_QUIET,
             open_timeout=4,
             close_timeout=1,
+            # The library would ping and hang up after 20 seconds without an answer, also when it is we who stand still
+            # and do not read it. An engine that is gone closes the line; one that is silent has its own bound.
+            ping_interval=None,
             max_queue=2,
             max_size=16 << 20,
         )

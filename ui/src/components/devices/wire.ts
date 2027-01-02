@@ -197,6 +197,12 @@ function deviceStorageFromWire(raw: unknown): DeviceStorageState | undefined {
   const next = typeof storage.next === 'string' && storage.next.trim().length > 0
     ? storage.next.trim()
     : undefined;
+  const key = state === 'waiting' && typeof storage.key === 'string' && storage.key.trim().length > 0
+    ? storage.key.trim()
+    : undefined;
+  if (state === 'waiting') {
+    return { state, ...(next ? { next } : {}), ...(key ? { key } : {}) };
+  }
   return next ? { state, next } : { state };
 }
 

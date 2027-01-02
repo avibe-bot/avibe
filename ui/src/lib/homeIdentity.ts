@@ -152,6 +152,7 @@ export function isRemoteHostContext(): boolean {
 // Work items permanently stopped in the current home after a server origin-mismatch refusal.
 let quarantinedForHomeMark: string | null = null;
 const quarantinedWorkKeys = new Set<string>();
+let invalidationGeneration = 0;
 
 export function getConfirmedHomeIdentity(): HomeIdentity | null {
   return confirmedIdentity;
@@ -163,6 +164,13 @@ export function isLiveSessionConfirmed(): boolean {
 
 export function getConfirmedHomeIdentityEpoch(): number {
   return confirmedEpoch;
+}
+
+/** Monotonic counter incremented on every invalidation (reconnect, resume,
+ *  sign-out, or reader switch) so delayed pre-invalidation /api/session reads
+ *  cannot re-enable sending confirmation after an invalidation boundary. */
+export function getHomeInvalidationGeneration(): number {
+  return invalidationGeneration;
 }
 
 export function setConfirmedHomeIdentity(
@@ -202,7 +210,10 @@ export function setConfirmedHomeIdentity(
  * Record the outcome of a live ``GET /api/session`` response. Never call with a
  * provisional ``bootSession``.
  */
-export function recordLiveAuthSession(session: SessionInfo | null | undefined): HomeIdentity | null {
+export function recordLiveAuthSession(
+  session: SessionInfo | null | undefined,
+  expectedInvalidationGeneration?: number,
+): HomeIdentity | null {
   if (session?.remote) observedRemoteSession = true;
   const identity = homeIdentityFromSession(session);
   if (identity && identity.homeMark !== LOCAL_HOME_MARK) {
@@ -219,9 +230,22 @@ export function recordLiveAuthSession(session: SessionInfo | null | undefined): 
       setConfirmedHomeIdentity(null, { liveSession: false });
       return null;
     }
+    if (
+      expectedInvalidationGeneration !== undefined
+      && expectedInvalidationGeneration !== invalidationGeneration
+    ) {
+      // A newer invalidation occurred while this /api/session read was in flight:
+      // never re-enable sending confirmation from a stale pre-invalidation read.
+      return null;
+    }
     if (boundRemoteHomeMark === null) {
       boundRemoteHomeMark = identity.homeMark;
     }
+  } else if (
+    expectedInvalidationGeneration !== undefined
+    && expectedInvalidationGeneration !== invalidationGeneration
+  ) {
+    return null;
   }
   const isCurrent = Boolean(
     !documentHomeMismatched
@@ -241,6 +265,7 @@ export function recordLiveAuthSession(session: SessionInfo | null | undefined): 
  * a fresh live ``GET /api/session`` confirms who answers now.
  */
 export function invalidateConfirmedHomeIdentity(): void {
+  invalidationGeneration += 1;
   setConfirmedHomeIdentity(null, { liveSession: false });
 }
 

@@ -9,6 +9,7 @@ import {
 } from '../deviceLinkState';
 import {
   getConfirmedHomeIdentity,
+  getHomeInvalidationGeneration,
   homeIdentityFromSession,
   invalidateConfirmedHomeIdentity,
   isLiveSessionConfirmed,
@@ -157,6 +158,7 @@ export function createWorkbenchEventsController(
   };
 
   const readAuthSession = async ({ quiet = false }: { quiet?: boolean } = {}): Promise<SessionInfo> => {
+    const startInvalidationGen = getHomeInvalidationGeneration();
     const payload: unknown = quiet
       ? await apiFetch('/api/session').then((res) => {
         if (!res.ok) throw new Error(`Request failed: /api/session (${res.status})`);
@@ -197,7 +199,7 @@ export function createWorkbenchEventsController(
       await applyAuthorizationChange({});
       return session;
     }
-    recordLiveAuthSession(session);
+    recordLiveAuthSession(session, startInvalidationGen);
     if (quiet) {
       const shown = getShownExperiments();
       if (

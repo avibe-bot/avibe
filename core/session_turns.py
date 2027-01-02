@@ -90,6 +90,7 @@ from storage.agent_session_rows import (
     require_runnable_session, reserve_write_lock,
 )
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
+from storage.archive_writes import live_for_writer, rehydrate
 from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
@@ -5003,6 +5004,7 @@ class SessionTurnManager:
                     tx_comp = _NO_START_COMPENSATION
                     with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
+                        rehydrate(conn, request.session_id, ancestry=True, reserved=True)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
                         ).scalar_one_or_none()
@@ -5512,6 +5514,7 @@ class SessionTurnManager:
                     tx_comp = _NO_START_COMPENSATION
                     with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
+                        rehydrate(conn, request.session_id, ancestry=True, reserved=True)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
                         ).scalar_one_or_none()
@@ -6908,6 +6911,25 @@ class SessionTurnManager:
         backend: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        def restore():
+            with self._sqlite_engine().begin() as conn:
+                rehydrate(conn, request.session_id, ancestry=True)
+
+        while True:
+            result = await self._try_admit_p0(request, backend, context)
+            if result is not None:
+                return result
+            # Release the start owner and writer before yielding. Decode, replay,
+            # commit and collection all run on the worker, then recheck every
+            # admission fence under a fresh reservation (including ancestry).
+            await self._run_off_loop(restore)
+
+    async def _try_admit_p0(
+        self,
+        request: DeliveryRequest,
+        backend: str,
+        context: "MessageContext",
+    ) -> DeliveryResult | None:
         await self._join_session_delivery_admission(request.session_id)
         if self._managed_restart is not None and request.content is not None:
             return await self._admit_p3(replace(request, priority="p3", admission_only=True), backend, context)
@@ -6939,6 +6961,8 @@ class SessionTurnManager:
                     return DeliveryResult(None, None, "reconciling", request.stop_target.turn_id, "stop_error")
             else:
                 reserve_write_lock(conn)
+            if live_for_writer(conn, request.session_id, ancestry=True):
+                return None
             session_status = conn.execute(
                 select(agent_sessions.c.status).where(
                     agent_sessions.c.id == request.session_id

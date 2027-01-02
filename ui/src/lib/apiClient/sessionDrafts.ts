@@ -1,15 +1,22 @@
 import { apiFetch } from '../apiFetch';
 import {
   canSendWorkForOrigin,
+  getConfirmedHomeIdentity,
   isOriginMismatchRejection,
+  LOCAL_HOME_MARK,
   originHeadersFor,
   parseOwnerKey,
   quarantineRefusedWork,
+  readDocumentHomeMark,
   sameHomeIdentity,
   subscribeConfirmedHomeIdentity,
   type HomeIdentity,
 } from '../homeIdentity';
-import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
+import {
+  getLocalSnapshotPrincipal,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
 import { joinDraft, sameQuote, splitDraft } from '../draftWithQuote';
@@ -25,7 +32,10 @@ import {
 } from '../sessionDraftPersistence';
 import { normalizeSessionInfo } from '../sessionInfo';
 import { isPartnerTopicId } from '../partnerTopicId';
-import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
+import {
+  readSignOutHomeMarkForGeneration,
+  SIGN_OUT_GENERATION_KEY,
+} from '../signOutGeneration';
 import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
 import type { ApiTransport } from './transport';
 import type { MessageQuote } from './types';
@@ -259,6 +269,17 @@ export function createSessionDraftsController(transport: ApiTransport) {
     });
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      if (event.key === SIGN_OUT_GENERATION_KEY) {
+        const signedOutHome = readSignOutHomeMarkForGeneration();
+        const activeHome =
+          getConfirmedHomeIdentity()?.homeMark
+          ?? parseOwnerKey(getLocalSnapshotPrincipal())?.homeMark
+          ?? readDocumentHomeMark();
+        if (signedOutHome && activeHome && activeHome !== LOCAL_HOME_MARK && signedOutHome !== activeHome) {
+          // Another home signed out in another tab: leave this home's marked drafts intact.
+          return;
+        }
+      }
       discardDrafts();
       sealedByOtherTab = true;
       checking = false;

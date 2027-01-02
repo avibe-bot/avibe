@@ -26,7 +26,8 @@ import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 //    send's settlement deletes it, whatever the answer: an accepted or queued
 //    message is the instance's, and a refused one goes back to the composer by the
 //    failed-send path, which needs no record. Unless the reader has begun another
-//    message there: then the record stays (``releaseSend``) and comes back under it.
+//    message there, or has left the chat and is in it again, where that composer is
+//    gone: then the record stays (``releaseSend``) and the open page gives it back.
 //  * Else only a page that never saw the answer leaves one. The next page to open that
 //    chat compares it with what the instance holds: a row carrying its client id
 //    (``metadata.client_message_id``) in the transcript or the queue means the
@@ -189,13 +190,20 @@ export function settleSend(sessionId: string, clientId: string): void {
   inFlight.delete(clientId);
 }
 
-const releaseListeners = new Set<(sessionId: string) => void>();
+const releaseListeners = new Map<string, Set<() => void>>();
 
-/** Told of the chat of each released send, once a check no longer takes it for one still out. */
-export function onSendReleased(listener: (sessionId: string) => void): () => void {
-  releaseListeners.add(listener);
-  return () => { releaseListeners.delete(listener); };
+/** The page that shows this chat is told of each released send of it, once a check no longer takes it for one still out. */
+export function onSendReleased(sessionId: string, listener: () => void): () => void {
+  const listeners = releaseListeners.get(sessionId) ?? new Set<() => void>();
+  releaseListeners.set(sessionId, listeners.add(listener));
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && releaseListeners.get(sessionId) === listeners) releaseListeners.delete(sessionId);
+  };
 }
+
+/** Whether a page of this document shows the chat now and would take a released send back. */
+export const isChatOpen = (sessionId: string): boolean => releaseListeners.has(sessionId);
 
 /** The send did not go and the composer cannot take it back now: its record stays for the next check.
  *  False when there is none. */
@@ -203,7 +211,7 @@ export function releaseSend(sessionId: string, clientId: string): boolean {
   if (!storedSends(sessionId).some((send) => send.clientId === clientId)) return false;
   const released = inFlight.get(clientId)?.() ?? Promise.resolve();
   inFlight.delete(clientId);
-  void released.then(() => { for (const listener of [...releaseListeners]) listener(sessionId); });
+  void released.then(() => { for (const listener of [...releaseListeners.get(sessionId) ?? []]) listener(); });
   return true;
 }
 

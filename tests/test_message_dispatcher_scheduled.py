@@ -395,10 +395,14 @@ class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
             channel_id="C123",
             platform="slack",
         )
+        import threading
+
         persisted_ids = set()
         persisted = []
+        receipt_threads = []
 
         def exists(_context, native_message_id):
+            receipt_threads.append(threading.get_ident())
             return native_message_id in persisted_ids
 
         def persist(_context, message_type, text, **kwargs):
@@ -428,6 +432,8 @@ class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
                 output=output,
             )
 
+        self.assertTrue(receipt_threads)
+        self.assertNotIn(threading.get_ident(), receipt_threads)
         self.assertEqual(first, "bot-msg-1")
         self.assertTrue(str(second).startswith("agent-output:codex:"))
         self.assertEqual(controller.im_client.sent, [("C123", None, "Codex failed")])

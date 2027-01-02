@@ -918,30 +918,108 @@ describe('H3 home + person identity contract', () => {
     ).toBe(true);
   });
 
-  it('keeps device-link alive when snapshot principal publishes composite owner for the same principal, and aborts on home or account change', async () => {
+  it('fences pre-invalidation /api/session responses so a delayed read cannot re-enable Home A after reconnect invalidation', async () => {
     const docA = await freshDocument(HOME_A);
-    const { startDeviceLinkSession } = await import('./deviceLink');
-    const aliceOwner = docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' });
-    docA.localSnapshots.setLocalSnapshotPrincipal(aliceOwner);
+    const { createWorkbenchEventsController } = await import('./apiClient/workbenchEvents');
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
 
-    const request = vi.fn().mockImplementation(
-      () => new Promise<Response>(() => {}),
+    let resolveStaleRead!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveStaleRead = resolve;
+        }),
     );
-    // Child effect starts device-link for Bob BEFORE parent effect publishes Bob's composite owner.
-    const stop = startDeviceLinkSession({
-      request,
-      principal: 'remote:bob',
-    });
-    // Parent effect publishes Home A + Bob: same principal on same home must NOT abort.
+    try {
+      const controller = createWorkbenchEventsController({
+        transport: {
+          getJson: vi.fn(),
+          getCachedJson: vi.fn(),
+          requestJson: vi.fn(),
+          postJson: vi.fn(),
+          deleteJson: vi.fn(),
+          patchJson: vi.fn(),
+          putJson: vi.fn(),
+          clearReadCache: vi.fn(),
+          clearReadCacheMatching: vi.fn(),
+          deleteReadCacheKey: vi.fn(),
+          rememberCsrfToken: vi.fn(),
+        } as unknown as Parameters<typeof createWorkbenchEventsController>[0]['transport'],
+        clearSessionDraftCaches: vi.fn(),
+        syncSessionDrafts: vi.fn(),
+      });
+      // Start a /api/session read BEFORE a reconnect invalidation happens.
+      const stalePromise = controller.readAuthSession({ quiet: true });
+      await new Promise((r) => setTimeout(r, 10));
+      // Reconnect / resume invalidates confirmation while the stale read is still in flight.
+      docA.homeIdentity.invalidateConfirmedHomeIdentity();
+      expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+
+      // Delayed pre-invalidation Home A response finally arrives -> MUST NOT re-enable sending!
+      resolveStaleRead(
+        new Response(JSON.stringify(remoteSession(HOME_A, 'alice')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await stalePromise;
+      expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+      expect(docA.homeIdentity.getConfirmedHomeIdentity()).toBeNull();
+      expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_A, principal: 'remote:alice' })).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('scopes cross-tab sign-out draft cleanup to the departing home without deleting another open homes marked drafts', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { createSessionDraftsController } = await import('./apiClient/sessionDrafts');
+    const { bumpSignOutGeneration, SIGN_OUT_GENERATION_KEY } = await import('./signOutGeneration');
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
     docA.localSnapshots.setLocalSnapshotPrincipal(
-      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
     );
-    expect(request).toHaveBeenCalledTimes(0); // non-native shell doesn't probe, verify no throw & clean lifecycle
-    // Switching to Home B + Bob DOES represent a different home.
-    docA.localSnapshots.setLocalSnapshotPrincipal(
-      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
-    );
-    stop();
+    const controller = createSessionDraftsController({
+      requestJson: vi.fn(),
+      getJson: vi.fn(),
+      getCachedJson: vi.fn(),
+      postJson: vi.fn(),
+      deleteJson: vi.fn(),
+      patchJson: vi.fn(),
+      putJson: vi.fn(),
+      clearReadCache: vi.fn(),
+      clearReadCacheMatching: vi.fn(),
+      deleteReadCacheKey: vi.fn(),
+      rememberCsrfToken: vi.fn(),
+    } as unknown as Parameters<typeof createSessionDraftsController>[0]);
+    const unmount = controller.mountDraftSignOutLifecycle();
+    try {
+      controller.persistence.cache('ses_main', 'home A kept draft');
+      controller.persistence.flushLocalCache('ses_main');
+      const encA = encodeURIComponent(HOME_A);
+      const keyCountA = () =>
+        Object.keys(window.localStorage).filter((k) =>
+          k.startsWith(`avibe.session-draft-mutation.v2.${encA}:`),
+        ).length;
+      expect(keyCountA()).toBeGreaterThan(0);
+
+      // Another tab on Home B signs out -> tags sign-out generation with HOME_B and fires storage event.
+      bumpSignOutGeneration(HOME_B);
+      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY }));
+      // Home A's marked draft MUST remain intact!
+      expect(keyCountA()).toBeGreaterThan(0);
+      expect(controller.persistence.peek('ses_main')).toBe('home A kept draft');
+
+      // Another tab on Home A signs out -> tags sign-out generation with HOME_A -> Home A's drafts ARE cleared!
+      bumpSignOutGeneration(HOME_A);
+      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY }));
+      expect(keyCountA()).toBe(0);
+    } finally {
+      unmount();
+    }
   });
 
   it('preserves recovered legacy v1 new-topic draft storage scope through edits and clears so old words never resurrect', async () => {

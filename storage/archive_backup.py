@@ -24,7 +24,7 @@ def _recover_journal(cold: Path) -> None:
         return
     for path in (cold, journal):
         info = backups._plain_file(path)
-        if not info or info.st_nlink != 1 or not info.st_size:
+        if not info or info.st_nlink != 1 or (path == cold and not info.st_size):
             raise archive.ArchiveUnavailable('Unsafe archive recovery files')
     if any(os.path.lexists(str(cold) + suffix) for suffix in ('-wal', '-shm')):
         raise archive.ArchiveUnavailable('Unexpected archive WAL')

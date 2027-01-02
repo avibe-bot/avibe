@@ -79,8 +79,12 @@ def has_returns(db: sqlite3.Connection) -> bool:
 class Membership:
     """Only fixed, parameterized lookups may read private tables from a SQL callback."""
 
-    def __init__(self, db: sqlite3.Connection):
+    def __init__(self, db: sqlite3.Connection, inputs=None):
         self.db = db
+        self.inputs = inputs or (getattr(db, 'archive_inputs', {}) if isinstance(db, sqlite3.Connection) else {})
+        self.seek = _SEEK
+        if 'agent_events' in self.inputs:
+            self.seek = _SEEK.replace('main.agent_events INDEXED BY ix_agent_events_session_type_context_seq', self.inputs['agent_events'])
         self.lookup = False
         self.cut = lru_cache(maxsize=512)(self._cut)
         # One parse per distinct version, even with interleaved Sessions.
@@ -101,13 +105,13 @@ class Membership:
             self.lookup = False
 
     def _cut(self, sid):
-        row = self._one(_SEEK + 'ORDER BY context_seq DESC LIMIT 1', sid)
+        row = self._one(self.seek + 'ORDER BY context_seq DESC LIMIT 1', sid)
         return Boundary.from_row(sid, row) if row else None
 
     def _first_return(self, sid):
         # A later checkpoint may span abandoned branches. Its sequence
         # alone cannot prove which earlier responses belonged to it.
-        return self._one(_SEEK + 'ORDER BY context_seq ASC LIMIT 1', sid)[1]
+        return self._one(self.seek + 'ORDER BY context_seq ASC LIMIT 1', sid)[1]
 
     def _saved(self, version):
         row = self._one('SELECT body FROM main.context_versions WHERE id=?', version)
@@ -139,7 +143,9 @@ class Membership:
             return frozenset()
         self.lookup = True
         try:
-            return words_of_an_edit(self.unasked[version], sid, self.db.execute)[0]
+            def ask(sql, args):
+                return self.db.execute(sql.replace('main.messages', self.inputs.get('messages', 'main.messages')), args)
+            return words_of_an_edit(self.unasked[version], sid, ask)[0]
         finally:
             self.lookup = False
 

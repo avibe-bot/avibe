@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import {
   claimUnacknowledgedSends,
+  isChatOpen,
   onSendReleased,
   rememberSend,
   releaseSend,
@@ -124,10 +125,16 @@ describe('a send that did not go and that the composer cannot take back', () => 
     rememberSend({ sessionId: SESSION, clientId: 'cli_kept', text: 'the first one', attachments: [], passages: [passage] });
     expect(await unacknowledgedSends(SESSION)).toEqual([]);
     const told = vi.fn();
-    const stop = onSendReleased(told);
+    const other = vi.fn();
+    const stop = onSendReleased(SESSION, told);
+    const stopOther = onSendReleased('ses_other', other);
     expect(releaseSend(SESSION, 'cli_kept')).toBe(true);
-    await vi.waitFor(() => expect(told).toHaveBeenCalledWith(SESSION));
+    await vi.waitFor(() => expect(told).toHaveBeenCalledTimes(1));
+    expect(other).not.toHaveBeenCalled();
+    expect(isChatOpen(SESSION)).toBe(true);
     stop();
+    stopOther();
+    expect(isChatOpen(SESSION)).toBe(false);
     expect(await unacknowledgedSends(SESSION)).toMatchObject([{ clientId: 'cli_kept', text: 'the first one', passages: [passage] }]);
   });
 
