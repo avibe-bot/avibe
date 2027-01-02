@@ -11757,7 +11757,7 @@ async def device_list():
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
         if not reset_in_progress() and context:
-            if storage_state.state == 'ready':
+            if storage_state.state == 'ready' and context.owns_instance:
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
             elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
                   and context.has_role('member')):
@@ -11826,7 +11826,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():
         import sqlite3
         from sqlalchemy.exc import SQLAlchemyError
-        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_authority import admitted_health_command, require_health_owner
         from core.mobile_health_contract import MobileError
         from storage.device_functions import DeviceError
         from storage.device_cutover_admission import CutoverNotReady
@@ -11847,6 +11847,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                         raise MobileError('private_storage_unavailable', 503)
                     return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    require_health_owner(context, 'clear')
                     if sampled.state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
@@ -11858,6 +11859,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
+                require_health_owner(context, 'clear')
                 path = existing_mobile_store_path()
                 if path is None:
                     return {'ok': True, 'purged': True}
@@ -12443,6 +12445,30 @@ def _passkey_answer():
     return answer if isinstance(answer, dict) and len(json.dumps(answer)) <= 16384 else None
 
 
+# The browser's names for it (https://w3c.github.io/webauthn). Anybody can send here: any other name is not written down.
+_PASSKEY_BROKEN = frozenset({'AbortError', 'ConstraintError', 'InvalidStateError', 'NotAllowedError', 'NotReadableError', 'NotSupportedError', 'SecurityError',
+                             'TimeoutError', 'TypeError', 'UnknownError'})
+
+
+def _passkey_was_not_given():
+    """Whether this says why the browser brought no answer: a sheet he closed, or one the system never showed. For the log alone, once a minute for each."""
+    from vibe.device_metadata import describe
+
+    body = request.json
+    broken = body['broken'] if isinstance(body, dict) and set(body) == {'broken'} else None
+    if not isinstance(broken, dict):
+        return False
+    name = broken.get('name') if isinstance(broken.get('name'), str) and broken['name'] in _PASSKEY_BROKEN else 'other'
+    after = broken.get('after') if type(broken.get('after')) is int and 0 <= broken['after'] <= 600_000 else -1
+    do = 'making it' if broken.get('do') == 'make' else 'touching it'
+    device = describe(request.headers)
+    # A sheet that never came is not lost behind one he closed, and a stranger fills no log: sixteen lines a minute at most.
+    _log_oauth_diag(f'passkey_broken:{device["kind"]}:{do}:{0 <= after < 700}',
+                    'a passkey for new devices was asked for and not given: %s after %d ms, %s, on %s %s%s', name, after, do,
+                    device['display_name'] or device['kind'], device['app_version'] or '', ', too long after the press' if broken.get('pressed') is False else '')
+    return True
+
+
 @app.route('/.well-known/webauthn', methods=['GET'])
 def no_other_address_has_his_passkey():
     """Here an address may lend its passkeys to others. This one never does, whatever page lies at it."""
@@ -12469,6 +12495,8 @@ def new_device_passkey():
     if at is None:
         return _new_device_link_answer({'state': 'none'})
     asks = request.path.endswith('/ask')
+    if not asks and _passkey_was_not_given():
+        return _new_device_link_answer({'state': 'noted'})
     if not asks and (credential := _passkey_answer()) is None:
         return _new_device_link_answer({'error': 'invalid_passkey_answer'}, 400)
     ensure_sqlite_state()
@@ -17563,6 +17591,10 @@ async def sessions_messages_create(session_id: str):
                 )
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
+                if quota_wake:
+                    from storage import quota_continuations
+
+                    quota_continuations.try_now(conn, row)
             else:
                 from storage import empty_topic
 

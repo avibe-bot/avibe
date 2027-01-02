@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { SignedOutPage } from './SignedOutPage';
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { WaitingPage, type NewDevice, type WaitPasskey, type WaitState } from './NewDevice';
-import { touch, touchesHere, useQuestion, type Question } from './passkeyWay';
+import { NeverAsked, touch, touchesHere, useQuestion, type Question } from './passkeyWay';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
 type Stand = { state: WaitState; device: NewDevice; until?: string; known: boolean; invited: boolean; passkey?: 'offered' | 'ended' };
@@ -105,13 +105,16 @@ export function NewDeviceWaitPage() {
     leaving.current = false;  // He wants in after all.
     setFailed(false);
     let said: string | undefined;
+    let why: WaitPasskey = 'missed';
     try {
       const question = await take();
       if (!question) return setTried(null);  // Answered meanwhile, or no key any more: the next asking says how it stands.
       said = (await send('/auth/new-device/passkey', { answer: await touch(question, '') })).state;
-    } catch { /* He broke it off, or the word of it was lost: then the next asking says how it stands. */ }
+    } catch (error) {  // He broke it off, or the word of it was lost: then the next asking says how it stands.
+      if (error instanceof NeverAsked) why = 'neverAsked';
+    }
     if ((said === 'yes' || said === 'in') && !leaving.current) return signIn();
-    return setTried(said === 'again' ? 'failed' : said === 'spent' ? 'ended' : 'missed');
+    return setTried(said === 'again' ? 'failed' : said === 'spent' ? 'ended' : why);
   };
 
   const leave = async () => {

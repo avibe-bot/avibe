@@ -2,6 +2,7 @@
 // A passkey belongs to one address, and this one to this Avibe's own: it is made and touched on a page there and nowhere else.
 import { useCallback, useEffect, useRef } from 'react';
 
+import { apiFetch } from '@/lib/apiFetch';
 import { isDesktopShell } from '@/lib/desktopShell';
 import { isStandalonePwa } from '@/lib/platform';
 
@@ -52,8 +53,26 @@ export function useQuestion<T>(ask: (() => Promise<T>) | null): () => Promise<T 
 const bytes = (value: string) => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (each) => each.charCodeAt(0));
 const text = (raw: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(raw))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 
-/** The browser asks him for it, and what it gives is the answer this Avibe judges. `name`: how a store of his lists the key. Rejects where he breaks it off. */
+/** In the iPhone App the system did not ask him at all: pressing again there brings nothing. */
+export class NeverAsked extends Error {}
+const TOO_SOON_MS = 700;
+
+/** The browser asks him for it, and what it gives is the answer this Avibe judges. `name`: how a store of his lists the key. Rejects where he breaks it off,
+ *  and this Avibe's log gets the browser's word for it. That word is often the same for a sheet he closed and for one that never came; the time tells them apart. */
 export async function touch(question: Question, name: string): Promise<Record<string, unknown>> {
+  const began = performance.now();
+  const pressed = navigator.userActivation?.isActive;  // Where the question was late, a browser may refuse because the press is too long ago: the next one helps.
+  try {
+    return await asksHim(question, name);
+  } catch (error) {
+    const after = Math.round(performance.now() - began);
+    void apiFetch('/auth/new-device/passkey', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ broken: { name: String((error as Error | null)?.name), after, do: question.do, pressed } }) }).catch(() => undefined);
+    throw window.avibeNative && after < TOO_SOON_MS && pressed !== false ? new NeverAsked() : error;
+  }
+}
+
+async function asksHim(question: Question, name: string): Promise<Record<string, unknown>> {
   const challenge = bytes(question.n);
   const id = window.location.hostname;
   if (question.do === 'make') {

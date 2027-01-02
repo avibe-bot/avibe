@@ -956,14 +956,11 @@ open class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun openAccountPage(page: String, complete: () -> Unit): Boolean {
-        val path = when (page) {
-            "privacyPolicy" -> "/privacy"
-            "accountDeletion" -> "/account/delete"
-            else -> return false
-        }
-        if (!isForeground || accountPageResult != null) return false
         val origin = if (BuildConfig.LOCAL_FIXTURE) fixtureAuth.url else "https://avibe.bot"
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(origin + path)).apply {
+        val language = resources.configuration.locales.takeIf { !it.isEmpty }?.get(0)?.language
+        val url = accountPageUrl(origin, page, language) ?: return false
+        if (!isForeground || accountPageResult != null) return false
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
             // An empty session requests a Custom Tab without binding to a specific browser.
             putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
@@ -1063,4 +1060,25 @@ open class MainActivity : Activity() {
         val fixtureBrowserMode = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48654"))
         val fixtureInstances = listOf(fixtureInstance, fixtureBrowserMode)
     }
+}
+
+/**
+ * Resolves a fixed `app.openPage` identifier to its control-plane URL. Terms of Use and Privacy
+ * Policy pin `?lang=zh` or `?lang=en` to match the App's own locale (same `zh` rule as
+ * `appLanguageFor` in the bundled UI) so a browser remembering the other language still opens the
+ * page in the language the user is reading.
+ */
+internal fun accountPageUrl(origin: String, page: String, language: String?): String? {
+    val path = when (page) {
+        "privacyPolicy" -> "/privacy"
+        "termsOfUse" -> "/terms"
+        "accountDeletion" -> "/account/delete"
+        else -> return null
+    }
+    val query = when (page) {
+        "privacyPolicy", "termsOfUse" ->
+            if (language.equals("zh", ignoreCase = true)) "?lang=zh" else "?lang=en"
+        else -> ""
+    }
+    return origin + path + query
 }

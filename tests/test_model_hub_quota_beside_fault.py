@@ -54,7 +54,7 @@ async def test_a_request_that_breaks_off_beside_a_used_up_quota_does_not_hide_it
             assert cut is not None and cut.cause == "quota_exhausted"
 
 
-async def test_a_request_that_breaks_off_alone_is_no_quota_cut(tmp_path):
+async def test_a_request_that_breaks_off_alone_waits_for_its_provider_and_for_no_quota(tmp_path):
     service, _clock, models = configured_service(tmp_path)
 
     async def respond(_request):
@@ -68,4 +68,4 @@ async def test_a_request_that_breaks_off_alone_is_no_quota_cut(tmp_path):
             body = {"model": "shared-model", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}]}
             async with client.post(url, headers=headers, json=body) as response:
                 await response.read()
-            assert response.status != 200 and gateway.correlation.quota_cut_facts("turn_lifecycle", backend="claude") is None
+            assert response.status != 200 and gateway.correlation.quota_cut_facts("turn_lifecycle", backend="claude").away
