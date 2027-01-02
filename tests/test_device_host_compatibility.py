@@ -70,6 +70,7 @@ async def _pair(client, root):
     from avibe_device.v2 import Identity
 
     address = v2_service.status(root)["listener"]
+    assert address is not None, "No live listener at pairing after setup"
     base = f'https://127.0.0.1:{address["port"]}/device/v2'
     board = Device(Identity(root).fingerprint())
     pin = _pinned_context(root)

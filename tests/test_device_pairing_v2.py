@@ -53,13 +53,34 @@ def _report_pairing_leftovers(root: Path) -> None:
 
 
 @pytest.fixture
-def short_root():
+def short_root(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from avibe_device import listener_log, v2_service
+
     # AF_UNIX paths on macOS have a 104-byte limit.
     directory = tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp")
     root = Path(directory.name)
+    reapers = []
+
+    def track_thread(*, target, args, **kwargs):
+        thread = threading.Thread(target=target, args=args, **kwargs)
+        if target is listener_log.reap and args[0].resolve().is_relative_to(root.resolve()):
+            reapers.append(thread)
+        return thread
+
+    # Capture at construction, before the worker is scheduled. Patch only this launcher.
+    monkeypatch.setattr(v2_service, "threading", SimpleNamespace(Thread=track_thread))
     try:
         with directory:
             yield root
+            # stop() waits for the lease, not the parent's final plugin.log write after wait().
+            deadline = time.monotonic() + 5
+            for thread in reapers:
+                thread.join(max(0, deadline - time.monotonic()))
+                if thread.is_alive():
+                    pytest.fail("Pairing listener reaper did not finish before directory cleanup")
     except OSError as error:
         if error.errno == errno.ENOTEMPTY:
             # Best-effort evidence must never replace the original cleanup failure.
