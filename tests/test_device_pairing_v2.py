@@ -992,6 +992,55 @@ def lifecycle_env(short_root, monkeypatch, voice_codec):
     return short_root
 
 
+def test_stop_after_concurrent_starts_cannot_revive_listener(lifecycle_env, monkeypatch):
+    import queue
+    import subprocess
+    import time
+    from avibe_device import v2_service
+    from avibe_device.v2_server import lease_held, listener
+
+    root = lifecycle_env
+    address = {"host": "127.0.0.1", "port": _port()}
+    spawned = queue.Queue()
+    popen = subprocess.Popen
+
+    def gated(argv, **kwargs):
+        if "serve-v2" not in argv:
+            return popen(argv, **kwargs)
+        # Keep the same PID and exec the real, unmodified command only on stdin EOF.
+        wait = "import os, sys; os.read(0, 1); os.execv(sys.argv[1], sys.argv[1:])"
+        kwargs["stdin"] = subprocess.PIPE
+        child = popen([argv[0], "-S", "-c", wait, *argv], **kwargs)
+        spawned.put(child)
+        return child
+
+    def start():
+        return v2_service.start(root, bind=address["host"], port=address["port"])["listener"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with monkeypatch.context() as gate:
+            gate.setattr(subprocess, "Popen", gated)
+            first = pool.submit(start)
+            delayed = spawned.get(timeout=8)
+        try:
+            assert start() == first.result(timeout=8) == address
+            assert _spawned_pid(root) != delayed.pid
+            exited_at_return = delayed.poll() is not None
+            assert v2_service.stop(root)["listener"] is None
+            delayed.stdin.close()
+            # Wait for exit or readiness, not just a quiet instant before the child runs.
+            deadline = time.monotonic() + 8
+            while delayed.poll() is None and listener(root) is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert listener(root) is None and not lease_held(root)
+            assert exited_at_return
+        finally:
+            delayed.kill()
+            delayed.stdin.close()
+            delayed.wait(timeout=5)
+            v2_service.stop(root)
+
+
 def test_listener_lifecycle_matrix(lifecycle_env):
     import signal
     import threading
