@@ -65,39 +65,33 @@ export const ANY_SERVICE: AiService[] = [
   { name: 'Google', vendor: 'gemini' },
 ];
 
-/** The one question before an Avibe is opened: who answers him, what goes to them, and their names as a
- *  plain list, each with its mark where the product has one (a letter where it has none, as the model list
- *  does). `others` ends the list of an Avibe that cannot say which. `speech` adds the service that turns
- *  speech into text, with what it is for small beside its name; `named` says it in the text as well. */
+/** The one question before an Avibe is opened. One sentence with the Avibe as its subject, then the
+ *  services as a plain list that says who does what: each name with its mark where the product has one,
+ *  and a small word at the row's end. `others` ends the list of an Avibe that cannot say which. Without
+ *  `speech` (an Avibe where speech is not offered) the sentence and the list leave it out. */
 export function AiServicesQuestion({
   instance,
   services,
   others = false,
-  speech,
+  speech = true,
   underneath,
 }: {
   instance: string;
   services: AiService[];
   others?: boolean;
-  speech?: 'listed' | 'named';
+  speech?: boolean;
   underneath: ReactNode;
 }) {
   const t = useDraft();
   const { language } = useTranslation().i18n;
-  const en = language.startsWith('en');
-  const speechName = t('阿里云百炼', 'Alibaba Cloud Model Studio');
-  const named = speech === 'named';
-  // Chinese: each phrase stays whole when the text breaks.
-  const phrases = [
-    '回答你的，',
-    `是「${instance}」`,
-    ...(named ? ['上接好的 AI；', '听写语音的，', `是${speechName}。`] : ['上接好的 AI，']),
-    '你在这里发的消息、图片、',
-    '文件和语音会发给它们。',
-  ];
-  const sentence = named
-    ? `The AI services connected to ${instance} answer you; ${speechName} turns speech into text. Messages, photos, files, and voice you send here go to them.`
-    : `The AI services connected to ${instance} answer you. Messages, photos, files, and voice you send here go to them.`;
+  // Chinese: each phrase stays whole when the sentence breaks.
+  const phrases = speech
+    ? [`「${instance}」`, '用下面这几家来', '回答你、', '听写你的语音，', '你在这里发的', '消息、图片、文件和语音', '会发给它们。']
+    : [`「${instance}」`, '用下面这几家来', '回答你，', '你在这里发的', '消息、图片和文件', '会发给它们。'];
+  const sentence = speech
+    ? `${instance} uses the services below to answer you and to turn your speech into text. Messages, photos, files, and voice you send here go to them.`
+    : `${instance} uses the services below to answer you. Messages, photos, and files you send here go to them.`;
+  const what = 'max-w-[9.5rem] shrink-0 text-right text-[15px] leading-5 text-muted';
   return (
     <FormSheet
       underneath={underneath}
@@ -111,7 +105,7 @@ export function AiServicesQuestion({
       )}
     >
       <p data-ai-text="" className="px-4 pt-1 text-[17px] leading-[24px]">
-        {en ? sentence : phrases.map((phrase) => <span key={phrase} className="inline-block">{phrase}</span>)}
+        {language.startsWith('en') ? sentence : phrases.map((phrase) => <span key={phrase} className="inline-block">{phrase}</span>)}
       </p>
       <ul data-ai-services="" className={cn(group, 'mt-3')}>
         {services.map((service) => (
@@ -120,7 +114,8 @@ export function AiServicesQuestion({
             <span className="grid w-6 shrink-0 scale-[1.3] place-items-center">
               {service.vendor && <VendorGlyph vendor={service.vendor} />}
             </span>
-            {service.name}
+            <span className="min-w-0 flex-1">{service.name}</span>
+            <span className={what}>{t('回答你', 'answers you')}</span>
           </li>
         ))}
         {others && (
@@ -131,16 +126,10 @@ export function AiServicesQuestion({
         )}
         {speech && (
           <li data-ai-speech="" className={row}>
-            <span className="grid w-6 shrink-0 scale-[1.3] place-items-center">
-              <VendorGlyph vendor={speechName} />
-            </span>
-            {/* What it is for stands beside the name, and under it where the two do not fit one line. */}
-            <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5">
-              <span>{speechName}</span>
-              <span className="text-[13px] leading-[18px] text-muted">
-                {named ? t('听写、念出来', 'speech to text, reading aloud') : t('听写语音', 'speech to text')}
-              </span>
-            </span>
+            {/* The product has no mark of this service. */}
+            <span className="w-6 shrink-0" />
+            <span className="min-w-0 flex-1">{t('阿里云百炼', 'Alibaba Cloud Model Studio')}</span>
+            <span className={what}>{t('听写、念出来', 'speech to text, read aloud')}</span>
           </li>
         )}
       </ul>

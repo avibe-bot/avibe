@@ -1,7 +1,7 @@
-// Proposed: two things the App says. Before an Avibe is opened: one native sheet says who answers him,
-// what goes to them and their names, the service that turns speech into text among them, and asks for
-// his yes once for all of it (it comes only when a name stands there to which he has not said yes on
-// this phone). On the account page: one row 「Apple 健康」 with its
+// Proposed: two things the App says. Before an Avibe is opened: one native sheet says in one sentence
+// what the Avibe uses the services below for and what goes to them, lists them by name with who does
+// what (the service that turns speech into text among them), and asks for his yes once for all of it
+// (it comes only when a name stands there to which he has not said yes on this phone). On the account page: one row 「Apple 健康」 with its
 // state; it opens the Apple Health sheet that ships, and a member of an Avibe, who cannot connect,
 // meets a sheet that says where the data would go, which kinds, and that one sentence. The sheets are native: kit/ios-consent-sheets.tsx
 // draws stand-ins; the pages under them and the account page are the shipped ones.
@@ -106,14 +106,14 @@ const frame = (name: string, title: string, render: () => ReactNode, home = fals
 });
 
 const designFrames = frames([
-  frame('ai-named', 'App · 打开一台 Avibe 之前只问这一次：谁回答他，发什么，名字一行一家；听写语音的那一家旁边小字说明用途', () => (
-    <AiServicesQuestion instance={personal.name} services={named} speech="listed" underneath={list} />
-  )),
-  frame('ai-named-speech', 'App · 同一页，文字里也说出听写语音的是哪一家', () => (
-    <AiServicesQuestion instance={personal.name} services={named} speech="named" underneath={list} />
+  frame('ai-named', 'App · 打开一台 Avibe 之前只问这一次：一句话，名字一行一家，行尾小字说谁做什么', () => (
+    <AiServicesQuestion instance={personal.name} services={named} underneath={list} />
   )),
   frame('ai-unnamed', 'App · 这台 Avibe 说不出用了哪几家：三家的名字，和「或这台 Avibe 上接好的其他服务」', () => (
-    <AiServicesQuestion instance={personal.name} services={ANY_SERVICE} others speech="listed" underneath={list} />
+    <AiServicesQuestion instance={personal.name} services={ANY_SERVICE} others underneath={list} />
+  )),
+  frame('ai-no-speech', 'App · 这台 Avibe 没有语音：那句话不提语音，名单里没有那一行', () => (
+    <AiServicesQuestion instance={personal.name} services={named} speech={false} underneath={list} />
   )),
   frame('health-row-off', 'App · 账号页 ·「Apple 健康」一行，名字下面是状态：未连接', accountSheet(off), true),
   frame('health-row-on', 'App · 账号页 ·「Apple 健康」一行，名字下面是状态：已同步到哪一台（整句，行高不变）', accountSheet(on), true),
