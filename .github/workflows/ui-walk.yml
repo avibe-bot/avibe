@@ -5,20 +5,20 @@ on:
 permissions:
   contents: read
 env:
-  TARGET_VERSION: "3.3.1rc9"
-  WHL: /tmp/wheel/avibe_os-3.3.1rc9-py3-none-any.whl
+  TARGET_VERSION: "3.3.1rc8"
+  WHL: /tmp/wheel/avibe_os-3.3.1rc8-py3-none-any.whl
 jobs:
   walk:
-    name: "3.3.1rc9 ${{ matrix.label }}"
+    name: "3.3.1rc8 ${{ matrix.label }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { label: rc9-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'p', hold_engine: '0', pages: wheel }
-          - { label: rc9-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'p', hold_engine: '0', pages: wheel }
-          - { label: rc9-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'p', hold_engine: '0', pages: wheel }
+          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'p', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'p', hold_engine: '0' }
+          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'p', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -30,24 +30,12 @@ jobs:
         run: |
           set -euo pipefail
           curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          mkdir -p /tmp/wheel; curl -fsSL "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc9/avibe_os-3.3.1rc9-py3-none-any.whl" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = 26053829
-          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = ad382f73efec495262cd721f85865156bcd746a8dbc3573e3d5aac6cba0f69fb
+          mkdir -p /tmp/wheel; curl -fsSL "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc8/avibe_os-3.3.1rc8-py3-none-any.whl" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = 25976570
+          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = 8af90ce5649d95c4a79e08bc3d6aba08c85949db46fa216657b052de70a22c29
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        if: matrix.pages == 'master'
-        with:
-          ref: d7ce15bb5d561023c2b7e269b2dd53c190e0ca74
-          path: master-pages
-      - name: The pages of master over the wheel's
-        if: matrix.pages == 'master'
-        run: |
-          set -euo pipefail
-          cd master-pages/ui && npm ci --no-audit --no-fund && npm run build
-          D="$(cd /tmp && "$AVIBE_RC9_PYTHON" -c 'import vibe,os;print(os.path.dirname(vibe.__file__))')/ui/dist"
-          test -f "$D/index.html"; rm -rf "$D"; cp -R dist "$D"
       - name: Playwright
         working-directory: ui
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}
