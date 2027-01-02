@@ -814,6 +814,7 @@ describe('ChatPage optimistic send', () => {
   it.each([
     [{ error: 'service_unavailable' }, 'chat.compose.sendFailed'],
     [null, 'chat.compose.sendFailed'],
+    [{ state: 'retired', dispatch_error: 'dispatch_failed', detail: { code: 'refused' } }, 'chat.compose.sendFailed'],
     [{ error: 'The attachment is too large.' }, 'errors.The attachment is too large.'],
   ])('says in words why it was not sent, never the name the program has for it: %j', async (body, words) => {
     await openChat();

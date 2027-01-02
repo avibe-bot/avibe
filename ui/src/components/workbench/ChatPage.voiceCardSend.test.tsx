@@ -729,6 +729,8 @@ describeInRooms(
     await openChat();
 
     await waitFor(() => expect(keptCardsWith('survive reload words')).toHaveLength(1));
+    // The band of the page says nothing of a spoken message, so what is kept of it does.
+    expect(document.querySelector('[data-voice-unsent]')?.textContent).toBe('voice.interrupted.sendFailed');
     expect(ownBubblesWith('survive reload words')).toHaveLength(0);
     expect(visibleCopiesOf('survive reload words')).toBe(1);
 

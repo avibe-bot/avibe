@@ -3935,10 +3935,9 @@ export const ChatPage: React.FC = () => {
           ? uncertain.clientId
           : newClientMessageId()
       );
-      // Where nobody gives a reason a person could read. The card of a spoken message says it itself, and what was
-      // pressed or sent again never was a draft.
-      const unsent = metadata?.input === 'voice' ? null
-        : t(keepDraft || metadata?.quick_reply_for ? 'chat.queue.sendFailed' : 'chat.compose.sendFailed');
+      // Where nobody gives a reason a person could read. The card of a spoken message says it itself, and only what
+      // came from the input box goes back there.
+      const unsent = metadata?.input === 'voice' ? null : t(fromComposer ? 'chat.compose.sendFailed' : 'chat.queue.sendFailed');
       const baseMetadata = metadata
         ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision' && key !== 'held_revisions'))
         : undefined;
@@ -4136,7 +4135,7 @@ export const ChatPage: React.FC = () => {
               const parsed = body ? selectApiErrorFields(body, '') : null;
               const reason = parsed
                 ? parsed.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed.fallback
-                : body?.detail ? String(body.detail) : '';
+                : typeof body?.detail === 'string' ? body.detail : '';
               setError(!reason || isBareCode(reason) ? unsent : reason);
             }
           }
