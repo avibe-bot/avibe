@@ -122,6 +122,9 @@ describe('AuthGuard replayed shell reader change', () => {
         return jsonResponse(makeRemoteSession(activeSub));
       }
       if (url.includes('/ses_shared/bootstrap')) {
+        // Before /api/session confirms Bob, the replayed shell was painted for Alice
+        // (receiving Alice's server draft); once Bob is confirmed, Bob's chat has no draft.
+        const draftText = answerSession && activeSub === 'bob' ? '' : 'ALICE PRIVATE DRAFT';
         return jsonResponse({
           session: chatRow,
           capabilities: { can_chat: true },
@@ -133,14 +136,15 @@ describe('AuthGuard replayed shell reader change', () => {
           next_before_id: null,
           turn_state: { foreground: 'idle', background_activities: [] },
           queued: [],
-          draft: { text: '', updated_at: null },
+          draft: { text: draftText, updated_at: draftText ? 'r_alice' : null },
         });
       }
       if (url.includes('/ses_shared/draft')) {
+        const draftText = answerSession && activeSub === 'bob' ? '' : 'ALICE PRIVATE DRAFT';
         return jsonResponse(
           method === 'PUT'
             ? { draft: { text: JSON.parse(String(init?.body ?? '{}')).text ?? '', updated_at: 'r1' } }
-            : { text: '', updated_at: null },
+            : { text: draftText, updated_at: draftText ? 'r_alice' : null },
         );
       }
       if (url.includes('/ses_shared/messages') && method === 'POST') {
@@ -171,7 +175,7 @@ describe('AuthGuard replayed shell reader change', () => {
   });
 
   it('remounts a replayed shell afresh when the first live /api/session answer names a different person', async () => {
-    // Browser remembers Alice's boot session and has Alice's unsent local draft in storage.
+    // Browser remembers Alice's boot session and paints her open chat/draft before /api/session answers.
     localStorage.setItem(
       'avibe.boot-session.v1',
       JSON.stringify({
@@ -179,17 +183,6 @@ describe('AuthGuard replayed shell reader change', () => {
         savedAt: Date.now() - 1000,
         generation: 0,
         session: makeRemoteSession('alice'),
-      }),
-    );
-    localStorage.setItem(
-      'avibe.session-draft.v1.ses_shared',
-      JSON.stringify({
-        version: 1,
-        text: 'ALICE PRIVATE DRAFT',
-        serverUpdatedAt: null,
-        dirty: true,
-        mutationId: 'm_alice',
-        savedAt: 1,
       }),
     );
 
@@ -253,22 +246,23 @@ describe('AuthGuard replayed shell reader change', () => {
     );
 
     const wait = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
-    const composerText = () => (document.querySelector('[role="textbox"]') as HTMLElement | null)?.textContent ?? '';
+    const composerNode = () => document.querySelector('[role="textbox"]') as HTMLElement | null;
+    const composerText = () => composerNode()?.textContent ?? '';
 
     await wait(500);
+    const aliceNode = composerNode();
     // Before /api/session answers, the replayed shell painted Alice's draft.
+    expect(aliceNode).not.toBeNull();
     expect(composerText()).toContain('ALICE PRIVATE DRAFT');
 
-    // Now /api/session answers that Bob is the signed-in person.
-    // Remove Alice's stored draft as a different reader signing in clears previous reader drafts,
-    // or verify the remounted Composer starts fresh with the server's empty draft for Bob.
-    localStorage.removeItem('avibe.session-draft.v1.ses_shared');
+    // Now /api/session answers that Bob is the signed-in person (with zero manual storage edits).
     answerSession = true;
     releaseSession.forEach((resolve) => resolve());
     releaseSession = [];
     await wait(800);
 
-    // Because AuthGuard remounted the shell afresh for Bob, Alice's draft is GONE from Bob's composer!
+    // AuthGuard remounted the shell afresh for Bob: new Composer DOM node and Bob's empty draft!
+    expect(composerNode()).not.toBe(aliceNode);
     expect(composerText()).toBe('');
 
     // Clicking Send (if enabled) must never transmit Alice's private draft under Bob's session.
