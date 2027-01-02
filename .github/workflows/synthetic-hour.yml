@@ -46,7 +46,13 @@ jobs:
             trial --label "quiet-$variant" --mix idle
             trial --label "letters-$variant"
           done
-          for variant in after before; do
-            cp "$RUNNER_TEMP/$variant.py" storage/browser_handover_receipts.py
-            trial --label "hour-$variant" --mix hour --pressure 1
+          for quarter in 0 1 2 3; do
+            if (( quarter % 2 )); then order='before after'; else order='after before'; fi
+            for variant in $order; do
+              cp "$RUNNER_TEMP/$variant.py" storage/browser_handover_receipts.py
+              trial --label "hour-$quarter-$variant" --mix hour --quarter "$quarter" --pressure 1
+            done
           done
+      - name: Separate synthetic binding retirement
+        run: |
+          LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --mix schema --service-gc --label schema

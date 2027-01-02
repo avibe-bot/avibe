@@ -252,6 +252,15 @@ def mix(cfg, engine, db, req, sid):
     from storage.models import agent_runs
     from sqlalchemy import select
 
+    if cfg.mix == "schema":
+        from storage.device_registry import retire_binding
+
+        start(cfg)
+        cfg.started.set()
+        retire_binding("synthetic-retirement", epoch="synthetic-epoch", now=1)
+        stop(cfg)
+        return
+
     sessions = SQLiteSessionsService(db)
     bg = SQLiteBackgroundTaskStore(db)
 
@@ -287,6 +296,7 @@ def mix(cfg, engine, db, req, sid):
         job(0)
     # Invented workload. No production trace, clock or histogram.
     rng = random.Random(42)
+    offset_jobs = 0
     schedule = [1] * 1000
     if cfg.mix == "hour":
         schedule = [0] * 3600
@@ -297,6 +307,10 @@ def mix(cfg, engine, db, req, sid):
                 offset = minute * 60 + rng.randrange(45)
                 for i in range(4):
                     schedule[offset + i] += rng.randint(4, 24) // (i + 1)
+        if cfg.quarter is not None:
+            offset = 900 * cfg.quarter
+            offset_jobs = sum(schedule[:offset])
+            schedule = schedule[offset:offset + 900]
         print("INVENTED", sum(schedule), max(schedule), flush=True)
     jobs = []
     failures = []
@@ -324,7 +338,7 @@ def mix(cfg, engine, db, req, sid):
             if cfg.mix != "idle":
                 time.sleep(max(0, origin + second * cfg.scale - time.monotonic()))
             for _ in range(n):
-                jobs.append(pool.submit(work, len(jobs)))
+                jobs.append(pool.submit(work, offset_jobs + len(jobs)))
                 if cfg.mix == "idle":
                     jobs[-1].result()
         for job in jobs:
