@@ -5177,7 +5177,7 @@ final class DirectPathAppTests: XCTestCase {
             XCTAssertEqual(try localized("browser.direct_fault.title", language), "missing", language)
         }
         // Over the page that stays.
-        XCTAssertEqual(try localized("runtime.open.cached_timeout.title.named", "en"), "Can't reach %@ right now")
+        XCTAssertEqual(try localized("runtime.open.cached_timeout.title.named", "en"), "Can't reach %@")
         XCTAssertEqual(try localized("runtime.open.cached_timeout.title.named", "zh-Hans"), "暂时连不上 %@")
         XCTAssertEqual(try localized("runtime.open.cached_timeout.body", "en"), "Showing what was here last")
         XCTAssertEqual(try localized("runtime.open.cached_timeout.body", "zh-Hans"), "显示的是上次的内容")

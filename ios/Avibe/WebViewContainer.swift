@@ -61,6 +61,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
     let startURL: () -> URL?
     let cachedPageConnected: () -> Void
     let cachedPageKeepsShell: () -> Void
+    let observesComposerBottomInset: Bool
+    let composerBottomInsetChanged: (CGFloat) -> Void
     let didCreateController: (WebViewController) -> Void
     let didReleaseWebViews: (WebsiteDataStoreReleaseBarrier) -> Void
     let didStartLoading: () -> Void
@@ -115,6 +117,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
         startURL: @escaping () -> URL? = { nil },
         cachedPageConnected: @escaping () -> Void = {},
         cachedPageKeepsShell: @escaping () -> Void = {},
+        observesComposerBottomInset: Bool = false,
+        composerBottomInsetChanged: @escaping (CGFloat) -> Void = { _ in },
         didCreateController: @escaping (WebViewController) -> Void,
         didReleaseWebViews: @escaping (WebsiteDataStoreReleaseBarrier) -> Void,
         didStartLoading: @escaping () -> Void,
@@ -161,6 +165,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
         self.startURL = startURL
         self.cachedPageConnected = cachedPageConnected
         self.cachedPageKeepsShell = cachedPageKeepsShell
+        self.observesComposerBottomInset = observesComposerBottomInset
+        self.composerBottomInsetChanged = composerBottomInsetChanged
         self.didCreateController = didCreateController
         self.didReleaseWebViews = didReleaseWebViews
         self.didStartLoading = didStartLoading
@@ -214,10 +220,12 @@ struct WebViewContainer: UIViewControllerRepresentable {
             startURL: startURL,
             cachedPageConnected: cachedPageConnected,
             cachedPageKeepsShell: cachedPageKeepsShell,
+            composerBottomInsetChanged: composerBottomInsetChanged,
             didStartLoading: didStartLoading,
             didFinishLoading: didFinishLoading,
             didFailLoading: didFailLoading
         )
+        controller.setObservesComposerBottomInset(observesComposerBottomInset)
         didCreateController(controller)
         return controller
     }
@@ -225,7 +233,9 @@ struct WebViewContainer: UIViewControllerRepresentable {
     func updateUIViewController(
         _ uiViewController: WebViewController,
         context: Context
-    ) {}
+    ) {
+        uiViewController.setObservesComposerBottomInset(observesComposerBottomInset)
+    }
 
     static func dismantleUIViewController(
         _ uiViewController: WebViewController,
