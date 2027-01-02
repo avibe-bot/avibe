@@ -57,7 +57,7 @@ from core.handlers.model_hub.adapter import (
 from core.handlers.model_hub.errors import ModelDiscoveryError
 from core.handlers.model_hub.oauth import oauth_failure_detail
 from core.handlers.model_hub.identifiers import model_id_without_credential_address
-from core.handlers.model_hub.stream_wire import ProtocolSSEState
+from core.handlers.model_hub.stream_wire import ProtocolUsageReport
 from core.handlers.model_hub import reset_cards
 from core.handlers.model_hub.balance import (
     BALANCE_FETCH_TIMEOUT_SECONDS,
@@ -2791,9 +2791,11 @@ class CLIProxyEngineAdapter:
         return release
 
     def _notice_nothing_was_read(
-        self, source: SourceRecord, sent_bytes: int, observed: ProtocolSSEState | None,
+        self, source: SourceRecord, sent_bytes: int, usage: ProtocolUsageReport | None,
     ) -> None:
         """An address that answers a compressed request without reading it gets plain ones from its next request on.
+
+        ``usage`` is that of an answer that came to its end: the real count may come last.
 
         Compressed, a body is read whole or not at all, so what shows is an answer to next to nothing. Half the tokens
         we expect would say nothing: images are many bytes and few tokens. One that only counts badly looks the same,
@@ -2802,14 +2804,13 @@ class CLIProxyEngineAdapter:
         """
 
         if (
-            sent_bytes < _COMPRESSED_FROM_BYTES or observed is None or observed.terminal_outcome != "served"
-            or observed.usage is None or not 0 < observed.usage.input_tokens < _READ_NOTHING_TOKENS
+            sent_bytes < _COMPRESSED_FROM_BYTES or usage is None or not 0 < usage.input_tokens < _READ_NOTHING_TOKENS
             or source.base_url in self._read_nothing or not goes_compressed(source, self.state_store)
         ):
             return
         logger.warning(
             "Model Hub source %s read %d tokens of a request of %d bytes; its address gets no compressed ones any more",
-            source.source_id, observed.usage.input_tokens, sent_bytes,
+            source.source_id, usage.input_tokens, sent_bytes,
         )
         self._read_nothing.add(source.base_url)
 
@@ -4571,8 +4572,9 @@ class CLIProxyEngineAdapter:
 
         def transport_done() -> None:
             release()
-            if handle is not None:
-                self._notice_nothing_was_read(source, sent_bytes, handle.observed)
+            observed = handle.observed if handle is not None else None
+            if observed is not None and observed.terminal_outcome == "served":
+                self._notice_nothing_was_read(source, sent_bytes, observed.usage)
 
         try:
             request_protocol = {
@@ -4599,8 +4601,10 @@ class CLIProxyEngineAdapter:
                 # the first response byte arrives.
                 silence_bound_s=PROVIDER_SILENCE_TIMEOUT_S if origin == "vibey" else None,
             )
-            if handle.outcome_available:  # Its transport ended before there was a handle.
-                self._notice_nothing_was_read(source, sent_bytes, handle.observed)
+            if handle.outcome_available:  # It came in one piece, so its transport ended before there was a handle.
+                whole = await handle.outcome()
+                if whole.kind is RawOutcomeKind.SUCCESS:
+                    self._notice_nothing_was_read(source, sent_bytes, whole.usage)
             handle.engine_release = admitted_engine_release
             transport_lease.abort = getattr(handle, "withdraw", handle.close_stream)
             if handle.engine_disowned or (handle.outcome_available and engine_disowned_call(await handle.outcome())):
