@@ -57,9 +57,12 @@ SHARED_KEYCHAIN_ACCESS_GROUP = f"{TEAM_ID}.bot.avibe.ios.push"
 KEYCHAIN_ACCESS_GROUP = SHARED_KEYCHAIN_ACCESS_GROUP
 # avibe.bot holds the account passkey; sandbox.avibe.bot is the Protected Vault
 # passkey's relying party, which WKWebView offers only to an associated app.
+# *.avibe.bot covers every Avibe's own address, the relying party of the passkey
+# that lets in a new device; its association file is the one of avibe.bot.
 ASSOCIATED_DOMAINS = [
     "webcredentials:avibe.bot",
     "webcredentials:sandbox.avibe.bot",
+    "webcredentials:*.avibe.bot",
 ]
 SIGN_IN_WITH_APPLE = "com.apple.developer.applesignin"
 MAIN_REQUIRED_ENTITLEMENTS = {
