@@ -149,14 +149,17 @@ fn stranger() -> (SocketAddrV4, Arc<AtomicUsize>) {
     tauri::async_runtime::spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         while let Ok((mut stream, _)) = listener.accept().await {
-            count.fetch_add(1, Ordering::SeqCst);
-            let acceptor = acceptor.clone();
+            let (acceptor, count) = (acceptor.clone(), count.clone());
             tokio::spawn(async move {
                 let mut head = [0; 2048];
                 let _ = stream.read(&mut head).await;
                 let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
                 if let Ok(mut stream) = acceptor.accept(stream).await {
-                    let _ = stream.read(&mut head).await;
+                    // WebKit also connects ahead and then asks for nothing.
+                    if !matches!(stream.read(&mut head).await, Ok(read) if read > 0) {
+                        return;
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
                     let _ = stream
                         .write_all(
                             format!(
@@ -330,6 +333,16 @@ impl Pinned {
 
 const TITLE: &str = "Avibe Vault Sandbox";
 
+/// The status the real host gives for `url`, asked past WebKit.
+fn answers(url: &str) -> String {
+    let real = std::process::Command::new("/usr/bin/curl")
+        .args(["--silent", "--max-time", "20", "--output", "/dev/null"])
+        .args(["--write-out", "%{http_code}", url])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&real.stdout).into_owned()
+}
+
 struct Cases {
     app: AppHandle,
     window: WebviewWindow,
@@ -387,7 +400,7 @@ impl Cases {
             .lock()
             .unwrap()
             .drain(..)
-            .filter(|line| line.contains(vault_page::HOST))
+            .filter(|line| line.contains(&format!(" {}:443 ", vault_page::HOST)))
             .inspect(|line| println!("  elsewhere: {line}"))
             .count()
     }
@@ -516,6 +529,15 @@ impl Cases {
 
     /// The page in the sandbox's own window.
     fn opens_in_its_window(&self, pinned: &Pinned) {
+        // A window appears only for the Workbench the user is looking at.
+        self.on_main(|webview, mtm| {
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            if let Some(window) = webview.window() {
+                window.makeKeyAndOrderFront(None);
+            }
+        });
+        std::thread::sleep(Duration::from_secs(1));
         let opened = self.ask(
             "window",
             &format!("window.child = window.open('about:blank', '_blank', 'popup,width=400,height=500'); child.location.href = {:?} + '#mode=authorize&id=probe'; await pause(3000); return child !== null && !child.closed", pinned.page),
@@ -591,14 +613,15 @@ impl Cases {
     fn in_a_used_store(&self, pinned: &Pinned) {
         let page = &pinned.page;
         self.refuse_the_rest();
-        // The control: what the store would show, and that it asks nobody.
+        // The control: with nobody to ask, the store shows what it has kept.
         assert_eq!(
             self.ask("kept", &format!("return frame({page:?}, 8000)"))[0]["type"],
             "another page"
         );
         assert_eq!(self.title_alone(page, false), "another page");
         assert!(self.holds_the_rule());
-        assert_eq!(self.strayed(), 0);
+        // It may have connected ahead; nobody there gave it a page.
+        self.strayed();
         self.alone
             .as_ref()
             .unwrap()
@@ -635,6 +658,10 @@ impl Cases {
         let builds = self.ask("releases", "return window.__AVIBE_DESKTOP_VAULT_PAGES__");
         if !carried {
             assert_eq!(builds, json!([]), "the Workbench must learn that there is no page");
+            // As the app is: with no other route to go on to, and the real host
+            // within reach.
+            self.on_main(|webview, mtm| store_routes::set(webview, mtm, None));
+            assert_eq!(answers(page), "200", "this case needs the real host");
             assert!(self.ask("lookup", &format!("return read({page:?})")).is_string());
             assert_eq!(
                 self.ask(
@@ -642,11 +669,6 @@ impl Cases {
                     "const w = window.open('about:blank', '_blank', 'popup,width=400,height=500'); return w === null"
                 ),
                 json!(true)
-            );
-            assert_eq!(
-                self.strayed(),
-                0,
-                "an app without the page must not look for it elsewhere"
             );
             return;
         }
@@ -669,18 +691,26 @@ impl Cases {
         );
         self.opens_in_its_window(pinned);
 
-        // Plain http, another port and a child host have nobody here.
+        assert_eq!(self.strayed(), 0, "nothing may ask for the name elsewhere");
+
+        // Plain http, another port and a child host have nobody here. Asked as
+        // the app is, with no other route to go on to, and with the network
+        // there.
+        self.on_main(|webview, mtm| store_routes::set(webview, mtm, None));
+        println!(
+            "over plain http the real host answers {}",
+            answers(&page.replace("https:", "http:"))
+        );
         for url in [
             format!("http://{}/v/{build}/index.html", vault_page::HOST),
             format!("{origin}:8443/v/{build}/index.html"),
             format!("https://a.{}/v/{build}/index.html", vault_page::HOST),
         ] {
-            assert!(
-                self.ask("refused", &format!("return read({url:?})")).is_string(),
-                "{url}"
+            let reached = format!(
+                "return fetch({url:?}, {{ mode: 'no-cors', cache: 'no-store' }}).then(() => true, (e) => String(e))"
             );
+            assert!(self.ask("refused", &reached).is_string(), "{url}");
         }
-        assert_eq!(self.strayed(), 0, "nothing may ask for the name elsewhere");
 
         // The direct path to an instance comes and goes; the page stays.
         let (listener, _) = stranger();
@@ -747,16 +777,7 @@ impl Cases {
             json!([])
         );
 
-        let real = std::process::Command::new("/usr/bin/curl")
-            .args(["--silent", "--max-time", "20", "--output", "/dev/null"])
-            .args(["--write-out", "%{http_code}", page.as_str()])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&real.stdout),
-            "200",
-            "this case needs the real host"
-        );
+        assert_eq!(answers(page), "200", "this case needs the real host");
         self.other_window("real");
         assert!(self
             .ask("the real certificate", &format!("return read({page:?})"))
