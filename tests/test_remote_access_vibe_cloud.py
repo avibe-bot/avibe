@@ -3535,7 +3535,7 @@ def test_start_clears_previous_cloudflared_logs_before_spawn(monkeypatch, tmp_pa
 
     assert result["ok"] is True
     assert result["started"] is True
-    assert spawn_args == [[binary, "tunnel", "--metrics", "127.0.0.1:29999", "--no-autoupdate", "run"]]
+    assert spawn_args == [[binary, "tunnel", "--metrics", "127.0.0.1:29999", "--grace-period", "180s", "--no-autoupdate", "run"]]
 
 
 def test_start_falls_back_to_auto_when_preferred_protocol_is_not_ready(monkeypatch, tmp_path) -> None:
