@@ -486,12 +486,13 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
       : state === 'stopped' ? t('devices.guard.passkey.stopped', { device: passkey.stopped || t('devices.kindName.other') })
         : state === 'moved' ? t('devices.guard.passkey.moved') : null;
   return (
-    <div data-passkey-row={state} className="flex items-center justify-between gap-3 border-t border-border px-5 py-1.5 text-[12px] text-muted">
-      <div className="min-w-0 flex-1 py-1 leading-relaxed">
+    // A sentence keeps its width: on a phone the buttons go under it.
+    <div data-passkey-row={state} className="flex flex-wrap items-center justify-end gap-x-3 border-t border-border px-5 py-1.5 text-[12px] text-muted">
+      <div className={cn('flex-1 py-1 leading-relaxed', line ? 'min-w-52' : 'min-w-0')}>
         <span>{t('devices.guard.passkey.title')}</span>
         {line && <span className={cn('block', asks || state === 'stopped' || state === 'moved' ? 'text-foreground' : undefined)}>{line}</span>}
       </div>
-      <span className="flex shrink-0 items-center gap-2.5">
+      <span className="flex min-w-0 items-center justify-end gap-2.5">
         {!asks && (held
           ? <span role={passkey.fresh ? 'status' : undefined} className={cn('text-right leading-relaxed', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{joinParts(t, [keeper, made])}</span>
           : state === 'none' && <span>{t('devices.guard.passkey.none')}</span>)}
