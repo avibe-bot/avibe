@@ -162,9 +162,6 @@ PROTOCOL_EVALUATION_ATTEMPTS = 20
 PROTOCOL_EVALUATION_INTERVAL_SECONDS = 1.6
 _QUALITY_MONITOR_LOCK = threading.Lock()
 _QUALITY_MONITOR_STARTED = False
-# This UI's monitor starts before its restore thread. While restore checks
-# the pin without L, it still owns the retry of a delivered local reconnect.
-_RESTORING_RECONNECT = threading.Event()
 _QUALITY_EVALUATOR = tunnel_quality.QualityEvaluator()
 _QUALITY_SNAPSHOT_LOCK = threading.Lock()
 # Join preference-only writes and full monitor checkpoints without acquiring
@@ -789,7 +786,7 @@ def _ordinary_start_clear(previous: dict | None) -> bool:
 def _spawn_connector(
     config: V2Config, protocol: str, command: list[str], *, candidate: bool = False,
     publish: Callable[[int, dict[str, Any] | None], dict[str, Any]], require_policy: bool = False,
-    comparison: str | None = None, switch: connector_recovery.Switch | None = None, restoring: bool = False,
+    comparison: str | None = None, switch: connector_recovery.Switch | None = None, restoring: str | None = None,
 ) -> int:
     pid_path = _candidate_pid_path() if candidate else _pid_path()
     stdout = _candidate_cloudflared_stdout_path().name if candidate else 'remote_access_cloudflared_stdout.log'
@@ -950,8 +947,9 @@ def _spawn_connector(
             return pid
     if require_policy or comparison:
         raise connector_policy.HandoverFailed()
-    if not candidate and not connector_policy.ENABLED:
+    if not candidate and not connector_policy.ENABLED and connector_policy.platform == 'darwin':
         connector_recovery.stopping(None)  # Discard any outstanding exception, not the protected history.
+        connector_policy.take_early_exits(None)
     pid = runtime.spawn_background(
         command, pid_path, stdout, stderr, env=_connector_environment(config, protocol), bind_process_home=True,
     )
@@ -5212,7 +5210,7 @@ def _restart_exited_connector(
     restart was attempted.
     """
 
-    if _RESTORING_RECONNECT.is_set() or not _exited_connector_requested(config):
+    if connector_recovery.restoring_elsewhere() or not _exited_connector_requested(config):
         schedule.due_at = None
         return False
     if resolve_remote_access(config)[1].error:
@@ -5237,7 +5235,7 @@ def _restart_exited_connector(
     # interleaves, so the request check, spawn, and publish below are one step.
     try:
         with _connector_lifecycle(timeout=0), _CONNECTOR_LOCK:
-            if _RESTORING_RECONNECT.is_set() or not _exited_connector_requested(config):
+            if connector_recovery.restoring_elsewhere() or not _exited_connector_requested(config):
                 return False
             schedule.due_at = None
             schedule.attempts += 1
@@ -6142,8 +6140,17 @@ def stop_connector() -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_busy", "stopped": False}
 
 
-def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) -> dict[str, Any]:
+def _stop_connector(
+    config: V2Config | None = None, *, withdrawn: bool = False,
+    identified: dict[int, psutil.Process] | None = None,
+) -> dict[str, Any]:
     reason = 'Stopped tunnel connector: device registration withdrawn' if withdrawn else None
+
+    def retire(pid):
+        if identified is not None and pid in identified:
+            return runtime.stop_pid(pid, timeout=8, process=identified[pid])
+        return runtime.stop_pid(pid, timeout=8)
+
     try:
         config = config or V2Config.load()
     except Exception:
@@ -6160,7 +6167,7 @@ def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) 
                 result = {**status(config), "ok": False, "error": "cloudflared_process_unknown", "stopped": False}
                 _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_process_unknown")
                 return result
-            if connector_state == "cloudflared" and not runtime.stop_pid(connector_pid, timeout=8):
+            if connector_state == "cloudflared" and not retire(connector_pid):
                 result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
                 _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
                 return result
@@ -6195,7 +6202,7 @@ def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) 
             connector_comparison.before_stop(active, exited=False)
             stopped = runtime.stop_pid(pid, timeout=8, process=process)
         else:
-            stopped = runtime.stop_pid(pid, timeout=8) if pid is not None else False
+            stopped = retire(pid) if pid is not None else False
         if stopped:
             post_stop_state = _cloudflared_pid_state(pid)
             if post_stop_state in {"cloudflared", "unknown"}:
@@ -6311,7 +6318,7 @@ def _start(
     install_failure: dict[str, Any] | None = None,
     comparison: str | None = None,
     switch: connector_recovery.Switch | None = None,
-    restoring: bool = False,
+    restoring: str | None = None,
 ) -> dict[str, Any]:
     """Start the connector; callers hold the connector lifecycle lock."""
 
@@ -6358,6 +6365,8 @@ def _start(
         from vibe.binding_health import rejected_at
         if rejected_at(config) is not None:
             return {"ok": False, "error": "binding_rejected", "started": False}
+        if connector_recovery.restoring_elsewhere(restoring):
+            return {'ok': False, 'error': 'remote_access_busy', 'started': False}
         binary = _resolve_binary(config)
         if not binary:
             # Callers download before taking the lifecycle lock; a request recorded
@@ -6391,17 +6400,6 @@ def _start(
         if current.get("pid_state") == "unknown":
             _report_runtime_status_async(config, event="start_failed", last_error="cloudflared_process_unknown")
             return {**current, "ok": False, "error": "cloudflared_process_unknown", "started": False}
-        retire_spare = False
-        if (not connector_policy.ENABLED and connector_policy.platform == 'darwin'
-                and not current.get('running') and current.get('connector_presence') != 'stopped'):
-            # A dead primary may leave a serving spare. Never lose its slot
-            # to _write_state or signal a process of uncertain identity.
-            sample = current.get('network_policy') or {}
-            spares = [sample[key] for key in ('candidate', 'draining') if key in sample]
-            if (not spares or any(kind not in ('applied', 'unprotected') for kind in spares)
-                    or _cloudflared_pid_state(active.get('pid')) not in ('dead', 'other')):
-                return {**current, 'ok': False, 'error': 'cloudflared_process_unknown', 'started': False}
-            retire_spare = True
         if current.get("running"):
             running_sig = _running_signature(current.get("pid"))
             desired_sig = _runtime_signature(config, binary)
@@ -6414,8 +6412,15 @@ def _start(
                 _retire_legacy_cloudflared(config, binary)
                 _report_runtime_status_async(config, event="start")
                 return {**current, "ok": True, "started": False}
-        if current.get('running') or retire_spare:
-            stop_result = _stop_connector(config)
+        ordinary_build = not connector_policy.ENABLED and connector_policy.platform == 'darwin'
+        if current.get('running') or (ordinary_build and current.get('connector_presence') != 'stopped'):
+            if ordinary_build:
+                identified = connector_policy.retiring_processes()
+                if identified is None:
+                    return {**current, 'ok': False, 'error': 'cloudflared_process_unknown', 'started': False}
+                stop_result = _stop_connector(config, identified=identified)
+            else:
+                stop_result = _stop_connector(config)
             if stop_result.get("ok") is False or stop_result.get("running"):
                 return {
                     **stop_result,
@@ -6523,9 +6528,7 @@ def restore_connector() -> dict[str, Any]:
                 _finish_intent_upgrade()
             if not enabled or not request.is_file():
                 return _stop_connector(config)
-            restore = connector_recovery.restore_target()
-            if restore:
-                _RESTORING_RECONNECT.set()
+            restore = connector_recovery.reserve_restore()
         if tunnel_renewal.ENABLED:
             tunnel_renewal.wait_before_restore()
         # Downloads must not hold the lifecycle lock. An explicit Stop can win
@@ -6534,8 +6537,13 @@ def restore_connector() -> dict[str, Any]:
         with _connector_lifecycle():
             if not request.is_file():
                 return {"ok": True, "started": False}
-            if restore and restore == connector_recovery.restore_target():
-                return _start(config, record_request=False, install_failure=install_failure, restoring=True)
+            current = connector_recovery.restore_target()
+            if current and current != restore:
+                # A newer rescue owns its own lifetime, even if it has already
+                # delivered and exited. An older waiter cannot spend its receipt.
+                return {**status(config), 'started': False}
+            if current:
+                return _start(config, record_request=False, install_failure=install_failure, restoring=current)
             return _start(config, record_request=False, install_failure=install_failure)
     except _ConnectorLifecycleBusy:
         return {"ok": False, "error": "remote_access_busy", "started": False}
@@ -6543,7 +6551,7 @@ def restore_connector() -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_intent_restore_failed", "detail": str(exc)}
     finally:
         if restore:
-            _RESTORING_RECONNECT.clear()
+            connector_recovery.release_restore(restore)
 
 
 def reconcile(config: V2Config | None = None) -> dict[str, Any]:

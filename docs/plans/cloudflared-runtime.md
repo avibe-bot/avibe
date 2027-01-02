@@ -68,6 +68,15 @@ spares using the ordinary launch path. It does not offer local reconnect or
 run delivery comparisons. Switching back retries protection on restore;
 ordinary launches never erase or earn protected history. Inspect the actual
 serving slots after each change, not just the build or requested settings.
+Retirement checks the identity of a policy-aware process against its original
+launch, not the current UI port, policy revision or a possibly pruned pin.
+Ordinary slots retain the existing command and home checks.
+
+For a connected tunnel, `vibe remote status` summarizes the live slots. A
+single verified ordinary participant means network access is not limited;
+only a fully verified set of confined processes is reported as limited. An
+unknown result, explicit executable or disabled build gets no such line.
+The page does not display the kind of connector.
 
 The managed connector receives its token, transport, IP family, optional source
 address and Avibe process-home stamp, not the parent environment or `HOME`.
@@ -157,7 +166,8 @@ Avibe exits. A late worker cannot change another attempt or a saved verdict.
 A later primary can report definite local unavailability before exec (`U`).
 After the parent has reaped that child, a paired, enabled, requested and
 positively stopped instance with a valid delivery history and an up interface
-can offer `local_reconnect_available`. This is a hint, not authorization. A
+can offer `local_reconnect_available`. Owners and managers see the instruction
+remotely too, but it is read-only there. It never authorizes an action. A
 broken handshake, early exit, traffic loss, rejection, an ambiguous process,
 a spare or a transport retry does not qualify. In these cases Off and On
 retry protection and remote access may remain unavailable. A usable
@@ -174,8 +184,10 @@ barrier, rechecking the caller and admission before permission. A local program
 that deliberately impersonates its own user is outside this guarantee.
 
 Only a new public round trip through that ordinary generation can earn reuse
-for the same uninterrupted request and binding. On UI startup try protection
-first, even if an ordinary generation survived. Consume the prior receipt before
+for the same uninterrupted request and binding. UI startup and credential
+wake can overlap. Each holds its own reservation during installation; only
+the matching launch can spend that receipt, even after it exits. On UI startup
+try protection first, even if an ordinary generation survived. Consume the prior receipt before
 trying: another definite failure can use it once. Recheck delivery on the
 protected retry even at the same pin. Neither ordinary path writes protected
 history. The optional local record is separate from the first-use comparison,

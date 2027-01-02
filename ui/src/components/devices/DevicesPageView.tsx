@@ -398,7 +398,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';
   // The switch is on: what the line asks for begins with turning it off.
-  const stuck = reach.state === 'paused' && reach.stuck === true;
+  const stuck = reach.state === 'paused' && Boolean(reach.stuck);
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
   const hasNativeRouteSlot = showRouteBand || showRouteSkeleton;
@@ -451,7 +451,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
             enabled={on || stuck}
-            disabled={reach.busy || (damaged && !on)}
+            disabled={reach.busy || (damaged && !on) || (reach.state === 'paused' && reach.stuck === 'away')}
             onClick={() => actions.onRemoteAccessChange?.(!(on || stuck))}
             label={t('devices.reach.title')}
           />

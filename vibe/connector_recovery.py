@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import stat
+import threading
 from typing import Callable
 
 from config import paths
@@ -39,7 +40,7 @@ def _read() -> dict:
             saved = runtime.read_json(_path())
             if isinstance(saved, dict) and type(saved.get('version')) is int and saved['version'] == 1:
                 keys = {'failed': {'session', 'intent'}, 'off': {'session', 'hand', 'nonce'},
-                        'delivered': {'intent'}}.get(saved.get('phase'))
+                        'delivered': {'intent', 'launch'}}.get(saved.get('phase'))
                 if keys and set(saved) == keys | {'version', 'phase'} and all(
                         isinstance(saved[k], str) and re.fullmatch('[0-9a-f]{32}' if k == 'nonce' else '[0-9a-f]{64}',
                                                                 saved[k]) for k in keys):
@@ -200,20 +201,59 @@ def stopped(switch: Switch) -> None:
         pass
 
 
+def _launch(active: dict) -> str:
+    return _digest(active['pid'], active['network_policy'])
+
+
 def restore_target() -> str | None:
-    """A restore queued before Off cannot replace a subsequent local On."""
+    """Exit can remove the slot, but cannot transfer a retry to a new launch."""
     from vibe import remote_access as remote
     try:
         if policy.ENABLED and policy.platform == 'darwin':
-            active = remote._state_connector('active') or {}
-            if rescued(active) or _read().get('phase') == 'delivered':
-                # The old PID can exit and be collected while the installer
-                # runs. Only Off changes the request. begin() independently
-                # consumes and checks the delivered receipt and binding.
-                return _digest(_request())
+            state = remote._launch_state() or {}
+            active = state.get('active') or {}
+            if rescued(active):
+                return _digest(_request(), _launch(active))
+            if any(remote._cloudflared_pid_state(pid) not in ('dead', 'other')
+                   for pid in (active.get('pid'), state.get('pid'), remote._read_pid()) if pid is not None):
+                return None
+            saved = _read()
+            if saved.get('phase') == 'delivered':
+                return _digest(_request(), saved['launch'])
     except Exception:
         pass
     return None
+
+
+# Startup and credential wake can both be installing the pin. Each reserves
+# its own place until it returns. The shared file under L, not this process-
+# local scheduling guard, decides whether a delivered receipt can be spent.
+_restores: dict[str, int] = {}
+_lock = threading.Lock()
+
+
+def reserve_restore() -> str | None:
+    target = restore_target()
+    if target:
+        with _lock:
+            _restores[target] = _restores.get(target, 0) + 1
+    return target
+
+
+def release_restore(target: str) -> None:
+    with _lock:
+        _restores[target] -= 1
+        if not _restores[target]:
+            del _restores[target]
+
+
+def restoring_elsewhere(own: str | None = None) -> bool:
+    with _lock:
+        if not _restores:
+            return False
+    current = restore_target()
+    with _lock:
+        return current is not None and current != own and current in _restores
 
 
 def pending_on() -> str | None:
@@ -257,7 +297,7 @@ class Attempt:
         return False
 
 
-def begin(config, binary: str, switch: Switch | None, *, automatic: bool) -> Attempt | None:
+def begin(config, binary: str, switch: Switch | None, *, automatic: str | None) -> Attempt | None:
     """A new protected attempt retires the previous exception before handover."""
     try:
         saved = _take()
@@ -267,7 +307,8 @@ def begin(config, binary: str, switch: Switch | None, *, automatic: bool) -> Att
             return None
         if switch and (switch.scope != scope or not switch.matches()):
             switch = None
-        delivered = automatic and saved.get('phase') == 'delivered' and saved.get('intent') == intent
+        delivered = (automatic is not None and saved.get('phase') == 'delivered' and saved['intent'] == intent
+                     and automatic == _digest(_request(), saved['launch']))
         return Attempt(scope, intent, switch, delivered)
     except Exception:
         return None
@@ -297,7 +338,7 @@ def confirm(record: dict, config) -> bool:
     scope = _scope(config, receipt['binary'])
     if (rescued(record) and receipt['recovery'] == scope.intent() and remote._sole_connector(record)
             and policy.owns_active(record, recovering=True)):
-        _write(phase='delivered', intent=receipt['recovery'])
+        _write(phase='delivered', intent=receipt['recovery'], launch=_launch(record))
         logger.info('Local reconnect verified on the ordinary managed connector')
         return True
     return False

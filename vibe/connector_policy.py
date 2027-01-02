@@ -503,6 +503,73 @@ def _candidate_pid() -> int | None:
         return None
 
 
+def retiring_processes() -> dict[int, psutil.Process] | None:
+    """Identify every incumbent before replacing it on a build without the policy.
+
+    Authorization requires the current profile. Retirement only requires the
+    original process: its pin may already be pruned and its port superseded.
+    Called under lifecycle exclusion. None means leave the slots alone.
+    """
+    from vibe import remote_access as remote
+
+    try:
+        state = remote._launch_state() or {}
+        processes = {}
+        for key, marker in (('active', remote._pid_path()), ('candidate', remote._candidate_pid_path()),
+                            ('draining', None)):
+            record = state.get(key)
+            if record is not None and not isinstance(record, dict):
+                return None
+            pid = record['pid'] if record is not None else state.get('pid') if key == 'active' else None
+            if key == 'active' and state.get('pid', pid) != pid:
+                return None
+            marked = None
+            if marker is not None:
+                try:
+                    marked = int(marker.read_text(encoding='utf-8'))
+                except FileNotFoundError:
+                    pass  # status() may have collected a dead primary.
+                if marked is not None and (marked <= 0 or marked != pid):
+                    return None
+            if pid is None and record is None:
+                continue
+            if type(pid) is not int or pid <= 0:
+                return None
+            live = remote._cloudflared_pid_state(pid)
+            if live in ('dead', 'other'):
+                continue
+            if live != 'cloudflared' or (marker is not None and marked != pid):
+                return None
+            if not record or 'network_policy' not in record:
+                continue  # An ordinary slot has only the original command and home checks.
+            receipt = record['network_policy']
+            binary, birth = receipt['binary'], receipt['start']
+            if not managed_binary(binary) or not birth or runtime.process_start_token(pid) != birth:
+                return None
+            process = psutil.Process(pid)
+            if (not _matches(process, remote._connector_command(binary, record['metrics_url']))
+                    or runtime.process_start_token(pid) != birth):
+                return None
+            processes[pid] = process
+        return processes
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, psutil.Error, HandoverFailed):
+        return None
+
+
+def limited(status: dict) -> bool | None:
+    """Summarize the live snapshot, never the setting or the last attempt."""
+    report = status.get('network_policy')
+    if (not ENABLED or platform != 'darwin' or status.get('running') is not True
+            or not isinstance(report, dict) or report.get('schema_version') != 1):
+        return None
+    # Explicit launches have no managed receipt. A single known ordinary
+    # participant rules out a limit, but every participant must prove it.
+    states = [report.get('state'), *(report[k] for k in ('candidate', 'draining') if k in report)]
+    if 'unprotected' in states:
+        return False
+    return True if all(value == 'applied' for value in states) else None
+
+
 def snapshot(pid: int | None, ui_port: int, *, running: bool) -> dict[str, Any]:
     """Report only fixed values. A second process can be carrying traffic already."""
     from vibe import remote_access as remote

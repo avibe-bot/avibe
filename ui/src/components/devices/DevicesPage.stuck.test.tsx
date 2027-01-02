@@ -27,15 +27,15 @@ const STUCK = {
   local_reconnect_available: true,
 };
 
-const open = (status: Record<string, unknown>, remote = false) => {
+const open = (status: Record<string, unknown>, remote = false, role: 'owner' | 'member' | 'viewer' = 'owner') => {
   vi.spyOn(devicesApi, 'status').mockResolvedValue(status as never);
   return render(
     <InstanceAuthorizationContext.Provider
       value={{
         remote,
         instanceKind: 'personal',
-        instanceRole: 'owner',
-        capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true },
+        instanceRole: role,
+        capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: role !== 'viewer', is_instance_owner: role === 'owner' },
       }}
     >
       <MemoryRouter initialEntries={['/settings/remote-access']}><DevicesPage /></MemoryRouter>
@@ -84,13 +84,32 @@ describe('Remote access that cannot start again by itself', () => {
     await waitFor(() => expect(turn).toHaveBeenCalled());
   });
 
+  // `member` is the role the page calls 管理者: who may operate this Avibe and has this card and switch already.
+  it.each(['owner', 'member'] as const)('says it to the %s elsewhere too, where the switch does nothing: off from there would shut them out', async (role) => {
+    const turn = vi.spyOn(devicesApi, 'stop').mockResolvedValue({ ...STUCK, enabled: false } as never);
+    open(STUCK, true, role);
+    expect(await screen.findByText(zh.devices.reach.stuck)).toBeTruthy();
+    const toggle = screen.getByRole('switch', { name: zh.devices.reach.title });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(turn).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('tells a viewer nothing, who has neither the card nor the switch', async () => {
+    open(STUCK, true, 'viewer');
+    expect(await screen.findByText('MacBook')).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: zh.devices.reach.title })).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.stuck)).toBeNull();
+  });
+
   it.each([
     ['an older Avibe', { local_reconnect_available: undefined }],
     ['another value', { local_reconnect_available: 'true' }],
     ['switched off', { enabled: false }],
-    ['a browser elsewhere, which turning it off would shut out', {}, true],
-  ])('says what it said before with %s', async (_name, change, remote = false) => {
-    open({ ...STUCK, ...change }, remote);
+  ])('says what it said before with %s', async (_name, change) => {
+    open({ ...STUCK, ...change });
     expect(await screen.findByText(zh.devices.reach.paused)).toBeTruthy();
     expect(screen.queryByText(zh.devices.reach.stuck)).toBeNull();
   });

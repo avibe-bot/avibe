@@ -1923,6 +1923,7 @@ _REMOTE_ACCESS_STATUS_PUBLIC_FIELDS = (
     "running",
     "pid_state",
     "connector_presence",
+    "local_reconnect_available",  # Read-only. A remote switch never proves local presence.
     "transport_protocol",
     "settings",
     "direct",
@@ -10257,9 +10258,11 @@ def remote_access_direct_release():
 
 
 def _remote_status_for_viewer(payload: dict) -> dict:
-    """Only managers see the instance opt-in; rendezvous and stream path are separate."""
+    """Only managers see the instance opt-in and the hint to reconnect locally."""
     context = _request_authorization_context()
-    return payload if manages(context) else {k: v for k, v in payload.items() if k != "direct"}
+    return payload if manages(context) else {
+        k: v for k, v in payload.items() if k not in ('direct', 'local_reconnect_available')
+    }
 
 
 @app.route("/api/remote-access/status", methods=["GET"])

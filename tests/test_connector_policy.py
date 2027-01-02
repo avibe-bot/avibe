@@ -131,6 +131,23 @@ def test_sole_spare_keeps_its_own_policy_after_active_exit(serving, slot, change
     }
 
 
+@pytest.mark.parametrize('case, expected', [('both', True), ('mixed', False), ('reused', None),
+                                            ('explicit', None), ('disabled', None)])
+def test_limit_covers_every_serving_process_or_remains_unknown(serving, monkeypatch, case, expected):
+    monkeypatch.setattr(connector_policy, 'platform', 'darwin')
+    serving.state['draining'] = serving.slot(42, 5152, 'unprotected' if case == 'mixed' else 'applied')
+    if case == 'reused':
+        serving.live[42].token = 'newer'
+    elif case == 'disabled':
+        monkeypatch.setattr(connector_policy, 'ENABLED', False)
+    elif case == 'explicit':
+        # An explicit executable is unmarked, even when it names the same file.
+        serving.config.remote_access.vibe_cloud.cloudflared_path = str(serving.binary)
+        serving.state['active'].pop('network_policy')
+    runtime.write_json(remote._state_path(), serving.state)
+    assert connector_policy.limited(remote.status(serving.config)) is expected
+
+
 def test_promotion_moves_the_report_and_does_not_hide_a_second_process(serving, monkeypatch):
     serving.state['candidate'] = serving.slot(42, 5152, 'unprotected')
     runtime.write_json(remote._state_path(), serving.state)
@@ -138,9 +155,12 @@ def test_promotion_moves_the_report_and_does_not_hide_a_second_process(serving, 
     monkeypatch.setattr(remote, '_connector_ready_now', lambda pid, url: True)
     monkeypatch.setattr(remote.V2Config, 'load', lambda: serving.config)
     monkeypatch.setattr(remote.tunnel_renewal, 'promoted', lambda *args: None)
-    assert remote.status(serving.config).get('network_policy') == {
-        'schema_version': 1, 'state': 'applied', 'candidate': 'unprotected'}
+    monkeypatch.setattr(connector_policy, 'platform', 'darwin')
+    current = remote.status(serving.config)
+    assert current['network_policy'] == {'schema_version': 1, 'state': 'applied', 'candidate': 'unprotected'}
+    assert connector_policy.limited(current) is False
     remote._promote_candidate_connector(42)
+    assert connector_policy.limited(remote.status(serving.config)) is False
     assert remote.runtime_status_payload(serving.config)['network_policy'] == {
         'schema_version': 1, 'state': 'unprotected', 'draining': 'applied'}
 
@@ -586,7 +606,8 @@ def test_one_delivery_keeps_this_os_protected_across_restarts(serving, launch, o
     assert launch.admitted == ([43] if event == 'new_os' else [])
 
 
-@pytest.mark.parametrize('primary', ['alive', 'exited', 'unverified_spare'])
+@pytest.mark.parametrize('primary', ['alive', 'exited', 'unverified_spare', 'live_with_reused_spare',
+                                     'ordinary_spare', 'old_profile', 'marker_only'])
 def test_build_switch_replaces_live_generations_in_both_directions(serving, launch, outside, monkeypatch, primary):
     assert outside.ask().successes == (True,) and len(outside.answers) == 1
     history = connector_policy._history()
@@ -596,6 +617,8 @@ def test_build_switch_replaces_live_generations_in_both_directions(serving, laun
     stopped = []
 
     def stop(pid, **kw):
+        if pid in (42, 43) and primary != 'ordinary_spare':
+            assert kw.get('process') is serving.live[pid]
         serving.live.pop(pid)
         stopped.append(pid)
         return True
@@ -614,19 +637,30 @@ def test_build_switch_replaces_live_generations_in_both_directions(serving, laun
     assert remote._start_candidate_connector(serving.config, binary, 'http2')[0] == 43
     assert remote.status()['network_policy']['candidate'] == 'applied'
     expected = [43, 42] if primary == 'alive' else [43]
-    if primary != 'alive':
+    if primary not in ('alive', 'live_with_reused_spare', 'marker_only'):
         serving.live.pop(42)
-    if primary == 'unverified_spare':
+    state = remote._read_state()
+    if primary in ('unverified_spare', 'live_with_reused_spare'):
         serving.live[43].token = 'different'
+    elif primary == 'ordinary_spare':
+        state['candidate'].pop('network_policy')
+    elif primary == 'old_profile':
+        state['candidate']['network_policy'].update(ui_port=5014, version=2)
+        state['draining'] = serving.slot(47, 5153, 'applied')
+        serving.live.pop(47)
+    elif primary == 'marker_only':
+        state['candidate'] = None
+    runtime.write_json(remote._state_path(), state)
     receipt = remote.connector_recovery._path()
-    runtime.write_json(receipt, {'version': 1, 'phase': 'delivered', 'intent': 'a' * 64})
+    runtime.write_json(receipt, {'version': 1, 'phase': 'delivered', 'intent': 'a' * 64, 'launch': 'b' * 64})
     with monkeypatch.context() as off:
         off.setattr(connector_policy, 'ENABLED', False)
         assert outside.arm() is None
         result = remote.restore_connector()
-        if primary == 'unverified_spare':
+        if primary in ('unverified_spare', 'live_with_reused_spare', 'marker_only'):
             assert not result['ok'] and result['error'] == 'cloudflared_process_unknown'
-            assert not stopped and 43 in serving.live and remote._state_connector('candidate')['pid'] == 43
+            assert not stopped and 43 in serving.live and remote._candidate_pid_path().read_text() == '43'
+            assert remote._state_connector('candidate') == state['candidate']
             return
         assert result['ok'] and result['started'] and result['pid'] == 44
         assert not receipt.exists()
@@ -721,6 +755,54 @@ def test_personal_restart_needs_delivery_and_returns_to_protection(
     result = remote.restore_connector()
     assert not result['ok'] and result['local_reconnect_available'] is True
     assert launch.reaped == [43, 45, 47] and launch.admitted == [44, 45, 46]
+
+
+@pytest.mark.parametrize('overlap', ['denied', 'finished', 'exited', 'stale_receipt'])
+def test_two_restores_share_only_the_exact_delivered_generation(
+    later_failure, serving, launch, outside, monkeypatch, overlap,
+):
+    assert remote.stop(personal=later_failure)['ok'] and remote.start(personal=later_failure)['ok']
+    outside.arm()
+    assert outside.ask().successes == (True,) and len(outside.answers) == 2
+    launch.pid = 45
+
+    def during_install(config):
+        # Start-up and the authorization wake can both be between their two
+        # lifecycle sections. Drive the second one to completion in that gap.
+        monkeypatch.setattr(remote, '_ensure_cloudflared_pin', lambda _: None)
+        if overlap in ('finished', 'exited'):
+            assert remote.restore_connector()['pid'] == 45
+            outside.arm()
+            assert outside.ask().successes == (True,) and len(outside.answers) == 3
+            if overlap == 'exited':
+                serving.live.pop(45)
+                assert not remote.status(config)['running']
+            launch.pid = 46
+        elif overlap == 'denied':
+            with monkeypatch.context() as wake:
+                def busy(_):
+                    raise remote._ConnectorLifecycleBusy()
+                wake.setattr(remote, '_ensure_cloudflared_pin', busy)
+                assert remote.restore_connector()['error'] == 'remote_access_busy'
+            serving.live.pop(44)
+            assert not remote.status(config)['running']
+            assert not remote._restart_exited_connector(config, remote._ConnectorRestartSchedule(due_at=1), 2)
+            with remote._connector_lifecycle():
+                assert remote._start(config, record_request=False)['error'] == 'remote_access_busy'
+        else:
+            receipt = remote.connector_recovery._path()
+            runtime.write_json(receipt, {**runtime.read_json(receipt), 'launch': '0' * 64})
+
+    monkeypatch.setattr(remote, '_ensure_cloudflared_pin', during_install)
+    result = remote.restore_connector()
+    if overlap == 'stale_receipt':
+        assert not result['ok'] and result['local_reconnect_available'] and launch.admitted == [44]
+    elif overlap == 'exited':
+        assert not result['started'] and launch.admitted == [44, 45]
+        assert runtime.read_json(remote.connector_recovery._path())['phase'] == 'delivered'
+    else:
+        assert result['ok'] and result['pid'] == 45 and launch.admitted == [44, 45]
+    assert launch.reaped == [43, 45]
 
 
 def test_queued_restore_cannot_replace_a_new_personal_request(later_failure, serving, launch, outside, monkeypatch):

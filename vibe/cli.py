@@ -14812,6 +14812,15 @@ def _print_remote_status(result: dict) -> None:
     if not refused and result.get("running") is not None:
         if result.get("running") or result.get("connector_presence") == "running":
             print(f"  Tunnel: {_RUNNING_TUNNEL[result.get('tunnel_connected')]}")
+            if result.get("tunnel_connected") is True:
+                from vibe import connector_policy
+
+                # Only what the running process itself shows; nothing when that cannot be read.
+                limited = connector_policy.limited(result)
+                if limited is True:
+                    print("  Connector: network access limited")
+                elif limited is False:
+                    print("  Connector: network access not limited")
         elif _connector_presence_not_stopped(result) or (
             result.get("binding_state") == "binding_rejected" and not _connector_confirmed_stopped(result)
         ):
@@ -14820,7 +14829,7 @@ def _print_remote_status(result: dict) -> None:
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
         elif _reconnects_by_off_and_on(result):
-            print("  Remote access isn't connected. Turn it off and on again on this computer.")
+            print("  Remote access isn't connected. On the computer that runs Avibe, turn it off and on again.")
         elif result.get("connector_requested") and result.get("enabled") and result.get("paired"):
             stage = "waiting to start" if result.get("binary_found") else "waiting for cloudflared"
             print(f"  Tunnel: {stage}")
