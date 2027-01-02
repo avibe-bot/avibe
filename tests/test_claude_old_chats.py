@@ -249,6 +249,7 @@ def test_no_start_of_claude_code_goes_past_the_one_place():
     }
     assert commands == {
         ("core/agent_auth_service.py", "auth"),  # ``status`` and ``logout``
+        ("vibe/api.py", "source"),  # Verified avault's keyless source helper capability probe.
         ("vibe/api.py", "update"),
         ("vibe/api.py", "--version"),
         ("vibe/cli_health.py", "--version"),

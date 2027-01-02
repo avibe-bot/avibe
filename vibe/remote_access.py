@@ -458,12 +458,10 @@ def _clear_cloudflared_logs() -> None:
 
 
 def _version(path: str) -> str | None:
-    try:
-        result = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=8, check=False)
-    except Exception:
-        return None
-    output = (result.stdout or result.stderr or "").strip().splitlines()
-    return output[0] if output else None
+    from core.cloudflared_runtime import cloudflared_version_output
+
+    output = cloudflared_version_output(path)
+    return output.splitlines()[0] if output else None
 
 
 def install_cloudflared() -> dict[str, Any]:

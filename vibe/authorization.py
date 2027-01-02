@@ -147,7 +147,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         (("remote", "login"), ("remote", "pair"), ("remote", "rebind"), ("remote", "reset"))),
     "Passkey and Protected": (
         r"POST /api/vault/(setup|passkey-diagnostics|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
-        r"|GET /api/vault/agent/status",
+        r"|GET /api/vault/agent/status|POST /api/vault/sources/(challenge|connect)|DELETE /api/vault/sources/[^/]+",
         (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
     "switches at his own device": (
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"

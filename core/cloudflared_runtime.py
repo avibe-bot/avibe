@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
+import time
 from pathlib import Path
 
 from config import paths
@@ -44,9 +46,29 @@ class CloudflaredRuntimeManager(ManagedRuntimeManager):
         return _probe_cloudflared_version(binary)
 
 
-def _probe_cloudflared_version(binary: Path | None) -> str | None:
-    if binary is None:
+_version_outputs: dict[tuple[str, int, int, int, int], str] = {}
+
+
+def _settled_file(binary: Path | str) -> tuple[str, int, int, int, int] | None:
+    """Which file this is, or None while it may still change unseen: two writes can share one tick of the clock."""
+    try:
+        info = os.stat(binary)
+    except OSError:
         return None
+    if not stat.S_ISREG(info.st_mode) or not info.st_ino or time.time_ns() - info.st_mtime_ns < 2_000_000_000:
+        return None
+    return str(binary), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def cloudflared_version_output(binary: Path | str) -> str | None:
+    """What ``cloudflared --version`` says, or None when it does not run.
+
+    Every reading of the remote access status needs it, and an open page reads every few seconds. So a
+    file that has answered is not started again for as long as it is the same file.
+    """
+    file = _settled_file(binary)
+    if file is not None and file in _version_outputs:
+        return _version_outputs[file]
     try:
         proc = subprocess.run(
             [str(binary), "--version"],
@@ -59,8 +81,17 @@ def _probe_cloudflared_version(binary: Path | None) -> str | None:
         )
     except Exception:  # noqa: BLE001
         return None
-    if proc.returncode != 0:
+    output = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode != 0 or not output:
         return None
+    if file is not None and file == _settled_file(binary):
+        if len(_version_outputs) >= 16:
+            _version_outputs.clear()
+        _version_outputs[file] = output
+    return output
+
+
+def _probe_cloudflared_version(binary: Path | None) -> str | None:
     # ``cloudflared version 2026.10.0 (built 2026-10-05-17:37 UTC)``
-    words = (proc.stdout or "").strip().split()
+    words = (binary and cloudflared_version_output(binary) or "").split()
     return words[2] if len(words) > 2 and words[:2] == ["cloudflared", "version"] else None

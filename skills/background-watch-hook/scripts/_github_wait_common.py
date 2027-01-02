@@ -122,7 +122,8 @@ def _quota_error(code: int, headers: Any, *, secondary: bool, rate_limited: bool
             until_reset = int(headers.get("x-ratelimit-reset", "")) - time.time()
         except (ValueError, OverflowError):
             until_reset = 0
-        primary_wait = until_reset + random.uniform(1, 5) if until_reset > 0 else DEFAULT_QUOTA_WAIT
+        # Many Watches share one bucket: come back spread over a minute, not all in its first seconds.
+        primary_wait = until_reset + random.uniform(5, 60) if until_reset > 0 else DEFAULT_QUOTA_WAIT
 
     retry_after = headers.get("retry-after")
     secondary_wait = 0
@@ -379,7 +380,7 @@ class ResponseCache:
         # interactive requests; never shorten a caller's longer interval.
         now = time.time()
         if self._empty_core_until > now:
-            return max(interval, 120.0, self._empty_core_until - now + random.uniform(1, 5))
+            return max(interval, 120.0, self._empty_core_until - now + random.uniform(5, 60))
         return max(interval, 120.0) if self._low_core_until > now else interval
 
     def etag_for(self, url: str) -> str | None:
