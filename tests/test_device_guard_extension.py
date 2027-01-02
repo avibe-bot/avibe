@@ -17,7 +17,7 @@ from storage import device_channel_registry as registry, device_guard, known_dev
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import device_activity_events, remote_known_devices as known, remote_new_device_mails as mails
-from tests.test_browser_channel_identity import _connect_http, _encoded, _link, _NoiseClient
+from tests.test_browser_channel_identity import _activate_snapshot_hold, _connect_http, _encoded, _link, _NoiseClient
 from tests.test_browser_channel_identity import account_socket as account_socket, link_assertion as link_assertion, paired_config as paired_config
 from tests.test_browser_channel_identity import synthetic_custody as synthetic_custody
 from tests.test_known_devices import rows
@@ -352,6 +352,30 @@ def test_an_agent_finds_the_browser_its_caller_may_ask(world, monkeypatch):
     assert _browsers_shown(monkeypatch, mine) == [{**row, "reach": "none"}], "Chrome is closed"
     monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: False)
     assert not _browsers_shown(monkeypatch, mine)
+
+
+def test_a_browser_that_stays_connected_stays_live_in_the_list(account_socket, monkeypatch):  # noqa: F811
+    """The list runs in a process of its own. Without the account check leaving a trace, a connected Chrome was gone from it after two minutes."""
+    state = account_socket
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
+    mine = AuthorizationContext(instance_role="member", subject="linked-account", instance_id=devices._scope(devices.V2Config.load())[0], is_remote=True)
+
+    def reach_after_the_next_check():
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(registry.links.update().values(last_seen=int(time.time()) - 130))
+        assert [each["reach"] for each in _browsers_shown(monkeypatch, mine)] == ["none"]
+        state.client.portal.call(state.service._run_account_refresh, connection, connection.admission.account)
+        return [each["reach"] for each in _browsers_shown(monkeypatch, mine)]
+
+    with _connect_http(state) as stream:
+        _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+        connection, = state.service._by_device.values()
+        assert reach_after_the_next_check() == ["live"]
+        # avibe.bot gives no answer: a request would be refused now, so the list does not promise one.
+        state.outcome = (503, "authorization_unavailable")
+        assert reach_after_the_next_check() == ["none"] and connection.authority_paused
+        state.outcome = None
+        assert reach_after_the_next_check() == ["live"]
 
 
 @pytest.mark.parametrize("paired_config", ["personal", "organization"], indirect=True)

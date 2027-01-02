@@ -52,7 +52,7 @@ def _signed(db, binding, now, subject):
     return phones
 
 
-# A connected browser has its account checked, and its link touched, at least every 60 s.
+# A connected browser has its account checked at least every 60 s, and each check that succeeds touches its link (browser_channel._apply_account_refresh).
 _BROWSER_LIVE = 120
 
 
