@@ -6702,8 +6702,9 @@ def _resolve_vault_run_selectors(
         "skills": skill_specs,
     }
     try:
-        from vibe import vault_sources
-        vault_sources.prepare_selection(engine, selector)
+        if delivery_mode != "inject":
+            from vibe import vault_sources
+            vault_sources.prepare_selection(engine, selector)
         with engine.connect() as conn:
             expanded = vault_service.expand_value_delivery_selector(
                 conn,
@@ -10236,7 +10237,6 @@ def cmd_vault_inject(args):
             raise TaskCliError(f"unknown --format: {fmt!r} (dotenv|json)", code="invalid_format", help_command=help_command)
         engine = _open_vault_engine()
         resolved_out = _resolve_cli_output_path(str(out))
-        _preflight_cli_output_path(resolved_out, help_command=help_command)
         selector_args = argparse.Namespace(**vars(args))
         selector_args.env = [*env_specs, *keys]
         mapping, source_selector = _resolve_vault_run_selectors(
@@ -10245,6 +10245,9 @@ def cmd_vault_inject(args):
             help_command=help_command,
             delivery_mode="inject",
         )
+        # The probe creates a temporary file. Reject source selections first,
+        # but still verify the destination before requesting or reserving grants.
+        _preflight_cli_output_path(resolved_out, help_command=help_command)
         grant, one_shot_grants, secrets, audit_identities = _resolve_vault_inject_delivery(
             engine,
             mapping,
@@ -10257,10 +10260,9 @@ def cmd_vault_inject(args):
         # avault writes the 0600 file atomically; if the path is unwritable it raises and no
         # delivery is recorded.
         handoff_started = True
-        from vibe import vault_sources
-        if grant is not None or vault_sources.has_sources(secrets):
+        if grant is not None:
             api.avault_agent_deliver_inject(
-                grant_id=grant["id"] if grant else None,
+                grant_id=grant["id"],
                 path=resolved_out,
                 fmt=fmt,
                 secrets=secrets,
@@ -18845,7 +18847,7 @@ def build_parser(*, account_browser: bool = False):
             "Advanced/not recommended: render secrets into a file for tools that read config files. "
             "The value lands on disk; prefer 'run' (env-only) where possible."
         ),
-        epilog=source_bulk_help,
+        epilog="Not for entries from 1Password: hand those to a command with vibe vault run.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe vault inject --help",
     )

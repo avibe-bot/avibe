@@ -21,8 +21,10 @@ one-shot fallback. The release pin and browser changes ship independently.
 - Keep one Standard policy/ACL and global name per reference in `vault_secrets`.
   Preserve names across title edits; tombstone missing ids, including fields.
   Never use a title to redirect a name or transfer an authorization. Search
-  locally first; labels and group names are untrusted display metadata. Use
-  normalized letters, the first website, then the category to assign names.
+  locally first. Keep matching local secrets ahead of shared entries even for
+  an exact title; labels and group names are untrusted display metadata. Use
+  normalized letters, the first website (omit `www.` for naming only), then
+  the category to assign names.
   A copy can appear before removal: apply the approval floor on first sight.
 - Keep automatic variables derived from shared fields under `ONEPW_` except
   for the seven known `--env-from` labels. Preserve explicit selections and
@@ -33,7 +35,10 @@ one-shot fallback. The release pin and browser changes ship independently.
   for reported HTTP requests even on failure. Never log upstream error text.
 - Resolve references through the existing delivery, approval and use audit paths;
   never through reveal, local value edits, export, signing or tier conversion.
-  Only CLI TOTP may issue a source code, under the entry's approval policy.
+  Reject the entire file selection (`inject`) before field lookup, output probe,
+  approval or grant reservation. Do not send a source `deliver.inject` frame.
+  Standard one-shots authorize run, fetch and CLI TOTP locally; only a Protected
+  input needs a resident grant id. Only CLI TOTP may issue a source code.
   Exclude code fields from bulk selectors, not explicit approval membership.
   Browser TOTP refuses references before loading fields. A mixed delivery must
   distinguish a missing Protected grant from a source failure. Only `busy`

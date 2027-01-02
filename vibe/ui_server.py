@@ -7559,6 +7559,8 @@ def _vault_error_response(exc):
         message = str(exc)
         if exc.message_key:
             message = t(exc.message_key, settings_service.load_config_or_default().language, **exc.message_args)
+            if exc.code == "not_to_file" and (name := exc.message_args.get("entry_name")):
+                message = f"{name}: {message}"
         payload = {"ok": False, "code": exc.code, "message": message}
         if exc.retry_after_secs is not None:
             payload["retry_after_secs"] = exc.retry_after_secs

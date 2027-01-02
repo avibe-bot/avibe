@@ -6436,31 +6436,33 @@ def request_vault_access(payload: dict, *, user_context: Any = None) -> dict:
     if name and not vault_crypto.is_valid_secret_name(name.split(".", 1)[0]):
         raise VaultApiError("invalid secret reference", code="invalid_name")
     purpose = str(payload.get("purpose") or "run")
+    delivery = _vault_delivery_payload(payload)
+    file_mode = "inject" if purpose == "inject" or delivery.get("mode") == "inject" else None
     engine = _vault_engine()
     try:
-        from vibe import vault_sources
-        try:
+        if not file_mode:
+            from vibe import vault_sources
             vault_sources.prepare_selection(engine, source_selector, name=name, user_context=user_context)
-        except AvaultError as exc:
-            raise _vault_api_error_from_avault(exc, prefix="avault") from exc
-        except vault_service.SourceError as exc:
-            raise _vault_field_service_error(exc) from exc
         with engine.begin() as conn:
             if name:
                 if "." in name:
                     vault_service.validate_field_name(name.split(".", 1)[1])
-                vault_service.get_secret_record_meta(conn, name, user_context=user_context)
+                vault_service.get_secret_record_meta(conn, name, user_context=user_context, delivery_mode=file_mode)
             request = vault_service.create_access_request(
                 conn,
                 name or None,
                 source_selector=source_selector,
                 purpose=purpose,
                 requester=_vault_requester_payload(payload),
-                delivery=_vault_delivery_payload(payload),
+                delivery=delivery,
                 expires_at=_expires_at_from_ttl(payload),
                 audience=vault_service.REQUEST_AUDIENCE_AGENT,
                 user_context=user_context,
             )
+    except AvaultError as exc:
+        raise _vault_api_error_from_avault(exc, prefix="avault") from exc
+    except vault_service.SourceError as exc:
+        raise _vault_field_service_error(exc) from exc
     except vault_service.SecretNotFoundError as exc:
         missing_name = name or str(exc)
         raise VaultApiError(f"secret '{missing_name}' not found", code="secret_not_found", status=404) from exc
@@ -7194,6 +7196,8 @@ def create_vault_grant(payload: dict) -> dict:
                 expected_member_names=expected_member_names,
                 cache_ready=False,
             )
+    except vault_service.SourceError as exc:
+        raise _vault_field_service_error(exc) from exc
     except vault_service.NotGrantableError as exc:
         raise VaultApiError(str(exc), code="not_grantable", status=409) from exc
     except vault_service.VaultSecretAccessError as exc:
@@ -14824,7 +14828,7 @@ def avault_agent_deliver_fetch(
 
 def avault_agent_deliver_inject(
     *,
-    grant_id: str | None,
+    grant_id: str,
     path: str,
     fmt: str,
     secrets: list[dict],
@@ -14832,13 +14836,7 @@ def avault_agent_deliver_inject(
     """Render a protected-grant secret file inside avault."""
     from vibe.avault_agent import AvaultAgentError
 
-    from vibe import vault_sources
-    if vault_sources.has_sources(secrets):
-        result = vault_sources.deliver(dict(type="deliver.inject", grant_id=grant_id, path=str(path), format=fmt,
-            secrets=[_agent_secret_payload(s, target_field="key") for s in secrets]))
-        if result.get("ok") is not True:
-            raise AvaultError("avault agent inject returned malformed output")
-        return
+    _require_local_file_inputs(secrets)
     _require_avault_grant_delivery_surface("resident agent deliver inject")
     if any(s.get("totp") for s in secrets):
         _require_avault_totp_surface("resident agent TOTP delivery (deliver inject)", resident_agent=True)
@@ -15119,11 +15117,21 @@ def avault_agent_totp(
     return _validate_totp_result(result, source="avault agent totp")
 
 
+def _require_local_file_inputs(secrets: list[dict]) -> None:
+    from storage.vault_service import SourceError
+    from storage.vault_sources import SourceInput
+
+    for secret in secrets:
+        if isinstance(secret["envelope"], SourceInput):
+            raise SourceError("not_to_file", entry_name=secret["name"].split(".", 1)[0])
+
+
 def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
     """Render the secrets to a 0600 file at ``path`` (dotenv/json) inside avault.
 
     ``secrets`` is ``[{"name": <secret name>, "key": <file key>, "envelope": <Sealed>}]``.
     """
+    _require_local_file_inputs(secrets)
     has_totp = any(s.get("totp") for s in secrets)
     if has_totp:
         _require_avault_totp_surface("TOTP code delivery (deliver inject)")

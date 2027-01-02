@@ -12,11 +12,11 @@ from core.handlers.vault_requests import _fetch
 from storage import migrations, vault_generation, vault_service as vs, vault_sources as store
 from storage.db import create_sqlite_engine
 from storage.models import (
-    metadata, state_meta, vault_operation_challenges, vault_source_requests, vault_source_vaults, vault_secrets, vault_sources,
+    metadata, state_meta, vault_grants, vault_operation_challenges, vault_source_requests, vault_source_vaults, vault_secrets, vault_sources,
 )
 from storage.vault_crypto import Sealed
 from vibe import api, cli, vault_sources as op
-from vibe.avault_agent import AvaultAgentClient
+from vibe.avault_agent import AvaultAgentClient, AvaultAgentError
 from vibe.authorization import AuthorizationContext, instance_owner_context
 
 SID, SECOND = "1" * 32, "2" * 32
@@ -89,7 +89,7 @@ class Agent:
         elif verb == "deliver.fetch":
             result = dict(status=200, headers={}, body="response")
         elif verb == "deliver.inject":
-            result = dict(ok=True)
+            pytest.fail("source delivery must never target a file")
         elif verb == "totp":
             result = dict(code="123456", period=30, remaining_seconds=15, expires_at_unix=1800000030)
         else:
@@ -372,7 +372,7 @@ def test_shared_titles_are_one_line_before_storage_search_and_approval(home, cap
 
 def test_unicode_names_and_titles_are_separate_from_approval_identity(home, capsys):
     engine, agent = home
-    agent.entries[A] = [dict(_entry(LOGIN, "淘宝"), hosts=["taobao.com"]),
+    agent.entries[A] = [dict(_entry(LOGIN, "淘宝"), hosts=["www.taobao.com"]),
                         dict(_entry(OTHER, "招商银行", category="CreditCard"), hosts=[]),
                         _entry("e" * 26, "ＡＷＳ"), _entry("f" * 26, "Café"),
                         dict(_entry("g" * 26, "公司卡", category="CreditCard"), hosts=[]),
@@ -382,6 +382,7 @@ def test_unicode_names_and_titles_are_separate_from_approval_identity(home, caps
     assert {s["onepassword"]["title"]: s["name"] for s in rows} == {
         "淘宝": "TAOBAO_COM", "招商银行": "CREDIT_CARD", "ＡＷＳ": "AWS", "Café": "CAFE",
         "公司卡": "CREDIT_CARD_2", "淘宝商城": "EXAMPLE_TEST"}
+    assert next(r for r in rows if r["name"] == "TAOBAO_COM")["policy"]["allowed_hosts"] == ["www.taobao.com"]
     assert cli.cmd_vault_find(_parse("find", "淘宝")) == 0
     assert [r["name"] for r in json.loads(capsys.readouterr().out)["secrets"]] == ["TAOBAO_COM"]
     with engine.begin() as conn:
@@ -416,6 +417,23 @@ def test_title_miss_looks_once_and_returns_both_groups_without_using_either(home
     with engine.connect() as conn:
         with pytest.raises(vs.InvalidSecretNameError):
             vs.capture_deliveries(conn, ["淘宝"])
+
+
+def test_exact_shared_title_never_hides_or_outranks_own_matches(home, capsys):
+    engine, agent = home
+    with engine.begin() as conn:
+        for name in ("GITHUB_TOKEN", "GITHUB_DEPLOY_KEY"):
+            vs.create_secret(conn, name=name, sealed=LOCAL)
+    agent.entries[A] = [_entry(title="github"), _entry(OTHER, "Github other")]
+    agent.entries[B] = [_entry("e" * 26, "GitHub")]
+    _connect(engine)
+    agent.calls.clear()
+    own = ["GITHUB_DEPLOY_KEY", "GITHUB_TOKEN"]
+    assert cli.cmd_vault_find(_parse("find", "github")) == 0
+    assert [s["name"] for s in json.loads(capsys.readouterr().out)["secrets"]] == own + ["GITHUB", "GITHUB_2"]
+    assert cli.cmd_vault_list(_parse("list", "--q", "git")) == 0
+    assert [s["name"] for s in json.loads(capsys.readouterr().out)["secrets"]] == own + ["GITHUB", "GITHUB_2", "GITHUB_OTHER"]
+    assert not agent.calls
 
 
 @pytest.mark.parametrize("query", ["github", "git token", "github_token"])
@@ -477,8 +495,7 @@ def test_legacy_value_survives_recovery_and_is_never_replaced_or_disconnected(ho
     assert agent.verbs.count("source.forget") == 2
 
 
-@pytest.mark.parametrize("mode", ["run", "inject"])
-def test_only_explicit_env_names_and_known_bare_fields_escape_source_namespace(home, mode):
+def test_only_explicit_env_names_and_known_bare_fields_escape_source_namespace(home):
     engine, agent = home
     bare = ("username", "password", "credential", "hostname", "port", "database", "url")
     extras = ("git_ssh", "git_external_diff", "perl5lib", "https_proxy", "prompt_command", "npm_config_script_shell", "ssh")
@@ -489,8 +506,7 @@ def test_only_explicit_env_names_and_known_bare_fields_escape_source_namespace(h
         vs.update_secret_metadata(conn, "GIT", tags=["team", vs.skill_tag("demo")])
 
     def mapping(*args):
-        options = _parse(mode, *args, *(["--", "true"] if mode == "run" else ["--out", "output"]))
-        return cli._resolve_vault_run_selectors(engine, options, delivery_mode=mode)[0]
+        return cli._resolve_vault_run_selectors(engine, _parse("run", *args, "--", "true"))[0]
 
     assert mapping("--env", "GITHUB_TOKEN") == {"GITHUB_TOKEN": "GITHUB_TOKEN"}
     assert mapping("--env", "GIT.ssh") == {"GIT_SSH": "GIT.ssh"}
@@ -678,6 +694,8 @@ def test_local_delivery_failure_is_not_a_source_error(home, monkeypatch, capsys)
 
 
 def test_no_fallback_or_raw_agent_error_on_source_use(home, monkeypatch, capsys, caplog):
+    from vibe.i18n import t
+
     engine, agent = home
     _connect(engine)
     op.prepare(engine, ["WORK"])
@@ -692,11 +710,16 @@ def test_no_fallback_or_raw_agent_error_on_source_use(home, monkeypatch, capsys,
     error = json.loads(capsys.readouterr().err)
     assert error["code"] == "limit" and error["retry_after_secs"] == 11
     assert "1Password" in error["error"] and "{time}" not in error["error"]
+    # Exercise the resident refusal decoder without ever sending a source inject.
+    agent.failure = ("totp", "not_to_file")
+    assert cli.cmd_vault_totp(_parse("totp", "WORK")) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error["code"] == "not_to_file" and error["error"] == t("vault.onepassword.not_to_file", "en")
     monkeypatch.setattr(api, "avault_supports_onepassword", lambda: False)
     assert cli.cmd_vault_totp(_parse("totp", "WORK")) == 1
     assert json.loads(capsys.readouterr().err)["code"] == "helper_unavailable"
     assert not api.get_vault_secrets()["capabilities"]["onepassword"]
-    assert agent.verbs == ["totp", "totp"]
+    assert agent.verbs == ["totp", "totp", "totp"]
 
 
 def test_local_value_paths_refuse_before_any_custody_or_mutation(home):
@@ -754,7 +777,7 @@ def test_mixed_missing_protected_grant_asks_again_without_replaying_source(home,
         assert len(pending) == 1 and pending[0]["card"]["grant_options"][0]["member_snapshot"] == ["PROTECTED"]
 
 
-def test_run_multiple_accounts_and_inject_use_source_wire_and_ordinary_audit(home, tmp_path, monkeypatch, capsys):
+def test_run_multiple_accounts_use_source_wire_and_ordinary_audit(home, monkeypatch, capsys):
     engine, agent = home
     _connect(engine)
     agent.entries = {B: [_entry(OTHER, "Second")]}
@@ -768,15 +791,117 @@ def test_run_multiple_accounts_and_inject_use_source_wire_and_ordinary_audit(hom
     assert {s["source_envelope"]["source"] for s in call["secrets"]} == {SID, SECOND}
     assert all(s["tier"] == "source" and "envelope" not in s and s["field_id"] == "password" for s in call["secrets"])
     assert _spent(engine) == 6 and _spent(engine, SECOND) == 6
-    with engine.begin() as conn:
-        vs.update_secret_metadata(conn, "WORK", tags=["deploy"])
-    assert cli.cmd_vault_inject(_parse("inject", "--tag", "deploy", "--out", str(tmp_path / "output"))) == 0
-    assert [s["field_id"] for s in agent.calls[-1]["secrets"]] == ["password", OTHER]
     with engine.connect() as conn:
-        assert vs.get_secret_meta(conn, "WORK")["use_count"] == 2
+        assert vs.get_secret_meta(conn, "WORK")["use_count"] == 1
     op.disconnect(engine, SID, user_context=OWNER)
     with engine.connect() as conn:
         assert any(r["event"] == "delivered" for r in vs.list_audit(conn, secret_name="WORK"))
+
+
+def test_inject_rejects_whole_selection_before_file_probe_grant_or_agent(home, tmp_path, monkeypatch, capsys):
+    from tests.vault_record_helpers import create_fixture_secret
+    from vibe.i18n import t
+
+    engine, agent = home
+    _connect(engine)
+    with engine.begin() as conn:
+        vs.create_secret(conn, name="LOCAL", sealed=LOCAL, tags=["deploy"])
+        create_fixture_secret(conn, name="PROTECTED", sealed=LOCAL, protection="protected", tags=["private"],
+                              policy={"always_ask": True})
+        req = vs.create_access_request(conn, "PROTECTED", purpose="inject", requester={"session_id": "ses_requester"})
+        option = req["card"]["grant_options"][0]
+        grant = vs.create_grant(conn, member_names=option["member_snapshot"], source_selector=option["source_selector"],
+                                purpose="inject", request_id=req["id"], session_id="ses_requester")
+        assert grant["one_shot"]
+        vs.update_secret_metadata(conn, "WORK", tags=["deploy", "private", vs.skill_tag("demo")])
+    agent.calls.clear()
+    out = tmp_path / "output"
+    probe = Mock(wraps=cli._preflight_cli_output_path)
+    monkeypatch.setattr(cli, "_preflight_cli_output_path", probe)
+    for selector in (("--keys", "WORK"), ("--env", "X=WORK.password"), ("--env-from", "WORK"),
+                     ("--tag", "deploy"), ("--skill", "demo"), ("--tag", "private"),
+                     ("--tag", "private", "--grant-id", grant["id"])):
+        if selector[1] == "private":
+            with engine.begin() as conn:
+                vs.update_secret_metadata(conn, "WORK", always_ask=True)
+        assert cli.cmd_vault_inject(_parse("inject", *selector, "--out", str(out))) == 1
+        error = json.loads(capsys.readouterr().err)
+        assert error["code"] == "not_to_file" and "WORK" in error["error"]
+        assert t("vault.onepassword.not_to_file", "en") in error["error"]
+    probe.assert_not_called()
+    assert not out.exists() and not agent.calls
+    with engine.begin() as conn:
+        assert not vs.list_requests(conn, status="pending")
+        assert conn.scalar(select(vault_grants.c.status).where(vault_grants.c.id == grant["id"])) == "active"
+        assert vs.get_secret_meta(conn, "LOCAL")["use_count"] == 0
+        vs.update_secret_metadata(conn, "WORK", tags=[])
+
+    def fake_writer(argv, *, stdin, **kwargs):
+        payload = json.loads(stdin)
+        assert argv == ["deliver", "inject"] and payload["path"] == str(out)
+        assert [s["name"] for s in payload["secrets"]] == ["LOCAL"]
+        out.write_text("fixture")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(api, "_run_avault", fake_writer)
+    assert cli.cmd_vault_inject(_parse("inject", "--tag", "deploy", "--out", str(out))) == 0, capsys.readouterr().err
+    assert out.read_text() == "fixture" and not agent.calls
+
+
+def test_file_adapters_reject_even_a_previously_captured_source(home, tmp_path):
+    # A caller holding a capture for run must not be able to reuse it for inject.
+    engine, agent = home
+    _connect(engine)
+    op.prepare(engine, ["WORK"])
+    with engine.connect() as conn:
+        source = vs.capture_deliveries(conn, ["WORK"])[0].envelope
+    out = str(tmp_path / "output")
+    agent.calls.clear()
+    inputs = [{"name": "WORK", "key": "WORK", "envelope": source}]
+    with pytest.raises(vs.SourceError) as local:
+        api.avault_deliver_inject(out, "dotenv", inputs)
+    with pytest.raises(vs.SourceError) as resident:
+        api.avault_agent_deliver_inject(grant_id="fixture", path=out, fmt="dotenv", secrets=inputs)
+    assert local.value.code == resident.value.code == "not_to_file"
+    with pytest.raises(AvaultAgentError, match="not_to_file"):
+        agent.direct_client(timeout=1).deliver_inject(grant_id="fixture", path=out, fmt="dotenv",
+                                                     secrets=[dict(source.wire("WORK"), key="WORK")])
+    assert not agent.calls
+
+
+def test_inject_access_route_rejects_name_and_mixed_selectors_without_card(home, monkeypatch):
+    from core.services import settings
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import ui_server
+    from vibe.i18n import t
+
+    engine, agent = home
+    _connect(engine)
+    with engine.begin() as conn:
+        vs.update_secret_metadata(conn, "WORK", always_ask=True, tags=["deploy", vs.skill_tag("demo")])
+        vs.create_secret(conn, name="LOCAL", sealed=LOCAL, tags=["deploy"], policy={"always_ask": True})
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+    config = settings.load_config_or_default()
+    monkeypatch.setattr(settings, "load_config_or_default", lambda: config)
+    for language in ("en", "zh"):
+        config.language = language
+        if language == "zh":
+            op.prepare(engine, ["WORK"])  # Cached fields must not open another route.
+        agent.calls.clear()
+        for payload in ({"name": "WORK"}, {"name": "WORK.password"}, {"source_selector": {"env": ["A=WORK.password"]}},
+                        {"source_selector": {"env_from": ["WORK"]}}, {"source_selector": {"tags": ["deploy"]}},
+                        {"source_selector": {"skills": ["demo"]}}):
+            response = client.post("/api/vault/requests/access", headers=headers, json={"purpose": "inject", **payload})
+            data = response.get_json()
+            assert response.status_code == 409 and data["code"] == "not_to_file", data
+            assert "WORK" in data["message"] and t("vault.onepassword.not_to_file", language) in data["message"]
+        assert not agent.calls
+        with engine.connect() as conn:
+            assert not vs.list_requests(conn)
+            with pytest.raises(vs.SourceError) as refused:
+                vs.capture_deliveries(conn, ["WORK"], delivery_mode="inject")
+            assert refused.value.code == "not_to_file"
 
 
 @pytest.mark.parametrize("ask, language", [(True, "zh"), (False, "en")])
@@ -803,30 +928,101 @@ def test_web_totp_cannot_issue_a_source_code_even_with_known_fields(home, monkey
         assert response.get_json() == {"ok": False, "code": "wrong_kind", "message": t("vault.onepassword.wrong_kind", language)}
 
 
-def test_source_totp_approval_is_required_and_used_only_once(home, capsys):
+@pytest.mark.parametrize("purpose", sorted(vs.GRANT_PURPOSES))
+@pytest.mark.parametrize("with_local", [False, True])
+def test_source_approval_at_each_delivery(home, tmp_path, capsys, monkeypatch, purpose, with_local):
+    """Only run and inject take multiple inputs. A neighbour must not affect fetch or totp."""
+    from contextlib import nullcontext
+
     engine, agent = home
     _connect(engine)
     with engine.begin() as conn:
         vs.update_secret_metadata(conn, "WORK", always_ask=True)
-    args = _parse("totp", "WORK", "--no-approval-wait")
-    assert cli.cmd_vault_totp(args) == 1
-    error = json.loads(capsys.readouterr().err)
-    assert error["code"] == "approval_required" and "totp" not in agent.verbs
+        if with_local:
+            vs.create_secret(conn, name="LOCAL", sealed=LOCAL)
+    agent.calls.clear()
+    names = "WORK,LOCAL" if with_local else "WORK"
+    out = tmp_path / "output"
+    if purpose == "fetch":
+        args = SimpleNamespace(auth="WORK", url="https://example.test/api", input_error=None, caller_pid=1,
+                               session_id="ses_requester", method="GET", header=[], body=None,
+                               no_approval_wait=True, approval_wait=None)
+    elif purpose == "run":
+        bridge = Mock(stdout_path="out", stderr_path="err", stdin_path="in", env_path="env", keep_env_path="keep")
+        monkeypatch.setattr(cli, "_AgentRunOutputBridge", lambda *a, **kw: nullcontext(bridge))
+        args = _parse("run", "--env", names, "--no-approval-wait", "--", "true")
+    elif purpose == "totp":
+        args = _parse("totp", "WORK", "--no-approval-wait")
+    elif purpose == "inject":
+        args = _parse("inject", "--env", names, "--out", str(out))
+    else:
+        pytest.fail(f"missing source approval contract for {purpose}")
+
+    def invoke(expected_exit):
+        if purpose == "fetch":
+            response = _fetch(args, engine)
+            assert response["execution"] == ("not_executed" if expected_exit else "completed"), response
+            assert response["exit_code"] == expected_exit
+            return response["payload"]
+        action = {"run": cli.cmd_vault_run, "totp": cli.cmd_vault_totp, "inject": cli.cmd_vault_inject}[purpose]
+        assert action(args) == expected_exit, capsys.readouterr().err
+        captured = capsys.readouterr()
+        return json.loads(captured.err if expected_exit else captured.out or "{}")
+
+    error = invoke(1)
+    if purpose == "inject":
+        assert error["code"] == "not_to_file" and "WORK" in error["error"]
+        assert not agent.calls and not out.exists()
+        with engine.connect() as conn:
+            assert not vs.list_requests(conn) and not conn.scalar(select(vault_grants.c.id))
+        return
+    verb = "totp" if purpose == "totp" else "deliver." + purpose
+    assert error["code"] == "approval_required" and verb not in agent.verbs
     with engine.begin() as conn:
         request = vs.get_request(conn, error["details"]["request_id"])
         option = request["card"]["grant_options"][0]
-        assert option["member_snapshot"] == ["WORK"] and option["purpose"] == "totp"
+        assert option["member_snapshot"] == ["WORK"] and option["purpose"] == purpose
         label = option["member_fields"][0]["onepassword"]
         assert (label["title"], label["vault_title"]) == ("Work", "Group")
         grant = vs.create_grant(conn, member_names=option["member_snapshot"], source_selector=option["source_selector"],
-                                purpose="totp", request_id=request["id"], session_id="ses_requester")
+                                purpose=purpose, request_id=request["id"], session_id="ses_requester")
     assert grant["one_shot"]
-    assert cli.cmd_vault_totp(args) == 0, capsys.readouterr().err
-    assert json.loads(capsys.readouterr().out)["code"] == "123456"
-    assert agent.calls[-1]["field_id"] == "TOTP_" + A
-    assert cli.cmd_vault_totp(args) == 1
-    assert json.loads(capsys.readouterr().err)["code"] == "approval_required"
-    assert agent.verbs.count("totp") == 1
+    args.grant_id = grant["id"]
+    status = select(vault_grants.c.status).where(vault_grants.c.id == args.grant_id)
+    if purpose == "fetch":
+        args.url = "https://elsewhere.test/api"
+        assert invoke(1)["code"] == "host_not_allowed" and verb not in agent.verbs
+        with engine.connect() as conn:
+            assert conn.scalar(status) == "active"
+        args.url = "https://example.test/api"
+    result = invoke(0)
+    call = agent.calls[-1]
+    assert call["type"] == verb and "grant_id" not in call  # Standard approval is local, not a Protected DEK.
+    if purpose == "run":
+        assert agent.commands_started == 1
+        assert [s["tier"] for s in call["secrets"]] == (["source", "standard"] if with_local else ["source"])
+        source = call["secrets"][0]
+    elif purpose == "fetch":
+        assert result["status"] == 200 and result["body"] == "response"
+        assert call["request"]["url"] == args.url and call["request"]["allowed_hosts"] == ["example.test"]
+        source = call["auth"]
+    else:
+        assert result["code"] == "123456"
+        source = call
+    assert source["tier"] == "source" and source["item_id"] == LOGIN
+    assert source["field_id"] == ("TOTP_" + A if purpose == "totp" else "password")
+    assert invoke(1)["code"] == "grant_unavailable"
+    assert agent.verbs.count(verb) == 1
+    with engine.connect() as conn:
+        assert conn.scalar(status) == "expired" and not vs.list_requests(conn, status="pending")
+        if purpose == "totp":
+            assert any(r["event"] == "totp_code_issued" for r in vs.list_audit(conn, secret_name="WORK"))
+        else:
+            assert vs.get_secret_meta(conn, "WORK")["use_count"] == 1
+        if with_local:
+            assert vs.get_secret_meta(conn, "LOCAL")["use_count"] == int(purpose == "run")
+    args.grant_id = None
+    assert invoke(1)["code"] == "approval_required" and agent.verbs.count(verb) == 1
 
 
 def test_source_endpoint_uses_catalog_and_drops_agent_diagnostics(home, monkeypatch, caplog):

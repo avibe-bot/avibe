@@ -233,7 +233,7 @@ class VaultServiceError(Exception):
 class SourceError(VaultServiceError):
     """Project only known codes and a bounded retry hint, never provider text."""
 
-    def __init__(self, code: str, retry_after_secs: int | None = None, *, operation: str = ""):
+    def __init__(self, code: str, retry_after_secs: int | None = None, *, operation: str = "", entry_name: str = ""):
         from vibe.i18n import t
 
         self.code = code if code in vault_sources.CODES else "failed"
@@ -249,10 +249,13 @@ class SourceError(VaultServiceError):
             key = "list_too_large"
         elif key == "wrong_kind" and operation == "totp":
             key = "not_totp"
-        elif key == "wrong_kind" and operation in {"run", "fetch", "inject", "deliver.run", "deliver.fetch", "deliver.inject"}:
+        elif key == "wrong_kind" and operation in {"run", "fetch", "deliver.run", "deliver.fetch"}:
             key = "use_totp"
+        elif key == "not_to_file" and entry_name:
+            self.message_args["entry_name"] = entry_name
         self.message_key = "vault.onepassword." + key
-        super().__init__(t(self.message_key, "en", **self.message_args))
+        message = t(self.message_key, "en", **self.message_args)
+        super().__init__(f"{entry_name}: {message}" if entry_name else message)
 
 
 class InvalidSecretNameError(VaultServiceError):
@@ -1126,6 +1129,13 @@ def _record_entries(row: dict[str, Any], *, strict: bool = False) -> list[dict[s
     return entries
 
 
+def _check_file_delivery(row: dict[str, Any], mode: str | None) -> None:
+    # After ACL checks, before even enumerating fields: an uncached or code-only
+    # reference must reject the whole file, not disappear from a bulk selection.
+    if mode == "inject" and vault_sources.is_source(row):
+        raise SourceError("not_to_file", entry_name=row["name"])
+
+
 def _resolve_record_ref(
     conn: Connection, ref: str, *, user_context: Any = None, delivery_mode: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1144,12 +1154,13 @@ def _resolve_record_ref(
         _check_temporary_delivery(row, delivery_mode)
     field_ref = parts[1] if len(parts) == 2 else None
     if vault_sources.is_source(row):
+        _check_file_delivery(row, delivery_mode)
         if delivery_mode in {"envelope", "reveal"}:
             raise SourceError("wrong_kind")
         selected = _public_meta(row["public_meta"]).get("default_field") if field_ref is None else _validate_field_name(field_ref)
         for entry in vault_sources.entries(row, strict=True):
             if entry["field"] == selected:
-                if delivery_mode in {"run", "inject", "fetch", "totp"} and (
+                if delivery_mode in {"run", "fetch", "totp"} and (
                     (field_type_for(row, selected) == "totp") != (delivery_mode == "totp")
                 ):
                     raise SourceError("wrong_kind", operation=delivery_mode)
@@ -9454,13 +9465,17 @@ def list_secrets(
         if normalized_protection not in {"standard", "protected"}:
             raise VaultServiceError("protection must be standard or protected")
         rows = [row for row in rows if row.get("protection") == normalized_protection]
-    # Titles are search labels only. Return all exact title matches, not
-    # unrelated partials, without hiding a local secret of that exact name.
     needle = (query or "").strip().casefold()
-    if needle and any((r.get("onepassword") or {}).get("title", "").casefold() == needle for r in rows):
-        return [r for r in rows if r["name"].casefold() == needle
-                or (r.get("onepassword") or {}).get("title", "").casefold() == needle]
-    return [row for row in rows if _matches_secret_query(row, query)]
+    if not needle:
+        return rows
+    # An exact shared title can narrow other shared hits, never local results.
+    matches = [row for row in rows if _matches_secret_query(row, needle)]
+    local = [row for row in matches if "onepassword" not in row]
+    shared = [row for row in matches if "onepassword" in row]
+    if any(row["onepassword"]["title"].casefold() == needle for row in shared):
+        shared = [row for row in shared if row["name"].casefold() == needle
+                  or row["onepassword"]["title"].casefold() == needle]
+    return local + shared
 
 
 def list_secret_tags(
@@ -10652,6 +10667,7 @@ def expand_value_delivery_selector(
             raise
         if delivery_mode is not None:
             _check_temporary_delivery(row, delivery_mode)
+        _check_file_delivery(row, delivery_mode)
         _reject_keypair_value_delivery(row, secret_name)
         for entry in _record_entries(row, strict=True):
             field = str(entry["field"])
@@ -10667,6 +10683,7 @@ def expand_value_delivery_selector(
         ]
         for row in rows:
             _require_secret_resource_access(conn, row, context)
+            _check_file_delivery(row, delivery_mode)
             for entry in _record_entries(row, strict=True):
                 field = str(entry["field"])
                 env_name = str(row["name"]) if entry["name"] == row["name"] else f"{row['name']}_{field.upper()}"
@@ -10680,8 +10697,10 @@ def _request_member_rows_for_selector(
     *,
     source_selector: dict[str, Any],
     user_context: Any = None,
+    delivery_mode: str | None = None,
 ) -> list[dict[str, Any]]:
-    expanded = expand_value_delivery_selector(conn, source_selector=source_selector, user_context=user_context)
+    expanded = expand_value_delivery_selector(conn, source_selector=source_selector, user_context=user_context,
+                                              delivery_mode=delivery_mode)
     rows: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     for item in expanded["secrets"]:
@@ -10951,12 +10970,13 @@ def create_access_request(
                 raise InvalidRequestError(
                     f"field '{ref_row['name']}.{ref_entry['field']}' is not configured as a TOTP field"
                 )
-    rows = _request_member_rows_for_selector(conn, source_selector=selector, user_context=context)
+    file_mode = "inject" if purpose == "inject" or delivery_payload.get("mode") == "inject" else None
+    rows = _request_member_rows_for_selector(conn, source_selector=selector, user_context=context, delivery_mode=file_mode)
     protected_delivery_names = _protected_delivery_names(delivery_payload)
     if protected_delivery_names:
         rows = _filter_request_rows_to_protected_names(rows, protected_delivery_names)
     if name:
-        direct_row, _entry = _resolve_record_ref(conn, name, user_context=context)
+        direct_row, _entry = _resolve_record_ref(conn, name, user_context=context, delivery_mode=file_mode)
         name = str(direct_row["name"])
         if not _secret_access_requestable(direct_row):
             raise NotGrantableError(f"{name} is not access-requestable")
@@ -12418,6 +12438,8 @@ def create_grant(
     context = resolve_resource_access_context(user_context)
     selector = _source_selector_payload(source_selector)
     live_rows = _member_rows_for_names(conn, member_names, user_context=context)
+    for row in live_rows:
+        _check_file_delivery(row, purpose)
     live_members = [row["name"] for row in live_rows]
     if not live_members:
         raise NotGrantableError("grant has no static secrets")

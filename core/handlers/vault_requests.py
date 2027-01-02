@@ -188,7 +188,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
     name = args.auth
     provision_request_id = getattr(args, "provision_request_id", None)
     requested_grant_id: str | None = None
-    grant = one_shot_grant = None
+    protected_grant = one_shot_grant = None
     handoff_started = False
     requester = {"source": "cli", "pid": args.caller_pid}
     delivery = {}
@@ -228,7 +228,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         if args.session_id:
             delivery["session_id"] = args.session_id
         approval_wait = cli._vault_approval_wait_seconds(args, help_command=HELP)
-        grant, one_shot_grant, captured = cli._resolve_single_vault_delivery(
+        protected_grant, one_shot_grant, captured = cli._resolve_single_vault_delivery(
             engine, name, requester=requester, delivery=delivery, purpose="fetch",
             provision_request_id=provision_request_id,
             grant_id=requested_grant_id,
@@ -241,10 +241,12 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         sealed = captured.envelope
         cli._check_vault_temporary_handoff(engine, [captured.identity], mode="fetch")
         handoff_started = True
-        if grant is not None:
+        # Only Protected grants live in the resident cache. An approved
+        # Standard source keeps its local one-shot reservation, not a DEK id.
+        if protected_grant is not None:
             response = api.avault_agent_deliver_fetch(
-                grant_id=grant["id"], name=name, sealed=sealed, request=request,
-                context={"session_id": grant.get("session_id"), "purpose": "fetch"},
+                grant_id=protected_grant["id"], name=name, sealed=sealed, request=request,
+                context={"session_id": protected_grant.get("session_id"), "purpose": "fetch"},
             )
         else:
             response = api.avault_deliver_fetch(name, sealed, request)
@@ -269,22 +271,22 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         if isinstance(exc, api.AvaultError):
             if isinstance(exc, api.AvaultPreHandoffError):
                 execution = "not_executed"
-                if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
+                if isinstance(protected_grant, dict) and cli._agent_missing_grant(exc) and protected_grant.get("id"):
                     # Proven pre-handoff cache miss: expire directly from reserved
                     # without first reopening to active.
                     cli._release_one_shot_reservations(
                         engine,
-                        [g for g in grants if g.get("id") != grant.get("id")],
+                        [g for g in grants if g.get("id") != protected_grant.get("id")],
                     )
                     if requested_grant_id is not None:
                         cli._expire_agent_grant_after_missing(
-                            engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                            engine, protected_grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
                             create_replacement=False,
                         )
                         error = cli._grant_unavailable_error(requested_grant_id, purpose="fetch", help_command=HELP)
                     else:
                         replacement = cli._expire_agent_grant_after_missing(
-                            engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                            engine, protected_grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
                         )
                         replacement_id = (
                             replacement.get("id")
@@ -304,9 +306,9 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                 # Uncertain AvaultError (handoff/egress may have occurred): always consume
                 # and purge resident-agent scopes; never create a replacement card when bound.
                 cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
-                if requested_grant_id is None and isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
+                if requested_grant_id is None and isinstance(protected_grant, dict) and cli._agent_missing_grant(exc) and protected_grant.get("id"):
                     replacement = cli._expire_agent_grant_after_missing(
-                        engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                        engine, protected_grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
                     )
                     replacement_id = (
                         replacement.get("id")

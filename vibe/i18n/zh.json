@@ -631,10 +631,10 @@
       "unreachable": "1Password 现在连不上，这个条目暂时用不了。",
       "limit_time": "1Password 今天的次数用完了，{time} 恢复。",
       "limit": "1Password 今天的次数用完了，过一阵再试。",
-      "revoked": "1Password 不再接受这个授权了，需要主人换令牌。",
+      "revoked": "1Password 不再接受这个授权了，需要所有者换令牌。",
       "token_refused": "1Password 不认这串令牌，看看有没有贴全，或者重新开一个。",
       "vault_gone": "1Password 那边不再给这个保险库了。",
-      "cannot_open": "原来的令牌在这台电脑上用不了了，需要主人换令牌。",
+      "cannot_open": "原来的令牌在这台电脑上用不了了，需要所有者换令牌。",
       "not_found": "这个条目在 1Password 里找不到了。",
       "too_many_vaults": "这把令牌能打开的保险库超过 64 个，请换一把少一些的。",
       "too_large": "这个值太大，用不了。",
@@ -647,7 +647,8 @@
       "failed": "向 1Password 取这个条目时出了问题，过一阵再试。",
       "busy": "现在等着用 1Password 的太多了，过一会儿再试。",
       "memory_limit": "这台电脑给不出更多受保护的内存：同时在用的 1Password 字段太多了，少用几个再试。",
-      "member_limit": "今天成员查看 1Password 的次数用完了，主人还可以打开。"
+      "member_limit": "今天成员查看 1Password 的次数用完了，这台 Avibe 的所有者还可以打开。",
+      "not_to_file": "1Password 里的条目不写进文件，请用 vibe vault run 交给命令。"
     },
     "policy": {
       "invalid_request": "此签名策略请求无效，请刷新后重试。",

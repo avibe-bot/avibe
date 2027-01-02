@@ -80,6 +80,11 @@ class AvaultAgentClient:
         """Keep the wrapper for source calls: failures also carry metering data."""
         if not isinstance(payload, dict):
             raise AvaultAgentError("agent request payload must be an object")
+        # File delivery is local-only, even for a preassembled wire frame.
+        if payload.get("type") == "deliver.inject" and any(
+            item.get("tier") == "source" or "source_envelope" in item for item in payload.get("secrets") or []
+        ):
+            raise AvaultAgentError("not_to_file")
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if not body or len(body) > MAX_AGENT_FRAME_BYTES:
             raise AvaultAgentError("agent request frame size is invalid")

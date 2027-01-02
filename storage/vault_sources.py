@@ -34,7 +34,7 @@ REMOTE_ID = re.compile(r"[a-z0-9]{26}")
 FIELD = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CODES = frozenset({
     "unreachable", "limit", "member_limit", "busy", "memory_limit", "token_refused", "revoked", "vault_gone", "too_many_vaults",
-    "not_found", "too_large", "failed", "agent_required", "helper_unavailable", "cannot_open", "wrong_kind",
+    "not_found", "too_large", "failed", "agent_required", "helper_unavailable", "cannot_open", "wrong_kind", "not_to_file",
 })
 
 
@@ -124,7 +124,8 @@ def _slug(title: str, fallback: str = "") -> str:
 def _entry_name(entry: dict, hosts: list[str]) -> str:
     from core.avault_verification import _POSIX_STRIPPED_ENV_EXACT
     category = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", entry["category"])
-    label = (_slug(entry["title"]) or _slug(hosts[0] if hosts else "") or _slug(category, "item")).upper()
+    site = hosts[0].removeprefix("www.") if hosts else ""
+    label = (_slug(entry["title"]) or _slug(site) or _slug(category, "item")).upper()
     if (label in _POSIX_STRIPPED_ENV_EXACT or label.startswith(("LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "OP_", "NPM_CONFIG_"))
             or label in {"PATH", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "RUBYOPT", "PERL5OPT", "LANG",
                          "LC_ALL", "LC_CTYPE", "SHELLOPTS", "BASHOPTS", "JAVA_TOOL_OPTIONS", "GIT_SSH_COMMAND",
