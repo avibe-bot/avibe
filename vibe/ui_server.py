@@ -2148,7 +2148,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
-        or path == "/api/direct/confirm"
+        or path in ("/api/direct/confirm", "/api/direct/home-statement")
         or path.startswith("/assets/")
         or path.startswith(f"{_SHOW_RUNTIME_VENDOR_PREFIX}/")
         or path
@@ -10470,6 +10470,20 @@ def direct_rendezvous():
 
 
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
+
+
+@app.route("/api/direct/home-statement", methods=["GET"])
+def direct_home_statement():
+    """Read the current statement on an admitted direct stream only."""
+    if _auth_rate_limited():
+        return _auth_rate_limit_response()
+    from vibe.direct_rendezvous import current_home_statement, is_endpoint_id
+
+    peer = (getattr(request, 'direct_ingress', None) or {}).get('peer')
+    statement = current_home_statement(peer=peer) if is_endpoint_id(peer) else None
+    response = jsonify(statement or {"ok": False, "error": "not_found"})
+    response.headers['Cache-Control'] = 'no-store'
+    return response, 200 if statement else 404
 
 
 @app.route("/api/direct/confirm", methods=["GET"])
