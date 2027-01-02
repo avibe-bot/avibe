@@ -163,10 +163,13 @@ describe('a read nobody answers', () => {
   });
 
   it('ends with its reader: nobody else gets what he asked for', async () => {
-    setLocalSnapshotPrincipal('remote:alice');
+    // Named only after the read began, as on a cold start.
     line.away = true;
     const read = follow(apiFetch('/api/todos'));
     await wait(1_000);
+    setLocalSnapshotPrincipal('remote:alice');
+    await wait(1_000);
+    expect(read).toEqual({});
     setLocalSnapshotPrincipal('remote:bob');
     await wait(0);
     expect((read.error as DOMException).name).toBe('AbortError');

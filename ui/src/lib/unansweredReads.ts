@@ -156,8 +156,12 @@ function listenForTheLine(): void {
   const stopReactivation = onPageReactivated(askAll);
   window.addEventListener('online', askAll);
   // What one reader asked for is not answered to the next one.
-  const reader = getLocalSnapshotPrincipal();
-  const stopReader = subscribeLocalSnapshotPrincipal((next) => { if (reader !== null && next !== reader) abandonUnansweredReads(); });
+  let reader = getLocalSnapshotPrincipal();
+  const stopReader = subscribeLocalSnapshotPrincipal((next) => {
+    const left = reader !== null && next !== reader;
+    reader = next;
+    if (left) abandonUnansweredReads();
+  });
   stopListening = () => {
     stopReactivation();
     stopReader();
