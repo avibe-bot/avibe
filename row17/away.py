@@ -254,6 +254,8 @@ while time.time() - back < 420 and len(done) < 5:
             done[name] = round(time.time() - back)
     time.sleep(2)
 print("RESULT answered by themselves, seconds after it was back:", done, flush=True)
+relay = [done.get(name, 999) for name in ("CODEX", "OPENCODE", "VIBEY", "PRESSED")]
+check(max(relay) - min(relay) <= 75, f"who waits for the same relay goes on soon after the first of them, whatever the program: {max(relay) - min(relay)} s apart")
 time.sleep(75)
 for name in (*PROGRAMS, "PRESSED"):
     check(answers(name, 2) == 1, f"{name} went on by itself and answered once", name)

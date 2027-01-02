@@ -107,14 +107,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
   codex-wheel:
-    if: contains(github.event.head_commit.message, '[codexfirst]')
+    if: contains(github.event.head_commit.message, '[codexfirst]') || contains(github.event.head_commit.message, '[away]')
     # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: 3b1fb91277113c8ed71fb8481a9fe6d2044cceeb
+          ref: 695ed02804a89580d2304076789f4007225fdf48
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -422,6 +422,7 @@ jobs:
             python3 row17/two_engines.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$HOW" "$REST"
           fi
   away:
+    needs: codex-wheel
     if: contains(github.event.head_commit.message, '[away]')
     name: The provider is away, ${{ matrix.row }}
     runs-on: ubuntu-latest
@@ -444,7 +445,7 @@ jobs:
         run: |
           set -euo pipefail
           source row17/away.env; read -r WHICH REST <<< "${{ matrix.row }}"
-          if [ "$WHICH" = new ]; then gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
+          if [ "$WHICH" = new ]; then gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
           else gh release download "gh-v$WHICH" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
           W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
