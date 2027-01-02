@@ -896,6 +896,12 @@ new form of this list, read the published one with that release's own code.
 - To take a release back, once both reviewers of the release have agreed:
   `gh workflow run release-mirror.yml --ref master -f withdraw=gh-vX.Y.ZrcN`.
   Installed Avibes are then offered the newest release still listed. Nothing
-  can be added or pointed at by hand. A stable also has to be yanked on PyPI.
+  can be added or pointed at by hand. Turn the GitHub release back into a draft
+  as well, so that it cannot be listed again; a stable also has to be yanked on
+  PyPI.
+- The signer reads the last list from its public address. If `publish-list`
+  ends with `would forget a withdrawal`, that address served an older list than
+  the mirror holds. Stop and ask whoever guards the signing keys; do not work
+  around it.
 - With each stable, raise `OLDEST_FIRST_INSTALL` in
   `vibe/release_dependencies.py` and run `scripts/sync_install_dependencies.py`.
