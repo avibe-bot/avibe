@@ -20,33 +20,61 @@ def homes(): (partner.ROOT / "walnut").mkdir(parents=True, exist_ok=True)
 # --- who belongs to the homes: an asking without signals, on a made-up list of processes
 case("nothing is ended by its number", "os.kill" not in Path(partner.__file__).read_text() and "signal" not in vars(partner))
 real, partner.PROC = partner.PROC, top / "proc"
-def process(number, environ=b"HOME=/home/x\0", cwd="/", exe="/bin/sh", state="S"):
+def process(number, environ=b"HOME=/home/x\0", cwd="/", exe="/bin/sh", state="S", flags=0):
     entry = partner.PROC / str(number); shutil.rmtree(entry, ignore_errors=True); entry.mkdir(parents=True)
-    (entry / "stat").write_text(f"{number} (a) b) {state} 1 1")
+    (entry / "stat").write_text(f"{number} (a) b) {state} 1 1 1 0 -1 {flags} 0")
     if environ is not None: (entry / "environ").write_bytes(environ)
     else: (entry / "environ").mkdir()  # It is there and cannot be read.
     for link, to in (("cwd", cwd), ("exe", exe)):
         if to: (entry / link).symlink_to(to)
 ROOT = str(partner.ROOT)
-process(1); process(2, exe=None); process(3, environ=b"HOME=" + ROOT.encode() + b"-old\0", cwd=ROOT + "-old", exe=ROOT + "-old/sh")
+process(1); process(2, environ=b"", exe=None, flags=0x208040); process(3, environ=b"HOME=" + ROOT.encode() + b"-old\0", cwd=ROOT + "-old", exe=ROOT + "-old/sh")
 process(4, environ=b"WORD=" + ROOT.encode() + b"/walnut\0")
 case("a folder with a like name, or a mention of ours, is not ours", partner.outside() == 0)
 process(5, environ=b"A=1\0AVIBE_HOME=" + ROOT.encode() + b"/walnut/avibe\0"); process(6, cwd=ROOT + "/hazel (deleted)"); process(7, exe=ROOT + "/walnut/x")
 process(8, cwd=ROOT, state="Z")
 case("its home, its work or its program make it ours; one that has ended does not count", partner.outside() == 3)
-process(9, environ=None)
-try: partner.outside(); case("one that cannot be read makes the answer unknown", False)
-except OSError: case("one that cannot be read makes the answer unknown", True)
+def unknown(what, number=9, **how):
+    """It lives, and a part of it cannot be read: the answer must not be a number."""
+    process(number, **how); case(what, "cannot be read" in red(partner.outside)); shutil.rmtree(partner.PROC / str(number))
+def without(part, **how): process(9, **how); (partner.PROC / "9" / part).unlink()
+unknown("it lives, its surroundings cannot be read", environ=None)
+without("environ", cwd=ROOT); case("it lives, and its surroundings are not there", "cannot be read" in red(partner.outside))
+without("environ"); case("the same with a stranger's folder: still not known", "cannot be read" in red(partner.outside))
+unknown("it lives, and its folder of work is not there", cwd=None)
+unknown("it lives, is no thread of the kernel, and has no program", exe=None)
+without("stat"); case("its state is not there, but its entry is: not known", "cannot be read" in red(partner.outside))
+without("environ", state="Z"); case("one that has ended needs no surroundings", partner.outside() == 3)
+shutil.rmtree(partner.PROC / "9")
+was = partner.places
+def ends_meanwhile(entry):
+    if entry.name == "9": shutil.rmtree(entry); raise FileNotFoundError
+    return was(entry)
+process(9, cwd=ROOT); partner.places = ends_meanwhile; case("one that ends while it is read does not count", partner.outside() == 3)
+def another(entry):
+    if entry.name == "9" and not seen: seen.append(1); process(9, cwd=ROOT); raise ProcessLookupError
+    return was(entry)
+seen = []; process(9); partner.places = another; case("its number belongs to another by now: that one is asked too", partner.outside() == 4)
+partner.places = was
 partner.PROC = real
 
 # --- a bound Avibe is known by its own address
-def says(**told): partner.run = lambda *_, **__: subprocess.CompletedProcess([], 0, json.dumps(told))
-right = dict(paired=True, public_url="https://walnut01-app.avibe.bot")
-says(**right); case("bound under the sealed name", partner.is_called("walnut", "walnut01"))
-for what, told in {"another name": right | dict(public_url="https://walnut02-app.avibe.bot"), "a longer name": right | dict(public_url="https://walnut011-app.avibe.bot"),
-                   "not bound": right | dict(paired=False), "no address": dict(paired=True), "nothing": {}}.items():
-    says(**told); case(f"not known as the sealed one: {what}", not partner.is_called("walnut", "walnut01"))
-partner.run = lambda *_, **__: subprocess.CompletedProcess([], 1, "no answer"); case("no answer is not a yes", not partner.is_called("walnut", "walnut01"))
+def answers(text, code=0): partner.run = lambda *_, **__: subprocess.CompletedProcess([], code, text)
+right = dict(schema_version=1, ok=True, kind="remote_status", paired=True, public_url="https://walnut01-app.avibe.bot")
+def known(): return partner.is_called("walnut", "walnut01")
+answers(json.dumps(right)); case("bound under the sealed name", known())
+for what, more in {"another name": dict(public_url="https://walnut02-app.avibe.bot"), "a longer name": dict(public_url="https://walnut011-app.avibe.bot"),
+                   "not bound": dict(paired=False), "bound is a word": dict(paired="true"), "no address": dict(public_url=None), "not well": dict(ok=False),
+                   "well is a number": dict(ok=1), "an answer of another kind": dict(kind="remote_pair"), "it is being unbound": dict(binding_state="unbinding")}.items():
+    answers(json.dumps(right | more)); case(f"not known as the sealed one: {what}", not known())
+for code in (1, 2, 125, -9):
+    answers(json.dumps(right), code); case(f"a right answer of a command that ended with {code}", not known())
+answers(json.dumps(right | dict(ok=False)), 1); case("the case of QA: ended with 1, not well, bound, the right address", not known())
+for field in right:
+    answers(json.dumps(right)[:-1] + f', "{field}": {json.dumps(right[field])}' + "}"); case(f"the field {field} twice", not known())
+for what, text in {"nothing": "", "a list": "[]", "words": "no answer", "two answers": json.dumps(right) * 2, "cut short": json.dumps(right)[:-1]}.items():
+    answers(text); case(f"no answer: {what}", not known())
+case("nor does such a one count as reachable", not partner.reachable("walnut", 0))
 
 # --- the fence, with the kernel of this machine
 if sys.platform == "linux" and os.geteuid() == 0:

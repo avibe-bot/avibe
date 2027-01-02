@@ -20,6 +20,8 @@ import urllib.request
 from http.cookiejar import CookieJar
 from pathlib import Path
 
+from rows import once
+
 ROOT = Path(os.environ["RUNNER_TEMP"]) / "homes"
 FENCE, PROC = Path("/sys/fs/cgroup/pushwalk/homes"), Path("/proc")
 HOMES = {
@@ -172,16 +174,20 @@ def bind(home: str, key: str) -> bool:
 
 
 def status(home: str) -> dict:
+    """What it says of itself, or nothing: only a command that ended well, with one answer of its kind and no field twice."""
+    done = run(home, "vibe", "remote", "status", "--json")
     try:
-        return json.loads(run(home, "vibe", "remote", "status", "--json").stdout)
+        told = json.loads(done.stdout, object_pairs_hook=once)
     except ValueError:
         return {}
+    good = done.returncode == 0 and type(told) is dict and told.get("ok") is True and told.get("kind") == "remote_status"
+    return told if good else {}
 
 
 def is_called(home: str, name: str) -> bool:
     """It is bound, and as the very Avibe whose name lay sealed beside the key."""
     told = status(home)
-    return told.get("paired") is True and told.get("public_url") == f"https://{name}-app.avibe.bot"
+    return told.get("paired") is True and "binding_state" not in told and told.get("public_url") == f"https://{name}-app.avibe.bot"
 
 
 def reachable(home: str, seconds: int = 180) -> bool:
@@ -222,27 +228,41 @@ def below(place: str) -> bool:
     return path == ROOT or ROOT in path.parents
 
 
+def ended(entry: Path) -> bool:
+    try:
+        return (entry / "stat").read_text().rpartition(")")[2].split()[0] in "ZX"
+    except (FileNotFoundError, ProcessLookupError):
+        return not entry.exists()
+
+
+def places(entry: Path) -> list[str]:
+    """Its home, its work and its program. A thread of the kernel has none of them, and its flag says that it is one."""
+    if int((entry / "stat").read_text().rpartition(")")[2].split()[6]) & 0x00200000:
+        return []
+    homes = [line.partition(b"=")[2].decode(errors="replace") for line in (entry / "environ").read_bytes().split(b"\0")
+             if line.startswith((b"HOME=", b"AVIBE_HOME="))]
+    return [*homes, os.readlink(entry / "cwd"), os.readlink(entry / "exe")]
+
+
 def outside() -> int:
     """How many processes of this machine have their home, their work or their program in the homes' folder. Asked when the
     fence is gone, so each of them got out of it. They are only counted: nobody is ever signalled by a number. Needs root,
-    which can read every process; whatever cannot be read all the same is raised, for then it is not known."""
+    which can read every process. What cannot be read is asked again, and only a process that has ended is left out."""
     found = 0
     for entry in PROC.iterdir():
         if not entry.name.isdigit():
             continue
-        try:
-            if (entry / "stat").read_text().rpartition(")")[2].split()[0] in "ZX":
-                continue
-            places = [line.partition(b"=")[2].decode(errors="replace") for line in (entry / "environ").read_bytes().split(b"\0")
-                      if line.startswith((b"HOME=", b"AVIBE_HOME="))]
-            for link in ("cwd", "exe"):
-                try:
-                    places.append(os.readlink(entry / link))
-                except FileNotFoundError:  # A thread of the kernel has no program.
-                    pass
-        except (FileNotFoundError, ProcessLookupError):  # Ended meanwhile.
-            continue
-        found += any(map(below, places))
+        for _ in range(10):
+            if ended(entry):
+                break
+            try:
+                found += any(map(below, places(entry)))
+                break
+            except (OSError, ValueError, IndexError):
+                time.sleep(0.1)
+        else:
+            if not ended(entry):
+                raise SystemExit("a process that lives cannot be read, so it is not known whether it is one of the homes'")
     return found
 
 
