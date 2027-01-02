@@ -73,6 +73,38 @@ def test_failed_letters_stay_in_context_across_restart_and_share_one_successor(c
         assert h.requests.get_run(request.id)['status'] == 'succeeded'
 
 
+def test_only_read_letters_share_the_continuation_and_unread_steers_go_first(callers):
+    """Consumption alone used to fold an unanswered steer into a low-priority continuation."""
+    h = callers
+    first, read, unread = (dispatch(h, sender) for sender in ('sesA', 'sesC', 'sesD'))
+    turn = _accept(h, first, finish=False)
+    transcript = SQLiteTranscriptStore(h.engine)
+    for run in (first, read, unread):
+        if run != first:
+            _accept(h, run, into_turn=turn, finish=False)
+        entry = asyncio.run(transcript.consume_input('sesB', 'msg_' + run.id, _user(run.prompt)))
+        if run == read:
+            boundary = entry.context_seq
+    with h.engine.begin() as conn:
+        table = store.message_deliveries
+        conn.execute(table.update().where(table.c.turn_role == 'steer').values(priority='p1'))
+        store.terminalize_turn(conn, turn, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
+                               evidence={'output_provenance': {'error_kind': 'stalled', 'read_through': boundary}})
+        head = store.claimable_fifo_head(conn, 'sesB')
+        assert head['id'] == 'msg_' + unread.id + '~carry' and head['priority'] == 'p1'
+        assert store.turn_carry(head)['unread'] and 'context_input' not in store.turn_carry(head)
+        retry = claim(h, conn)
+        assert store.get_turn(conn, retry)['dispatch_text'] == unread.prompt
+    accept(h, retry)
+    finish(h, retry)
+    with h.engine.begin() as conn:
+        continued = claim(h, conn)
+        assert store.get_turn(conn, continued)['dispatch_text'] == FACT
+        assert {r['id'] for r in store.initial_deliveries_for_turn(conn, continued)} == {
+            'msg_' + r.id + '~carry' for r in (first, read)
+        }
+
+
 def test_context_carries_park_after_three_and_never_replay_the_fact(callers):
     h = callers
     requests = failed_pair(h)

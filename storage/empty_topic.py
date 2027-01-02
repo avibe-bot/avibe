@@ -226,6 +226,8 @@ def is_strictly_empty(conn: Connection, session_id: str) -> bool:
         return False
     if opened_empty_by(row.metadata_json) is None:
         return False
+    if conn.scalar(select(1).where(state_meta.c.key == 'archive.live:' + session_id)):
+        return False
 
     for table in (
         messages,

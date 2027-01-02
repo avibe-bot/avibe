@@ -338,7 +338,11 @@ def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
     Like the registry clone, defer the payload scan to restore. Bind the set of
     immutable generations to the backup receipt even when none are published yet.
     """
-    pointers = live_pointers(hot)
+    return verify_pointers(live_pointers(hot), cold, deep=deep)
+
+
+def verify_pointers(pointers: dict[str, str], cold: Path, *, deep: bool, cancel_event=None) -> str | None:
+    """Hold the same authority fixed across candidate selection and staged verification."""
     try:
         if not present(cold):
             _require(not pointers)
@@ -347,6 +351,8 @@ def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
         raise ArchiveUnavailable('Session archive cannot be inspected') from exc
     with reader(cold) as archive:
         if deep:
+            if cancel_event is not None:
+                archive.set_progress_handler(cancel_event.is_set, 10000)
             _require(archive.execute('PRAGMA quick_check').fetchone() == ('ok',))
         receipt = hashlib.sha256()
         sessions = {}
@@ -359,5 +365,6 @@ def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
             _require(sessions.get(sid) == (1, live['generation'], live['bundle_sha256']))
             if deep:
                 for _ in chunks(archive, sid, pointer):
-                    pass
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError
         return receipt.hexdigest()

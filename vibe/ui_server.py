@@ -7558,8 +7558,12 @@ def _vault_error_response(exc):
     if isinstance(exc, api.VaultApiError):
         message = str(exc)
         if exc.message_key:
-            message = t(exc.message_key, settings_service.load_config_or_default().language)
+            message = t(exc.message_key, settings_service.load_config_or_default().language, **exc.message_args)
+            if exc.code == "not_to_file" and (name := exc.message_args.get("entry_name")):
+                message = f"{name}: {message}"
         payload = {"ok": False, "code": exc.code, "message": message}
+        if exc.retry_after_secs is not None:
+            payload["retry_after_secs"] = exc.retry_after_secs
         if exc.minimum_version is not None:
             payload["minimum_version"] = exc.minimum_version
         return jsonify(payload), exc.status
@@ -7584,17 +7588,100 @@ def vault_secrets_get():
     from vibe import api
 
     try:
-        return jsonify(
-            api.get_vault_secrets(
-                tag=request.args.get("tag") or None,
-                tags=request.args.getlist("tag"),
-                query=request.args.get("q") or None,
-                kind=request.args.get("kind") or None,
-                protection=request.args.get("protection") or None,
-            )
+        context, binding = _vault_owner_session_binding()
+        result = api.get_vault_secrets(
+            user_context=context,
+            tag=request.args.get("tag") or None,
+            tags=request.args.getlist("tag"),
+            query=request.args.get("q") or None,
+            kind=request.args.get("kind") or None,
+            protection=request.args.get("protection") or None,
         )
+        result["capabilities"]["onepassword_manage"] = bool(binding)
+        return jsonify(result)
     except ValueError as exc:
         return _vault_error_response(exc)
+
+
+async def _vault_source_request(starlette_request: FastAPIRequest, operation: str, source_id: str | None = None):
+    from storage import vault_service as vs
+    from vibe import api, vault_sources
+
+    async def handler():
+        context, binding = _vault_owner_session_binding()
+        if operation in {"challenge", "connect", "disconnect"} and not binding:
+            return _vault_owner_only_response()
+        if context is None or not context.has_role("member"):
+            return _vault_owner_only_response()
+        data = request.json if operation != "disconnect" else {}
+
+        def perform():
+            engine = api._vault_engine()
+            if not isinstance(data, dict):
+                raise vs.SourceError("failed")
+            if operation == "challenge":
+                return vault_sources.challenge(engine, data, user_context=context, binding=binding)
+            if operation == "connect":
+                return vault_sources.connect(engine, data, user_context=context, binding=binding)
+            if operation == "disconnect":
+                return vault_sources.disconnect(engine, source_id, user_context=context)
+            if operation == "sync" and type(data.get("force", False)) is bool:
+                return vault_sources.sync(engine, reason="manual" if data.get("force") else "page", user_context=context)
+            if operation == "item" and isinstance(data.get("name"), str):
+                name = data["name"]
+                with engine.connect() as conn:
+                    row = vs.require_secret_access(conn, name, user_context=context)
+                    if not vault_sources.store.is_source(row):
+                        raise vs.SourceError("wrong_kind")
+                vault_sources.prepare(engine, [name], user_context=context, opening=True)
+                with engine.connect() as conn:
+                    current = vs.require_secret_access(conn, name, user_context=context)
+                    if current["id"] != row["id"]:
+                        raise vs.SourceError("not_found")
+                    return {"ok": True, "secret": vs.get_secret_meta(conn, name, user_context=context)}
+            raise vs.SourceError("failed")
+
+        try:
+            response = jsonify(await asyncio.to_thread(perform))
+            status = 200
+        except vs.VaultSecretAccessError:
+            return _vault_owner_only_response()
+        except api.AvaultAuthorizationRequiredError as exc:
+            return _vault_no_store_error(api._vault_api_error_from_avault(exc, prefix="avault"))
+        except Exception as exc:
+            # Do not echo input, raw agent diagnostics, SQL parameters or foreign titles.
+            code = "not_found" if isinstance(exc, vs.SecretNotFoundError) else "failed"
+            error = exc if isinstance(exc, vs.SourceError) else vs.SourceError(code)
+            return _vault_no_store_error(api._vault_field_service_error(error))
+        response.headers["Cache-Control"] = "no-store"
+        return response, status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/sources/challenge", include_in_schema=False)
+async def vault_source_challenge(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "challenge")
+
+
+@app.post("/api/vault/sources/connect", include_in_schema=False)
+async def vault_source_connect(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "connect")
+
+
+@app.delete("/api/vault/sources/{source_id}", include_in_schema=False)
+async def vault_source_disconnect(starlette_request: FastAPIRequest, source_id: str):
+    return await _vault_source_request(starlette_request, "disconnect", source_id)
+
+
+@app.post("/api/vault/sources/sync", include_in_schema=False)
+async def vault_source_sync(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "sync")
+
+
+@app.post("/api/vault/sources/item", include_in_schema=False)
+async def vault_source_item(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "item")
 
 
 @app.get("/api/vault/secrets/{name}/hd-reconciliation", include_in_schema=False)
@@ -11826,7 +11913,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():
         import sqlite3
         from sqlalchemy.exc import SQLAlchemyError
-        from core.mobile_health_authority import admitted_health_command, require_health_owner
+        from core.mobile_health_authority import admitted_health_command
         from core.mobile_health_contract import MobileError
         from storage.device_functions import DeviceError
         from storage.device_cutover_admission import CutoverNotReady
@@ -11836,7 +11923,8 @@ async def device_health_clear(starlette_request: FastAPIRequest):
 
         def clear():
             if device_channel_release.SHIPS_V1:
-                from storage import device_health_retirement as retire
+                from storage import device_health_retirement as retire, device_health_personal as personal
+                from core.handlers.devices import _scope
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
                 from storage.device_cutover import open_paired_source
@@ -11845,9 +11933,10 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 def begin(reg):
                     if recheck_state(sampled, reg).state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
-                    return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
+                    config = _load_remote_access_config()
+                    scope = _scope(config) if context.is_remote or config.remote_access.vibe_cloud.runtime_credentials() else None
+                    return personal.begin(reg, context, scope, retire.paired(reg,open_paired_source), caller='devices')
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
-                    require_health_owner(context, 'clear')
                     if sampled.state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
@@ -11855,11 +11944,12 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                             intent = begin(reg)
                     else:
                         intent = begin(reg)
-                retire.finish_erase(intent,open_source=open_paired_source)
+                personal.finish(intent,open_source=open_paired_source)
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
-                require_health_owner(context, 'clear')
+                if not context.owns_instance:
+                    raise DeviceError('device_access_forbidden', 403)
                 path = existing_mobile_store_path()
                 if path is None:
                     return {'ok': True, 'purged': True}
@@ -11912,6 +12002,33 @@ def device_function(device_id):
             from storage.device_cutover import CutoverNotReady, open_paired_source
             from core.mobile_health_contract import MobileError
             from core.handlers.device_health_transaction import changed
+            if channel_writer and kind == 'health' and not _request_authorization_context().owns_instance:
+                from core.handlers import devices, device_health_service as health
+                from vibe.device_storage_state import current_state, recheck_state
+                sampled = current_state()
+                with _device_health_access(viewer, clearing=True) as (live, conn, _):
+                    if not live.is_remote or conn is None or recheck_state(sampled, conn).state != 'ready':
+                        raise DeviceError('device_access_forbidden', 403)
+                    scope = devices._scope(_load_remote_access_config())
+                    owner = retire.observed_owner(conn, scope)
+                    if not owner or owner.subject == live.subject:
+                        raise DeviceError('device_access_forbidden', 403)
+                    try:
+                        result, key, obligation = health.stop(conn, owner, scope, live, device=device_id,
+                                                             open_source=open_paired_source)
+                    except MobileError as exc:
+                        raise DeviceError(exc.code, exc.status) from None
+                    if not result['disconnected']:
+                        raise DeviceError('device_access_forbidden', 403)
+                try:
+                    retire.finish_withdrawal(obligation, key=key, open_source=open_paired_source)
+                except (OSError, sqlite3.Error, CutoverNotReady):
+                    raise DeviceError('private_storage_unavailable',503) from None
+                except MobileError as exc:
+                    raise DeviceError(exc.code, exc.status) from None
+                finally:
+                    changed()
+                return jsonify({'function': {'kind':'health','on':False,'data':[],'can_change':False}})
             with _paired_device_catalog(viewer, write=channel_writer, require_health=True) as (conn, viewer, identity, source, scope):
                 now = int(time.time())
                 if not channel_writer:
@@ -17432,6 +17549,11 @@ async def sessions_messages_create(session_id: str):
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, answers if where.topic else current_session, user_context)
+            if answer is not None:
+                # The room owns the question, even when another Session owns
+                # the answering Turn. A negative admission is itself durable.
+                from storage.archive_writes import rehydrate
+                rehydrate(conn, session_id, reserved=True)
             if answer is not None and answer.quick and where.topic:
                 from core.topic_ending import press
 

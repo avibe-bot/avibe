@@ -469,7 +469,7 @@ class _Harness:
 
     def add_input(
         self, conn, delivery_id, body, *, author, message_kind, priority="p3", state="reserved",
-        metadata=None, author_name=None,
+        metadata=None, author_name=None, message_type=None,
     ):
         return message_deliveries.insert_delivery(
             conn,
@@ -479,7 +479,7 @@ class _Harness:
             state=state,
             snapshot=message_deliveries.message_snapshot(
                 scope_id=_SCOPES[self.platform], session_id=self.session_id, platform=self.platform,
-                author=author, source=author, message_type="agent_initiated" if author == "agent" else author,
+                author=author, source=author, message_type=message_type or ("agent_initiated" if author == "agent" else author),
                 message_kind=message_kind, text=body,
                 metadata=metadata, author_name=author_name,
             ),
@@ -489,13 +489,14 @@ class _Harness:
 
     def open_steer(
         self, body: str, turn_id: str, native_turn_id: str, *, author: str = "user", message_kind: str = "unknown",
-        metadata: dict | None = None,
+        metadata: dict | None = None, author_name=None, message_type=None,
     ) -> tuple[str, str]:
         delivery_id = f"dlv_steer_{body[:8].replace(' ', '_')}"
         attempt_id = f"att_{delivery_id}"
         with self.engine.begin() as conn:
             delivery = self.add_input(
                 conn, delivery_id, body, author=author, message_kind=message_kind, priority="p1", metadata=metadata,
+                author_name=author_name, message_type=message_type,
             )
             assert message_deliveries.open_steer_attempt(
                 conn,
@@ -1722,6 +1723,118 @@ async def test_a_steer_enters_after_the_tool_batch_even_when_its_row_arrives_lat
         ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
     )
     assert late.outcome is SteerOutcome.NOT_ACTIVE
+
+
+@pytest.mark.usefixtures('the_old_way')
+@pytest.mark.parametrize('stop', [False, True])
+async def test_an_initial_receipt_may_outlive_the_row_wait_but_not_stop(engine, session, tmp_path, published, stop):
+    """The initial input cannot use the steer's skip path: no model call until it is durable."""
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('ready'))]])
+    h.agent.store._input_row_timeout_s = 0
+    request = h.request('first question')
+    started = asyncio.Event()
+    h.controller.agent_service.mark_runtime_turn_started = lambda *args, **kw: started.set()
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.sleep(0.1)
+    assert not h.provider.requests
+    if stop:
+        assert await h.agent.handle_stop(request)
+    else:
+        h.controller._native_start(request.context)
+    await asyncio.wait_for(running, 2)
+    assert not any(h.controller.terminal_errors)
+    assert len(h.provider.requests) == (0 if stop else 1)
+    if not stop:
+        assert str(h.provider.requests[0].messages).count('first question') == 1
+
+
+@pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize('case', ['during', 'late', 'annotation', 'archived', 'ordered'])
+async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp_path, published, case):
+    started, release, working, finish = (asyncio.Event() for _ in range(4))
+
+    async def tool(arguments, ctx):
+        started.set()
+        await release.wait()
+        return ToolResult((text("a.py"),))
+
+    async def answer(request, cancel):
+        working.set()
+        await finish.wait()
+        yield Done(assistant("files listed"))
+
+    scripts = [_tool_turn()[0], answer, [Done(assistant("tests checked"))]]
+    h = _Harness(engine, tmp_path, "avibe", scripts, tools=[FakeTool("echo", execute=tool)])
+    h.agent.store._input_row_timeout_s = 0
+    request = h.request("list files")
+    tid = _turn(request.context)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await started.wait()
+    native = h.controller.started[0]
+    annotation = dict(author='harness', author_name='show_annotation', message_type='annotation')
+    mid, attempt = h.open_steer('include tests', tid, native, **(annotation if case == 'annotation' else {}))
+    owner = SessionTurnManager(h.controller)
+    owner._engine = engine
+    h.controller.session_turns._finish_steer = owner._finish_steer
+    try:
+        receipt = await h.agent.steer_active_turn(
+            SteerRequest(SESSION, tid, native, "include tests", attempt_id=attempt),
+            ActiveSteerTarget("runtime", tid, request.context, request, h.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        release.set()
+        await asyncio.wait_for(working.wait(), 2)
+        assert "include tests" not in str(h.provider.requests[-1].messages)
+        if case == 'ordered':
+            # The second receipt wins before the first. A closing run must
+            # not answer the correction before the request it corrects.
+            later, second = h.open_steer('instead check docs', tid, native)
+            result = await h.agent.steer_active_turn(
+                SteerRequest(SESSION, tid, native, 'instead check docs', attempt_id=second),
+                ActiveSteerTarget('runtime', tid, request.context, request, h.agent),
+            )
+            assert result.outcome is SteerOutcome.ACCEPTED
+            h.accept_steer(later, second, tid)
+        if case == 'archived':
+            with engine.begin() as conn:
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == SESSION).values(status='archived'))
+        if case != 'during':
+            finish.set()
+            await asyncio.wait_for(running, 3)
+            with engine.begin() as conn:
+                message_deliveries.terminalize_turn(conn, tid, outcome='completed', settled_by='terminal_result',
+                                                    evidence_kind='terminal_result', evidence=h.controller.terminal_evidence[0])
+            h.controller.shutdown_requested = True  # The receipt lands at shutdown; a fresh adapter owns the next request.
+        await asyncio.gather(owner._recover_steer_attempts(SESSION), owner._finish_steer(
+            mid, receipt, context=None, expected_attempt_id=attempt,
+        ))
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.wait_for(running, 3)
+    assert not any(h.controller.terminal_errors)
+    if case == 'ordered':
+        wire = str(h.provider.requests[-1].messages)
+        assert wire.count('include tests') == wire.count('instead check docs') == 1
+        assert wire.index('include tests') < wire.index('instead check docs')
+        with engine.connect() as conn:
+            assert not message_deliveries.list_queued(conn, SESSION)
+    elif case != 'during':
+        h.controller.shutdown_requested = False
+        h.new_agent()
+        assert h.agent._sessions_with_unconsumed_inputs() == []
+        with engine.connect() as conn:
+            assert not conn.scalar(select(messages.c.id).where(messages.c.id == mid))
+            delivery = message_deliveries.get_delivery(conn, mid)
+            if case == 'archived':
+                assert delivery['state'] == 'retired' and not message_deliveries.list_queued(conn, SESSION)
+                return
+            assert delivery['state'] == 'queued' and delivery['priority'] == 'p1'
+        await h.agent.handle_message(h.request('include tests', queued_id=mid))
+    assert len(h.provider.requests) == 3
+    assert str(h.provider.requests[-1].messages).count("include tests") == 1
+    assert [row.row_id for row in await h.context_rows()].count(mid) == 1
 
 
 @pytest.mark.parametrize("negative_first", [True, False])

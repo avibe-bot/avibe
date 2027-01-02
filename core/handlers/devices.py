@@ -186,16 +186,22 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
     return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
 
 
-def health_status(ctx):
+def health_people(ctx):
+    _enabled()
+    from core.handlers.device_health_service import people
+    return people(ctx)
+
+
+def health_status(ctx, *, person=None):
     _enabled()
     from core.handlers.device_health_service import status
-    return status(ctx, open_source=ctx.open_source)
+    return status(ctx, person=person, open_source=ctx.open_source)
 
 
-def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None):
+def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None, person=None):
     _enabled()
     from core.handlers.device_health_service import read
-    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,open_source=ctx.open_source)
+    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,person=person,open_source=ctx.open_source)
 
 
 def disconnect_health(ctx, *, device=None):

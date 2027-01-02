@@ -372,7 +372,11 @@ def test_complete_registered_api_management_inventory():
     # + 1 the face of a partner on another Avibe, for whoever may read his Contacts (GET /api/mail/face), under the check of the friends.
     # + 4 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
     # + 1 Owner-only self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
-    assert len(endpoints) == 557
+    # + 3 Owner-only source lifecycle methods and 2 Member Vault metadata methods.
+    assert len(endpoints) == 562
+    for operation in ("sync", "item"):
+        path = f"/api/vault/sources/{operation}"
+        assert ("POST", path) in endpoints and http_authorization_policy("POST", path).minimum_role == "member"
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
                                ("PUT", "/api/devices/guard", "owner"), ("GET", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys", "owner"),
                                ("DELETE", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys/ask", "owner")):
@@ -435,7 +439,7 @@ def test_complete_registered_api_management_inventory():
     assert trial in endpoints
     assert http_authorization_policy(*trial).minimum_role == "member"
     assert ("POST", "/api/devices/health/clear") in endpoints
-    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "owner"
+    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
     assert ("POST", "/api/devices/storage/clear") in endpoints
     assert http_authorization_policy("POST", "/api/devices/storage/clear").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
@@ -566,6 +570,8 @@ def test_complete_registered_api_management_inventory():
         "GET /api/devices/waiting": "viewer",
         "POST /api/devices/waiting/example": "viewer",
         "POST /api/devices/storage/clear": "editor",
+        "POST /api/devices/health/clear": "viewer",
+        "POST /api/devices/example/health/revoke": "viewer",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",
         "PUT /api/devices/example/notifications": "viewer",

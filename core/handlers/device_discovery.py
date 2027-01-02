@@ -136,7 +136,7 @@ def _linked_phones(ctx, auth):
             from storage import device_health_source as sources
             # A scheduling proof need not establish a Health source.
             try:
-                src = sources.current(db, owner, now)
+                src = sources.current(db, owner, now, service.acting_subject(auth, owner))
             except MobileError:
                 pass
         phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))

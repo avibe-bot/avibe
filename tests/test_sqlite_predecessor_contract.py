@@ -796,7 +796,7 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
     predecessor = home / 'fallback/bin/python'
     writer = home / 'historic-compact/bin/python'
     identity = {'version': 'source-control', 'storage': str(predecessor.parent.parent / 'storage/__init__.py'),
-                'supported_epochs': [1, 2, 3, 4] if supported else [1, 2, 3]}
+                'supported_epochs': sorted(compatibility.supported_reader_epochs()) if supported else [1, 2, 3]}
     used = []
 
     def source_probe(python, action, root, *, current=False):
