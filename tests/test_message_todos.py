@@ -234,6 +234,33 @@ async def test_an_emoji_of_a_person_answers_it_as_long_as_it_stands(talk, here, 
     assert set(pale()) == {0, 1, 2, 3}
 
 
+async def test_the_list_is_called_when_an_emoji_can_change_it(talk, here, monkeypatch):  # noqa: F811
+    """Also for a row that left every page three days after its emoji, and waits again once that is taken back."""
+    from core import speech
+
+    engine, owner, wakes = talk
+    called = []
+    monkeypatch.setattr(speech, '_emit_lifecycle', lambda name, data: called.append((name, data)))
+    mid = (await _spoken(engine, owner, wakes, here, 'Choose one.'))['id']
+
+    def react(emoji):
+        called.clear()
+        assert owner('PUT', f'/api/sessions/{here}/messages/{mid}/reaction', payload={'emoji': emoji}).status_code == 200
+        return [name for name, data in called if data == {'session_id': here}]
+
+    assert react('👍') == []  # It is on nobody's list.
+    with engine.begin() as conn:
+        todos.put(conn, here, mid, 0, by=AGENT)
+    assert react('✅') == ['todos.changed'] and react('✅') == []
+    monkeypatch.setattr(todos, '_now', lambda: datetime.now(timezone.utc) + timedelta(days=4))
+    assert owner('GET', '/api/todos').get_json()['todos'] == []
+    assert react(None) == ['todos.changed']
+    assert [r['answered_at'] for r in owner('GET', '/api/todos').get_json()['todos']] == [None]
+    with engine.begin() as conn:
+        todos.strike(conn, mid, 0, by='owner')
+    assert react('✅') == []
+
+
 async def test_viewer_keeps_only_for_himself_in_both_rooms(talk, management_http, tmp_project_folder):  # noqa: F811
     from storage import projects_service
     from tests.test_rooms import PERSON

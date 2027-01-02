@@ -236,6 +236,12 @@ def of(conn, message_id, n, context=None) -> dict | None:
     return next(_rows(conn, rows, context), None)
 
 
+def open_on(conn, message_id) -> bool:
+    """Whether something of this message stands on the list, so that an emoji on it can change a row. Also one answered so
+    long ago that no page shows it, and none would know that it waits again."""
+    return conn.execute(select(message_todos.c.n).where(message_todos.c.message_id == message_id, message_todos.c.struck_at.is_(None))).first() is not None
+
+
 def open_in(conn, rooms) -> list[dict]:
     t = message_todos.c
     rows = conn.execute(select(message_todos).where(t.session_id.in_(rooms), t.struck_at.is_(None)))
