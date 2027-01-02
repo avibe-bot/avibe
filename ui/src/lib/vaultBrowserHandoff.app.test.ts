@@ -39,6 +39,18 @@ describe('a refused passkey step in an app that serves the sandbox itself', () =
     expect(page.vaultPasskeyHandoff()).toBeNull();
   });
 
+  it('knows a refusal that repeats from one cancel, until a step works again', async () => {
+    shell(['f'.repeat(64)]);
+    const page = await load();
+    page.recordVaultPasskeyOutcome(null);
+    page.recordVaultPasskeyOutcome(cancelled);
+    expect(page.passkeyKeepsBeingRefused()).toBe(false);
+    page.recordVaultPasskeyOutcome(cancelled);
+    expect(page.passkeyKeepsBeingRefused()).toBe(true);
+    page.recordVaultPasskeyOutcome(null);
+    expect(page.passkeyKeepsBeingRefused()).toBe(false);
+  });
+
   it('still offers it for a passkey without PRF, which this app cannot use', async () => {
     shell(['f'.repeat(64)]);
     const page = await load();

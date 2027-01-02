@@ -133,7 +133,7 @@ export function recordVaultPasskeyOutcome(
     return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
-  if (notWhereItRuns(code) || (code !== 'passkey_prf_unavailable' && workedInApp())) return false;
+  if (notWhereItRuns(code)) return false;
   if (!immediateFallback) {
     if (code === 'passkey_cancelled' || cancelMayBeFailure) {
       cancelsInARow += 1;
@@ -142,10 +142,19 @@ export function recordVaultPasskeyOutcome(
       return false;
     }
   }
+  if (code !== 'passkey_prf_unavailable' && workedInApp()) return false;
   fallbackReason = code === 'passkey_prf_unavailable' ? 'prf' : 'other';
   if (typeof error === 'object') movedBy.add(error);
   for (const listener of [...listeners]) listener();
   return true;
+}
+
+/**
+ * Whether passkey steps keep ending as a cancel in an app where they have worked. The system may be
+ * refusing without ever showing its sheet, so calling it a cancel once more would explain nothing.
+ */
+export function passkeyKeepsBeingRefused(): boolean {
+  return cancelsInARow >= CANCELS_BEFORE_BROWSER && workedInApp();
 }
 
 /**

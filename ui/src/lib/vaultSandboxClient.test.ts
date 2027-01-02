@@ -465,6 +465,25 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     expect(page.handoff()).toBe('fallback');
   });
 
+  // Where the app serves the sandbox itself and a passkey has worked in it, the browser is no way out.
+  it('stays in an app where the passkey has worked, and stops calling a repeated refusal a cancel', async () => {
+    vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PAGES__', [VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
+    window.localStorage.clear();
+    const page = await freshPage('in-app');
+    await page.step('unlock', null);
+    const codes: unknown[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await page.step('unlock', failure('passkey_cancelled'), {}, undefined, () => {
+        const result = page.instance.request('unlock', {}, {});
+        result.catch((error: { code?: unknown }) => codes.push(error.code));
+        return result;
+      });
+    }
+    expect(codes).toEqual(['passkey_cancelled', 'passkey_refused_in_app', 'passkey_refused_in_app']);
+    expect(page.handoff()).toBeNull();
+    window.localStorage.clear();
+  });
+
   it('reports one allowlisted event when a protected static seal switches to the browser', async () => {
     const page = await freshPage('in-app');
     const attempt = () => (page.instance as unknown as VaultSandboxClient)

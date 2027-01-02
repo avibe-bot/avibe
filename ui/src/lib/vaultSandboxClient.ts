@@ -43,7 +43,7 @@ import {
   VAULT_SANDBOX_REQUIRED_RESOURCE_PATHS,
 } from './vaultSandboxManifest';
 import { assertVaultEntryAvailable } from './vaultEntry';
-import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { passkeyKeepsBeingRefused, recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
 import { canRunDesktopVaultPasskey, desktopVaultPages } from './desktopShell';
 import {
   parseVaultPasskeySandboxDiagnostics,
@@ -1344,6 +1344,8 @@ export class VaultSandboxClient {
         if (op !== 'seal' || staticSeal) {
           reportVaultPasskeyHandoff(operation, stage, code);
         }
+      } else if (code === 'passkey_cancelled' && passkeyKeepsBeingRefused()) {
+        throw new VaultSandboxError('passkey_refused_in_app', 'The system keeps ending the passkey step');
       }
       throw error;
     }

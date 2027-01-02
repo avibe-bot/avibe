@@ -1045,6 +1045,7 @@ const NON_KEY_LITERALS = [
   'avibe.terminal.sessionId',
   'avibe.vault.addTier',
   'avibe.vault.crypto',
+  'avibe.vault.passkeyWorkedInApp',
   'avibe.vault.hdAddressCheckFailed',
   'avibe.voice.desktopMicOpened',
   'avibe.voiceInput.desktopDeviceUid',
