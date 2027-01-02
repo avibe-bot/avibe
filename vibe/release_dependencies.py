@@ -16,7 +16,13 @@ from pathlib import Path
 
 CONSTRAINT_MEMBER = "vibe/dependency_constraints.txt"
 PYPI_METADATA = "https://pypi.org/pypi/avibe-os/{version}json"
-RELEASE_INDEX = "https://dl.avibe.bot/index/releases.json"
+#: The release list the layer key signed. index/releases.json beside it lists the
+#: same without a signature, for Avibes that read no other; nothing here trusts it.
+RELEASE_LIST = "https://dl.avibe.bot/index/releases.signed.json"
+#: Without a version named and with PyPI silent, the signed list's newest release is
+#: taken, and none below this one or the running one: an old list has a true
+#: signature too. Raised with each stable (docs/release.md).
+OLDEST_FIRST_INSTALL = "3.3.0"
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
 MAX_METADATA_BYTES = 8 * 1024 * 1024
 
@@ -32,6 +38,152 @@ def _get(url: str, limit: int) -> bytes:
     if len(data) > limit:
         raise ValueError("Release download exceeds size limit")
     return data
+
+
+class Refused(Exception):
+    """A signed document that must not be used; the message is for the log."""
+
+
+# BEGIN GENERATED SIGNATURE CHECK
+ROOTS = {
+    "program-layer-root-1": "038c1aac0604aa08334105f9ab2b4f15c1c1409d6a94a207309e300f86b73c2662",
+}
+
+_P = 2**256 - 2**32 - 977
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+    1,
+)
+
+
+def _double(point):
+    x, y, z = point
+    if not y or not z:
+        return 0, 1, 0
+    ysq = y * y % _P
+    s = 4 * x * ysq % _P
+    m = 3 * x * x % _P
+    x3 = (m * m - 2 * s) % _P
+    return x3, (m * (s - x3) - 8 * ysq * ysq) % _P, 2 * y * z % _P
+
+
+def _add(left, right):
+    if not left[2]:
+        return right
+    if not right[2]:
+        return left
+    x1, y1, z1 = left
+    x2, y2, z2 = right
+    z1sq, z2sq = z1 * z1 % _P, z2 * z2 % _P
+    u1, u2 = x1 * z2sq % _P, x2 * z1sq % _P
+    s1, s2 = y1 * z2sq * z2 % _P, y2 * z1sq * z1 % _P
+    if u1 == u2:
+        return _double(left) if s1 == s2 else (0, 1, 0)
+    h, r = u2 - u1, s2 - s1
+    hsq = h * h % _P
+    hcu = h * hsq % _P
+    v = u1 * hsq % _P
+    x3 = (r * r - hcu - 2 * v) % _P
+    return x3, (r * (v - x3) - s1 * hcu) % _P, h * z1 * z2 % _P
+
+
+def _der_integers(signature):
+    """The two integers of a strict DER `SEQUENCE { r, s }`."""
+    if len(signature) < 8 or signature[0] != 0x30 or signature[1] != len(signature) - 2:
+        raise ValueError("signature is not DER")
+    values, rest = [], signature[2:]
+    for _ in range(2):
+        size = rest[1] if len(rest) > 2 and rest[0] == 2 else 0
+        body = rest[2 : 2 + size]
+        if not size or size > 33 or len(body) != size or body[0] & 0x80 or (size > 1 and not body[0] and not body[1] & 0x80):
+            raise ValueError("signature is not DER")
+        values.append(int.from_bytes(body, "big"))
+        rest = rest[2 + size :]
+    if rest:
+        raise ValueError("signature is not DER")
+    return values
+
+
+def signature_valid(public_key, digest, signature):
+    """Whether `signature` (DER) over the 32-byte `digest` is by this compressed secp256k1 key."""
+    if len(public_key) != 33 or public_key[0] not in (2, 3) or len(digest) != 32:
+        raise ValueError("not a compressed public key")
+    x = int.from_bytes(public_key[1:], "big")
+    ysq = (x * x * x + 7) % _P
+    y = pow(ysq, (_P + 1) // 4, _P)
+    if x >= _P or y * y % _P != ysq:
+        raise ValueError("public key is not on the curve")
+    key = (x, y if y & 1 == public_key[0] & 1 else _P - y, 1)
+    r, s = _der_integers(signature)
+    if not 0 < r < _N or not 0 < s < _N:
+        return False
+    inverse = pow(s, -1, _N)
+    a, b = int.from_bytes(digest, "big") * inverse % _N, r * inverse % _N
+    both, total = _add(_G, key), (0, 1, 0)
+    for bit in range(255, -1, -1):
+        total = _double(total)
+        pick = (a >> bit & 1) + 2 * (b >> bit & 1)
+        if pick:
+            total = _add(total, (_G, key, both)[pick - 1])
+    if not total[2]:
+        return False
+    return total[0] * pow(total[2], -2, _P) % _P % _N == r
+
+
+def digest_to_sign(kind, payload):
+    """What avault signs for a `keys`, `layer` or `index` payload: one kind never passes as another."""
+    return hashlib.sha256(b"avibe:program-layer:" + kind.encode("ascii") + b":v1\n" + payload).digest()
+
+
+def opened(kind, raw, keys):
+    """The payload of a signed envelope, or `Refused` unless one of `keys` signed exactly these bytes."""
+    import base64
+    import json
+
+    try:
+        envelope = json.loads(raw)
+        payload = base64.b64decode(envelope["payload"], validate=True)
+        key = keys.get(envelope["key_id"])
+        signature = bytes.fromhex(envelope["signature"])
+        if envelope["schema_version"] != 1 or key is None:
+            raise Refused("the %s is signed by a key this Avibe does not accept" % kind)
+        if not signature_valid(bytes.fromhex(key), digest_to_sign(kind, payload), signature):
+            raise Refused("the signature of the %s does not match" % kind)
+        value = json.loads(payload)
+        if not isinstance(value, dict) or value.get("schema_version") != 1 or value.get("kind") != kind:
+            raise ValueError("unexpected payload")
+        return value
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise Refused("the %s cannot be read (%s)" % (kind, type(exc).__name__)) from None
+
+
+def _key_map(entries):
+    return {entry["key_id"]: entry["public_key"] for entry in entries}
+# END GENERATED SIGNATURE CHECK
+
+
+def signed_releases(raw: bytes) -> dict:
+    """The release list, or `ValueError` unless a key named by our root signed exactly these bytes.
+
+    The mirror only carries it: which wheels are ours is decided by the signature.
+    `keys_version` and `sequence` say how new it is, for a caller that remembers
+    the last one it read.
+    """
+    try:
+        statement = opened("keys", json.dumps(json.loads(raw)["keys"]), ROOTS)
+        value = opened("releases", raw, _key_map(statement["keys"]))
+        age = [statement["version"], value["sequence"]]
+        if value["repository"] != "avibe-bot/avibe" or not isinstance(value["releases"], list):
+            raise Refused("the release list is not Avibe's")
+        if not all(type(number) is int and number > 0 for number in age):
+            raise Refused("the release list does not say how new it is")
+    except Refused as exc:
+        raise ValueError(str(exc)) from None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"the release list cannot be read ({type(exc).__name__})") from None
+    return {**value, "keys_version": age[0]}
 
 
 # Keep the bootstrap's stdlib-only grammar aligned with
@@ -60,8 +212,8 @@ def _public_version(value: str) -> tuple[str, tuple[int, ...], bool] | None:
     return canonical, key, phase is None
 
 
-def _official_wheel(version: str | None) -> tuple[str, str]:
-    """PyPI first; the first-party release mirror is an independent route."""
+def _official_wheel(version: str | None, running: str = "") -> tuple[str, str]:
+    """PyPI first; the signed release list on our mirror is an independent route."""
     try:
         metadata = json.loads(_get(PYPI_METADATA.format(version=f"{version}/" if version else ""), MAX_METADATA_BYTES))
         wheels = [f for f in metadata["urls"] if f["filename"].endswith("-py3-none-any.whl") and not f.get("yanked")]
@@ -69,13 +221,11 @@ def _official_wheel(version: str | None) -> tuple[str, str]:
             raise ValueError("Expected one non-yanked universal Avibe wheel")
         return wheels[0]["url"], wheels[0]["digests"]["sha256"]
     except (OSError, ValueError, KeyError, TypeError):
-        return _mirror_wheel(version)
+        return _mirror_wheel(version, running)
 
 
-def _mirror_wheel(version: str | None) -> tuple[str, str]:
-    metadata = json.loads(_get(RELEASE_INDEX, MAX_METADATA_BYTES))
-    if metadata.get("schema_version") != 1 or metadata.get("repository") != "avibe-bot/avibe":
-        raise ValueError("Unexpected release mirror index")
+def _mirror_wheel(version: str | None, running: str = "") -> tuple[str, str]:
+    metadata = signed_releases(_get(RELEASE_LIST, MAX_METADATA_BYTES))
     candidates = []
     for release in metadata.get("releases", []):
         tag = release.get("tag", "")
@@ -94,17 +244,22 @@ def _mirror_wheel(version: str | None) -> tuple[str, str]:
             continue
         for asset in release.get("assets", []):
             if asset.get("name") == f"avibe_os-{selected}-py3-none-any.whl":
-                # The index supplies digests, never an arbitrary download host.
+                # The list supplies digests, never an arbitrary download host.
                 url = "https://dl.avibe.bot/releases/" + urllib.parse.quote(tag, safe="") + "/" + asset["name"]
-                candidates.append((key or (), url, asset["sha256"]))
+                candidates.append((key, url, asset["sha256"]))
     if not candidates:
         raise ValueError("No matching official Avibe release wheel")
-    _, url, digest = max(candidates)
+    key, url, digest = max(candidates)
+    oldest = [known[1] for known in map(_public_version, (OLDEST_FIRST_INSTALL, running)) if known]
+    if version is None and key < max(oldest):
+        raise ValueError("The release list names no release as new as this Avibe or its installer")
     return url, digest
 
 
-def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
+def prepare_release(spec: str, destination: Path, running: str = "") -> tuple[str, Path | None]:
     """Return a local wheel and its constraints, with explicit legacy compatibility.
+
+    ``running`` is the version an upgrade starts from; the mirror never leads below it.
 
     Only old published versions (<=3.2.5) may omit constraints. Source/editable
     installs are developer-owned and retain their existing package-manager path.
@@ -117,7 +272,7 @@ def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
     parsed = urllib.parse.urlsplit(spec)
     local = Path(spec).expanduser()
     if match:
-        url, digest = _official_wheel(match[1])
+        url, digest = _official_wheel(match[1], running)
     elif parsed.scheme == "https" and parsed.path.endswith(".whl"):
         url = urllib.parse.urlunsplit(parsed._replace(fragment=""))
         digest = urllib.parse.parse_qs(parsed.fragment).get("sha256", [None])[0]
@@ -134,10 +289,11 @@ def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
         except OSError:
             if not match or urllib.parse.urlsplit(url).hostname == "dl.avibe.bot":
                 raise
-            # Metadata can be reachable while the artifact CDN is not. Retry
-            # only the same release, never resolve a different latest version.
-            selected = Path(urllib.parse.urlsplit(url).path).name.removeprefix("avibe_os-").removesuffix("-py3-none-any.whl")
-            url, digest = _mirror_wheel(selected)
+            # Metadata can be reachable while the artifact CDN is not. Our mirror then
+            # carries the same file, and the digest stays the one PyPI gave.
+            name = Path(urllib.parse.urlsplit(url).path).name
+            selected = name.removeprefix("avibe_os-").removesuffix("-py3-none-any.whl")
+            url = f"https://dl.avibe.bot/releases/v{selected}/{name}"
             data = _get(url, MAX_WHEEL_BYTES)
         if (match or digest is not None) and (
             not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
