@@ -292,11 +292,27 @@ def _path_key(value: str) -> str:
 
 def _connector_pids() -> set[int]:
     """Read the active, staging and draining records without importing the UI/API."""
-    from config.connector_records import Inventory
-    records = Inventory()
-    if records.errors:
-        raise ValueError('incomplete connector inventory') from records.errors[0]
-    return records.pids
+    path = paths.get_runtime_remote_access_pid_path()
+    pids: set[int] = set()
+    for record in (path, path.with_name("remote-access-cloudflared-candidate.pid")):
+        try:
+            pids.add(int(read_snapshot(record, encoding="utf-8")))
+        except FileNotFoundError:
+            pass
+    try:
+        state = json.loads(read_snapshot(path.with_suffix(".json"), encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    if not isinstance(state, dict):
+        raise ValueError("invalid connector state")
+    if state.get("pid") is not None:
+        pids.add(state["pid"])
+    for key in ("active", "candidate", "draining"):
+        if state.get(key) is not None:
+            pids.add(state[key]["pid"])
+    if any(type(pid) is not int or pid <= 0 for pid in pids):
+        raise ValueError("invalid connector PID")
+    return pids
 
 
 class _UnverifiedHelper(ValueError):
