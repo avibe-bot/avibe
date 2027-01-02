@@ -37,6 +37,10 @@ struct VoiceCaptureAttributes: ActivityAttributes {
         /// response, or the App ended while sending): it may have arrived.
         case sendUnknown
         case signIn
+        /// The account has not yet agreed to send content to the AI services
+        /// this Avibe uses; the recorded take is kept on the phone until the
+        /// user confirms in Avibe.
+        case aiConsent
         /// avibe.bot has not confirmed the stored session lately, so the
         /// take has no address it may use; opening Avibe confirms it again,
         /// with no sign-in. Shown with the phase line alone.

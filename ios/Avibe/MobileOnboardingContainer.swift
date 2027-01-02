@@ -22,6 +22,25 @@ struct MobileOnboardingContainer: UIViewControllerRepresentable {
     let coordinator: MobileSessionCoordinator
     let startScreen: MobileOnboardingStartScreen
     let returnToRuntime: () -> Bool
+    var healthStatus: () -> HealthAccountStatus = {
+        HealthAccountStatus(
+            available: false,
+            connected: false,
+            syncedInstanceID: nil,
+            syncedInstanceName: nil,
+            canConnect: false
+        )
+    }
+    var openHealth: () async -> HealthAccountStatus = {
+        HealthAccountStatus(
+            available: false,
+            connected: false,
+            syncedInstanceID: nil,
+            syncedInstanceName: nil,
+            canConnect: false
+        )
+    }
+    var waitForOpenSettlement: () async -> Void = {}
     /// The instance page's scheme for a sheet over it; `nil` follows the system.
     var pageColorScheme: PageColorScheme? = nil
 
@@ -32,7 +51,10 @@ struct MobileOnboardingContainer: UIViewControllerRepresentable {
             coordinator: coordinator,
             startScreen: startScreen,
             returnToRuntime: returnToRuntime,
-            dismissSurface: returnToRuntime
+            dismissSurface: returnToRuntime,
+            healthStatus: healthStatus,
+            openHealth: openHealth,
+            waitForOpenSettlement: waitForOpenSettlement
         )
         controller.pageColorScheme = pageColorScheme
         return controller

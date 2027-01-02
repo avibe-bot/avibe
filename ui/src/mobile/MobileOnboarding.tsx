@@ -12,6 +12,7 @@ import {
   Loader2,
   Database,
   ArrowLeftRight,
+  Heart,
 } from 'lucide-react';
 import {
   createContext,
@@ -40,12 +41,15 @@ import {
   mobilePlatform,
   normalizeMobileBridgeError,
   openMobileExternal,
+  openMobileHealth,
   openMobilePage,
+  readMobileHealthStatus,
   refreshMobileSession,
   returnToMobileInstance,
   selectMobileInstance,
   readMobileProviders,
   type MobileBridgeError,
+  type MobileHealthStatus,
   type MobileInstance,
   type MobileSessionState,
   isSheetHash,
@@ -916,6 +920,7 @@ function Account({
   onLicenses,
   onAccountData,
   onSwitchInstance,
+  health,
   inSheet = false,
   showCurrent = !inSheet,
   onClose,
@@ -948,6 +953,11 @@ function Account({
    * the instance name in the header opens it (owner, 2026-11-18).
    */
   onSwitchInstance?: () => void;
+  /**
+   * Apple Health on this iPhone: the Avibe it syncs to (null: not connected), and what opens its sheet
+   * (ui/design: mobile-app/disclosures/health-row-*).
+   */
+  health?: { syncedTo: string | null; onOpen: () => void };
 }) {
   const { t } = useTranslation();
   const current = session.instances.find((instance) => instance.id === session.selected_instance_id);
@@ -1031,6 +1041,17 @@ function Account({
       {onAccountData ? (
         <div className={onSwitchInstance ? 'mt-4' : 'mt-8'}>
           <AccountLinkRow icon={Database} label={t('mobileApp.accountData.title')} disabled={locked} onClick={onAccountData} />
+        </div>
+      ) : null}
+      {health ? (
+        <div className={onSwitchInstance || onAccountData ? 'mt-4' : 'mt-8'}>
+          <AccountLinkRow
+            icon={Heart}
+            label={t('mobileApp.account.health')}
+            value={health.syncedTo === null ? t('mobileApp.account.healthOff') : t('mobileApp.account.healthOn', { name: health.syncedTo })}
+            disabled={locked}
+            onClick={health.onOpen}
+          />
         </div>
       ) : null}
       <AboutSection disabled={locked} licenses={licenses} onLicenses={onLicenses} />
@@ -1275,6 +1296,8 @@ function MobileOnboardingScreens() {
   // factor until its one notice.
   const pendingWeakPassword = useRef<WeakPasswordReason[] | null>(null);
   const [weakPasswordReasons, setWeakPasswordReasons] = useState<WeakPasswordReason[]>([]);
+  const [healthState, setHealthState] = useState<{ accountId: string; status: MobileHealthStatus } | null>(null);
+  const [healthBusy, setHealthBusy] = useState(false);
   const owner = useOperationOwner<BusyAction | SignInBusyAction>();
   const {
     beginOperation,
@@ -1286,6 +1309,44 @@ function MobileOnboardingScreens() {
   } = owner;
 
   const signedIn = session.status === 'signedIn' ? session : null;
+  const accountId = signedIn?.account.id ?? null;
+  const selectedInstanceId = signedIn?.selected_instance_id ?? null;
+  const instanceCount = signedIn?.instances.length ?? 0;
+  const healthStatus = accountId && healthState?.accountId === accountId ? healthState.status : null;
+
+  useEffect(() => {
+    if (screen !== 'account' || !accountId || mobilePlatform() !== 'ios') {
+      return undefined;
+    }
+    let live = true;
+    const loadHealth = () => {
+      void readMobileHealthStatus().then((status) => {
+        if (live) setHealthState({ accountId, status });
+      }, () => {
+        if (live) setHealthState(null);
+      });
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadHealth();
+    };
+    loadHealth();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      live = false;
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [screen, accountId, selectedInstanceId, instanceCount]);
+
+  const openHealth = useCallback(() => {
+    if (isOperationLocked() || healthBusy || !accountId) return;
+    setHealthBusy(true);
+    void openMobileHealth().then((status) => {
+      setHealthState({ accountId, status });
+    }, () => {}).finally(() => {
+      setHealthBusy(false);
+    });
+  }, [accountId, healthBusy, isOperationLocked]);
+
   // Keep the line hidden on iPhone until the build in App Store review settles and `AvibePage`
   // adds `termsOfUse` + language query; Android opens both pages in a Custom Tab.
   const signInLegal: SignInLegalLinks | undefined = mobilePlatform() === 'android'
@@ -1472,8 +1533,10 @@ function MobileOnboardingScreens() {
     setOpeningId(instance.id);
     try {
       await sheetRefreshSettled.current;
-      // Native opens the instance and takes this page away; the row says Opening until then.
+      // Native opens the instance (or presents the pre-open consent sheet) and
+      // resolves once discovery settles; clear `openingId` so Not Now leaves the row idle.
       await selectMobileInstance(instance.id);
+      if (ownsOperation(token)) setOpeningId(null);
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       setOpeningId(null);
@@ -1736,6 +1799,12 @@ function MobileOnboardingScreens() {
             setErrorKey(null);
             setScreen('sheet');
           }
+        } : undefined}
+        health={healthStatus?.available ? {
+          syncedTo: healthStatus.connected && healthStatus.synced_instance_name
+            ? healthStatus.synced_instance_name
+            : null,
+          onOpen: openHealth,
         } : undefined}
       />
     );

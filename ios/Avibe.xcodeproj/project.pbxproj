@@ -12,6 +12,13 @@
 		8D1000000000000000000003 /* AppLockBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D1000000000000000000013 /* AppLockBridge.swift */; };
 		8D1000000000000000000004 /* AppLockBridge.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 8D1000000000000000000013 /* AppLockBridge.swift */; };
 		8D1000000000000000000005 /* AppLockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D1000000000000000000014 /* AppLockTests.swift */; };
+		8E1000000000000000000001 /* AIConsent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000011 /* AIConsent.swift */; };
+		8E1000000000000000000002 /* AIServiceDiscoveryClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000012 /* AIServiceDiscoveryClient.swift */; };
+		8E1000000000000000000003 /* HealthAccountState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000013 /* HealthAccountState.swift */; };
+		8E1000000000000000000007 /* AIConsentSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000016 /* AIConsentSheet.swift */; };
+		8E1000000000000000000004 /* HealthAccountState.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000013 /* HealthAccountState.swift */; };
+		8E1000000000000000000005 /* AIConsentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000014 /* AIConsentTests.swift */; };
+		8E1000000000000000000006 /* HealthAccountStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1000000000000000000015 /* HealthAccountStateTests.swift */; };
 		8C1000000000000000000004 /* ShowShareForegroundTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C1000000000000000000013 /* ShowShareForegroundTests.swift */; };
 		8C1000000000000000000001 /* ShowShareCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C1000000000000000000011 /* ShowShareCoordinator.swift */; };
 		8C1000000000000000000002 /* ShowShareCoordinator.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 8C1000000000000000000011 /* ShowShareCoordinator.swift */; };
@@ -292,6 +299,12 @@
 		8D1000000000000000000012 /* AppLockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLockView.swift; sourceTree = "<group>"; };
 		8D1000000000000000000013 /* AppLockBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLockBridge.swift; sourceTree = "<group>"; };
 		8D1000000000000000000014 /* AppLockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLockTests.swift; sourceTree = "<group>"; };
+		8E1000000000000000000011 /* AIConsent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConsent.swift; sourceTree = "<group>"; };
+		8E1000000000000000000012 /* AIServiceDiscoveryClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIServiceDiscoveryClient.swift; sourceTree = "<group>"; };
+		8E1000000000000000000013 /* HealthAccountState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthAccountState.swift; sourceTree = "<group>"; };
+		8E1000000000000000000016 /* AIConsentSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConsentSheet.swift; sourceTree = "<group>"; };
+		8E1000000000000000000014 /* AIConsentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConsentTests.swift; sourceTree = "<group>"; };
+		8E1000000000000000000015 /* HealthAccountStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthAccountStateTests.swift; sourceTree = "<group>"; };
 		8C1000000000000000000013 /* ShowShareForegroundTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowShareForegroundTests.swift; sourceTree = "<group>"; };
 		8C1000000000000000000011 /* ShowShareCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowShareCoordinator.swift; sourceTree = "<group>"; };
 		8C1000000000000000000012 /* ShowShareTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowShareTests.swift; sourceTree = "<group>"; };
@@ -632,6 +645,10 @@
 				8D1000000000000000000011 /* AppLock.swift */,
 				8D1000000000000000000012 /* AppLockView.swift */,
 				8D1000000000000000000013 /* AppLockBridge.swift */,
+				8E1000000000000000000011 /* AIConsent.swift */,
+				8E1000000000000000000012 /* AIServiceDiscoveryClient.swift */,
+				8E1000000000000000000013 /* HealthAccountState.swift */,
+				8E1000000000000000000016 /* AIConsentSheet.swift */,
 				2000000000000000000000A2 /* NativePushCoordinator.swift */,
 				7A0000000000000000000022 /* DeviceRequestNotifications.swift */,
 				200000000000000000000003 /* NavigationPolicy.swift */,
@@ -726,6 +743,8 @@
 				2B0000000000000000000037 /* VoiceCaptureOutboxTests.swift */,
 				8C1000000000000000000012 /* ShowShareTests.swift */,
 				8D1000000000000000000014 /* AppLockTests.swift */,
+				8E1000000000000000000014 /* AIConsentTests.swift */,
+				8E1000000000000000000015 /* HealthAccountStateTests.swift */,
 				8C1000000000000000000013 /* ShowShareForegroundTests.swift */,
 				2000000000000000000000D3 /* SessionNotificationTests.swift */,
 				200000000000000000000146 /* SystemScheduleTests.swift */,
@@ -1354,6 +1373,10 @@
 				8D1000000000000000000001 /* AppLock.swift in Sources */,
 				8D1000000000000000000002 /* AppLockView.swift in Sources */,
 				8D1000000000000000000003 /* AppLockBridge.swift in Sources */,
+				8E1000000000000000000001 /* AIConsent.swift in Sources */,
+				8E1000000000000000000002 /* AIServiceDiscoveryClient.swift in Sources */,
+				8E1000000000000000000003 /* HealthAccountState.swift in Sources */,
+				8E1000000000000000000007 /* AIConsentSheet.swift in Sources */,
 				1000000000000000000000A2 /* NativePushCoordinator.swift in Sources */,
 				7A0000000000000000000021 /* DeviceRequestNotifications.swift in Sources */,
 				100000000000000000000003 /* NavigationPolicy.swift in Sources */,
@@ -1433,6 +1456,8 @@
 				1B0000000000000000000037 /* VoiceCaptureOutboxTests.swift in Sources */,
 				8C1000000000000000000003 /* ShowShareTests.swift in Sources */,
 				8D1000000000000000000005 /* AppLockTests.swift in Sources */,
+				8E1000000000000000000005 /* AIConsentTests.swift in Sources */,
+				8E1000000000000000000006 /* HealthAccountStateTests.swift in Sources */,
 				8C1000000000000000000004 /* ShowShareForegroundTests.swift in Sources */,
 				1000000000000000000000D3 /* SessionNotificationTests.swift in Sources */,
 				100000000000000000000146 /* SystemScheduleTests.swift in Sources */,
@@ -1508,6 +1533,7 @@
 				910000000000000000000005 /* MobileOnboardingBridge.swift in Fixture Sources */,
 				910000000000000000000151 /* AvibePage.swift in Fixture Sources */,
 				91000000000000000000000B /* MobileOnboardingContainer.swift in Fixture Sources */,
+				8E1000000000000000000004 /* HealthAccountState.swift in Fixture Sources */,
 				910000000000000000000006 /* MobilePasskey.swift in Fixture Sources */,
 				910000000000000000000152 /* MobileProviderSignIn.swift in Fixture Sources */,
 				910000000000000000000007 /* WebOrigin.swift in Fixture Sources */,

@@ -133,6 +133,8 @@ enum MobileBridgeMethod: String, CaseIterable {
     case appDismiss = "app.dismiss"
     case appReturnToInstance = "app.returnToInstance"
     case appOpenPage = "app.openPage"
+    case healthStatus = "health.status"
+    case healthOpen = "health.open"
 }
 
 struct MobileBridgeRequest {
@@ -306,6 +308,9 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     private let coordinator: MobileSessionCoordinator
     private let returnToRuntime: () -> Bool
     private let dismissSurface: () -> Bool
+    private let healthStatus: () -> HealthAccountStatus
+    private let openHealth: () async -> HealthAccountStatus
+    private let waitForOpenSettlement: () async -> Void
     private let sheetMethodsOnly: Bool
     /// Set by the view controller once it exists; it presents the page.
     var presentPage: ((AvibePage) async throws -> Bool)?
@@ -314,11 +319,33 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         coordinator: MobileSessionCoordinator,
         returnToRuntime: @escaping () -> Bool,
         dismissSurface: @escaping () -> Bool,
+        healthStatus: @escaping () -> HealthAccountStatus = {
+            HealthAccountStatus(
+                available: false,
+                connected: false,
+                syncedInstanceID: nil,
+                syncedInstanceName: nil,
+                canConnect: false
+            )
+        },
+        openHealth: @escaping () async -> HealthAccountStatus = {
+            HealthAccountStatus(
+                available: false,
+                connected: false,
+                syncedInstanceID: nil,
+                syncedInstanceName: nil,
+                canConnect: false
+            )
+        },
+        waitForOpenSettlement: @escaping () async -> Void = {},
         sheetMethodsOnly: Bool
     ) {
         self.coordinator = coordinator
         self.returnToRuntime = returnToRuntime
         self.dismissSurface = dismissSurface
+        self.healthStatus = healthStatus
+        self.openHealth = openHealth
+        self.waitForOpenSettlement = waitForOpenSettlement
         self.sheetMethodsOnly = sheetMethodsOnly
     }
 
@@ -505,6 +532,9 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     }
                     let instance = try await coordinator
                         .selectInstanceAfterSelectionKeepingOperation(id: id)
+                    // Keep the tapped row showing "Opening" while the pre-open AI-service
+                    // discovery runs (up to 6 s on a first open), then settle cleanly.
+                    await waitForOpenSettlement()
                     reply(
                         replyHandler,
                         result: ["instance": instance.jsonObject]
@@ -557,6 +587,17 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     }
                     let completed = try await presentPage(page)
                     reply(replyHandler, result: ["completed": completed])
+                case .healthStatus:
+                    guard request.params.isEmpty else {
+                        throw MobileAccountError.invalidRequest
+                    }
+                    reply(replyHandler, result: healthStatus().jsonObject)
+                case .healthOpen:
+                    guard request.params.isEmpty else {
+                        throw MobileAccountError.invalidRequest
+                    }
+                    let status = await openHealth()
+                    reply(replyHandler, result: status.jsonObject)
                 }
             } catch let error as MobileAccountError {
                 reply(replyHandler, error: error)
@@ -640,7 +681,26 @@ final class MobileOnboardingViewController: UIViewController, WKNavigationDelega
         startScreen: MobileOnboardingStartScreen = .instances,
         resourceURL: URL? = nil,
         returnToRuntime: @escaping () -> Bool = { false },
-        dismissSurface: @escaping () -> Bool = { false }
+        dismissSurface: @escaping () -> Bool = { false },
+        healthStatus: @escaping () -> HealthAccountStatus = {
+            HealthAccountStatus(
+                available: false,
+                connected: false,
+                syncedInstanceID: nil,
+                syncedInstanceName: nil,
+                canConnect: false
+            )
+        },
+        openHealth: @escaping () async -> HealthAccountStatus = {
+            HealthAccountStatus(
+                available: false,
+                connected: false,
+                syncedInstanceID: nil,
+                syncedInstanceName: nil,
+                canConnect: false
+            )
+        },
+        waitForOpenSettlement: @escaping () async -> Void = {}
     ) {
         let resourceDirectoryURL = resourceURL?.deletingLastPathComponent()
             ?? Bundle.main.resourceURL!.appendingPathComponent(
@@ -665,6 +725,9 @@ final class MobileOnboardingViewController: UIViewController, WKNavigationDelega
             coordinator: coordinator,
             returnToRuntime: returnToRuntime,
             dismissSurface: dismissSurface,
+            healthStatus: healthStatus,
+            openHealth: openHealth,
+            waitForOpenSettlement: waitForOpenSettlement,
             sheetMethodsOnly: startScreen.isSheet
         )
         webView = WKWebView(

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   MobileBridgeError,
+  MobileHealthStatus,
   MobileInstance,
   MobilePasswordSignInResult,
   MobileSessionState,
@@ -20,7 +21,9 @@ const mobile = vi.hoisted(() => ({
   dismiss: vi.fn<() => Promise<null>>(),
   logout: vi.fn<() => Promise<MobileSessionState>>(),
   openExternal: vi.fn(),
+  openHealth: vi.fn<() => Promise<MobileHealthStatus>>(),
   openPage: vi.fn<(page: string) => Promise<{ completed: boolean }>>(),
+  readHealthStatus: vi.fn<() => Promise<MobileHealthStatus>>(),
   refresh: vi.fn<() => Promise<MobileSessionState>>(),
   requestOtp: vi.fn(),
   returnToInstance: vi.fn<() => Promise<null>>(),
@@ -46,7 +49,9 @@ vi.mock('./bridge', async (importOriginal) => ({
   dismissMobileSheet: mobile.dismiss,
   logoutMobileSession: mobile.logout,
   openMobileExternal: mobile.openExternal,
+  openMobileHealth: mobile.openHealth,
   openMobilePage: mobile.openPage,
+  readMobileHealthStatus: mobile.readHealthStatus,
   refreshMobileSession: mobile.refresh,
   requestMobileOtp: mobile.requestOtp,
   returnToMobileInstance: mobile.returnToInstance,
@@ -154,8 +159,24 @@ const resetMobileMocks = () => {
   mobile.dismiss.mockResolvedValue(null);
   mobile.logout.mockReset();
   mobile.openExternal.mockReset();
+  mobile.openHealth.mockReset();
+  mobile.openHealth.mockResolvedValue({
+    available: false,
+    connected: false,
+    synced_instance_id: null,
+    synced_instance_name: null,
+    can_connect: false,
+  });
   mobile.openPage.mockReset();
   mobile.openPage.mockResolvedValue({ completed: false });
+  mobile.readHealthStatus.mockReset();
+  mobile.readHealthStatus.mockResolvedValue({
+    available: false,
+    connected: false,
+    synced_instance_id: null,
+    synced_instance_name: null,
+    can_connect: false,
+  });
   mobile.refresh.mockReset();
   mobile.requestOtp.mockReset();
   mobile.returnToInstance.mockReset();
@@ -3017,6 +3038,49 @@ describe('mobile launch second factor', () => {
     });
     expect(await screen.findByRole('heading', { name: 'mobileApp.sheet.title' })).toBeTruthy();
     expect(mobile.selectInstance).not.toHaveBeenCalled();
+  });
+});
+
+describe('Account Apple Health row', () => {
+  it('shows Not connected on iOS, opens the native Health sheet, and updates when synced', async () => {
+    window.location.hash = '#account';
+    mobile.bootstrap.mockResolvedValueOnce(signedIn());
+    mobile.readHealthStatus.mockResolvedValueOnce({
+      available: true,
+      connected: false,
+      synced_instance_id: null,
+      synced_instance_name: null,
+      can_connect: true,
+    });
+    mobile.openHealth.mockResolvedValueOnce({
+      available: true,
+      connected: true,
+      synced_instance_id: 'owned',
+      synced_instance_name: 'Mac Studio',
+      can_connect: true,
+    });
+
+    render(<MobileOnboarding />);
+    await screen.findByRole('heading', { name: 'mobileApp.account.title' });
+
+    const row = await screen.findByRole('button', { name: /mobileApp\.account\.health/ });
+    expect(row.textContent).toContain('mobileApp.account.healthOff');
+    expect(row.querySelector('[data-row-value="below"]')).toBeTruthy();
+
+    fireEvent.click(row);
+    await waitFor(() => expect(mobile.openHealth).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(row.textContent).toContain('mobileApp.account.healthOn'));
+  });
+
+  it('omits the Apple Health row on Android', async () => {
+    window.location.hash = '#account';
+    mobile.platform.mockReturnValue('android');
+    mobile.bootstrap.mockResolvedValueOnce(signedIn());
+
+    render(<MobileOnboarding />);
+    await screen.findByRole('heading', { name: 'mobileApp.account.title' });
+    expect(mobile.readHealthStatus).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /mobileApp\.account\.health/ })).toBeNull();
   });
 });
 

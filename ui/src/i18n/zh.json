@@ -534,7 +534,10 @@
       "switch": "切换实例",
       "choose": "选择实例",
       "privacy": "隐私政策",
-      "delete": "删除账号"
+      "delete": "删除账号",
+      "health": "Apple 健康",
+      "healthOff": "未连接",
+      "healthOn": "已同步到「{{name}}」"
     },
     "accountData": {
       "title": "账号与数据"

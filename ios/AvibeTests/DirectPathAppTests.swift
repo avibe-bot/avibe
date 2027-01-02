@@ -10564,7 +10564,9 @@ final class DirectPathAppTests: XCTestCase {
                     deviceLinkStore: deviceChannel?.store,
                     deviceChannelClient: deviceChannel?.client,
                     deviceResultStore: deviceChannel?.results,
-                    deviceChannelEnabled: deviceChannelEnabled
+                    deviceChannelEnabled: deviceChannelEnabled,
+                    aiConsentStore: PreConsentedAIConsentStore(),
+                    aiServiceDiscovery: SilentAIServiceDiscovery()
                 )
             }
             return AppModel(
@@ -10589,7 +10591,9 @@ final class DirectPathAppTests: XCTestCase {
                 deviceLinkStore: deviceChannel?.store,
                 deviceChannelClient: deviceChannel?.client,
                 deviceResultStore: deviceChannel?.results,
-                deviceChannelEnabled: deviceChannelEnabled
+                deviceChannelEnabled: deviceChannelEnabled,
+                aiConsentStore: PreConsentedAIConsentStore(),
+                aiServiceDiscovery: SilentAIServiceDiscovery()
             )
         }
         // What every App of this fixture is given before it is waited for.

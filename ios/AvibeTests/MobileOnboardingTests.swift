@@ -550,6 +550,8 @@ final class MobileOnboardingTests: XCTestCase {
                 "app.dismiss",
                 "app.returnToInstance",
                 "app.openPage",
+                "health.status",
+                "health.open",
                 "auth.signInWithProvider",
                 "auth.signInWithPasskey",
                 "auth.providers",

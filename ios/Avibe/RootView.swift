@@ -19,8 +19,66 @@ struct SystemScheduleAccessibilityAnnouncer {
     }
 }
 
+private enum RootDisclosureSheet: Identifiable {
+    case aiConsent(AIConsentPrompt)
+    case accountHealth(HealthAccountSheetForm)
+
+    var id: String {
+        switch self {
+        case .aiConsent(let prompt): return "ai:\(prompt.id.uuidString)"
+        case .accountHealth(let form): return "health:\(form.id)"
+        }
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject private var appModel: AppModel
+
+    private var activeDisclosureSheet: RootDisclosureSheet? {
+        if let prompt = appModel.aiConsentPrompt {
+            return .aiConsent(prompt)
+        }
+        if let form = appModel.accountHealthSheet {
+            return .accountHealth(form)
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func disclosureSheetContent(
+        _ sheet: RootDisclosureSheet,
+        pageColorScheme: PageColorScheme?
+    ) -> some View {
+        switch sheet {
+        case .aiConsent(let prompt):
+            AIConsentSheet(
+                prompt: prompt,
+                controlPlaneURL: appModel.privacyPolicyControlPlaneURL,
+                answer: { appModel.answerAIConsent($0) }
+            )
+        case .accountHealth(let form):
+            HealthAccountSheetView(
+                form: form,
+                pageColorScheme: pageColorScheme,
+                isConnecting: appModel.isAccountHealthConnecting,
+                onConnect: { appModel.confirmAccountHealthConnect() },
+                onDismiss: { appModel.dismissAccountHealthSheet() }
+            )
+        }
+    }
+
+    private func handleDisclosureDismiss(_ dismissed: RootDisclosureSheet) {
+        switch dismissed {
+        case .aiConsent:
+            if appModel.aiConsentPrompt != nil {
+                appModel.answerAIConsent(false)
+            }
+        case .accountHealth:
+            if appModel.accountHealthSheet != nil {
+                appModel.dismissAccountHealthSheet()
+            }
+        }
+    }
 
     // Each layer keeps its own position, so Account can cover a runtime and
     // leave it untouched, and an account transition can release that runtime
@@ -46,7 +104,10 @@ struct RootView: View {
                 MobileOnboardingContainer(
                     coordinator: appModel.mobileSessionCoordinator,
                     startScreen: startScreen,
-                    returnToRuntime: appModel.returnToRuntime
+                    returnToRuntime: appModel.returnToRuntime,
+                    healthStatus: appModel.healthAccountStatus,
+                    openHealth: appModel.openHealthFromAccount,
+                    waitForOpenSettlement: appModel.waitForAIConsentDiscovery
                 )
                 .ignoresSafeArea(.container, edges: .all)
             }
@@ -126,6 +187,9 @@ struct RootView: View {
                 coordinator: appModel.mobileSessionCoordinator,
                 startScreen: appModel.accountSheetStartScreen,
                 returnToRuntime: appModel.returnToRuntime,
+                healthStatus: appModel.healthAccountStatus,
+                openHealth: appModel.openHealthFromAccount,
+                waitForOpenSettlement: appModel.waitForAIConsentDiscovery,
                 // The sheet takes the instance page's appearance (falling back
                 // to the last remembered scheme for this instance, or the
                 // system's on a first launch), so it does not flash or turn
@@ -135,6 +199,34 @@ struct RootView: View {
             .ignoresSafeArea(.container, edges: .all)
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .sheet(
+                item: Binding(
+                    get: {
+                        appModel.route.coversRuntime ? activeDisclosureSheet : nil
+                    },
+                    set: { sheet in
+                        if sheet == nil, let current = activeDisclosureSheet {
+                            handleDisclosureDismiss(current)
+                        }
+                    }
+                )
+            ) { sheet in
+                disclosureSheetContent(sheet, pageColorScheme: appModel.effectiveRuntimePageColorScheme)
+            }
+        }
+        .sheet(
+            item: Binding(
+                get: {
+                    appModel.route.coversRuntime ? nil : activeDisclosureSheet
+                },
+                set: { sheet in
+                    if sheet == nil, let current = activeDisclosureSheet {
+                        handleDisclosureDismiss(current)
+                    }
+                }
+            )
+        ) { sheet in
+            disclosureSheetContent(sheet, pageColorScheme: nil)
         }
         .background(Color(uiColor: .systemBackground))
     }
