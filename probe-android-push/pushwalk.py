@@ -131,13 +131,14 @@ def sign_in(address: str) -> None:
     press(wait("", 30, "the field for the address", "EditText"))
     write(address)
     button = wait("^Send verification code$", 30, "the button that sends the code")
-    before = box_head()
+    if (before := box_head()) is None:
+        raise Stop("the box cannot be read, so no code is asked for")
     codes_asked += 1
     say(f"asks for code {codes_asked} of at most {CODES_MAX}")
     press(button)
     press(wait("", 60, "the field for the code", "EditText"))
     ready(f"code{codes_asked}", "the field for the code is there")
-    write(code(before))
+    write(code(codes_asked, before))
     if button := find("^Verify and sign in$"):
         press(button)
     wait(re.escape(CURRENT), 90, "the list with the Avibe of this walk")
@@ -331,7 +332,7 @@ def dry() -> None:
     check(shown("com.android.shell") == {7: (float(sent), 1)}, "a notification is found and counted by its number")
     before = box_head()
     ready("code1", "for a made-up code, and no mail was asked for")
-    check(bool(code(before)), "a sealed code that came after the question was opened")
+    check(bool(code(1, before)), "a sealed code that came after the question was opened")
 
 
 def first() -> None:

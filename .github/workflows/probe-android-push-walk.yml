@@ -107,7 +107,17 @@ jobs:
         if: always()
         run: |
           for _ in $(seq 1 1200); do [ -e "$RUNNER_TEMP/signals/end" ] && break; pgrep -f pushwalk.py >/dev/null || break; sleep 3; done; sleep 2
-          cat "$RUNNER_TEMP/walk.log"; grep -q ' 0 bad ===$' "$RUNNER_TEMP/walk.log"
+          grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2} ' "$RUNNER_TEMP/walk.log"; grep -q ' 0 bad ===$' "$RUNNER_TEMP/walk.log"
+      - name: Nothing of the walk stays, however it ended
+        if: always()
+        run: |
+          pkill -TERM -f pushwalk.py || true
+          for _ in $(seq 1 10); do pgrep -f pushwalk.py >/dev/null || break; sleep 1; done
+          pkill -KILL -f pushwalk.py || true; sleep 1
+          rm -f "$RUNNER_TEMP/walk.pem"
+          if pgrep -f pushwalk.py >/dev/null; then echo "the walk still runs"; exit 1; fi
+          if [ -e "$RUNNER_TEMP/walk.pem" ]; then echo "the key is still there"; exit 1; fi
+          echo "the walk has ended and its key is gone"
       - name: Pictures, of a dry run only, which knows no account
         if: always() && (env.WALK_MODE == 'dry' || env.WALK_MODE == 'first')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

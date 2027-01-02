@@ -41,7 +41,7 @@ def word(expected: str, minutes: int) -> None:
     end = time.monotonic() + minutes * 60
     while time.monotonic() < end:
         try:
-            if (head := box_head()) and laid("go.txt", head).split() == [RUN, expected]:
+            if (head := box_head()) and laid("go.txt", head).split() == [RUN, expected] and time.monotonic() < end:
                 return say(f"the word {expected} is there")
         except Exception:  # noqa: BLE001  # A commit without the file, or a line that broke.
             pass
@@ -64,8 +64,8 @@ def account() -> str:
     while time.monotonic() < end:
         try:
             if head := box_head():
-                address = json.loads(opened("names.b64", head))["email"]
-                if re.fullmatch(r"[A-Za-z0-9+._-]+@[A-Za-z0-9.-]+", address):
+                address = json.loads(opened(f"{RUN}-names.b64", head))["email"]
+                if re.fullmatch(r"[A-Za-z0-9+._-]+@[A-Za-z0-9.-]+", address) and time.monotonic() < end:
                     return address
         except Exception:  # noqa: BLE001
             pass
@@ -73,14 +73,17 @@ def account() -> str:
     raise Stop("no sealed address came in 40 minutes")
 
 
-def code(before: str | None) -> str:
-    """Six digits, sealed for this run alone. Only a commit that came after the question counts."""
+def code(number: int, before: str | None) -> str:
+    """The six digits of this run's mail NUMBER. Each mail of each run has a file of its own, so an earlier code can never be taken
+    for a later one, and only a commit counts that came after the question. What is read too late is not used."""
+    if before is None:
+        raise Stop("the box could not be read before the question, so nothing in it is known to be new")
     end = time.monotonic() + 1200
     while time.monotonic() < end:
         try:
             if (head := box_head()) and head != before:
-                digits = opened("code.b64", head)
-                if re.fullmatch(r"\d{6}", digits):
+                digits = opened(f"{RUN}-code-{number}.b64", head)
+                if re.fullmatch(r"[0-9]{6}", digits) and time.monotonic() < end:
                     return digits
         except Exception:  # noqa: BLE001
             pass
