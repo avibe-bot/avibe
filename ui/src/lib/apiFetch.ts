@@ -8,6 +8,9 @@ import {
   isLiveSessionConfirmed,
   ORIGIN_INSTANCE_HEADER,
   ORIGIN_PRINCIPAL_HEADER,
+  getConfirmedHomeIdentity,
+  LOCAL_HOME_MARK,
+  UNMARKED_RECORD_HEADER,
 } from './homeIdentity';
 import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
@@ -308,7 +311,12 @@ function isPendingWorkMutation(method: string, requestPath: string): boolean {
  * boundary (after async CSRF token acquisition or CSRF-403 refresh) so a
  * home/account switch while awaiting CSRF can never send a stale body.
  */
-function originGateRefusal(method: string, requestPath: string, headers: Headers): Response | null {
+function originGateRefusal(
+  method: string,
+  requestPath: string,
+  headers: Headers,
+  unmarkedRecord: boolean,
+): Response | null {
   if (!MUTATING_METHODS.has(method)) return null;
   const originInstance = headers.get(ORIGIN_INSTANCE_HEADER)?.trim() ?? '';
   const originPrincipal = headers.get(ORIGIN_PRINCIPAL_HEADER)?.trim() ?? '';
@@ -332,7 +340,9 @@ function originGateRefusal(method: string, requestPath: string, headers: Headers
     }
     return null;
   }
-  if (isPendingWorkMutation(method, requestPath) && !canSendWorkForOrigin(null)) {
+  const live = getConfirmedHomeIdentity();
+  const markedHome = live !== null && live.homeMark !== LOCAL_HOME_MARK;
+  if (isPendingWorkMutation(method, requestPath) && ((markedHome && !unmarkedRecord) || !canSendWorkForOrigin(null))) {
     const transientPause = !isLiveSessionConfirmed() && !isDocumentHomeMismatched();
     return new Response(
       JSON.stringify({ ok: false, code: transientPause ? 'origin_revalidation_paused' : 'origin_mismatch' }),
@@ -446,6 +456,10 @@ async function sendOnce(
   }
 
   const isMutating = MUTATING_METHODS.has(method);
+  const unmarkedRecord = headers.has(UNMARKED_RECORD_HEADER);
+  if (unmarkedRecord) headers.delete(UNMARKED_RECORD_HEADER);
+  const earlyRefusal = originGateRefusal(method, requestPath, headers, unmarkedRecord);
+  if (earlyRefusal) return earlyRefusal;
   let csrfToken = '';
   if (isMutating) {
     // Any GET started after a mutation begins must not join a pre-mutation GET.
@@ -459,7 +473,7 @@ async function sendOnce(
   }
 
   nextInit.headers = headers;
-  const preFetchRefusal = originGateRefusal(method, requestPath, headers);
+  const preFetchRefusal = originGateRefusal(method, requestPath, headers, unmarkedRecord);
   if (preFetchRefusal) return preFetchRefusal;
   let response: Response;
   if (isMutating) {
@@ -486,7 +500,7 @@ async function sendOnce(
     // Read once more at the replay boundary in case another tab won the race.
     csrfToken = readCookie(CSRF_COOKIE_NAME) || recoveredToken;
     headers.set(CSRF_HEADER_NAME, csrfToken);
-    const replayRefusal = originGateRefusal(method, requestPath, headers);
+    const replayRefusal = originGateRefusal(method, requestPath, headers, unmarkedRecord);
     if (replayRefusal) return replayRefusal;
     try {
       response = await fetch(input, { ...nextInit, headers });

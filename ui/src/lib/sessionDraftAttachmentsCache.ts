@@ -1,12 +1,12 @@
 import {
   getConfirmedHomeIdentity,
+  hasDocumentBeenAnswered,
   isDocumentHomeMismatched,
   isLiveSessionConfirmed,
   isRemoteHostContext,
   isValidHomeIdentity,
   LOCAL_HOME_MARK,
   parseOwnerKey,
-  unmarkedWorkDisposition,
   type HomeIdentity,
 } from './homeIdentity';
 import { getLocalSnapshotPrincipal } from './localSnapshots';
@@ -181,7 +181,7 @@ export class SessionDraftAttachmentsCache {
   listNonEmptySessionIds(): string[] {
     if (this.sealed || isDocumentHomeMismatched()) return [];
     const remoteScope = this.activeRemoteScope();
-    if (!remoteScope && isRemoteHostContext() && (isLiveSessionConfirmed() || unmarkedWorkDisposition() !== 'legacy-passthrough')) {
+    if (!remoteScope && isRemoteHostContext() && isLiveSessionConfirmed()) {
       return [];
     }
     const candidates = new Set<string>();
@@ -203,10 +203,7 @@ export class SessionDraftAttachmentsCache {
           if (markedPrefix && key.startsWith(markedPrefix)) {
             const encoded = key.slice(markedPrefix.length);
             if (encoded) candidates.add(decodeURIComponent(encoded));
-          } else if (
-            (!remoteScope || unmarkedWorkDisposition() === 'legacy-passthrough')
-            && key.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)
-          ) {
+          } else if (key.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)) {
             const encoded = key.slice(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX.length);
             if (encoded) candidates.add(decodeURIComponent(encoded));
           }
@@ -337,7 +334,7 @@ export class SessionDraftAttachmentsCache {
       return { generation: this.floor, attachments: [], persistenceFailed: false };
     }
     const remoteScope = this.activeRemoteScope();
-    if (!remoteScope && isRemoteHostContext() && (isLiveSessionConfirmed() || unmarkedWorkDisposition() !== 'legacy-passthrough')) {
+    if (!remoteScope && isRemoteHostContext() && isLiveSessionConfirmed()) {
       return { generation: this.floor, attachments: [], persistenceFailed: false };
     }
     const memKey = this.memoryKey(sessionId, remoteScope);
@@ -353,7 +350,7 @@ export class SessionDraftAttachmentsCache {
     try {
       const primaryKey = this.key(sessionId, remoteScope);
       let record = parseRecord(target.getItem(primaryKey), remoteScope);
-      if (!record && remoteScope && unmarkedWorkDisposition() === 'legacy-passthrough') {
+      if (!record && remoteScope) {
         record = parseRecord(target.getItem(this.key(sessionId, null)), null);
       }
       if (!record) {
@@ -393,6 +390,12 @@ export class SessionDraftAttachmentsCache {
     const next = cloneState(state);
     const memKey = this.memoryKey(sessionId, scope);
     this.memory.set(memKey, next);
+    // Before the first /api/session answer on a remote page, keep changes in
+    // memory only so actions taken on a replayed page for another reader never
+    // write to or overwrite that reader's localStorage keys.
+    if (isRemoteHostContext() && !hasDocumentBeenAnswered()) {
+      return next.generation;
+    }
     const target = getSafeLocalStorage(this.storage);
     if (!target) {
       next.persistenceFailed = true;

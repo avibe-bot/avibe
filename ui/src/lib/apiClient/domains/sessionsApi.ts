@@ -18,7 +18,7 @@ import {
   sessionDraftServerState,
 } from '../sessionDrafts';
 import { joinDraft, splitDraft } from '../../draftWithQuote';
-import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '../../localSnapshots';
+import { getLocalSnapshotEpoch } from '../../localSnapshots';
 import { seenChats } from '../../seenChats';
 import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
@@ -140,11 +140,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     ): Promise<WorkbenchSession> => {
       const send = await prepareWorkSendOrigin({
         capturedOrigin: options?.origin,
-        fallbackOwnerKey: getLocalSnapshotPrincipal(),
       });
-      if (!send.allowed) {
-        throw new ApiError('', 409, 'origin_revalidation_paused');
-      }
       if (payload.reuse_empty) {
         const excluded = new Set<string>(payload.exclude_session_ids ?? []);
         const addIfReal = (sid: string) => {
@@ -158,6 +154,9 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
         }
       }
+      // When `!send.allowed`, `send.headers` is empty and `apiFetch`'s pre-CSRF
+      // origin gate returns 409 immediately (zero network fetch) so `postJson`
+      // runs its standard error + toast handling.
       return postJson('/api/sessions', payload, {
         quiet: options?.quiet,
         headers: send.headers,
@@ -510,11 +509,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     ): Promise<WorkbenchMessage> => {
       const send = await prepareWorkSendOrigin({
         capturedOrigin: options?.origin,
-        fallbackOwnerKey: getLocalSnapshotPrincipal(),
       });
-      if (!send.allowed) {
-        throw new ApiError('', 409, 'origin_revalidation_paused');
-      }
       return postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
         headers: send.headers,
         // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
@@ -775,10 +770,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       messageId: string,
       choice: string,
     ): Promise<AnswerEndTopicResult> => {
-      const send = await prepareWorkSendOrigin({ fallbackOwnerKey: getLocalSnapshotPrincipal() });
-      if (!send.allowed) {
-        throw new ApiError('', 409, 'origin_revalidation_paused');
-      }
+      const send = await prepareWorkSendOrigin();
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
       const { res, payloadJson } = await requestJson<{
         answer?: { outcome?: string; choice?: string | null; undo_token?: string | null };

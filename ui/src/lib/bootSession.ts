@@ -1,4 +1,4 @@
-import { LOCAL_HOME_MARK, readDocumentHomeMark, unmarkedWorkDisposition } from './homeIdentity';
+import { LOCAL_HOME_MARK, noteReplayedLocalSession, readDocumentHomeMark } from './homeIdentity';
 import { getSafeLocalStorage } from './safeStorage';
 import { normalizeSessionInfo, type SessionInfo } from './sessionInfo';
 
@@ -39,8 +39,7 @@ export const BOOT_SESSION_HARD_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 // another tab can forget between this tab's generation check and its write.
 // ``version: 3`` carries the home's fixed-label digest (``homeMark``) so a
 // document from another Avibe (or without a home mark) vetoes showing before
-// first paint. ``version: 2`` is an unmarked pre-update record governed by
-// ``unmarkedWorkDisposition()``.
+// first paint. ``version: 2`` is an unmarked pre-update record (not replayed on remote).
 type BootSessionRecord =
   | { version: 3; savedAt: number; generation: number; homeMark: string; session: unknown }
   | { version: 2; savedAt: number; generation: number; session: unknown };
@@ -86,9 +85,11 @@ export function readBootSession(now = Date.now()): SessionInfo | null {
       } else if (docMark && docMark !== LOCAL_HOME_MARK) {
         return null;
       }
-    } else if (session.remote && unmarkedWorkDisposition() !== 'legacy-passthrough') {
+    } else if (session.remote) {
+      // Written before the mark: nobody can say whose page it is. Wait for the answer, once.
       return null;
     }
+    if (!session.remote) noteReplayedLocalSession();
 
     // A remote session is replayed only until its credential expires, and only
     // the server knows that: without a reported ``session_expires_at`` (an

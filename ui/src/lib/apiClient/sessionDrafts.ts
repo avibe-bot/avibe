@@ -4,6 +4,7 @@ import {
   getConfirmedHomeIdentity,
   LOCAL_HOME_MARK,
   originHeadersFor,
+  UNMARKED_RECORD_HEADER,
   parseOwnerKey,
   readDocumentHomeMark,
   sameHomeIdentity,
@@ -126,7 +127,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
-            ...originHeadersFor(origin),
+            ...(origin ? originHeadersFor(origin) : { [UNMARKED_RECORD_HEADER]: '1' }),
           },
           body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote, ...(inside.length ? { passages: inside } : {}) }),
           signal: controller.signal,

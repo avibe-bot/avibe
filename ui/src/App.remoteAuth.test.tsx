@@ -3,7 +3,7 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect, useLayoutEffect } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 
 import { AuthGuard } from './App';
@@ -53,6 +53,18 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
+const TEST_HOME_MARK = 'hm1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+function setDocumentHomeMark(mark: string | null) {
+  document.head.querySelectorAll('meta[name="avibe-home-mark"]').forEach((el) => el.remove());
+  if (mark) {
+    const meta = document.createElement('meta');
+    meta.name = 'avibe-home-mark';
+    meta.content = mark;
+    document.head.appendChild(meta);
+  }
+}
+
 afterEach(() => {
   reportRemoteAuthorizationState('current');
   cleanup();
@@ -60,6 +72,7 @@ afterEach(() => {
   vi.useRealTimers();
   // The guard remembers its last confirmed outcome here; no test may inherit one.
   window.localStorage.clear();
+  setDocumentHomeMark(null);
   document.documentElement.removeAttribute('data-theme');
 });
 
@@ -97,6 +110,10 @@ describe('AuthGuard loading surface', () => {
 // there before the check answers, it goes the moment the check disagrees, and a
 // contradicted or expired outcome is never used again.
 describe('AuthGuard boot from the last confirmed outcome', () => {
+  beforeEach(() => {
+    setDocumentHomeMark(TEST_HOME_MARK);
+  });
+
   const member = {
     remote: true as const,
     authenticated: true as const,
@@ -106,6 +123,7 @@ describe('AuthGuard boot from the last confirmed outcome', () => {
     capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
     authorization_state: 'current' as const,
     author_id: 'remote:member',
+    home_mark: 'hm1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
     // The instance reports when this browser's cookie expires (30 days out).
     session_expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
   };
@@ -427,6 +445,7 @@ describe('AuthGuard boot from the last confirmed outcome', () => {
     expect(startsWithShell()).toBe(false);
 
     // A local session has no credential to outlive: the fixed window applies.
+    setDocumentHomeMark(null);
     const local = { remote: false as const, instance_kind: null, author_id: 'local' };
     recordBootSession(local, Date.now() - 11 * 60 * 60 * 1000);
     expect(startsWithShell()).toBe(true);
@@ -528,6 +547,10 @@ describe('AuthGuard remote authorization recovery', () => {
 // that check: 3.2.10 unmounted the whole app for every `changed`, and a page that
 // read on mount what made the signal (Settings › Devices) remounted without end.
 describe('AuthGuard checks a signal behind the mounted shell', () => {
+  beforeEach(() => {
+    setDocumentHomeMark(TEST_HOME_MARK);
+  });
+
   const member = {
     remote: true as const,
     authenticated: true as const,
@@ -537,6 +560,7 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
     authorization_state: 'current' as const,
     author_id: 'remote:member',
+    home_mark: 'hm1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
     session_expires_at: 1_900_000_000,
     access_digest: 'digest-1',
   };

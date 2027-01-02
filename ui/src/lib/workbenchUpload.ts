@@ -4,7 +4,6 @@ import {
   prepareWorkSendOrigin,
   type HomeIdentity,
 } from './homeIdentity';
-import { getLocalSnapshotPrincipal } from './localSnapshots';
 
 // Product safety limit, enforced again by core/workbench_media.py. This is an
 // Avibe attachment policy, not an upstream proxy limit.
@@ -65,7 +64,6 @@ export async function uploadWorkbenchAttachment(
   }
   const send = await prepareWorkSendOrigin({
     capturedOrigin: origin,
-    fallbackOwnerKey: getLocalSnapshotPrincipal(),
   });
   if (!send.allowed) {
     throw new WorkbenchUploadError('upload_failed', '', 409);
@@ -120,5 +118,5 @@ export function workbenchUploadErrorTranslationKey(error: unknown): TranslationK
 export function isWorkbenchUploadRetryable(error: unknown): boolean {
   if (!(error instanceof WorkbenchUploadError)) return true;
   if (error.code === 'network_error') return true;
-  return error.code === 'upload_failed' && (error.status == null || error.status >= 500);
+  return error.code === 'upload_failed' && (error.status == null || error.status >= 500 || error.status === 409);
 }

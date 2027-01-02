@@ -36,11 +36,9 @@ import {
 import { VoiceTakeKeeper, type VoiceTakeKeep } from './voiceTakeKeeper';
 import { requestVoiceInputStream } from './voiceInput';
 import {
-  isRemoteHostContext,
   resolveWorkSendOriginSync,
   type HomeIdentity,
 } from './homeIdentity';
-import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from './voiceContext';
 import {
   VoiceRealtimeSession,
@@ -213,7 +211,6 @@ export type ShowPageVoiceDictationDependencies = {
     dictationId: string;
     context: Promise<VoiceContext>;
     origin?: HomeIdentity | null;
-    fallbackOwnerKey?: string | null;
   }) => VoiceQueue;
   finalize?: typeof finalizeVoiceDictation;
   newDictationId?: () => string;
@@ -311,21 +308,14 @@ export class ShowPageVoiceDictation {
   private rejectDone!: (error: unknown) => void;
   readonly done: Promise<string>;
   private readonly lockToken = desktopVoiceLock.token();
-  private readonly origin: HomeIdentity | null | undefined;
-  private readonly fallbackOwnerKey: string | null;
+  private readonly origin: HomeIdentity | null;
 
   constructor(
     input: ShowPageVoiceDictationInput,
     dependencies: ShowPageVoiceDictationDependencies = {},
   ) {
     this.input = input;
-    this.fallbackOwnerKey = getLocalSnapshotPrincipal();
-    const resolvedOrigin = resolveWorkSendOriginSync({
-      fallbackOwnerKey: this.fallbackOwnerKey,
-    }).origin;
-    // Never turn an unresolved remote provisional recording (e.g. v2 boot replay
-    // with a bare principal) into explicit null legacy provenance.
-    this.origin = resolvedOrigin === null && isRemoteHostContext() ? undefined : resolvedOrigin;
+    this.origin = resolveWorkSendOriginSync().origin;
     this.cleanupContext = { before: input.before, after: input.after };
     this.dependencies = {
       getUserMedia: dependencies.getUserMedia
@@ -363,7 +353,6 @@ export class ShowPageVoiceDictation {
       dictationId: this.dictationId,
       context: this.context,
       origin: this.origin,
-      fallbackOwnerKey: this.fallbackOwnerKey,
     });
     this.done = new Promise<string>((resolve, reject) => {
       this.resolveDone = resolve;
@@ -888,7 +877,6 @@ export class ShowPageVoiceDictation {
       after: this.input.after,
       context: this.context,
       origin: this.origin,
-      fallbackOwnerKey: this.fallbackOwnerKey,
       signal: this.uploads.signal,
       onWireSend: (backedUp) => {
         if (
@@ -1128,7 +1116,6 @@ export class ShowPageVoiceDictation {
         signal: hedgeSignal,
         context: this.context,
         origin: this.origin,
-        fallbackOwnerKey: this.fallbackOwnerKey,
         retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
       }),
       onHedgeStart: () => {
@@ -1165,7 +1152,6 @@ export class ShowPageVoiceDictation {
       signal: this.abortController.signal,
       context: this.context,
       origin: this.origin,
-      fallbackOwnerKey: this.fallbackOwnerKey,
       retryUntil: this.settleBy ?? Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
     });
     return result.text;

@@ -17,12 +17,10 @@
 
 import {
   invalidateConfirmedHomeIdentity,
-  isSameReaderOwner,
   parseOwnerKey,
-  unmarkedWorkDisposition,
+  setDisplayedHomeIdentity,
 } from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
-import { getSafeLocalStorage } from './safeStorage';
 import {
   bumpHomeVoiceSignOutGeneration,
   bumpSignOutGeneration,
@@ -115,140 +113,6 @@ export function getLocalSnapshotPrincipal(): string | null {
   return principal;
 }
 
-export const OWNER_SCOPED_CACHE_OWNER_KEY = 'avibe.owner-cache-owner.v1';
-const OWNER_SCOPED_KEYS = [
-  'avibe.workbench.windows.v1',
-  'avibe.pwa.last-route.v1',
-] as const;
-const TERMINAL_SESSION_ID_KEY = 'avibe.terminal.sessionId';
-const TERMINAL_SESSION_ID_PREFIX = 'avibe.terminal.sessionId.';
-const workspaceOwnerClearedListeners = new Set<() => void>();
-
-export function subscribeWorkspaceOwnerCleared(listener: () => void): () => void {
-  workspaceOwnerClearedListeners.add(listener);
-  return () => {
-    workspaceOwnerClearedListeners.delete(listener);
-  };
-}
-
-function notifyWorkspaceOwnerCleared(): void {
-  for (const listener of [...workspaceOwnerClearedListeners]) {
-    try {
-      listener();
-    } catch {
-      // One listener failing must never block remaining workspace resets.
-    }
-  }
-}
-
-/** Empty browser-stored workspace state whose contents are sent back to the
- *  home on reload/launch (open windows & paths, PWA last route, terminal id)
- *  when another home or another person becomes the owner, or on sign-out. */
-function clearOwnerScopedServerKeys(): void {
-  const storage = getSafeLocalStorage();
-  if (!storage) return;
-  try {
-    for (const key of OWNER_SCOPED_KEYS) {
-      storage.removeItem(key);
-    }
-    const toRemove: string[] = [];
-    for (let i = 0; i < storage.length; i += 1) {
-      const key = storage.key(i);
-      if (key === TERMINAL_SESSION_ID_KEY || key?.startsWith(TERMINAL_SESSION_ID_PREFIX)) {
-        toRemove.push(key);
-      }
-    }
-    for (const key of toRemove) storage.removeItem(key);
-  } catch {
-    // Best-effort cleanup in restricted storage contexts.
-  }
-}
-
-/** Whether a document belonging to ``writerOwner`` is still allowed to persist
- *  shared workspace state (fences stale tabs after another tab switched owner). */
-export function canWriteWorkspaceForOwner(writerOwner: string | null | undefined): boolean {
-  if (!writerOwner) return true;
-  const storage = getSafeLocalStorage();
-  if (!storage) return false;
-  try {
-    const stored = storage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
-    return !stored || isSameReaderOwner(stored, writerOwner);
-  } catch {
-    return false;
-  }
-}
-
-/** Reconcile persisted workspace ownership synchronously before restoring
- *  windows or routes. Returns true when another owner's workspace keys were
- *  cleared so mounted providers can drop restored state immediately. */
-export function reconcileOwnerScopedServerKeys(nextOwner: string | null | undefined): boolean {
-  if (!nextOwner) return false;
-  const storage = getSafeLocalStorage();
-  if (!storage) return false;
-  let cleared = false;
-  try {
-    const prev = storage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
-    if (prev && !isSameReaderOwner(prev, nextOwner)) {
-      clearOwnerScopedServerKeys();
-      cleared = true;
-    }
-    storage.setItem(OWNER_SCOPED_CACHE_OWNER_KEY, nextOwner);
-  } catch {
-    // Best-effort cleanup.
-  }
-  if (cleared) notifyWorkspaceOwnerCleared();
-  return cleared;
-}
-
-/** Direct fallback cleanup for `avibe-voice-takes` IndexedDB when localStorage
- *  is full and could not persist the per-home voice sign-out generation fence
- *  before the lazy voice store loaded. Removes ONLY takes belonging to
- *  `departingHomeMark` (plus legacy unmarked takes), never touching other homes. */
-async function deleteHomeVoiceTakesDirectly(departingHomeMark: string): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
-  try {
-    const db = await new Promise<IDBDatabase | null>((resolve) => {
-      try {
-        const req = indexedDB.open('avibe-voice-takes', 1);
-        req.onupgradeneeded = () => {
-          const d = req.result;
-          if (!d.objectStoreNames.contains('takes')) d.createObjectStore('takes', { keyPath: 'id' });
-          if (!d.objectStoreNames.contains('segments')) {
-            const segs = d.createObjectStore('segments', { keyPath: 'id' });
-            segs.createIndex('byTake', 'take');
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-        req.onblocked = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
-    if (!db) return;
-    try {
-      if (!db.objectStoreNames.contains('takes') || !db.objectStoreNames.contains('segments')) return;
-      const tx = db.transaction(['takes', 'segments'], 'readwrite');
-      const takesStore = tx.objectStore('takes');
-      const segsStore = tx.objectStore('segments');
-      const allTakes = await settle(takesStore.getAll() as IDBRequest<Array<{ id?: string; principal?: string }>>);
-      for (const take of allTakes ?? []) {
-        if (!take || typeof take.id !== 'string') continue;
-        const parsed = typeof take.principal === 'string' ? parseOwnerKey(take.principal) : null;
-        if (parsed !== null && parsed.homeMark !== departingHomeMark) continue;
-        takesStore.delete(take.id);
-        const segKeys = await settle(segsStore.index('byTake').getAllKeys(take.id));
-        for (const segKey of segKeys ?? []) segsStore.delete(segKey);
-      }
-      await transactionDone(tx);
-    } finally {
-      db.close();
-    }
-  } catch {
-    // Best-effort cleanup if IndexedDB is unavailable.
-  }
-}
-
 /** Called by the authorization boundary once ``/api/session`` names the reader,
  *  and with null when it no longer does. Setting a principal deletes every
  *  record that belongs to anyone else: a different person signing in on this
@@ -257,11 +121,9 @@ export function setLocalSnapshotPrincipal(next: string | null): void {
   const normalized = next || null;
   if (normalized === principal) return;
   principal = normalized;
+  setDisplayedHomeIdentity(parseOwnerKey(normalized));
   principalGeneration = readSignOutGeneration();
-  if (normalized) {
-    reconcileOwnerScopedServerKeys(normalized);
-    void deleteOtherPrincipals(normalized);
-  }
+  if (normalized) void deleteOtherPrincipals(normalized);
   for (const listener of principalListeners) listener(normalized);
 }
 
@@ -319,9 +181,7 @@ export async function readLocalSnapshot<T>(
   if (!owner) return null;
   const epoch = clearEpoch;
   const parsedOwner = parseOwnerKey(owner);
-  const legacyOwner = parsedOwner && unmarkedWorkDisposition() === 'legacy-passthrough'
-    ? parsedOwner.principal
-    : null;
+  const legacyOwner = parsedOwner ? parsedOwner.principal : null;
   const record = await withStore('readonly', async (store) => {
     const exact = await settle(store.get(recordId(owner, key)) as IDBRequest<StoredRecord | undefined>);
     if (exact || !legacyOwner) return exact;
@@ -353,9 +213,7 @@ export async function readLocalSnapshotsWithPrefix<T>(
   if (!owner) return found;
   const epoch = clearEpoch;
   const parsedOwner = parseOwnerKey(owner);
-  const legacyOwner = parsedOwner && unmarkedWorkDisposition() === 'legacy-passthrough'
-    ? parsedOwner.principal
-    : null;
+  const legacyOwner = parsedOwner ? parsedOwner.principal : null;
   const idPrefix = recordId(owner, prefix);
   const legacyIdPrefix = legacyOwner ? recordId(legacyOwner, prefix) : null;
   const records = await withStore('readonly', async (store) => {
@@ -417,26 +275,8 @@ export async function forgetLocalSnapshots(): Promise<void> {
   // Advance the departing home's voice sign-out generation here (always loaded)
   // so signing out on a non-chat page before the lazy voice store loads still
   // invalidates that home's retained audio without touching other homes.
-  const voiceFencePersisted = departingParsed
-    ? bumpHomeVoiceSignOutGeneration(departingParsed.homeMark).persisted
-    : true;
-  if (!voiceFencePersisted && departingParsed && typeof BroadcastChannel !== 'undefined') {
-    // When full localStorage rejects creating the per-home generation key, notify
-    // any already-loaded voiceTakeStore in other tabs directly over BroadcastChannel.
-    try {
-      const bc = new BroadcastChannel('avibe-voice-takes');
-      bc.postMessage({ type: 'home-sign-out', homeMark: departingParsed.homeMark });
-      bc.close();
-    } catch {
-      // Best-effort cross-tab broadcast; global sign-out storage event also fences.
-    }
-  }
-  clearOwnerScopedServerKeys();
-  notifyWorkspaceOwnerCleared();
-  try {
-    getSafeLocalStorage()?.removeItem(OWNER_SCOPED_CACHE_OWNER_KEY);
-  } catch {
-    // Best-effort cleanup.
+  if (departingParsed) {
+    bumpHomeVoiceSignOutGeneration(departingParsed.homeMark);
   }
   invalidateConfirmedHomeIdentity();
   setLocalSnapshotPrincipal(null);
@@ -447,12 +287,7 @@ export async function forgetLocalSnapshots(): Promise<void> {
       // One store failing to let go must not keep the others from doing so.
     }
   }
-  await Promise.all([
-    clearLocalSnapshots(),
-    !voiceFencePersisted && departingParsed
-      ? deleteHomeVoiceTakesDirectly(departingParsed.homeMark)
-      : Promise.resolve(),
-  ]);
+  await clearLocalSnapshots();
 }
 
 // Stores that hold a reader's own unsent input (drafts) are not emptied by an

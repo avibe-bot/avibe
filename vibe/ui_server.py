@@ -3930,6 +3930,25 @@ def protect_mutating_ui_requests():
     if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
         return _browser_compatible_guard_refusal("message", "Forbidden: invalid csrf token")
 
+    origin_instance = (request.headers.get("X-Avibe-Origin-Instance") or "").strip()
+    origin_principal = (request.headers.get("X-Avibe-Origin-Principal") or "").strip()
+    if origin_instance or origin_principal:
+        # Optional work-origin check: requests without these headers (old tabs,
+        # older Apps, CLI, local/LAN) are never required to send them. When a
+        # page sends them, refuse a mismatch against this home and signed-in reader.
+        payload = getattr(g, "remote_session_payload", None)
+        expected_mark = _remote_document_home_mark()
+        expected_principal = _remote_author_id(payload.get("sub")) if isinstance(payload, dict) else None
+        if (
+            not origin_instance
+            or not origin_principal
+            or not expected_mark
+            or not expected_principal
+            or not hmac.compare_digest(origin_instance, expected_mark)
+            or not hmac.compare_digest(origin_principal, expected_principal)
+        ):
+            return jsonify({"ok": False, "error": "origin_mismatch", "code": "origin_mismatch"}), 409
+
     return None
 
 

@@ -158,12 +158,9 @@ import {
   LOCAL_HOME_MARK,
   needsHomeRevalidationWait,
   prepareWorkSendOrigin,
-  readDocumentHomeMark,
   resolveWorkSendOriginSync,
-  sameHomeIdentity,
 } from '../../lib/homeIdentity';
-import { getLocalSnapshotPrincipal } from '../../lib/localSnapshots';
-import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, rememberSendForScope, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
+import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
 import { useKeptVoiceTakes } from '../voice/useKeptVoiceTakes';
@@ -4160,65 +4157,10 @@ export const ChatPage: React.FC = () => {
           capturedOrigin: readerHomeMark && readerPrincipal
             ? { homeMark: readerHomeMark, principal: readerPrincipal }
             : undefined,
-          fallbackOwnerKey: readerPrincipal ?? getLocalSnapshotPrincipal(),
-        };
-        const preserveRefusedSendForReaderSwitch = (): 'kept' => {
-          if (keepUntilAnswered) {
-            const liveNow = getConfirmedHomeIdentity();
-            const originHomeMark =
-              (readerHomeMark && readerHomeMark !== LOCAL_HOME_MARK ? readerHomeMark : null)
-              ?? readDocumentHomeMark()
-              ?? (liveNow && liveNow.homeMark !== LOCAL_HOME_MARK ? liveNow.homeMark : null);
-            // Always persist an explicitly marked `preservedRefusal` record under
-            // the originating reader when remote so Bob's `keepOnly()` cannot
-            // delete Alice's ordinary recovery record after a pre-send or
-            // fetch-boundary 409 origin refusal.
-            if (originHomeMark && readerPrincipal) {
-              kept = rememberSendForScope(
-                {
-                  sessionId,
-                  clientId,
-                  text,
-                  ...(quote ? { quote } : {}),
-                  ...(inside.length ? { passages: [...inside] } : {}),
-                  attachments: ready.map((a) => ({
-                    token: a.token,
-                    name: a.name,
-                    mime: a.mime,
-                    size: a.size,
-                    kind: a.kind,
-                    url: a.url,
-                    ...(a.width !== undefined ? { width: a.width } : {}),
-                    ...(a.height !== undefined ? { height: a.height } : {}),
-                  })),
-                },
-                { homeMark: originHomeMark, principal: readerPrincipal },
-              ) || releaseSend(sessionId, clientId);
-            } else {
-              kept = releaseSend(sessionId, clientId);
-            }
-          }
-          if (sessionId === sessionIdRef.current && !wasWorking && turnEpochAtSend === turnEpochRef.current) {
-            setWorking(false);
-          }
-          return 'kept';
         };
         const send = needsHomeRevalidationWait()
           ? await prepareWorkSendOrigin(sendOpts)
           : resolveWorkSendOriginSync(sendOpts);
-        if (!send.allowed) {
-          const liveNow = getConfirmedHomeIdentity();
-          const readerOrHomeChanged = isDocumentHomeMismatched() || Boolean(
-            liveNow
-            && (
-              (send.origin && !sameHomeIdentity(send.origin, liveNow))
-              || (readerPrincipal && liveNow.homeMark !== LOCAL_HOME_MARK && liveNow.principal !== readerPrincipal)
-            ),
-          );
-          if (readerOrHomeChanged) {
-            return preserveRefusedSendForReaderSwitch();
-          }
-        }
         const response = send.allowed
           ? await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
               method: 'POST',
@@ -4233,9 +4175,6 @@ export const ChatPage: React.FC = () => {
               headers: { 'Content-Type': 'application/json' },
             });
         const body = await response.json().catch(() => null);
-        if (response.status === 409 && body?.code === 'origin_mismatch') {
-          return preserveRefusedSendForReaderSwitch();
-        }
         if (isSessionArchivedConflict(response.status, body)) {
           noteCertainSendRefusal(clientId);
           cancelPendingDraftSave(sessionId);
@@ -6075,7 +6014,6 @@ export const ChatPage: React.FC = () => {
             ?? (readerHomeMark && readerPrincipal
               ? { homeMark: readerHomeMark, principal: readerPrincipal }
               : undefined),
-          fallbackOwnerKey: readerPrincipal ?? getLocalSnapshotPrincipal(),
         };
         const send = needsHomeRevalidationWait()
           ? await prepareWorkSendOrigin(sendOpts)
@@ -6121,9 +6059,10 @@ export const ChatPage: React.FC = () => {
         ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)
         : text;
       persistDeferredDraft(targetId, recovered, uploadedAttachments, startReaderEpoch);
+      showToast(t('chat.compose.sendFailed'), 'error');
       return false;
     },
-    [api, persistDeferredDraft],
+    [api, persistDeferredDraft, showToast, t],
   );
 
   const handleComposerSend = useCallback(

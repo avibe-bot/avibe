@@ -137,3 +137,74 @@ def test_lan_owner_session_receives_local_home_mark(
     assert session["author_id"] is None
     assert session["capabilities"]["can_chat"] is True
     assert session["home_mark"] == home_mark.LOCAL_HOME_MARK
+
+
+def test_optional_origin_headers_refuse_wrong_but_never_demand_headers(remote_home) -> None:
+    """Deputy #1: the home compares origin headers ONLY when present and refuses a wrong one;
+    callers without them (old tabs, older Apps, CLI) go on as today."""
+    expected_mark = home_mark.home_mark_for_instance_id(INSTANCE_ID)
+    assert expected_mark is not None
+    wrong_mark = home_mark.home_mark_for_instance_id("inst-other-home")
+    assert wrong_mark is not None and wrong_mark != expected_mark
+
+    session_cookie = remote_access.make_session_cookie(
+        remote_home,
+        "owner@example.com",
+        "usr_owner",
+        session_claims=_session_claims(remote_home),
+    )
+    csrf = "test-csrf-token"
+    base_headers = {
+        "Host": HOST,
+        "Origin": f"https://{HOST}",
+        "Cookie": f"{remote_access.SESSION_COOKIE_NAME}={session_cookie}; vibe_csrf_token={csrf}",
+        "X-Vibe-CSRF-Token": csrf,
+    }
+    remote_client = TestClient(ui_server.app, base_url=f"https://{HOST}", raise_server_exceptions=False)
+
+    # 1. Wrong X-Avibe-Origin-Instance -> 409 origin_mismatch.
+    bad_home = remote_client.put(
+        "/api/sessions/ses_missing/draft",
+        headers={
+            **base_headers,
+            "X-Avibe-Origin-Instance": wrong_mark,
+            "X-Avibe-Origin-Principal": "remote:usr_owner",
+        },
+        json={"text": "wrong home"},
+    )
+    assert bad_home.status_code == 409
+    assert bad_home.json()["error"] == "origin_mismatch"
+
+    # 2. Wrong X-Avibe-Origin-Principal -> 409 origin_mismatch.
+    bad_person = remote_client.put(
+        "/api/sessions/ses_missing/draft",
+        headers={
+            **base_headers,
+            "X-Avibe-Origin-Instance": expected_mark,
+            "X-Avibe-Origin-Principal": "remote:usr_other",
+        },
+        json={"text": "wrong person"},
+    )
+    assert bad_person.status_code == 409
+    assert bad_person.json()["error"] == "origin_mismatch"
+
+    # 3. Matching headers pass the origin check (reaches route handler -> 404 for unknown session, not 409).
+    good = remote_client.put(
+        "/api/sessions/ses_missing/draft",
+        headers={
+            **base_headers,
+            "X-Avibe-Origin-Instance": expected_mark,
+            "X-Avibe-Origin-Principal": "remote:usr_owner",
+        },
+        json={"text": "right home and person"},
+    )
+    assert good.status_code != 409
+
+    # 4. Absent headers pass unchanged (old tab, older App, CLI) -> never 409.
+    no_headers = remote_client.put(
+        "/api/sessions/ses_missing/draft",
+        headers=base_headers,
+        json={"text": "from old tab or cli"},
+    )
+    assert no_headers.status_code != 409
+

@@ -1,6 +1,7 @@
 import {
   canSendWorkForOrigin,
   getConfirmedHomeIdentity,
+  hasDocumentBeenAnswered,
   isDocumentHomeMismatched,
   isRemoteHostContext,
   LOCAL_HOME_MARK,
@@ -58,13 +59,8 @@ type DraftEntry = {
   serverEpoch: number;
   /** Originating home+person recorded when this draft was created, or null for unmarked legacy/local work. */
   origin: HomeIdentity | null;
-  /** True when a first legacy v1 -> marked v2 migration hit quota and must
-   *  retire v1 once a later marked write is confirmed persisted. */
-  pendingLegacyRetire?: boolean;
-  /** Bare principal observed when an edit was held in memory before live
-   *  `/api/session` named the home (e.g. legacy v2 boot replay). Used so the
-   *  deferred flush stamps only if the same person confirms. */
-  provisionalPrincipal?: string | null;
+  /** Made before any session answer in this document: waits in memory for it. */
+  unanswered?: boolean;
 };
 
 const LOCAL_CACHE_COALESCE_MS = 150;
@@ -99,12 +95,12 @@ export class SessionDraftPersistence {
   private sealed = false;
 
   private readonly onPageHide = (): void => {
-    this.flushAllLocalCache();
+    this.flushAllLocalCache(true);
   };
 
   private readonly onVisibilityChange = (): void => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      this.flushAllLocalCache();
+      this.flushAllLocalCache(true);
     }
   };
 
@@ -156,10 +152,7 @@ export class SessionDraftPersistence {
    *  /api/session confirmed Bob on the same home). */
   reconcileInMemoryForIdentity(expected: HomeIdentity): void {
     for (const entry of this.entries.values()) {
-      if (
-        (entry.origin && !sameHomeIdentity(entry.origin, expected))
-        || (entry.provisionalPrincipal && entry.provisionalPrincipal !== expected.principal)
-      ) {
+      if (entry.origin && !sameHomeIdentity(entry.origin, expected)) {
         this.dropInMemoryForIdentityChange();
         return;
       }
@@ -240,10 +233,7 @@ export class SessionDraftPersistence {
         rebaseOnConflictServerText,
         serverEpoch: current.serverEpoch,
         origin: current.origin,
-        ...(current.pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
-        ...(current.provisionalPrincipal !== undefined && isRemoteHostContext()
-          ? { provisionalPrincipal: current.provisionalPrincipal }
-          : {}),
+        ...(current.unanswered ? { unanswered: true } : {}),
       };
       this.entries.set(sessionId, nextEntry);
       if (!text || resolvesConflict) {
@@ -254,7 +244,7 @@ export class SessionDraftPersistence {
       return;
     }
 
-    const writeBlockedUntilConfirmed = entryOrigin === undefined && isRemoteHostContext();
+    const unanswered = isRemoteHostContext() && !hasDocumentBeenAnswered();
     const local = this.localCache.writeDirty(
       sessionId,
       text,
@@ -263,25 +253,18 @@ export class SessionDraftPersistence {
       rebaseOnConflict,
       rebaseOnConflictServerText,
       entryOrigin,
+      unanswered,
     );
-    let pendingLegacyRetire = current?.pendingLegacyRetire ?? false;
-    if (upgradingLegacyDraft || pendingLegacyRetire) {
-      pendingLegacyRetire = !this.localCache.clearLegacySessionIfPersisted(
-        sessionId,
-        local.mutationId,
-        entryOrigin,
-      );
+    if (!unanswered && upgradingLegacyDraft) {
+      this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entryOrigin);
     }
-    if (remoteStamp) {
+    if (remoteStamp && !unanswered) {
       sessionDraftAttachmentsCache.stampLegacyIfPresent(sessionId, remoteStamp);
     }
     this.cancelSessionLocalFlush(sessionId);
-    if (writeBlockedUntilConfirmed) {
+    if (unanswered) {
       this.attachLifecycleListeners();
     }
-    const bareProvisionalPrincipal = writeBlockedUntilConfirmed
-      ? (parseOwnerKey(getLocalSnapshotPrincipal())?.principal ?? getLocalSnapshotPrincipal())
-      : undefined;
     this.entries.set(sessionId, {
       revision: (current?.revision ?? 0) + 1,
       text,
@@ -294,13 +277,12 @@ export class SessionDraftPersistence {
       // edit onto the revision returned by the conflict and resume CAS writes.
       conflict: resolvesConflict ? false : current?.conflict ?? false,
       localOwned: true,
-      localWritePending: writeBlockedUntilConfirmed,
+      localWritePending: unanswered,
       rebaseOnConflict,
       rebaseOnConflictServerText,
       serverEpoch: current?.serverEpoch ?? this.serverEpochs.get(sessionId) ?? 0,
       origin: entryOrigin === undefined ? null : originOfDraftRecord(local),
-      ...(pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
-      ...(bareProvisionalPrincipal !== undefined ? { provisionalPrincipal: bareProvisionalPrincipal } : {}),
+      ...(unanswered ? { unanswered: true } : {}),
     });
   }
 
@@ -612,7 +594,6 @@ export class SessionDraftPersistence {
     write: DraftSave,
   ): Promise<SessionDraftSaveResult> {
     if (entry.conflict) return Promise.resolve({ ok: false, conflict: true });
-    if (entry.provisionalPrincipal !== undefined) return Promise.resolve({ ok: false });
     if (!canSendWorkForOrigin(entry.origin)) {
       return Promise.resolve({ ok: false });
     }
@@ -740,11 +721,6 @@ export class SessionDraftPersistence {
         current.baseUpdatedAt = server.updatedAt;
         this.cancelSessionLocalFlush(sessionId);
         current.localWritePending = false;
-        const hadPendingLegacyRetire = Boolean(current.pendingLegacyRetire);
-        if (hadPendingLegacyRetire) {
-          this.localCache.retireLegacySession(sessionId, current.origin);
-          current.pendingLegacyRetire = false;
-        }
         this.localCache.acknowledge(
           sessionId,
           current.localId,
@@ -752,9 +728,6 @@ export class SessionDraftPersistence {
           server.updatedAt,
           current.origin,
         );
-        if (hadPendingLegacyRetire) {
-          this.localCache.writeClean(sessionId, server.text, server.updatedAt, current.origin);
-        }
         this.cleanupSuccessfulEntry(sessionId);
       } else if (current.dirty && !current.conflict) {
         // A newer edit was made while this request was in flight. Advance only
@@ -978,7 +951,7 @@ export class SessionDraftPersistence {
     this.flushTimers.clear();
   }
 
-  private flushSessionLocalCache(sessionId: string): void {
+  private flushSessionLocalCache(sessionId: string, leaving = false): void {
     const existing = this.flushTimers.get(sessionId);
     if (existing !== undefined) {
       clearTimeout(existing);
@@ -992,33 +965,17 @@ export class SessionDraftPersistence {
     this.observeInvalidation(sessionId);
     const entry = this.entries.get(sessionId);
     if (!entry || !entry.localWritePending || !entry.dirty || !entry.localId) return;
-    let upgradingHeldEdit = false;
-    if (entry.provisionalPrincipal !== undefined && !isRemoteHostContext()) {
-      // A non-remote (LAN/local) session confirmed: release the provisional hold
-      // so the draft persists locally and resumes autosaving normally.
-      entry.provisionalPrincipal = undefined;
-    }
-    if (entry.origin === null && isRemoteHostContext()) {
+    let wasUnanswered = false;
+    if (entry.unanswered) {
       const confirmed = getConfirmedHomeIdentity();
-      const display = parseOwnerKey(getLocalSnapshotPrincipal());
-      const remoteStamp =
-        (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK ? confirmed : null)
-        ?? (display && display.homeMark !== LOCAL_HOME_MARK ? display : null);
-      if (!remoteStamp) {
-        // Still awaiting live /api/session home confirmation on a legacy v2 boot
-        // replay: retain localWritePending so confirmation flushes it promptly.
-        return;
-      }
-      if (entry.provisionalPrincipal && entry.provisionalPrincipal !== remoteStamp.principal) {
-        // Confirmed reader differs from the provisional v2 replay reader:
-        // remove the mismatched provisional entry from active sync so it is
-        // never treated as legacy work or uploaded under the new reader.
+      if (confirmed && entry.origin && !sameHomeIdentity(entry.origin, confirmed)) {
+        // Another reader than the replayed page's: what was made on that page goes with it.
         this.entries.delete(sessionId);
         return;
       }
-      entry.origin = remoteStamp;
-      entry.provisionalPrincipal = undefined;
-      upgradingHeldEdit = true;
+      if (isRemoteHostContext() && !confirmed && !leaving) return;
+      entry.unanswered = false;
+      wasUnanswered = true;
     }
     entry.localWritePending = false;
     const local = this.localCache.writeDirty(
@@ -1031,24 +988,18 @@ export class SessionDraftPersistence {
       entry.origin,
     );
     entry.localId = local.mutationId;
-    if (entry.pendingLegacyRetire || upgradingHeldEdit) {
-      if (this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entry.origin)) {
-        entry.pendingLegacyRetire = false;
-      } else {
-        entry.pendingLegacyRetire = true;
-      }
-    }
-    if (upgradingHeldEdit && entry.origin) {
+    if (wasUnanswered && entry.origin) {
+      this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entry.origin);
       sessionDraftAttachmentsCache.stampLegacyIfPresent(sessionId, entry.origin);
     }
   }
 
-  private flushAllLocalCache(): void {
+  private flushAllLocalCache(leaving = false): void {
     for (const sessionId of [...this.flushTimers.keys()]) {
-      this.flushSessionLocalCache(sessionId);
+      this.flushSessionLocalCache(sessionId, leaving);
     }
     for (const [sessionId, entry] of this.entries) {
-      if (entry.localWritePending) this.flushSessionLocalCache(sessionId);
+      if (entry.localWritePending) this.flushSessionLocalCache(sessionId, leaving);
     }
   }
 

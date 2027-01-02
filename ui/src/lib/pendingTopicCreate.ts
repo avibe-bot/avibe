@@ -26,7 +26,6 @@ import {
   isSameReaderOwner,
   LOCAL_HOME_MARK,
   parseOwnerKey,
-  unmarkedWorkDisposition,
   type HomeIdentity,
 } from '@/lib/homeIdentity';
 import {
@@ -88,11 +87,7 @@ function readLegacyNewTopicUncertain(
     if (!remoteScope && isRemoteHostContext()) return null;
     const raw =
       (remoteScope ? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, remoteScope)) : null)
-      ?? (
-        !remoteScope || unmarkedWorkDisposition() === 'legacy-passthrough'
-          ? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, null))
-          : null
-      );
+      ?? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, null));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingLegacyUncertain>;
     if (typeof parsed.sessionId === 'string' && parsed.sessionId.length > 0 && typeof parsed.error === 'string') {
@@ -108,14 +103,8 @@ function clearLegacyNewTopicUncertain(partner: string | null, projectId: string 
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       const remoteScope = activeRemoteScope();
-      if (remoteScope) {
-        window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, remoteScope));
-        if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-          window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, null));
-        }
-      } else {
-        window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, null));
-      }
+      if (remoteScope) window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, remoteScope));
+      window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, null));
     }
   } catch {
     // Ignore restricted/private storage errors.
@@ -135,11 +124,9 @@ function readLegacyNewTopicDraft(
       if (typeof marked === 'string' && marked.length > 0) {
         return { text: marked, isLegacyScope: false };
       }
-      if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-        const legacy = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null));
-        if (typeof legacy === 'string' && legacy.length > 0) {
-          return { text: legacy, isLegacyScope: true };
-        }
+      const legacy = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null));
+      if (typeof legacy === 'string' && legacy.length > 0) {
+        return { text: legacy, isLegacyScope: true };
       }
       return null;
     }
@@ -163,16 +150,11 @@ function savePendingDraftForRecovery(
     if (typeof window === 'undefined' || !window.sessionStorage) return;
     const remoteScope = activeRemoteScope();
     if (!remoteScope && isRemoteHostContext()) return;
-    const preserveLegacy = useLegacyScope && unmarkedWorkDisposition() === 'legacy-passthrough';
-    const key = draftStorageKeyFor(partner, projectId, preserveLegacy ? null : remoteScope);
+    const key = draftStorageKeyFor(partner, projectId, useLegacyScope ? null : remoteScope);
     if (!text.trim()) {
       window.sessionStorage.removeItem(key);
-      if (remoteScope) {
-        window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
-        if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-          window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
-        }
-      }
+      if (remoteScope) window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
+      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
     } else {
       window.sessionStorage.setItem(key, text);
     }
@@ -185,14 +167,8 @@ function clearPendingDraftRecovery(partner: string | null, projectId: string | n
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       const remoteScope = activeRemoteScope();
-      if (remoteScope) {
-        window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
-        if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-          window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
-        }
-      } else {
-        window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
-      }
+      if (remoteScope) window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
+      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
     }
   } catch {
     // Ignore restricted/private storage errors.
@@ -311,7 +287,7 @@ function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string
           const rest = key.slice(MARKED_UNCERTAIN_KEY_PREFIX.length);
           return rest === seg || rest.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
         }
-        return unmarkedWorkDisposition() === 'legacy-passthrough';
+        return true;
       });
     } else {
       clearStoredDraftKeys((key) => key.startsWith(LEGACY_DRAFT_KEY_PREFIX) || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX));

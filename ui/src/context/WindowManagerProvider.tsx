@@ -3,13 +3,6 @@ import { useTranslation } from 'react-i18next';
 
 import { APP_REGISTRY, type AppId } from '../apps/registry';
 import { registerNativeWindowCloseConfirmation } from '../apps/nativeWindowCloseGuard';
-import { useInstanceAuthorization } from './InstanceAuthorizationContext';
-import { isSameReaderOwner, LOCAL_HOME_MARK, ownerKeyOf } from '../lib/homeIdentity';
-import {
-  OWNER_SCOPED_CACHE_OWNER_KEY,
-  reconcileOwnerScopedServerKeys,
-  subscribeWorkspaceOwnerCleared,
-} from '../lib/localSnapshots';
 import {
   WINDOW_RESTORE_PARAM,
   loadWorkbenchWindows,
@@ -78,12 +71,6 @@ export const WindowManagerProvider: React.FC<{
   onWindowForeground,
   isAppAllowed,
 }) => {
-  const auth = useInstanceAuthorization();
-  const activeWorkspaceOwner = auth.readerPrincipal && auth.homeMark && auth.homeMark !== LOCAL_HOME_MARK
-    ? ownerKeyOf({ homeMark: auth.homeMark, principal: auth.readerPrincipal })
-    : (auth.readerPrincipal ?? null);
-  const activeWorkspaceOwnerRef = useLatestRef(activeWorkspaceOwner);
-
   // Through a ref: `focus` and `openApp` are part of the context value every window
   // consumes, so their identity must not change each time the shell recomputes its
   // exit route.
@@ -98,12 +85,8 @@ export const WindowManagerProvider: React.FC<{
 
   // Load the persisted layout and seed the id/z/open sequences past the restored maxima (idempotent)
   // so new windows don't collide with, or open behind, restored ones.
-  // Reconcile workspace ownership synchronously BEFORE reading storage so switching homes
-  // or accounts on the same browser origin empties the previous owner's windows first.
   const loadAndSeed = (allow?: (appId: AppId) => boolean): WindowInstance[] => {
-    const owner = activeWorkspaceOwnerRef.current;
-    reconcileOwnerScopedServerKeys(owner);
-    const allRestored = loadWorkbenchWindows(owner);
+    const allRestored = loadWorkbenchWindows();
     const restored = allow ? allRestored.filter((w) => allow(w.appId)) : allRestored;
     for (const w of restored) {
       const n = Number.parseInt(w.id.slice(4), 10); // strip the validated "win-" prefix
@@ -211,44 +194,16 @@ export const WindowManagerProvider: React.FC<{
       saveTimer.current = null;
     }
     if (!sharesWorkbenchLayout(standalone, isDesktopViewport())) return;
-    saveWorkbenchWindows(buildSnapshot(), activeWorkspaceOwnerRef.current);
-  }, [activeWorkspaceOwnerRef, buildSnapshot, standalone]);
+    saveWorkbenchWindows(buildSnapshot());
+  }, [buildSnapshot, standalone]);
   const scheduleSave = useCallback(() => {
     if (!sharesWorkbenchLayout(standalone, isDesktopViewport())) return;
     if (saveTimer.current !== null) clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null;
-      saveWorkbenchWindows(buildSnapshot(), activeWorkspaceOwnerRef.current);
+      saveWorkbenchWindows(buildSnapshot());
     }, 400);
-  }, [activeWorkspaceOwnerRef, buildSnapshot, standalone]);
-
-  // If another home or reader takes over (in this tab OR another tab) or
-  // sign-out runs while windows are mounted, cancel any pending layout save
-  // and drop every restored window so old paths/layouts are never re-persisted.
-  useEffect(() => {
-    const resetMountedWindows = () => {
-      if (saveTimer.current !== null) {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = null;
-      }
-      windowsRef.current = [];
-      setWindows([]);
-      setFocusedId(null);
-    };
-    const stopLocal = subscribeWorkspaceOwnerCleared(resetMountedWindows);
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== OWNER_SCOPED_CACHE_OWNER_KEY) return;
-      const myOwner = activeWorkspaceOwnerRef.current;
-      if (!event.newValue || (myOwner && !isSameReaderOwner(event.newValue, myOwner))) {
-        resetMountedWindows();
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => {
-      stopLocal();
-      window.removeEventListener('storage', onStorage);
-    };
-  }, [activeWorkspaceOwnerRef, windowsRef]);
+  }, [buildSnapshot, standalone]);
 
   const confirmClose = useCallback((id: string): boolean => {
     const message = closeGuards.current.get(id)?.();

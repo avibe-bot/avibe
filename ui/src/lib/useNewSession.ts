@@ -544,7 +544,6 @@ export function useNewSession({
           : null;
         try {
           const send = await prepareWorkSendOrigin({
-            fallbackOwnerKey: getLocalSnapshotPrincipal(),
             signal: postAbort?.signal,
           });
           response = send.allowed

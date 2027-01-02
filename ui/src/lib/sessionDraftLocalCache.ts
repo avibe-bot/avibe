@@ -7,7 +7,6 @@ import {
   isValidHomeIdentity,
   LOCAL_HOME_MARK,
   parseOwnerKey,
-  unmarkedWorkDisposition,
   type HomeIdentity,
 } from './homeIdentity';
 import { getLocalSnapshotPrincipal } from './localSnapshots';
@@ -22,9 +21,7 @@ export type SessionDraftCacheRecord = {
   savedAt: number;
   rebaseOnConflict?: boolean;
   rebaseOnConflictServerText?: string;
-  /** Fixed-label digest of the Avibe home this draft was written for (absent on legacy unmarked/local records). */
   homeMark?: string;
-  /** Reader principal this draft was written for (absent on legacy unmarked/local records). */
   principal?: string;
 };
 
@@ -33,16 +30,18 @@ type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 type CreateId = () => string;
 type Now = () => number;
 
-// Legacy v1 prefixes (unmarked pre-update work, and unchanged 127.0.0.1 loopback drafts).
 export const SESSION_DRAFT_STORAGE_PREFIX = 'avibe.session-draft.v1.';
 export const SESSION_DRAFT_MUTATION_PREFIX = 'avibe.session-draft-mutation.v1.';
 export const SESSION_DRAFT_INVALIDATION_PREFIX = 'avibe.session-draft-invalidation.v1.';
-
-// Marked v2 prefixes for remote home+person-bound drafts. Every prefix still starts with
-// ``avibe.session-draft`` so Desktop WebView carry-over (UNSENT) preserves them unchanged.
 export const SESSION_DRAFT_MARKED_STORAGE_PREFIX = 'avibe.session-draft.v2.';
 export const SESSION_DRAFT_MARKED_MUTATION_PREFIX = 'avibe.session-draft-mutation.v2.';
 export const SESSION_DRAFT_MARKED_INVALIDATION_PREFIX = 'avibe.session-draft-invalidation.v2.';
+
+const PREFIXES = {
+  storage: [SESSION_DRAFT_STORAGE_PREFIX, SESSION_DRAFT_MARKED_STORAGE_PREFIX],
+  mutation: [SESSION_DRAFT_MUTATION_PREFIX, SESSION_DRAFT_MARKED_MUTATION_PREFIX],
+  invalidation: [SESSION_DRAFT_INVALIDATION_PREFIX, SESSION_DRAFT_MARKED_INVALIDATION_PREFIX],
+} as const;
 
 function defaultId(): string {
   return globalThis.crypto?.randomUUID?.()
@@ -50,11 +49,9 @@ function defaultId(): string {
 }
 
 export function originOfDraftRecord(record: SessionDraftCacheRecord | null | undefined): HomeIdentity | null {
-  if (!record) return null;
-  if (typeof record.homeMark === 'string' && record.homeMark && typeof record.principal === 'string' && record.principal) {
-    return { homeMark: record.homeMark, principal: record.principal };
-  }
-  return null;
+  return record && typeof record.homeMark === 'string' && record.homeMark && typeof record.principal === 'string' && record.principal
+    ? { homeMark: record.homeMark, principal: record.principal }
+    : null;
 }
 
 function parseRecord(raw: string | null): SessionDraftCacheRecord | null {
@@ -62,28 +59,17 @@ function parseRecord(raw: string | null): SessionDraftCacheRecord | null {
   try {
     const value = JSON.parse(raw) as Partial<SessionDraftCacheRecord>;
     const hasHome = value.homeMark !== undefined;
-    const hasPrincipal = value.principal !== undefined;
-    // Either BOTH provenance fields are present non-empty strings (marked) or BOTH are absent (legacy).
-    if (hasHome !== hasPrincipal) return null;
-    if (hasHome && (typeof value.homeMark !== 'string' || !value.homeMark)) return null;
-    if (hasPrincipal && (typeof value.principal !== 'string' || !value.principal)) return null;
+    if (hasHome !== (value.principal !== undefined)) return null;
+    if (hasHome && (typeof value.homeMark !== 'string' || !value.homeMark || typeof value.principal !== 'string' || !value.principal)) return null;
     if (
       value.version !== 1
       || typeof value.text !== 'string'
       || (value.serverUpdatedAt !== null && typeof value.serverUpdatedAt !== 'string')
       || typeof value.dirty !== 'boolean'
-      || typeof value.mutationId !== 'string'
-      || !value.mutationId
-      || typeof value.savedAt !== 'number'
-      || !Number.isFinite(value.savedAt)
+      || typeof value.mutationId !== 'string' || !value.mutationId
+      || typeof value.savedAt !== 'number' || !Number.isFinite(value.savedAt)
       || (value.rebaseOnConflict !== undefined && typeof value.rebaseOnConflict !== 'boolean')
-      || (
-        value.rebaseOnConflictServerText !== undefined
-        && (
-          typeof value.rebaseOnConflictServerText !== 'string'
-          || value.rebaseOnConflict !== true
-        )
-      )
+      || (value.rebaseOnConflictServerText !== undefined && (typeof value.rebaseOnConflictServerText !== 'string' || value.rebaseOnConflict !== true))
     ) {
       return null;
     }
@@ -105,63 +91,37 @@ export class SessionDraftLocalCache {
   private readonly now: Now;
   private readonly memoryInvalidations = new Map<string, { token: string; persisted: boolean }>();
 
-  constructor(
-    storage?: DraftStorage,
-    createId: CreateId = defaultId,
-    now: Now = Date.now,
-  ) {
+  constructor(storage?: DraftStorage, createId: CreateId = defaultId, now: Now = Date.now) {
     this.storage = storage;
     this.createId = createId;
     this.now = now;
   }
 
-  /** Active remote home+person scope (confirmed or early-vetoed display owner), or null for loopback/unknown. */
   private activeRemoteScope(): HomeIdentity | null {
     const confirmed = getConfirmedHomeIdentity();
     if (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK) return confirmed;
     const display = parseOwnerKey(getLocalSnapshotPrincipal());
-    if (display && display.homeMark !== LOCAL_HOME_MARK) return display;
-    return null;
+    return display && display.homeMark !== LOCAL_HOME_MARK ? display : null;
   }
 
-  /** Scope for writing new drafts: uses a confirmed identity, a verified v3
-   *  display owner (matching the document home mark), or loopback. */
   private writeScope(explicit?: HomeIdentity | null): { scope: HomeIdentity | null; blocked: boolean } {
     if (explicit !== undefined) {
       if (explicit === null) return { scope: null, blocked: false };
       if (!isValidHomeIdentity(explicit)) return { scope: null, blocked: true };
       return { scope: explicit.homeMark === LOCAL_HOME_MARK ? null : explicit, blocked: false };
     }
-    const confirmed = getConfirmedHomeIdentity();
-    if (confirmed) {
-      return { scope: confirmed.homeMark === LOCAL_HOME_MARK ? null : confirmed, blocked: false };
-    }
-    const display = parseOwnerKey(getLocalSnapshotPrincipal());
-    if (display) {
-      return { scope: display.homeMark === LOCAL_HOME_MARK ? null : display, blocked: false };
-    }
-    if (isRemoteHostContext()) {
-      return { scope: null, blocked: true };
-    }
-    return { scope: null, blocked: false };
-  }
-
-  private legacyFallbackAllowed(): boolean {
-    return unmarkedWorkDisposition() === 'legacy-passthrough';
+    const active = getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal());
+    if (active) return { scope: active.homeMark === LOCAL_HOME_MARK ? null : active, blocked: false };
+    return { scope: null, blocked: isRemoteHostContext() };
   }
 
   private readForScope(target: DraftStorage, sessionId: string, scope: HomeIdentity | null): SessionDraftCacheRecord | null {
     const dirty = this.readDirtyMutations(target, sessionId, scope);
     const stored = this.readRecord(target, this.key(sessionId, scope), scope);
-    if (stored?.dirty) dirty.push(stored); // Legacy single-record cache.
-    if (dirty.length) {
-      return dirty.reduce((latest, record) => (
-        this.compareMutationOrder(record, latest) > 0
-          ? record
-          : latest
-      ));
-    }
-    return stored;
+    if (stored?.dirty) dirty.push(stored);
+    return dirty.length
+      ? dirty.reduce((latest, record) => (this.compareMutationOrder(record, latest) > 0 ? record : latest))
+      : stored;
   }
 
   read(sessionId: string): SessionDraftCacheRecord | null {
@@ -171,63 +131,26 @@ export class SessionDraftLocalCache {
     try {
       const remoteScope = this.activeRemoteScope();
       if (remoteScope) {
-        const marked = this.readForScope(target, sessionId, remoteScope);
-        if (marked) return marked;
-        return this.legacyFallbackAllowed() ? this.readForScope(target, sessionId, null) : null;
+        return this.readForScope(target, sessionId, remoteScope) ?? this.readForScope(target, sessionId, null);
       }
-      if (isRemoteHostContext()) {
-        // Before live /api/session has answered, read pre-update / local v1 drafts
-        // on every address (including LAN addresses without a named person and the
-        // first load after update) so an empty server draft cannot overwrite unsaved words.
-        if (!isLiveSessionConfirmed() && this.legacyFallbackAllowed()) {
-          return this.readForScope(target, sessionId, null);
-        }
-        return null;
-      }
+      if (isRemoteHostContext() && isLiveSessionConfirmed()) return null;
       return this.readForScope(target, sessionId, null);
     } catch {
       return null;
     }
   }
 
-  /** Remove any superseded pre-update v1 keys for ``sessionId`` ONLY after
-   *  confirming the replacement marked v2 mutation actually persisted in
-   *  storage (protecting unsaved words when localStorage hits quota).
-   *  Returns true once legacy keys have been retired (or no upgrade applied),
-   *  and false when retirement must be retried on a later persisted write. */
+  /** Remove superseded v1 keys only after the replacement marked v2 mutation persisted. */
   clearLegacySessionIfPersisted(
     sessionId: string,
     mutationId: string,
-    origin: HomeIdentity | null | undefined,
-  ): boolean {
-    if (!origin || origin.homeMark === LOCAL_HOME_MARK) return true;
-    const target = getSafeLocalStorage(this.storage);
-    if (!target) return false;
-    try {
-      const replacement = target.getItem(this.mutationKey(sessionId, mutationId, origin));
-      if (!replacement) return false;
-      target.removeItem(this.key(sessionId, null));
-      const mutPrefix = this.mutationPrefix(sessionId, null);
-      for (const key of this.keys(target)) {
-        if (key.startsWith(mutPrefix)) target.removeItem(key);
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Remove superseded pre-update v1 keys for ``sessionId`` once the server
-   *  has durably acknowledged the migrated draft (freeing quota even if
-   *  localStorage rejected the earlier v2 dirty write). */
-  retireLegacySession(
-    sessionId: string,
     origin: HomeIdentity | null | undefined,
   ): void {
     if (!origin || origin.homeMark === LOCAL_HOME_MARK) return;
     const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     try {
+      if (!target.getItem(this.mutationKey(sessionId, mutationId, origin))) return;
       target.removeItem(this.key(sessionId, null));
       const mutPrefix = this.mutationPrefix(sessionId, null);
       for (const key of this.keys(target)) {
@@ -238,7 +161,6 @@ export class SessionDraftLocalCache {
     }
   }
 
-  /** Session IDs in local storage whose latest cached draft is non-empty for the active home+person. */
   listNonEmptySessionIds(): string[] {
     const target = getSafeLocalStorage(this.storage);
     if (!target) return [];
@@ -247,42 +169,29 @@ export class SessionDraftLocalCache {
     const candidates = new Set<string>();
     try {
       const keys = this.keys(target);
-      if (remoteScope) {
-        this.collectSessionIds(keys, remoteScope, candidates);
-        if (this.legacyFallbackAllowed()) this.collectSessionIds(keys, null, candidates);
-      } else {
-        this.collectSessionIds(keys, null, candidates);
-      }
+      if (remoteScope) this.collectSessions(target, keys, remoteScope, false, candidates);
+      this.collectSessions(target, keys, null, false, candidates);
     } catch {
       return [];
     }
-    const result: string[] = [];
-    for (const sessionId of candidates) {
-      if ((this.read(sessionId)?.text ?? '').trim().length > 0) {
-        result.push(sessionId);
-      }
-    }
-    return result;
+    return [...candidates].filter((sid) => (this.read(sid)?.text ?? '').trim().length > 0);
   }
 
   readInvalidation(sessionId: string): string | null {
-    const remoteScope = this.activeRemoteScope();
-    const memKey = this.invalidationKey(sessionId, remoteScope);
+    const memKey = this.invalidationKey(sessionId, this.activeRemoteScope());
     const memory = this.memoryInvalidations.get(memKey);
     if (memory && !memory.persisted) return memory.token;
     const target = getSafeLocalStorage(this.storage);
     if (!target) return memory?.token ?? null;
     try {
-      const stored = target.getItem(memKey);
-      return stored || memory?.token || null;
+      return target.getItem(memKey) || memory?.token || null;
     } catch {
       return memory?.token ?? null;
     }
   }
 
   invalidate(sessionId: string): string {
-    const remoteScope = this.activeRemoteScope();
-    const memKey = this.invalidationKey(sessionId, remoteScope);
+    const memKey = this.invalidationKey(sessionId, this.activeRemoteScope());
     const token = this.createId();
     let persisted = false;
     try {
@@ -304,12 +213,8 @@ export class SessionDraftLocalCache {
     const sessionIds = new Set<string>();
     try {
       const keys = this.keys(target);
-      if (remoteScope) {
-        this.collectDirtySessionIds(target, keys, remoteScope, sessionIds);
-        if (this.legacyFallbackAllowed()) this.collectDirtySessionIds(target, keys, null, sessionIds);
-      } else {
-        this.collectDirtySessionIds(target, keys, null, sessionIds);
-      }
+      if (remoteScope) this.collectSessions(target, keys, remoteScope, true, sessionIds);
+      this.collectSessions(target, keys, null, true, sessionIds);
     } catch {
       return [];
     }
@@ -324,6 +229,7 @@ export class SessionDraftLocalCache {
     rebaseOnConflict = false,
     rebaseOnConflictServerText?: string,
     originOverride?: HomeIdentity | null,
+    memoryOnly = false,
   ): SessionDraftCacheRecord {
     const { scope, blocked } = this.writeScope(originOverride);
     const record: SessionDraftCacheRecord = {
@@ -334,20 +240,16 @@ export class SessionDraftLocalCache {
       mutationId: this.createId(),
       savedAt: this.now(),
       ...(rebaseOnConflict ? { rebaseOnConflict: true } : {}),
-      ...(rebaseOnConflict && rebaseOnConflictServerText !== undefined
-        ? { rebaseOnConflictServerText }
-        : {}),
+      ...(rebaseOnConflict && rebaseOnConflictServerText !== undefined ? { rebaseOnConflictServerText } : {}),
       ...(scope ? { homeMark: scope.homeMark, principal: scope.principal } : {}),
     };
-    if (blocked) return record;
+    if (blocked || memoryOnly) return record;
     try {
       const target = getSafeLocalStorage(this.storage);
       target?.setItem(this.mutationKey(sessionId, record.mutationId, scope), JSON.stringify(storedDraft(record)));
-      if (target && previousMutationId) {
-        target.removeItem(this.mutationKey(sessionId, previousMutationId, scope));
-      }
+      if (target && previousMutationId) target.removeItem(this.mutationKey(sessionId, previousMutationId, scope));
     } catch {
-      // The in-memory persistence layer still protects this tab when storage is unavailable.
+      // In-memory persistence still protects this tab when storage is unavailable.
     }
     return record;
   }
@@ -361,11 +263,7 @@ export class SessionDraftLocalCache {
     const { scope, blocked } = this.writeScope(originOverride);
     if (blocked) return null;
     if (!text) {
-      try {
-        getSafeLocalStorage(this.storage)?.removeItem(this.key(sessionId, scope));
-      } catch {
-        // Concurrent dirty mutations use separate keys and remain recoverable.
-      }
+      try { getSafeLocalStorage(this.storage)?.removeItem(this.key(sessionId, scope)); } catch { /* best-effort */ }
       return null;
     }
     return this.write(sessionId, {
@@ -379,6 +277,29 @@ export class SessionDraftLocalCache {
     }, scope);
   }
 
+  private patchDirty(
+    sessionId: string,
+    mutationId: string,
+    originOverride: HomeIdentity | null | undefined,
+    patch: (record: SessionDraftCacheRecord) => SessionDraftCacheRecord,
+  ): void {
+    const target = getSafeLocalStorage(this.storage);
+    if (!target) return;
+    const { scope, blocked } = this.writeScope(originOverride);
+    if (blocked) return;
+    try {
+      for (const candidateKey of [this.mutationKey(sessionId, mutationId, scope), this.key(sessionId, scope)]) {
+        const existing = this.readRecord(target, candidateKey, scope);
+        if (existing?.dirty && existing.mutationId === mutationId) {
+          target.setItem(candidateKey, JSON.stringify(storedDraft(patch(existing))));
+          return;
+        }
+      }
+    } catch {
+      // Best-effort cache metadata; live in-memory entry remains authoritative.
+    }
+  }
+
   rebaseDirty(
     sessionId: string,
     mutationId: string,
@@ -387,37 +308,12 @@ export class SessionDraftLocalCache {
     rebaseOnConflictServerText?: string,
     originOverride?: HomeIdentity | null,
   ): void {
-    const target = getSafeLocalStorage(this.storage);
-    if (!target) return;
-    const { scope, blocked } = this.writeScope(originOverride);
-    if (blocked) return;
-    try {
-      const mutationKey = this.mutationKey(sessionId, mutationId, scope);
-      const mutation = this.readRecord(target, mutationKey, scope);
-      if (mutation?.dirty && mutation.mutationId === mutationId) {
-        target.setItem(mutationKey, JSON.stringify(storedDraft({
-          ...mutation,
-          serverUpdatedAt,
-          rebaseOnConflict: rebaseOnConflict || undefined,
-          rebaseOnConflictServerText: rebaseOnConflict
-            ? rebaseOnConflictServerText
-            : undefined,
-        })));
-        return;
-      }
-      const legacy = this.readRecord(target, this.key(sessionId, scope), scope);
-      if (!legacy?.dirty || legacy.mutationId !== mutationId) return;
-      target.setItem(this.key(sessionId, scope), JSON.stringify(storedDraft({
-        ...legacy,
-        serverUpdatedAt,
-        rebaseOnConflict: rebaseOnConflict || undefined,
-        rebaseOnConflictServerText: rebaseOnConflict
-          ? rebaseOnConflictServerText
-          : undefined,
-      })));
-    } catch {
-      // Best-effort cache metadata; the live in-memory entry remains authoritative.
-    }
+    this.patchDirty(sessionId, mutationId, originOverride, (record) => ({
+      ...record,
+      serverUpdatedAt,
+      rebaseOnConflict: rebaseOnConflict || undefined,
+      rebaseOnConflictServerText: rebaseOnConflict ? rebaseOnConflictServerText : undefined,
+    }));
   }
 
   markRebaseOnConflict(
@@ -426,31 +322,11 @@ export class SessionDraftLocalCache {
     serverText?: string,
     originOverride?: HomeIdentity | null,
   ): void {
-    const target = getSafeLocalStorage(this.storage);
-    if (!target) return;
-    const { scope, blocked } = this.writeScope(originOverride);
-    if (blocked) return;
-    try {
-      const mutationKey = this.mutationKey(sessionId, mutationId, scope);
-      const mutation = this.readRecord(target, mutationKey, scope);
-      if (mutation?.dirty && mutation.mutationId === mutationId) {
-        target.setItem(mutationKey, JSON.stringify(storedDraft({
-          ...mutation,
-          rebaseOnConflict: true,
-          rebaseOnConflictServerText: serverText,
-        })));
-        return;
-      }
-      const legacy = this.readRecord(target, this.key(sessionId, scope), scope);
-      if (!legacy?.dirty || legacy.mutationId !== mutationId) return;
-      target.setItem(this.key(sessionId, scope), JSON.stringify(storedDraft({
-        ...legacy,
-        rebaseOnConflict: true,
-        rebaseOnConflictServerText: serverText,
-      })));
-    } catch {
-      // The live entry still carries the recovery marker in this tab.
-    }
+    this.patchDirty(sessionId, mutationId, originOverride, (record) => ({
+      ...record,
+      rebaseOnConflict: true,
+      rebaseOnConflictServerText: serverText,
+    }));
   }
 
   acknowledge(
@@ -470,39 +346,16 @@ export class SessionDraftLocalCache {
       if (mutation?.dirty && mutation.mutationId === mutationId) {
         this.retireMutationsBefore(target, sessionId, mutation, scope);
         target.removeItem(mutationKey);
-        if (!text) {
-          target.removeItem(this.key(sessionId, scope));
-          return;
-        }
-        this.write(sessionId, {
-          ...mutation,
-          text,
-          serverUpdatedAt,
-          dirty: false,
-          savedAt: this.now(),
-          rebaseOnConflict: undefined,
-          rebaseOnConflictServerText: undefined,
-        }, scope);
+        if (!text) { target.removeItem(this.key(sessionId, scope)); return; }
+        this.write(sessionId, { ...mutation, text, serverUpdatedAt, dirty: false, savedAt: this.now(), rebaseOnConflict: undefined, rebaseOnConflictServerText: undefined }, scope);
         return;
       }
-
       const legacy = this.readRecord(target, this.key(sessionId, scope), scope);
       if (!legacy || legacy.mutationId !== mutationId) return;
-      if (!text) {
-        target.removeItem(this.key(sessionId, scope));
-        return;
-      }
-      this.write(sessionId, {
-        ...legacy,
-        text,
-        serverUpdatedAt,
-        dirty: false,
-        savedAt: this.now(),
-        rebaseOnConflict: undefined,
-        rebaseOnConflictServerText: undefined,
-      }, scope);
+      if (!text) { target.removeItem(this.key(sessionId, scope)); return; }
+      this.write(sessionId, { ...legacy, text, serverUpdatedAt, dirty: false, savedAt: this.now(), rebaseOnConflict: undefined, rebaseOnConflictServerText: undefined }, scope);
     } catch {
-      // The cloud acknowledgement succeeded; a blocked cache is non-fatal.
+      // Cloud acknowledgement succeeded; blocked cache is non-fatal.
     }
   }
 
@@ -519,12 +372,11 @@ export class SessionDraftLocalCache {
         if (key.startsWith(mutPrefix)) target.removeItem(key);
       }
     } catch {
-      // Draft caching is best-effort when storage is blocked or full.
+      // Best-effort when storage is blocked or full.
     }
   }
 
-  /** Remove every draft record of the active/departing reader being forgotten (explicit sign-out/revocation).
-   *  Never removes marked records belonging to a different home. */
+  /** Remove every draft of the departing reader on sign-out without touching other homes. */
   clearAll(departingOwner?: string | null): void {
     this.memoryInvalidations.clear();
     try {
@@ -533,64 +385,40 @@ export class SessionDraftLocalCache {
       const parsedDeparting = parseOwnerKey(departingOwner);
       const remoteScope = (parsedDeparting && parsedDeparting.homeMark !== LOCAL_HOME_MARK ? parsedDeparting : null)
         ?? this.activeRemoteScope();
-      const scopePrefix = remoteScope ? this.scopeSegment(remoteScope) : null;
+      const markedPrefixes = remoteScope
+        ? (['storage', 'mutation', 'invalidation'] as const).map((kind) => this.prefixFor(kind, remoteScope))
+        : [];
       for (const key of this.keys(target)) {
         if (
           key.startsWith(SESSION_DRAFT_STORAGE_PREFIX)
           || key.startsWith(SESSION_DRAFT_MUTATION_PREFIX)
           || key.startsWith(SESSION_DRAFT_INVALIDATION_PREFIX)
-        ) {
-          // Only clear legacy unmarked v1 keys when not quarantined.
-          if (!remoteScope || this.legacyFallbackAllowed()) {
-            target.removeItem(key);
-          }
-          continue;
-        }
-        if (
-          scopePrefix
-          && (
-            key.startsWith(`${SESSION_DRAFT_MARKED_STORAGE_PREFIX}${scopePrefix}`)
-            || key.startsWith(`${SESSION_DRAFT_MARKED_MUTATION_PREFIX}${scopePrefix}`)
-            || key.startsWith(`${SESSION_DRAFT_MARKED_INVALIDATION_PREFIX}${scopePrefix}`)
-          )
+          || markedPrefixes.some((prefix) => key.startsWith(prefix))
         ) {
           target.removeItem(key);
         }
       }
     } catch {
-      // Best-effort, like every other operation on this cache.
+      // Best-effort cleanup.
     }
   }
 
-  private scopeSegment(scope: HomeIdentity): string {
-    return `${encodeURIComponent(scope.homeMark)}:${encodeURIComponent(scope.principal)}:`;
+  private prefixFor(kind: keyof typeof PREFIXES, scope: HomeIdentity | null): string {
+    if (!scope) return PREFIXES[kind][0];
+    return `${PREFIXES[kind][1]}${encodeURIComponent(scope.homeMark)}:${encodeURIComponent(scope.principal)}:`;
   }
 
-  private write(
-    sessionId: string,
-    record: SessionDraftCacheRecord,
-    scope: HomeIdentity | null,
-  ): SessionDraftCacheRecord {
-    try {
-      getSafeLocalStorage(this.storage)?.setItem(this.key(sessionId, scope), JSON.stringify(storedDraft(record)));
-    } catch {
-      // The in-memory persistence layer still protects this tab when storage is unavailable.
-    }
+  private write(sessionId: string, record: SessionDraftCacheRecord, scope: HomeIdentity | null): SessionDraftCacheRecord {
+    try { getSafeLocalStorage(this.storage)?.setItem(this.key(sessionId, scope), JSON.stringify(storedDraft(record))); } catch { /* best-effort */ }
     return record;
   }
 
   private key(sessionId: string, scope: HomeIdentity | null): string {
-    if (scope) {
-      return `${SESSION_DRAFT_MARKED_STORAGE_PREFIX}${this.scopeSegment(scope)}${encodeURIComponent(sessionId)}`;
-    }
-    return `${SESSION_DRAFT_STORAGE_PREFIX}${encodeURIComponent(sessionId)}`;
+    return `${this.prefixFor('storage', scope)}${encodeURIComponent(sessionId)}`;
   }
 
   private mutationPrefix(sessionId: string, scope: HomeIdentity | null): string {
-    if (scope) {
-      return `${SESSION_DRAFT_MARKED_MUTATION_PREFIX}${this.scopeSegment(scope)}${encodeURIComponent(sessionId)}:`;
-    }
-    return `${SESSION_DRAFT_MUTATION_PREFIX}${encodeURIComponent(sessionId)}:`;
+    return `${this.prefixFor('mutation', scope)}${encodeURIComponent(sessionId)}:`;
   }
 
   private mutationKey(sessionId: string, mutationId: string, scope: HomeIdentity | null): string {
@@ -598,112 +426,55 @@ export class SessionDraftLocalCache {
   }
 
   private invalidationKey(sessionId: string, scope: HomeIdentity | null): string {
-    if (scope) {
-      return `${SESSION_DRAFT_MARKED_INVALIDATION_PREFIX}${this.scopeSegment(scope)}${encodeURIComponent(sessionId)}`;
-    }
-    return `${SESSION_DRAFT_INVALIDATION_PREFIX}${encodeURIComponent(sessionId)}`;
+    return `${this.prefixFor('invalidation', scope)}${encodeURIComponent(sessionId)}`;
   }
 
-  private collectSessionIds(keys: string[], scope: HomeIdentity | null, out: Set<string>): void {
-    const storagePrefix = scope
-      ? `${SESSION_DRAFT_MARKED_STORAGE_PREFIX}${this.scopeSegment(scope)}`
-      : SESSION_DRAFT_STORAGE_PREFIX;
-    const mutPrefix = scope
-      ? `${SESSION_DRAFT_MARKED_MUTATION_PREFIX}${this.scopeSegment(scope)}`
-      : SESSION_DRAFT_MUTATION_PREFIX;
-    for (const key of keys) {
-      if (key.startsWith(storagePrefix)) {
-        const encoded = key.slice(storagePrefix.length);
-        if (encoded) {
-          try { out.add(decodeURIComponent(encoded)); } catch { /* ignore malformed */ }
-        }
-      } else if (key.startsWith(mutPrefix)) {
-        const rest = key.slice(mutPrefix.length);
-        const sep = rest.indexOf(':');
-        if (sep > 0) {
-          try { out.add(decodeURIComponent(rest.slice(0, sep))); } catch { /* ignore malformed */ }
-        }
-      }
-    }
-  }
-
-  private collectDirtySessionIds(
+  private collectSessions(
     target: DraftStorage,
     keys: string[],
     scope: HomeIdentity | null,
+    dirtyOnly: boolean,
     out: Set<string>,
   ): void {
-    const storagePrefix = scope
-      ? `${SESSION_DRAFT_MARKED_STORAGE_PREFIX}${this.scopeSegment(scope)}`
-      : SESSION_DRAFT_STORAGE_PREFIX;
-    const mutPrefix = scope
-      ? `${SESSION_DRAFT_MARKED_MUTATION_PREFIX}${this.scopeSegment(scope)}`
-      : SESSION_DRAFT_MUTATION_PREFIX;
+    const storagePrefix = this.prefixFor('storage', scope);
+    const mutPrefix = this.prefixFor('mutation', scope);
     for (const key of keys) {
+      let encoded: string | null = null;
       if (key.startsWith(mutPrefix)) {
-        const separator = key.indexOf(':', mutPrefix.length);
-        if (separator < 0) continue;
-        const record = this.readRecord(target, key, scope);
-        if (!record?.dirty) continue;
-        try {
-          out.add(decodeURIComponent(key.slice(mutPrefix.length, separator)));
-        } catch {
-          // Ignore malformed keys that were not written by this cache.
-        }
-        continue;
+        const sep = key.indexOf(':', mutPrefix.length);
+        if (sep > mutPrefix.length) encoded = key.slice(mutPrefix.length, sep);
+      } else if (key.startsWith(storagePrefix)) {
+        encoded = key.slice(storagePrefix.length) || null;
       }
-      if (!key.startsWith(storagePrefix)) continue;
-      const record = this.readRecord(target, key, scope);
-      if (!record?.dirty) continue;
-      try {
-        out.add(decodeURIComponent(key.slice(storagePrefix.length)));
-      } catch {
-        // Ignore malformed keys that were not written by this cache.
-      }
+      if (!encoded) continue;
+      if (dirtyOnly && !this.readRecord(target, key, scope)?.dirty) continue;
+      try { out.add(decodeURIComponent(encoded)); } catch { /* ignore malformed */ }
     }
   }
 
   private keys(target: DraftStorage): string[] {
     if (typeof target.length !== 'number' || typeof target.key !== 'function') return [];
-    return Array.from({ length: target.length }, (_, index) => target.key!(index))
-      .filter((key): key is string => Boolean(key));
+    return Array.from({ length: target.length }, (_, i) => target.key!(i)).filter((k): k is string => Boolean(k));
   }
 
-  private readRecord(
-    target: DraftStorage,
-    key: string,
-    scope: HomeIdentity | null,
-  ): SessionDraftCacheRecord | null {
+  private readRecord(target: DraftStorage, key: string, scope: HomeIdentity | null): SessionDraftCacheRecord | null {
     const raw = target.getItem(key);
     const record = parseRecord(raw);
-    if (raw && !record) {
-      target.removeItem(key);
-      return null;
-    }
-    if (!record) return null;
-    if (!recordMatchesScope(record, scope)) return null;
-    return record;
+    if (raw && !record) { target.removeItem(key); return null; }
+    return record && recordMatchesScope(record, scope) ? record : null;
   }
 
-  private readDirtyMutations(
-    target: DraftStorage,
-    sessionId: string,
-    scope: HomeIdentity | null,
-  ): SessionDraftCacheRecord[] {
+  private readDirtyMutations(target: DraftStorage, sessionId: string, scope: HomeIdentity | null): SessionDraftCacheRecord[] {
     const prefix = this.mutationPrefix(sessionId, scope);
     return this.keys(target)
-      .filter((key) => key.startsWith(prefix))
-      .map((key) => this.readRecord(target, key, scope))
-      .filter((record): record is SessionDraftCacheRecord => Boolean(record?.dirty));
+      .filter((k) => k.startsWith(prefix))
+      .map((k) => this.readRecord(target, k, scope))
+      .filter((r): r is SessionDraftCacheRecord => Boolean(r?.dirty));
   }
 
-  private compareMutationOrder(
-    left: SessionDraftCacheRecord,
-    right: SessionDraftCacheRecord,
-  ): number {
+  private compareMutationOrder(left: SessionDraftCacheRecord, right: SessionDraftCacheRecord): number {
     if (left.savedAt !== right.savedAt) return left.savedAt - right.savedAt;
-    if (left.mutationId === right.mutationId) return 0;
-    return left.mutationId > right.mutationId ? 1 : -1;
+    return left.mutationId === right.mutationId ? 0 : (left.mutationId > right.mutationId ? 1 : -1);
   }
 
   private retireMutationsBefore(
@@ -716,12 +487,7 @@ export class SessionDraftLocalCache {
     for (const key of this.keys(target)) {
       if (!key.startsWith(prefix)) continue;
       const record = this.readRecord(target, key, scope);
-      if (
-        record?.dirty
-        && this.compareMutationOrder(record, acknowledged) < 0
-      ) {
-        target.removeItem(key);
-      }
+      if (record?.dirty && this.compareMutationOrder(record, acknowledged) < 0) target.removeItem(key);
     }
   }
 }

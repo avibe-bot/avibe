@@ -3,11 +3,11 @@ import {
   HOME_REVALIDATION_WAIT_TIMEOUT_MS,
   needsHomeRevalidationWait,
   originHeadersFor,
+  UNMARKED_RECORD_HEADER,
   prepareWorkSendOrigin,
   resolveWorkSendOriginSync,
   type HomeIdentity,
 } from './homeIdentity';
-import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { apiFetch } from './apiFetch';
 import { blobToBase64 } from './blobToBase64';
 import {
@@ -114,8 +114,6 @@ export type VoiceTranscriptionDependencies = {
   dictationId?: string;
   /** Originating home+person stored on a kept voice take (null for unmarked legacy/local takes). */
   origin?: HomeIdentity | null;
-  /** Provisional owner key captured when a recording started before live `/api/session` answered. */
-  fallbackOwnerKey?: string | null;
   telemetry?: (event: VoiceTelemetryEvent) => void;
   /** The conversation this dictation is spoken into, sent with every segment (each is recognized
    *  on its own). Pass one `resolveVoiceContext` promise per dictation, so it settles once. */
@@ -392,7 +390,7 @@ const transcribeLocally = async (
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...originHeadersFor(effectiveOrigin),
+        ...(effectiveOrigin ? originHeadersFor(effectiveOrigin) : { [UNMARKED_RECORD_HEADER]: '1' }),
       },
       body: JSON.stringify({
         ...(blob
@@ -433,50 +431,6 @@ const transcribeLocally = async (
   }
 };
 
-// Originating home+person (or provisional owner key) captured when a dictation
-// segment is first queued or finalized so retrying a kept recording after
-// another reader becomes active NEVER relabels the recording under the later reader.
-type SegmentProvenance = {
-  origin?: HomeIdentity | null;
-  fallbackOwnerKey?: string | null;
-};
-const segmentOriginMap = new WeakMap<VoiceTranscriptionSegment, SegmentProvenance>();
-
-function resolveAndStampSegmentsProvenance(
-  segments: readonly VoiceTranscriptionSegment[],
-  explicitOrigin?: HomeIdentity | null,
-  explicitFallbackOwnerKey?: string | null,
-): SegmentProvenance {
-  if (explicitOrigin !== undefined || explicitFallbackOwnerKey !== undefined) {
-    const prov: SegmentProvenance = {
-      ...(explicitOrigin !== undefined ? { origin: explicitOrigin } : {}),
-      ...(explicitFallbackOwnerKey !== undefined ? { fallbackOwnerKey: explicitFallbackOwnerKey } : {}),
-    };
-    for (const seg of segments) {
-      if (!segmentOriginMap.has(seg)) segmentOriginMap.set(seg, prov);
-    }
-    return prov;
-  }
-  for (const seg of segments) {
-    const existing = segmentOriginMap.get(seg);
-    if (existing) return existing;
-  }
-  const ownerKey = getLocalSnapshotPrincipal();
-  const captured = resolveWorkSendOriginSync({
-    fallbackOwnerKey: ownerKey,
-  }).origin;
-  if (captured !== null || ownerKey) {
-    const prov: SegmentProvenance = captured !== null
-      ? { origin: captured, fallbackOwnerKey: ownerKey }
-      : { fallbackOwnerKey: ownerKey };
-    for (const seg of segments) {
-      segmentOriginMap.set(seg, prov);
-    }
-    return prov;
-  }
-  return {};
-}
-
 const requestVoiceServer = async (
   blob: Blob | null,
   dependencies: VoiceTranscriptionDependencies = {},
@@ -505,9 +459,6 @@ const requestVoiceServer = async (
     : HOME_REVALIDATION_WAIT_TIMEOUT_MS;
   const originOpts = {
     capturedOrigin: dependencies.origin,
-    fallbackOwnerKey: dependencies.fallbackOwnerKey !== undefined
-      ? dependencies.fallbackOwnerKey
-      : getLocalSnapshotPrincipal(),
     signal: timeout.signal,
     timeoutMs: waitTimeoutMs,
   };
@@ -1022,7 +973,6 @@ export class VoiceTranscriptionQueue {
 
   enqueue(segment: VoiceTranscriptionSegment): Promise<void> {
     if (segment.final) return Promise.resolve();
-    resolveAndStampSegmentsProvenance([segment], this.dependencies.origin, this.dependencies.fallbackOwnerKey);
     const task = new Promise<void>((resolve) => {
       this.pending.push({ segment, resolve });
     });
@@ -1053,17 +1003,7 @@ export class VoiceTranscriptionQueue {
 
   private async run(entry: VoiceTranscriptionQueueEntry): Promise<void> {
     try {
-      const prov = resolveAndStampSegmentsProvenance(
-        [entry.segment],
-        this.dependencies.origin,
-        this.dependencies.fallbackOwnerKey,
-      );
-      const deps: VoiceSegmentTranscriptionDependencies = {
-        ...this.dependencies,
-        ...(prov.origin !== undefined ? { origin: prov.origin } : {}),
-        ...(prov.fallbackOwnerKey !== undefined ? { fallbackOwnerKey: prov.fallbackOwnerKey } : {}),
-      };
-      await transcribeVoiceSegment(entry.segment, deps);
+      await transcribeVoiceSegment(entry.segment, this.dependencies);
     } finally {
       this.active -= 1;
       entry.resolve();
@@ -1121,17 +1061,7 @@ export const finalizeVoiceDictation = async (
   const prior = ordered.filter((segment) => !segment.final);
   // A segment that has no receipt yet (it failed, or was never sent) is sent again now, with its
   // retries: one failed minute does not void the take, and the last segment is still sent.
-  const { finalize, transcribe, ...rawRequestDependencies } = dependencies;
-  const prov = resolveAndStampSegmentsProvenance(
-    ordered,
-    rawRequestDependencies.origin,
-    rawRequestDependencies.fallbackOwnerKey,
-  );
-  const requestDependencies: VoiceTranscriptionDependencies = {
-    ...rawRequestDependencies,
-    ...(prov.origin !== undefined ? { origin: prov.origin } : {}),
-    ...(prov.fallbackOwnerKey !== undefined ? { fallbackOwnerKey: prov.fallbackOwnerKey } : {}),
-  };
+  const { finalize, transcribe, ...requestDependencies } = dependencies;
   if (prior.some((segment) => !segment.receipt)) {
     await transcribeVoiceSegments(prior, { ...requestDependencies, dictationId: input.dictationId, transcribe });
   }

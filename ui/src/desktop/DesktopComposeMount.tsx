@@ -7,7 +7,6 @@ import { ToastContext } from '../context/ToastContext';
 import { botSessionPath, MAIN_BOT_SESSION_ID } from '../lib/bots';
 import { apiFetch } from '../lib/apiFetch';
 import { prepareWorkSendOrigin } from '../lib/homeIdentity';
-import { getLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { ANSWER_RECEIVER, createAnswerReceiver } from './desktopAnswerReceiver';
 import { createReceiver, RECEIVER } from './desktopComposeReceiver';
 
@@ -48,7 +47,7 @@ export function DesktopComposeMount() {
   useEffect(() => {
     if (standalone) return;
     const receiver = createAnswerReceiver(async (path, body) => {
-      const send = await prepareWorkSendOrigin({ fallbackOwnerKey: getLocalSnapshotPrincipal() });
+      const send = await prepareWorkSendOrigin();
       if (!send.allowed) {
         return new Response(JSON.stringify({ ok: false, code: 'origin_revalidation_paused' }), {
           status: 409,

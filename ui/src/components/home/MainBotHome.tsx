@@ -11,7 +11,6 @@ import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext
 import { isBareCode, REFUSED_SEND_STATUSES, parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
 import { prepareWorkSendOrigin } from '../../lib/homeIdentity';
-import { getLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
 import { isChunkLoadError } from '../../lib/chunkLoadError';
 import { reportNativePageReloadReason } from '../../lib/native';
@@ -165,7 +164,7 @@ export function MainBotHome() {
             })),
           }
         : undefined;
-      const send = await prepareWorkSendOrigin({ fallbackOwnerKey: getLocalSnapshotPrincipal() });
+      const send = await prepareWorkSendOrigin();
       let response: Response;
       try {
         response = send.allowed

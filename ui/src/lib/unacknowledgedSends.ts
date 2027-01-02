@@ -3,7 +3,6 @@ import {
   isRemoteHostContext,
   LOCAL_HOME_MARK,
   parseOwnerKey,
-  unmarkedWorkDisposition,
   type HomeIdentity,
 } from './homeIdentity';
 import {
@@ -55,9 +54,6 @@ export type UnacknowledgedSend = {
   quote?: MessageQuote;
   passages?: QuotedPassage[];
   sentAt: number;
-  /** True when explicitly persisted during a reader-switched send refusal so
-   *  ordinary reader publication does not delete the originating reader's record. */
-  preservedRefusal?: boolean;
 };
 
 type SendStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
@@ -130,7 +126,6 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       ...(value.quote && typeof value.quote.message_id === 'string' ? { quote: value.quote } : {}),
       ...(Array.isArray(value.passages) ? { passages: value.passages } : {}),
       sentAt: value.sentAt,
-      ...(value.preservedRefusal === true ? { preservedRefusal: true } : {}),
     };
   } catch {
     return null;
@@ -181,46 +176,20 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
           ...(send.passages?.length ? { passages: send.passages } : {}),
           sentAt: Date.now(),
         };
-    getSafeLocalStorage()?.setItem(keyOf(send.sessionId, send.clientId, remoteScope), JSON.stringify(record));
+    const key = keyOf(send.sessionId, send.clientId, remoteScope);
+    recordKeys.set(send.clientId, key);
+    getSafeLocalStorage()?.setItem(key, JSON.stringify(record));
   } catch {
     // Storage full or denied: the send goes on as before, unprotected.
   }
 }
 
-/** Persist a marked v2 recovery record explicitly under ``scope`` (used when a
- *  provisional bare-principal v2 boot send was refused after a different reader
- *  confirmed on the same home so the originating reader's words stay saved
- *  under their own home+person without leaking to the new reader). */
-export function rememberSendForScope(
-  send: Omit<UnacknowledgedSend, 'version' | 'principal' | 'homeMark' | 'sentAt'>,
-  scope: HomeIdentity,
-): boolean {
-  if (!scope.homeMark || scope.homeMark === LOCAL_HOME_MARK || !scope.principal) return false;
-  try {
-    const storage = getSafeLocalStorage();
-    if (!storage) return false;
-    const record: UnacknowledgedSend = {
-      version: 2,
-      sessionId: send.sessionId,
-      clientId: send.clientId,
-      homeMark: scope.homeMark,
-      principal: scope.principal,
-      text: send.text,
-      attachments: send.attachments,
-      ...(send.quote ? { quote: send.quote } : {}),
-      ...(send.passages?.length ? { passages: send.passages } : {}),
-      sentAt: Date.now(),
-      preservedRefusal: true,
-    };
-    storage.setItem(keyOf(send.sessionId, send.clientId, scope), JSON.stringify(record));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** The send's answer arrived (or this page withdrew it): nothing is left to recover. */
+const recordKeys = new Map<string, string>();
 export function settleSend(sessionId: string, clientId: string): void {
+  const own = recordKeys.get(clientId);
+  recordKeys.delete(clientId);
+  try { if (own) getSafeLocalStorage()?.removeItem(own); } catch { /* matched against the chat again */ }
   forgetUnacknowledgedSend(sessionId, clientId);
   void inFlight.get(clientId)?.();
   inFlight.delete(clientId);
@@ -258,10 +227,6 @@ export function forgetUnacknowledgedSend(sessionId: string, clientId: string): v
     const remoteScope = activeRemoteScope();
     if (remoteScope) {
       target.removeItem(keyOf(sessionId, clientId, remoteScope));
-      if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-        target.removeItem(keyOf(sessionId, clientId, null));
-      }
-      return;
     }
     target.removeItem(keyOf(sessionId, clientId, null));
   } catch {
@@ -354,12 +319,8 @@ function storedSends(sessionId: string): UnacknowledgedSend[] {
     const found: UnacknowledgedSend[] = [];
     if (remoteScope) {
       readPrefixSends(target, sessionId, remoteScope, found);
-      if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-        readPrefixSends(target, sessionId, null, found);
-      }
-    } else {
-      readPrefixSends(target, sessionId, null, found);
     }
+    readPrefixSends(target, sessionId, null, found);
     return found.sort((left, right) => left.sentAt - right.sentAt);
   } catch {
     return [];
@@ -383,10 +344,6 @@ export function forgetSessionUnacknowledgedSends(sessionId: string): void {
   const remoteScope = activeRemoteScope();
   if (remoteScope) {
     forgetWhere(sessionPrefix(sessionId, remoteScope), () => false);
-    if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-      forgetWhere(sessionPrefix(sessionId, null), () => false);
-    }
-    return;
   }
   forgetWhere(sessionPrefix(sessionId, null), () => false);
 }
@@ -399,19 +356,12 @@ const keepOnly = (rawOwner: string | null) => {
   if (parsed) {
     forgetWhere(
       UNACKNOWLEDGED_SEND_MARKED_PREFIX,
-      (record) => (
-        record.preservedRefusal === true
-        || record.homeMark !== parsed.homeMark
-        || record.principal === parsed.principal
-      ),
+      (record) => record.homeMark !== parsed.homeMark || record.principal === parsed.principal,
     );
     return;
   }
   if (rawOwner === null) {
-    // Explicit sign-out / forget: clear active legacy v1 records if allowed, never other homes' v2 records.
-    if (unmarkedWorkDisposition() === 'legacy-passthrough' || !isRemoteHostContext()) {
-      forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
-    }
+    forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
     return;
   }
   forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, (record) => record.principal === rawOwner);
@@ -419,16 +369,12 @@ const keepOnly = (rawOwner: string | null) => {
 subscribeLocalSnapshotForget((departingOwner) => {
   const parsed = parseOwnerKey(departingOwner);
   if (parsed && parsed.homeMark !== LOCAL_HOME_MARK) {
-    // Explicit sign-out / revocation: clear ONLY this departing reader's v2 sends
-    // (preserving every other home's v2 records intact).
     forgetWhere(
       UNACKNOWLEDGED_SEND_MARKED_PREFIX,
       (record) => !(record.homeMark === parsed.homeMark && record.principal === parsed.principal),
     );
   }
-  if (unmarkedWorkDisposition() === 'legacy-passthrough' || !isRemoteHostContext()) {
-    forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
-  }
+  forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
 });
 subscribeLocalSnapshotPrincipal((next) => {
   if (next) keepOnly(next);

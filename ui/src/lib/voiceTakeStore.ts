@@ -27,7 +27,6 @@
 
 import {
   parseOwnerKey,
-  unmarkedWorkDisposition,
   type HomeIdentity,
 } from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
@@ -40,12 +39,18 @@ import {
 import {
   HOME_VOICE_SIGNOUT_GEN_PREFIX,
   readHomeVoiceSignOutGeneration,
+  readKnownSignOutGeneration,
   readSignOutGeneration,
-  readSignOutHomeMarkForGeneration,
   SIGN_OUT_GENERATION_KEY,
+  syncKnownSignOutGeneration,
 } from './signOutGeneration';
 
-const DB_NAME = 'avibe-voice-takes';
+// Legacy/local recordings stay in `avibe-voice-takes` (matching previous releases).
+// Marked remote recordings live in their own IndexedDB database `avibe-voice-takes-v2`
+// so reverting to a release that deletes unrecognised principals from `avibe-voice-takes`
+// (or an old tab left open across the update) never destroys marked recordings.
+const LEGACY_DB_NAME = 'avibe-voice-takes';
+const MARKED_DB_NAME = 'avibe-voice-takes-v2';
 const DB_VERSION = 1;
 const TAKES = 'takes';
 const SEGMENTS = 'segments';
@@ -97,7 +102,13 @@ export type VoiceTake = {
   origin?: HomeIdentity | null;
 };
 
-type StoredTake = VoiceTake & { principal: string; generation: number };
+type StoredTake = VoiceTake & {
+  principal: string;
+  generation: number;
+  /** Global `SIGN_OUT_GENERATION_KEY` when stored in `avibe-voice-takes-v2`; used to
+   *  detect and remove takes if an older release signed out while this release was absent. */
+  globalGeneration?: number;
+};
 type StoredSegment = { id: [string, number]; take: string; audio: ArrayBuffer | null };
 
 export const voiceTakeDurationMs = (take: Pick<VoiceTake, 'segments'>): number => {
@@ -115,25 +126,10 @@ function readGeneration(): number {
   }
 }
 
-// Document-local ephemeral fence epochs per homeMark used when another tab
-// signed out while localStorage was full and could not persist the per-home
-// generation key. Kept separate from persisted `record.generation` so new
-// recordings after re-sign-in remain recoverable across reloads.
-const localHomeFenceEpochs = new Map<string, number>();
-
 function readGenerationFor(owner: string | null): number {
   const parsed = parseOwnerKey(owner);
   if (parsed) return readHomeVoiceSignOutGeneration(parsed.homeMark);
   return readGeneration();
-}
-
-function localFenceEpochFor(owner: string | null): number {
-  const parsed = parseOwnerKey(owner);
-  return parsed ? (localHomeFenceEpochs.get(parsed.homeMark) ?? 0) : 0;
-}
-
-function bumpLocalHomeFence(homeMark: string): void {
-  localHomeFenceEpochs.set(homeMark, (localHomeFenceEpochs.get(homeMark) ?? 0) + 1);
 }
 
 // The sign-out generation when this document last named its reader: a write is fenced to it, so
@@ -141,12 +137,11 @@ function bumpLocalHomeFence(homeMark: string): void {
 // already-named owner if the store loaded lazily after authorization, while keeping the global
 // cleanup counter separate.
 let principalGeneration = readGenerationFor(getLocalSnapshotPrincipal());
-let principalLocalFenceEpoch = localFenceEpochFor(getLocalSnapshotPrincipal());
 // The global sign-out generation whose sign-out this document has already wiped for.
 let wipedGeneration = readGeneration();
 
-const openDb = createIndexedDbOpener({
-  name: DB_NAME,
+const createVoiceDbOpener = (name: string) => createIndexedDbOpener({
+  name,
   version: DB_VERSION,
   onUpgrade: (db) => {
     if (!db.objectStoreNames.contains(TAKES)) db.createObjectStore(TAKES, { keyPath: 'id' });
@@ -155,6 +150,11 @@ const openDb = createIndexedDbOpener({
     }
   },
 });
+
+const openLegacyDb = createVoiceDbOpener(LEGACY_DB_NAME);
+const openMarkedDb = createVoiceDbOpener(MARKED_DB_NAME);
+
+const isMarkedOwner = (owner: string | null): boolean => parseOwnerKey(owner) !== null;
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -171,11 +171,12 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-async function withStores<T>(
+async function withDbStores<T>(
+  opener: () => Promise<IDBDatabase | null>,
   mode: IDBTransactionMode,
   run: (takes: IDBObjectStore, segments: IDBObjectStore) => Promise<T> | T,
 ): Promise<T | null> {
-  const db = await openDb();
+  const db = await opener();
   if (!db) return null;
   try {
     const tx = db.transaction([TAKES, SEGMENTS], mode);
@@ -186,6 +187,9 @@ async function withStores<T>(
     return null;
   }
 }
+
+const openersForOwner = (owner: string): Array<() => Promise<IDBDatabase | null>> =>
+  isMarkedOwner(owner) ? [openMarkedDb, openLegacyDb] : [openLegacyDb];
 
 const notifyHere = () => {
   for (const listener of listeners) {
@@ -200,22 +204,12 @@ const notifyHere = () => {
 // Other documents of this origin (the pet window, another tab) hear about every change too.
 const channel = (() => {
   try {
-    return typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(DB_NAME);
+    return typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(LEGACY_DB_NAME);
   } catch {
     return null;
   }
 })();
-if (channel) {
-  channel.onmessage = (event) => {
-    const data = event?.data as { type?: unknown; homeMark?: unknown } | undefined;
-    if (data && typeof data === 'object' && data.type === 'home-sign-out' && typeof data.homeMark === 'string' && data.homeMark) {
-      bumpLocalHomeFence(data.homeMark);
-      void noteHomeSignOut(data.homeMark).finally(notifyHere);
-      return;
-    }
-    notifyHere();
-  };
-}
+if (channel) channel.onmessage = () => notifyHere();
 
 const notify = () => {
   notifyHere();
@@ -231,65 +225,49 @@ function deleteTakeIn(takes: IDBObjectStore, segments: IDBObjectStore, id: strin
   segments.delete(IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]));
 }
 
+/** True when a release that does not know `avibe-voice-takes-v2` bumped the
+ *  shared `SIGN_OUT_GENERATION_KEY` since the last sign-out recorded by this release. */
+function hasUnrecognizedOldVersionSignOut(): boolean {
+  return readSignOutGeneration() > readKnownSignOutGeneration();
+}
+
 /** Whether a stored take may be read or written by the current reader. */
 function owned(record: StoredTake | undefined, owner: string): record is StoredTake {
   if (record === undefined) return false;
   if (record.generation !== readGenerationFor(record.principal)) return false;
-  if (record.principal === owner) return true;
-  if (unmarkedWorkDisposition() === 'legacy-passthrough') {
-    const parsedOwner = parseOwnerKey(owner);
-    if (parsedOwner && !parseOwnerKey(record.principal) && record.principal === parsedOwner.principal) {
-      return true;
-    }
+  // If an older build ran a sign-out while this build was absent, refuse to show
+  // any marked take written before that sign-out immediately (even before cleanup finishes).
+  if (isMarkedOwner(record.principal) && hasUnrecognizedOldVersionSignOut()) {
+    if ((record.globalGeneration ?? 0) < readSignOutGeneration()) return false;
   }
-  return false;
+  if (record.principal === owner) return true;
+  const parsedOwner = parseOwnerKey(owner);
+  return Boolean(parsedOwner && !parseOwnerKey(record.principal) && record.principal === parsedOwner.principal);
 }
 
 function hydrateVoiceTake(record: StoredTake): VoiceTake {
-  const { principal, generation: _generation, ...rest } = record;
+  const { principal, generation: _generation, globalGeneration: _globalGen, ...rest } = record;
   return { ...rest, origin: parseOwnerKey(principal) };
 }
 
 /** Who may write, and under which sign-out generation: a writer holds this from when its take
  *  begins, and every write it makes must still match it. */
-export type VoiceTakeFence = { principal: string; generation: number; localEpoch?: number };
+export type VoiceTakeFence = { principal: string; generation: number };
 
 /** The current reader's fence, or null while the reader is unknown or after a sign-out (in any
  *  tab) since this document last named it. */
 export function voiceTakeFence(): VoiceTakeFence | null {
   const principal = getLocalSnapshotPrincipal();
   const generation = readGenerationFor(principal);
-  const localEpoch = localFenceEpochFor(principal);
-  if (!principal || principalGeneration !== generation || principalLocalFenceEpoch !== localEpoch) return null;
-  return { principal, generation, localEpoch };
+  if (!principal || principalGeneration !== generation) return null;
+  return { principal, generation };
 }
 
-/** The fence's reader, while the fence still holds. Allows a verified bare ->
- *  composite same-reader upgrade (`remote:alice` -> `homeMark\0remote:alice`)
- *  when the first post-update `/api/session` confirms the same person without
- *  weakening account-change or sign-out fences. */
+/** The fence's reader, while the fence still holds. */
 function writer(fence: VoiceTakeFence | null = voiceTakeFence()): string | null {
   const current = voiceTakeFence();
-  if (!fence || !current) return null;
-  if (current.principal === fence.principal) {
-    if (
-      current.generation !== fence.generation
-      || (fence.localEpoch ?? 0) !== (current.localEpoch ?? 0)
-    ) {
-      return null;
-    }
-    return fence.principal;
-  }
-  const parsedCurrent = parseOwnerKey(current.principal);
-  if (
-    parseOwnerKey(fence.principal) === null
-    && parsedCurrent?.principal === fence.principal
-    && readGeneration() === fence.generation
-    && (fence.localEpoch ?? 0) === (current.localEpoch ?? 0)
-  ) {
-    return current.principal;
-  }
-  return null;
+  if (!fence || !current || current.principal !== fence.principal || current.generation !== fence.generation) return null;
+  return fence.principal;
 }
 
 /**
@@ -300,7 +278,8 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
   const activeFence = fence === undefined ? voiceTakeFence() : fence;
   const owner = writer(activeFence);
   if (!owner || !activeFence) return false;
-  const saved = await withStores('readwrite', async (takes, segments) => {
+  const targetOpener = isMarkedOwner(owner) ? openMarkedDb : openLegacyDb;
+  const saved = await withDbStores(targetOpener, 'readwrite', async (takes, segments) => {
     const all = (await settle(takes.getAll() as IDBRequest<StoredTake[]>)).filter((record) => owned(record, owner));
     // Re-check the writer fence after awaiting IndexedDB so a sign-out during
     // open/getAll cannot stamp a departing take with the post-sign-out generation.
@@ -315,13 +294,24 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
     const existing = all.find((record) => record.id === take.id);
     // Preserve an existing unmarked take's principal/generation rather than relabelling it.
     const storedPrincipal = existing ? existing.principal : owner;
-    const generation = existing
-      ? existing.generation
-      : (owner === activeFence.principal ? activeFence.generation : readGenerationFor(owner));
-    takes.put({ ...cleanTake, principal: storedPrincipal, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
+    const generation = existing ? existing.generation : activeFence.generation;
+    const globalGeneration = existing?.globalGeneration ?? readGeneration();
+    const record: StoredTake = {
+      ...cleanTake,
+      principal: storedPrincipal,
+      generation,
+      ...(isMarkedOwner(storedPrincipal) ? { globalGeneration } : {}),
+      revision: (existing?.revision ?? 0) + 1,
+    };
+    takes.put(record);
     return true;
   });
   if (saved) {
+    // Establish KNOWN_SIGNOUT_GEN_KEY baseline on first marked save so any later
+    // sign-out under a reverted older build is detected as `signOutGen > knownGen`.
+    if (isMarkedOwner(owner) && !hasUnrecognizedOldVersionSignOut()) {
+      syncKnownSignOutGeneration(readGeneration());
+    }
     deletedTakes.delete(take.id);
     notify();
   }
@@ -335,18 +325,29 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
 export async function updateVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | null, ifRevision?: number): Promise<boolean> {
   const owner = writer(fence === undefined ? voiceTakeFence() : fence);
   if (!owner) return false;
-  const updated = await withStores('readwrite', async (takes) => {
-    const record = await settle(takes.get(take.id) as IDBRequest<StoredTake | undefined>);
-    if (!owned(record, owner)) return false;
-    const revision = record.revision ?? 0;
-    if (ifRevision !== undefined && revision !== ifRevision) return false;
-    const { origin: _origin, ...cleanTake } = take;
-    // Keep the take's original stored principal/homeMark (never relabel unmarked takes).
-    takes.put({ ...cleanTake, principal: record.principal, generation: record.generation, revision: revision + 1 } satisfies StoredTake);
-    return true;
-  });
-  if (updated) notify();
-  return updated === true;
+  for (const opener of openersForOwner(owner)) {
+    const updated = await withDbStores(opener, 'readwrite', async (takes) => {
+      const record = await settle(takes.get(take.id) as IDBRequest<StoredTake | undefined>);
+      if (!owned(record, owner)) return false;
+      const revision = record.revision ?? 0;
+      if (ifRevision !== undefined && revision !== ifRevision) return false;
+      const { origin: _origin, ...cleanTake } = take;
+      // Keep the take's original stored principal/homeMark (never relabel unmarked takes).
+      takes.put({
+        ...cleanTake,
+        principal: record.principal,
+        generation: record.generation,
+        ...(record.globalGeneration !== undefined ? { globalGeneration: record.globalGeneration } : {}),
+        revision: revision + 1,
+      } satisfies StoredTake);
+      return true;
+    });
+    if (updated) {
+      notify();
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Stores one segment's audio (the WAV bytes, or null for a finalize-only marker). */
@@ -361,15 +362,18 @@ export async function saveVoiceTakeAudio(
   // Bytes, not the Blob: a Blob held across a suspended page may not be readable on iOS.
   const bytes = audio ? await audio.arrayBuffer().catch(() => null) : null;
   if (audio && !bytes) return false;
-  const saved = await withStores('readwrite', async (takes, segments) => {
-    // Checked again here: a sign-out may have landed while the bytes were read.
-    if (writer(fence === undefined ? voiceTakeFence() : fence) !== owner) return false;
-    const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
-    if (!owned(record, owner)) return false;
-    segments.put({ id: [id, sequence], take: id, audio: bytes } satisfies StoredSegment);
-    return true;
-  });
-  return saved === true;
+  for (const opener of openersForOwner(owner)) {
+    const saved = await withDbStores(opener, 'readwrite', async (takes, segments) => {
+      // Checked again here: a sign-out may have landed while the bytes were read.
+      if (writer(fence === undefined ? voiceTakeFence() : fence) !== owner) return false;
+      const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
+      if (!owned(record, owner)) return false;
+      segments.put({ id: [id, sequence], take: id, audio: bytes } satisfies StoredSegment);
+      return true;
+    });
+    if (saved) return true;
+  }
+  return false;
 }
 
 /** Whether the reader a read began for is still the reader, under the same sign-out generation:
@@ -378,15 +382,104 @@ const stillReading = (owner: string, generation: number): boolean => (
   getLocalSnapshotPrincipal() === owner && readGenerationFor(owner) === generation
 );
 
+/** Remove any marked takes written before a sign-out made under an older release
+ *  (which bumped `SIGN_OUT_GENERATION_KEY` without knowing `avibe-voice-takes-v2`). */
+async function reconcileOldVersionSignOut(): Promise<void> {
+  if (!hasUnrecognizedOldVersionSignOut()) return;
+  const currentGlobalGen = readGeneration();
+  await deleteWhere(
+    (record) => (record.globalGeneration ?? 0) >= currentGlobalGen,
+    [openMarkedDb],
+  );
+  syncKnownSignOutGeneration(currentGlobalGen);
+}
+
+/** Crash-safe move of a reader's pre-update takes from `avibe-voice-takes` into
+ *  `avibe-voice-takes-v2`: writes take + audio segments into the new database
+ *  FIRST, then removes the old copy ONLY after the new transaction commits.
+ *  If cut off in between, deduplication by `id` in `readVoiceTakesOrNull`
+ *  ensures nothing is lost and nothing is shown twice. */
+export async function migrateLegacyVoiceTakesForOwner(owner: string): Promise<void> {
+  const parsed = parseOwnerKey(owner);
+  if (!parsed) return;
+  const legacyTakes = await withDbStores(openLegacyDb, 'readonly', async (takes, segments) => {
+    const all = await settle(takes.getAll() as IDBRequest<StoredTake[]>);
+    const matching = all.filter(
+      (record) =>
+        parseOwnerKey(record.principal) === null
+        && record.principal === parsed.principal
+        && record.generation === readGeneration(),
+    );
+    const items: Array<{ take: StoredTake; segments: StoredSegment[] }> = [];
+    for (const take of matching) {
+      const segs = await settle(segments.index('byTake').getAll(take.id) as IDBRequest<StoredSegment[]>);
+      items.push({ take, segments: segs ?? [] });
+    }
+    return items;
+  });
+  if (!legacyTakes || legacyTakes.length === 0) return;
+  const homeGen = readHomeVoiceSignOutGeneration(parsed.homeMark);
+  const globalGen = readGeneration();
+  const movedIds: string[] = [];
+  for (const item of legacyTakes) {
+    // Step 1: write take + audio into `avibe-voice-takes-v2` first (without overwriting
+    // an already-migrated record if a previous run was cut off before Step 2).
+    const written = await withDbStores(openMarkedDb, 'readwrite', async (takes, segments) => {
+      const existing = await settle(takes.get(item.take.id) as IDBRequest<StoredTake | undefined>);
+      if (!existing) {
+        const migrated: StoredTake = {
+          ...item.take,
+          principal: owner,
+          generation: homeGen,
+          globalGeneration: globalGen,
+        };
+        takes.put(migrated);
+        for (const seg of item.segments) segments.put(seg);
+      }
+      return true;
+    });
+    if (!written) continue;
+    // Step 2: remove from legacy `avibe-voice-takes` ONLY after new DB committed.
+    const removed = await withDbStores(openLegacyDb, 'readwrite', (takes, segments) => {
+      deleteTakeIn(takes, segments, item.take.id);
+      return true;
+    });
+    if (removed) movedIds.push(item.take.id);
+  }
+  if (movedIds.length > 0) {
+    if (!hasUnrecognizedOldVersionSignOut()) syncKnownSignOutGeneration(globalGen);
+    notify();
+  }
+}
+
 /** Like `readVoiceTakes`, returning `null` when IndexedDB or reader state cannot be read so callers can fail safe. */
 export async function readVoiceTakesOrNull(target?: string): Promise<VoiceTake[] | null> {
   const owner = getLocalSnapshotPrincipal();
   if (!owner) return null;
+  if (isMarkedOwner(owner)) {
+    if (hasUnrecognizedOldVersionSignOut()) {
+      await reconcileOldVersionSignOut();
+    }
+    await migrateLegacyVoiceTakesForOwner(owner);
+  }
   const generation = readGenerationFor(owner);
-  const records = await withStores('readonly', (takes) => settle(takes.getAll() as IDBRequest<StoredTake[]>));
-  if (records === null || !stillReading(owner, generation)) return null;
-  return records
-    .filter((record) => owned(record, owner) && (target === undefined || record.target === target))
+  const openers = openersForOwner(owner);
+  const batches = await Promise.all(
+    openers.map((opener) => withDbStores(opener, 'readonly', (takes) => settle(takes.getAll() as IDBRequest<StoredTake[]>))),
+  );
+  if (batches.some((batch) => batch === null) || !stillReading(owner, generation)) return null;
+  const seen = new Set<string>();
+  const combined: StoredTake[] = [];
+  for (const batch of batches) {
+    for (const record of batch ?? []) {
+      if (seen.has(record.id)) continue;
+      if (owned(record, owner) && (target === undefined || record.target === target)) {
+        seen.add(record.id);
+        combined.push(record);
+      }
+    }
+  }
+  return combined
     .sort((left, right) => left.createdAt - right.createdAt)
     .map(hydrateVoiceTake);
 }
@@ -402,14 +495,19 @@ export async function readVoiceTakeAudio(id: string): Promise<Map<number, Blob |
   const owner = getLocalSnapshotPrincipal();
   if (!owner) return audio;
   const generation = readGenerationFor(owner);
-  const found = await withStores('readonly', async (takes, segments) => {
-    const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
-    if (!owned(record, owner)) return [];
-    return settle(segments.index('byTake').getAll(id) as IDBRequest<StoredSegment[]>);
-  });
-  if (!stillReading(owner, generation)) return audio;
-  for (const segment of found ?? []) {
-    audio.set(segment.id[1], segment.audio ? new Blob([segment.audio], { type: 'audio/wav' }) : null);
+  for (const opener of openersForOwner(owner)) {
+    const found = await withDbStores(opener, 'readonly', async (takes, segments) => {
+      const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
+      if (!owned(record, owner)) return null;
+      return settle(segments.index('byTake').getAll(id) as IDBRequest<StoredSegment[]>);
+    });
+    if (!stillReading(owner, generation)) return audio;
+    if (found) {
+      for (const segment of found) {
+        audio.set(segment.id[1], segment.audio ? new Blob([segment.audio], { type: 'audio/wav' }) : null);
+      }
+      return audio;
+    }
   }
   return audio;
 }
@@ -422,21 +520,26 @@ export async function setVoiceTakeClientMessageId(
 ): Promise<boolean> {
   const owner = writer(fence === undefined ? voiceTakeFence() : fence);
   if (!owner) return false;
-  const updated = await withStores('readwrite', async (takes) => {
-    const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
-    if (!owned(record, owner)) return false;
-    const next: StoredTake = {
-      ...record,
-      updatedAt: Date.now(),
-      revision: (record.revision ?? 0) + 1,
-    };
-    if (clientMessageId) next.clientMessageId = clientMessageId;
-    else delete next.clientMessageId;
-    takes.put(next);
-    return true;
-  });
-  if (updated) notify();
-  return updated === true;
+  for (const opener of openersForOwner(owner)) {
+    const updated = await withDbStores(opener, 'readwrite', async (takes) => {
+      const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
+      if (!owned(record, owner)) return false;
+      const next: StoredTake = {
+        ...record,
+        updatedAt: Date.now(),
+        revision: (record.revision ?? 0) + 1,
+      };
+      if (clientMessageId) next.clientMessageId = clientMessageId;
+      else delete next.clientMessageId;
+      takes.put(next);
+      return true;
+    });
+    if (updated) {
+      notify();
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -457,11 +560,18 @@ export async function landVoiceTake(
       const owner = getLocalSnapshotPrincipal();
       if (!owner) return false;
       const generation = readGenerationFor(owner);
-      const stored = await withStores('readonly', async (takes) => {
-        const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
-        if (!owned(record, owner)) return null;
-        return hydrateVoiceTake(record);
-      });
+      let stored: VoiceTake | null = null;
+      for (const opener of openersForOwner(owner)) {
+        const candidate = await withDbStores(opener, 'readonly', async (takes) => {
+          const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
+          if (!owned(record, owner)) return null;
+          return hydrateVoiceTake(record);
+        });
+        if (candidate) {
+          stored = candidate;
+          break;
+        }
+      }
       // Checked again right before the words go anywhere: the reader may have changed meanwhile.
       if (!stored || !stillReading(owner, generation) || !(await land(stored))) return false;
       await deleteVoiceTake(id);
@@ -476,11 +586,17 @@ export async function landVoiceTake(
 
 /** Deletes a take and its audio: its words landed, or the reader discarded it. */
 export async function deleteVoiceTake(id: string): Promise<void> {
-  const removed = await withStores('readwrite', (takes, segments) => {
-    deleteTakeIn(takes, segments, id);
-    return true;
-  });
-  if (removed) {
+  const results = await Promise.all([
+    withDbStores(openMarkedDb, 'readwrite', (takes, segments) => {
+      deleteTakeIn(takes, segments, id);
+      return true;
+    }),
+    withDbStores(openLegacyDb, 'readwrite', (takes, segments) => {
+      deleteTakeIn(takes, segments, id);
+      return true;
+    }),
+  ]);
+  if (results.some(Boolean)) {
     markDeleted(id);
     notify();
   }
@@ -647,18 +763,24 @@ export function subscribeVoiceTakes(listener: () => void): () => void {
   };
 }
 
-async function deleteWhere(keep: (record: StoredTake) => boolean): Promise<void> {
-  const removedIds = await withStores('readwrite', async (takes, segments) => {
-    const records = await settle(takes.getAll() as IDBRequest<StoredTake[]>);
-    const deleted: string[] = [];
-    for (const record of records) {
-      if (keep(record)) continue;
-      deleteTakeIn(takes, segments, record.id);
-      deleted.push(record.id);
-    }
-    return deleted;
-  });
-  if (removedIds && removedIds.length > 0) {
+async function deleteWhere(
+  keep: (record: StoredTake) => boolean,
+  openers: Array<() => Promise<IDBDatabase | null>> = [openMarkedDb, openLegacyDb],
+): Promise<void> {
+  const batches = await Promise.all(
+    openers.map((opener) => withDbStores(opener, 'readwrite', async (takes, segments) => {
+      const records = await settle(takes.getAll() as IDBRequest<StoredTake[]>);
+      const deleted: string[] = [];
+      for (const record of records) {
+        if (keep(record)) continue;
+        deleteTakeIn(takes, segments, record.id);
+        deleted.push(record.id);
+      }
+      return deleted;
+    })),
+  );
+  const removedIds = batches.flatMap((batch) => batch ?? []);
+  if (removedIds.length > 0) {
     for (const id of removedIds) markDeleted(id);
     notify();
   }
@@ -729,13 +851,14 @@ function watchReader(): void {
     }
     // A reader named (again): writes are allowed under the generation of now.
     principalGeneration = readGenerationFor(next);
-    principalLocalFenceEpoch = localFenceEpochFor(next);
     // Readers that read while the reader was unknown found nothing: they read again.
     // Delete another person's takes inside THIS SAME home AND another person's
     // old unmarked pre-update takes (matching master's sign-in cleanup); never
     // delete another home's marked takes or this person's own unmarked takes.
     const nextParsed = parseOwnerKey(next);
     void signedOut
+      .then(() => reconcileOldVersionSignOut())
+      .then(() => (nextParsed ? migrateLegacyVoiceTakesForOwner(next) : Promise.resolve()))
       .then(() =>
         deleteWhere((record) => {
           if (record.principal === next) return true;
@@ -752,25 +875,6 @@ function watchReader(): void {
   });
   window.addEventListener('storage', (event) => {
     if (event.key === SIGN_OUT_GENERATION_KEY) {
-      const signOutHome = readSignOutHomeMarkForGeneration();
-      const activeParsed = parseOwnerKey(getLocalSnapshotPrincipal());
-      if (signOutHome) {
-        // If localStorage was full and could not persist the per-home voice key,
-        // bump the local fallback fence so already-loaded writers for that home
-        // are invalidated immediately.
-        if (activeParsed?.homeMark === signOutHome && readGenerationFor(getLocalSnapshotPrincipal()) === principalGeneration) {
-          bumpLocalHomeFence(signOutHome);
-        }
-        void noteHomeSignOut(signOutHome);
-      } else {
-        // When both SIGN_OUT_HOME_KEY and the per-home voice counter could not be
-        // written (storage full), fence any active remote writer whose per-home
-        // counter did not advance so forgotten audio cannot be recreated.
-        if (activeParsed && readGenerationFor(getLocalSnapshotPrincipal()) === principalGeneration) {
-          bumpLocalHomeFence(activeParsed.homeMark);
-          void noteHomeSignOut(activeParsed.homeMark);
-        }
-      }
       void noteSignOut(null);
     } else if (event.key?.startsWith(HOME_VOICE_SIGNOUT_GEN_PREFIX)) {
       try {
