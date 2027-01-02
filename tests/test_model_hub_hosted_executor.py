@@ -1166,6 +1166,30 @@ async def test_a_gpt_source_that_cannot_search_apart_costs_nobody_his_search(tmp
         assert after == before and turn.executors["web_search"][0].preferred
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has, urls", [("only addresses", [PAGE_A, PAGE_B]), ("nothing", []), ("failed", None)])
+async def test_what_the_own_source_found_is_worth_more_than_the_next_ones_failure(tmp_path, has, urls):
+    """It was passed over for one that brings text. There was none: the chat gets the addresses, or hears that nothing
+    was found, and not that search is unavailable."""
+    empty = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "", "annotations": []}]}
+    call = WEB_CALL if has == "only addresses" else {**WEB_CALL, "action": {"type": "search", "query": "q"}}
+    own = (
+        InvokeHandle(_refusal(503, "server_error", OPENAI)) if has == "failed"
+        else LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=OPENAI), _responses(call, empty))
+    )
+    xai, openai = _sources()[:2]
+    service = _vibey_service(tmp_path, [openai, xai], handles=[own, InvokeHandle(_refusal(503, "server_error", XAI))])
+    _chain(service, "web_search", (XAI, "grok-4.6"))
+
+    status, answer = await _call(service, "web_search", {"arguments": {"query": "q"}})
+    assert status == 200 and [entry[0] for entry in service.adapter.invocations] == [OPENAI, XAI]
+    if urls is None:
+        assert answer["record"]["status"] == "failed" and answer["execution"]["executor_source_id"] == XAI
+    else:
+        assert (answer["record"]["status"], answer["execution"]["executor_source_id"]) == ("completed", OPENAI)
+        assert [source["url"] for source in answer["record"]["sources"]] == urls and "error" not in answer["record"]
+
+
 @pytest.mark.parametrize("protocol, model", [("openai_responses", "gpt-6-astra"), ("google", "gemini-4-neon-high")])
 def test_a_relay_searches_with_the_chats_model_without_listing_a_light_one(tmp_path, protocol, model):
     """It is asked first like any other, for a person who prefers the model's own search; turned off, it is not."""
