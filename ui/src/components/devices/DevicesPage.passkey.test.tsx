@@ -187,7 +187,7 @@ it('asks for it in the lines after the switch, in one place, and the row keeps t
   home.on = false;
   await mount();
   fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
-  await waitFor(() => expect(lines()?.textContent).toContain('其他设备都用不了时，可以用一把通行密钥确认新设备。 这一把专门用来确认新设备，和登录用的、保险库用的都分开，只由你自己的 Avibe 保管和核对。'));
+  await waitFor(() => expect(lines()?.textContent).toContain('其他设备都用不了时，可以用一把通行密钥确认新设备。这一把专门用来确认新设备，和登录用的、保险库用的都分开，只由你自己的 Avibe 保管和核对。'));
   expect(devicesApi.setGuard).toHaveBeenCalledWith(true, true);
   expect(row(), 'asked in one place').toBeNull();
   touch.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
