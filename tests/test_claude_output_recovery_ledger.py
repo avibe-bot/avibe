@@ -729,7 +729,11 @@ async def test_detached_claim_retry_keeps_batch_boundary_with_real_dispatcher(
             assert registry.has_claimed_output("claude", key)
             assert delivery.sent == []
             delivery.fail_delivery = False
-            await asyncio.wait_for(_wait_until(lambda: len(delivery.sent) == 2), 1)
+            # The transport records each send before the dispatcher settles its claim.
+            await asyncio.wait_for(
+                _wait_until(lambda: len(delivery.sent) == 2 and not registry.has_claimed_output("claude", key)),
+                1,
+            )
             assert delivery.sent == ["EXACT TERMINAL TEXT", "later task output"]
             if not bound_receipt:
                 assert len(set(binding_attempts)) == 1
