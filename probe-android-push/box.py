@@ -53,8 +53,8 @@ def opened(name: str, head: str) -> str:
     return subprocess.run(
         ["openssl", "pkeyutl", "-decrypt", "-inkey", str(KEY), "-pkeyopt", "rsa_padding_mode:oaep",
          "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256"],
-        input=base64.b64decode(laid(name, head)), capture_output=True, check=True,
-    ).stdout.decode().strip()
+        input=base64.b64decode(laid(name, head), validate=True), capture_output=True, check=True, timeout=20,
+    ).stdout.decode()
 
 
 def account() -> str:
@@ -73,19 +73,34 @@ def account() -> str:
     raise Stop("no sealed address came in 40 minutes")
 
 
-def code(number: int, before: str | None) -> str:
-    """The six digits of this run's mail NUMBER. Each mail of each run has a file of its own, so an earlier code can never be taken
-    for a later one, and only a commit counts that came after the question. What is read too late is not used."""
-    if before is None:
-        raise Stop("the box could not be read before the question, so nothing in it is known to be new")
-    end = time.monotonic() + 1200
-    while time.monotonic() < end:
+class Request:
+    """One question for one mail: its number, the head of the box right before it, and until when its answer counts."""
+    asked = 0
+
+    def __init__(self, most: int):
+        if Request.asked >= most:
+            raise Stop("the codes agreed for this run are used")
+        self.before = box_head()
+        if self.before is None:
+            raise Stop("the box cannot be read, so no code is asked for")
+        Request.asked += 1
+        self.number, self.end, self.used = Request.asked, time.monotonic() + 1200, False
+
+
+def code(request: Request) -> str:
+    """The six digits for this one question, once. Each mail of each run has a file of its own, sealed for this run's key,
+    and only a commit counts that came after the question. What is read too late is not used."""
+    if request.used or request.number != Request.asked:
+        raise Stop("this question has had its answer")
+    while time.monotonic() < request.end:
         try:
-            if (head := box_head()) and head != before:
-                digits = opened(f"{RUN}-code-{number}.b64", head)
-                if re.fullmatch(r"[0-9]{6}", digits) and time.monotonic() < end:
+            if (head := box_head()) and head != request.before:
+                digits = opened(f"{RUN}-code-{request.number}.b64", head)
+                if re.fullmatch(r"[0-9]{6}", digits) and time.monotonic() < request.end:
+                    request.used = True
                     return digits
         except Exception:  # noqa: BLE001
             pass
         time.sleep(5)
+    request.used = True
     raise Stop("no sealed code came in 20 minutes")

@@ -38,6 +38,8 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: The boundary of the codes, tried with made-up things
+        run: python3 walk/probe-android-push/test_box.py && bash walk/probe-android-push/test_worker.sh
       - name: Build the App as it is released, under a throwaway key
         working-directory: app
         run: |
@@ -66,7 +68,7 @@ jobs:
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/walk.pem" 2>/dev/null
           mkdir -p "$RUNNER_TEMP/public"; openssl pkey -in "$RUNNER_TEMP/walk.pem" -pubout -out "$RUNNER_TEMP/public/pubkey.pem"
           echo "the public key $(sha256sum "$RUNNER_TEMP/public/pubkey.pem" | cut -d' ' -f1)"
-          (cd walk && sha256sum .github/workflows/probe-android-push-walk.yml probe-android-push/pushwalk.py probe-android-push/box.py)
+          (cd walk && sha256sum .github/workflows/probe-android-push-walk.yml probe-android-push/*)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-push-pubkey-${{ github.run_id }}
@@ -78,46 +80,37 @@ jobs:
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH" WALK_KEY="$RUNNER_TEMP/walk.pem" WALK_SIGNALS="$RUNNER_TEMP/signals"
           mkdir -p "$WALK_SIGNALS" "$RUNNER_TEMP/pictures"
-          nohup python3 -u walk/probe-android-push/pushwalk.py "$WALK_MODE" > "$RUNNER_TEMP/walk.log" 2>/dev/null &
+          bash walk/probe-android-push/worker.sh start python3 -u walk/probe-android-push/pushwalk.py "$WALK_MODE"
       - name: The address is there
         if: env.WALK_MODE != 'first'
-        run: bash walk/probe-android-push/until.sh address
+        run: bash walk/probe-android-push/worker.sh until address
       - name: Ready for code 1
         if: env.WALK_MODE != 'first'
-        run: bash walk/probe-android-push/until.sh code1
+        run: bash walk/probe-android-push/worker.sh until code1
       - name: Ready for 1 to 10
         if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/until.sh 1-10
+        run: bash walk/probe-android-push/worker.sh until 1-10
       - name: Ready for 11, message 10 is read
         if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/until.sh 11
+        run: bash walk/probe-android-push/worker.sh until 11
       - name: Ready for 21 to 23
         if: env.WALK_MODE == 'whole' && env.WALK_OLDER != ''
-        run: bash walk/probe-android-push/until.sh 21-23
+        run: bash walk/probe-android-push/worker.sh until 21-23
       - name: Ready for code 2
         if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/until.sh code2
+        run: bash walk/probe-android-push/worker.sh until code2
       - name: Ready for 31
         if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/until.sh 31
+        run: bash walk/probe-android-push/worker.sh until 31
       - name: Ready for 41
         if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/until.sh 41
+        run: bash walk/probe-android-push/worker.sh until 41
       - name: The result
         if: ${{ !cancelled() }}
-        run: |
-          for _ in $(seq 1 1200); do [ -e "$RUNNER_TEMP/signals/end" ] && break; pgrep -f pushwalk.py >/dev/null || break; sleep 3; done; sleep 2
-          grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2} ' "$RUNNER_TEMP/walk.log"; grep -q ' 0 bad ===$' "$RUNNER_TEMP/walk.log"
+        run: bash walk/probe-android-push/worker.sh result
       - name: Nothing of the walk stays, however it ended
         if: always()
-        run: |
-          pkill -TERM -f pushwalk.py || true
-          for _ in $(seq 1 10); do pgrep -f pushwalk.py >/dev/null || break; sleep 1; done
-          pkill -KILL -f pushwalk.py || true; sleep 1
-          rm -f "$RUNNER_TEMP/walk.pem"
-          if pgrep -f pushwalk.py >/dev/null; then echo "the walk still runs"; exit 1; fi
-          if [ -e "$RUNNER_TEMP/walk.pem" ]; then echo "the key is still there"; exit 1; fi
-          echo "the walk has ended and its key is gone"
+        run: bash walk/probe-android-push/worker.sh end
       - name: Pictures, of a dry run only, which knows no account
         if: always() && (env.WALK_MODE == 'dry' || env.WALK_MODE == 'first')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
