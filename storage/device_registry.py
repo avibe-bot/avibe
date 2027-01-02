@@ -375,7 +375,7 @@ def _hand_over(conn, binding, subject, old, new_sid, identity, role, cap, now):
 
 def record_session(binding, identity, role, metadata, *, expires_at, now, fresh, epoch=None, reference=None,
                    account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None,
-                   notify_epoch=None, proof_generation=None):
+                   notify_epoch=None, proof_generation=None, road=None):
     """Record a session. A fresh one may replace `previous`, the same browser's own live session
     (proved by its cookie on this very request), and returns ``(old sid, Health cleanup)`` then.
 
@@ -420,6 +420,12 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                 revoke_late(conn, epoch=epoch, subject=subject, reference=reference, now=locked_now,
                             proof_generation=proof_generation)
                 return ENDED
+        # ``road``: the transport key this sign-in came by. The number of a device that has a road of its own is
+        # nobody's by another way: nothing is looked up, taken over or written under it then.
+        if browser and not device_guard.counts_on(conn, known_devices.browser_hash(browser), road):
+            raise SessionNotRegistered('session_not_registered')
+        if previous and device_guard.on_another_road(conn, previous["sid"], road):
+            previous = None  # It was proved before the lock; it is asked again here.
         old = _replaced(conn, binding, subject, previous, locked_now)
         # The one this browser is known by. Beside the one it shows it is another only where somebody mixed two browsers'
         # cookies; it ends as well, or it would go on with no device written down for it.
@@ -437,7 +443,7 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
         if device_guard.is_on(conn):
             known_as = known_devices.browser_hash(browser) if browser else None
             if not device_guard.admits(conn, binding=binding, subject=subject, browser=known_as,
-                                       replaces=old["session_id"] if old is not None else None, now=locked_now):
+                                       replaces=old["session_id"] if old is not None else None, now=locked_now, road=road):
                 if not known_as:
                     raise SessionNotRegistered('session_not_registered')
                 from storage.device_account_signout import AccountSessionSignedOut, refuse_ended
@@ -447,7 +453,7 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                     raise AccountSessionSignedOut('account_session_signed_out')
                 refuse_ended(conn, subject=subject, epoch=epoch, reference=reference)
                 device_guard.knock(conn, binding=binding, identity=identity, browser=known_as, device=reported,
-                                   origin=origin or known_devices.Origin(), epoch=notify_epoch, now=locked_now)
+                                   origin=origin or known_devices.Origin(), epoch=notify_epoch, now=locked_now, road=road)
                 return WAITS
         prune(conn, now)
         written = conn.execute(

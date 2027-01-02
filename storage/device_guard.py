@@ -51,6 +51,22 @@ def owner_of(conn) -> str | None:
         return None
 
 
+def counts_on(conn, browser: str, road: str | None) -> bool:
+    """Whether the number a browser shows is its own on this road. Where an entry with a road of its own carries the
+    number, it is that device's only there: by any other way it says nothing, and whoever shows it is a new device.
+    With the switch off no road is asked for, as in ``holds``."""
+    return not is_on(conn) or set(conn.scalars(select(known.c.road).where(known.c.browser == browser, known.c.road.is_not(None)))) <= {road}
+
+
+def on_another_road(conn, session_id: str, road: str | None) -> bool:
+    """Whether this session is one that ``holds`` refuses here for its road alone. Then whoever shows it ends nothing
+    with it either: what the device has stays as it is."""
+    if not is_on(conn):
+        return False
+    roads = set(conn.scalars(select(known.c.road).where(known.c.session_id == session_id, known.c.road.is_not(None))))
+    return bool(roads) and road not in roads
+
+
 def holds(conn, session_id: str, road: str | None) -> bool:
     """Whether this session may be used as far as the switch goes: it is off, or the device is confirmed.
 
@@ -146,9 +162,12 @@ def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: 
     return pending
 
 
-def admits(conn, *, binding: str, subject: str, browser: str | None, replaces: str | None, now: int) -> bool:
-    """Whether this browser is confirmed for this account, asked under the write lock of the sign-in."""
-    mine = (known.c.binding == binding, known.c.subject == subject, known.c.standing == KNOWN)
+def admits(conn, *, binding: str, subject: str, browser: str | None, replaces: str | None, now: int, road: str | None) -> bool:
+    """Whether this browser is confirmed for this account, asked under the write lock of the sign-in.
+
+    ``road`` as for ``holds``: an entry with a road of its own lets its device in only where the sign-in came by it."""
+    mine = (known.c.binding == binding, known.c.subject == subject, known.c.standing == KNOWN,
+            known.c.road.is_(None) | (known.c.road == road))
     rows = [select(known).where(*mine, known.c.session_id == replaces)] if replaces else []
     if browser:
         rows.append(select(known).where(*mine, known.c.browser == browser, known.c.waits_until.is_(None) | (known.c.waits_until > now)))
@@ -172,9 +191,14 @@ def rang(conn, subject: str, now: int) -> None:
 
 
 def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
-          epoch: str | None, now: int) -> bool:
-    """A device that is not confirmed signed in: it waits, once, however often it tries meanwhile. True: it asks for the first time."""
+          epoch: str | None, now: int, road: str | None) -> bool:
+    """A device that is not confirmed signed in: it waits, once, however often it tries meanwhile. True: it asks for the first time.
+
+    It waits under a number of its own. What it writes and drops is filed under the number, so one that an entry with
+    another road carries is refused here: the sign-in gives such a comer a fresh number before it asks."""
     subject = identity["sub"]
+    if not counts_on(conn, browser, road):
+        raise LookupError("this number is another device's on this road")
     row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
     if row and row["standing"] == WAITING and row["waits_until"] > now:
         conn.execute(known.update().where(known.c.key == row["key"]).values(last_seen=now))  # What its page is about from now on.
@@ -207,7 +231,8 @@ def _of_link(link_epoch: str) -> str:
 
 def link_admits(conn, *, binding: str, subject: str, link_epoch: str, now: int) -> bool:
     """``holds`` for a link: the switch is off, or this extension is confirmed."""
-    return not is_on(conn) or admits(conn, binding=binding, subject=subject, browser=_of_link(link_epoch), replaces=None, now=now)
+    # An extension's link has no session and no road: its entry is another kind.
+    return not is_on(conn) or admits(conn, binding=binding, subject=subject, browser=_of_link(link_epoch), replaces=None, now=now, road=None)
 
 
 def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: str, name: str, link_epoch: str, epoch: str, now: int) -> str:
@@ -232,7 +257,7 @@ def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: st
         conn.execute(known.update().where(known.c.key == row["key"]).values(**came))
         return "in"
     try:
-        asks = knock(conn, binding=binding, identity=identity, browser=browser, device=device, origin=Origin(None, None, None), epoch=epoch, now=now)
+        asks = knock(conn, binding=binding, identity=identity, browser=browser, device=device, origin=Origin(None, None, None), epoch=epoch, now=now, road=None)
     except TooManyWaiting:
         return "over"
     return "asks" if asks else "waits"
@@ -342,8 +367,8 @@ def somebody_answers(conn, binding: str, subject: str, now: int) -> bool:
         sessions.c.cookie_exp > now, sessions.c.expires_at > now).limit(1)) is not None
 
 
-def leave(conn, binding: str, browser: str) -> None:
+def leave(conn, binding: str, browser: str, road: str | None) -> None:
     """The waiting device gives up, also where somebody has just said yes to it and it has not come in."""
     row = of_browser(conn, binding, browser)
-    if row and (row["standing"] in (WAITING, REFUSED) or row["standing"] == KNOWN and row["waits_until"] is not None):
+    if row and counts_on(conn, browser, road) and (row["standing"] in (WAITING, REFUSED) or row["standing"] == KNOWN and row["waits_until"] is not None):
         known_devices.drop(conn, row["key"])
