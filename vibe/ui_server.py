@@ -10388,10 +10388,10 @@ _HEX_64 = re.compile(r"[0-9a-f]{64}")
 @app.route("/api/direct/home-statement", methods=["GET"])
 def direct_home_statement():
     """Read the current statement on an admitted direct stream only."""
-    from vibe.direct_rendezvous import is_endpoint_id, rendezvous
+    from vibe.direct_rendezvous import current_home_statement, is_endpoint_id
 
     peer = (getattr(request, 'direct_ingress', None) or {}).get('peer')
-    statement = rendezvous.home_statement(peer=peer) if is_endpoint_id(peer) else None
+    statement = current_home_statement(peer=peer) if is_endpoint_id(peer) else None
     response = jsonify(statement or {"ok": False, "error": "not_found"})
     response.headers['Cache-Control'] = 'no-store'
     return response, 200 if statement else 404

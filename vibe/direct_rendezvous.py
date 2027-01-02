@@ -1418,5 +1418,6 @@ def unavailable(*, instance_id: str, hostname: str, reason: str) -> dict[str, An
 rendezvous = DirectRendezvous()
 
 
-def current_home_statement() -> dict[str, str] | None:
-    return rendezvous.home_statement()
+def current_home_statement(*, peer: str | None = None) -> dict[str, str] | None:
+    """Read the process's current publication. Direct readers supply their ingress peer."""
+    return rendezvous.home_statement(peer=peer)
