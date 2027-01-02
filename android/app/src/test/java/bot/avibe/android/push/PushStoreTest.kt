@@ -116,6 +116,27 @@ class PushStoreTest {
         assertTrue(PushCoordinator(reopened, relay, token).enabled(scope.account))
     }
 
+    @Test fun signingOutWithAFullDiskRetiresTheActualBindingBeforeAnotherAccountCanEnroll() {
+        val directory = temporary.newFolder()
+        val store = DevicePushStore(directory, disk)
+        val coordinator = PushCoordinator(store, relay, token)
+        coordinator.consent(scope.account)
+        store.change { state ->
+            state.put("bindSent", true).put("tokenRequested", true).put("token", "old-token")
+            state.records().put(scope.instance, JSONObject().put("kid", "old-endpoint").put("origin", scope.origin)
+                .put("ready", true).put("confirmed", true).put("private", "old-key"))
+        }
+        disk.writesToFail = 1
+        assertEquals(PushRetirementResult.RECOVERED, coordinator.retire(scope.account))
+        val restarted = PushCoordinator(DevicePushStore(directory, disk), relay, token)
+        assertFalse(restarted.enabled(scope.account))
+        assertFalse(restarted.ownsDisplay(scope))
+        assertEquals("pending", restarted.status(scope, null).getString("revokeState"))
+        restarted.consent("bob")
+        assertTrue(restarted.enabled("bob"))
+        assertFalse(restarted.enabled(scope.account))
+    }
+
     @Test fun aFailedRetirementWriteDestroysTheOldKeyAndRecoversOnlyCleanupState() {
         val directory = temporary.newFolder()
         val store = DevicePushStore(directory, disk)

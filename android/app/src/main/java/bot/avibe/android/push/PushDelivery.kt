@@ -77,7 +77,8 @@ internal class PushDelivery(
         }
     }
 
-    fun take(id: String): PushTap? = store.change { state ->
+    /** Only a new tap starts a navigation window. Activity restoration and retries cannot extend it. */
+    fun take(id: String, fresh: Boolean = true): PushTap? = store.change { state ->
         val taps = state.optJSONObject("taps") ?: return@change null
         val tap = taps.optJSONObject(id) ?: return@change null
         val scope = state.scopeForTap(tap)
@@ -86,6 +87,14 @@ internal class PushDelivery(
             taps.remove(id)
             return@change null
         }
+        val at = now()
+        if (!fresh && !tap.claimIsLive(at)) {
+            tap.remove("claimed")
+            tap.remove("claimedAt")
+            if (tap.optBoolean("removedFromTray")) taps.remove(id)
+            return@change null
+        }
+        if (fresh) tap.put("claimedAt", at)
         tap.put("claimed", true).put("account", scope.account).put("origin", scope.origin)
         PushTap(id, scope, tap.getString("route"), tap.opt("sessionId") as? String)
     }
@@ -100,7 +109,10 @@ internal class PushDelivery(
 
     fun release(id: String): Unit = store.change { state ->
         val taps = state.optJSONObject("taps") ?: return@change
-        taps.optJSONObject(id)?.remove("claimed")
+        taps.optJSONObject(id)?.let {
+            it.remove("claimed")
+            it.remove("claimedAt")
+        }
         pruneTaps(taps, tray.activeTags(), now())
     }
 
@@ -158,12 +170,15 @@ internal class PushDelivery(
         return null
     }
 
+    private fun JSONObject.claimIsLive(at: Long) = optBoolean("claimed") &&
+        optLong("claimedAt", -1L) in (at - TAP_WINDOW_MS + 1)..at
+
     private fun pruneTaps(taps: JSONObject, active: Set<String>, at: Long) {
         for (id in taps.keys().asSequence().toList()) {
             val tap = taps.getJSONObject(id)
             // NotificationManager can enqueue before the tag appears in activeNotifications.
             val freshlyPosted = tap.optLong("postedAt") > at - TRAY_POST_GRACE_MS
-            if (!tap.optBoolean("claimed") && (tap.optBoolean("removedFromTray") ||
+            if (!tap.claimIsLive(at) && (tap.optBoolean("removedFromTray") ||
                     (!freshlyPosted && tap.optString("tag") !in active))) taps.remove(id)
         }
     }
@@ -193,6 +208,7 @@ internal class PushDelivery(
 
     private companion object {
         const val RECEIPT_TTL_MS = 86_400_000L
+        const val TAP_WINDOW_MS = 3 * 60_000L
         const val TRAY_POST_GRACE_MS = 10_000L
     }
 }

@@ -51,15 +51,38 @@ internal class PushRuntime(
     val foreground = PushForeground(context.noBackupFilesDir.resolve("push-foreground"))
     val delivery = PushDelivery(store, AndroidTray(context), isForeground = { foreground.active() })
     @Volatile private var googleFailure: String? = null
+    @Volatile var storageUnavailable = false
+        private set
+
+    // Push storage is optional for account access. Only a confirmed write records consent.
+    private inline fun <T> local(fallback: T, operation: () -> T): T = try {
+        operation()
+    } catch (_: PushStorageException) {
+        storageUnavailable = true
+        fallback
+    }
+
+    fun consent(account: String) = local(false) {
+        coordinator.consent(account)
+        storageUnavailable = false
+        true
+    }
+
+    fun enabled(account: String) = local(false) { coordinator.enabled(account) }
+    fun ownsDisplay(scope: PushScope) = local(false) { coordinator.ownsDisplay(scope) }
+    fun take(id: String, fresh: Boolean = true) = local<PushTap?>(null) { delivery.take(id, fresh) }
+    fun release(id: String) = local(Unit) { delivery.release(id) }
 
     fun recordFailure(account: String, failure: Throwable?) {
         googleFailure = if (failure is GoogleUnavailable) account else null
     }
 
     fun failure(scope: PushScope): String? = when {
-        !coordinator.enabled(scope.account) -> null
-        !supported || googleFailure == scope.account -> "google_unreachable"
-        !coordinator.ownsDisplay(scope) -> "unavailable"
+        storageUnavailable -> "unavailable"
+        !enabled(scope.account) -> null
+        !supported -> "unavailable"
+        googleFailure == scope.account -> "google_unreachable"
+        !ownsDisplay(scope) -> "unavailable"
         else -> null
     }
 
@@ -75,14 +98,16 @@ internal class PushRuntime(
     }
 
     fun retireOtherAccount(account: String) {
-        val previous = store.change { it.optString("account").takeIf { old -> old.isNotEmpty() && old != account } }
-        if (previous != null) retire(previous)
+        val previous = local<String?>(null) {
+            store.change { it.optString("account").takeIf { old -> old.isNotEmpty() && old != account } }
+        }
+        if (previous != null || storageUnavailable) retire(previous)
     }
 
     fun retire(account: String? = null, schedule: Boolean = true) {
         googleFailure = null
-        coordinator.retire(account)
-        delivery.clearRetired()
+        storageUnavailable = coordinator.retire(account) != PushRetirementResult.COMMITTED
+        local(Unit) { delivery.clearRetired() }
         if (schedule) worker.execute { runCatching { coordinator.cleanup() } }
     }
 
@@ -90,7 +115,7 @@ internal class PushRuntime(
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         worker.execute {
             val revoked = runCatching { coordinator.unsubscribe(scope) }.isSuccess
-            delivery.clearRetired()
+            local(Unit) { delivery.clearRetired() }
             val result = JSONObject().put("revoked", revoked).put("revoke", if (revoked) "confirmed" else "pending")
             main.post { reply(Result.success(result)) }
         }

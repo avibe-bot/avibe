@@ -49,13 +49,17 @@ class LocalNotificationSettingsTest {
 
     @Test fun onlyAnExplicitCurrentGrantCanEnrollAutomatically() {
         val on = localNotificationStatus(true, LocalNotificationPermission.GRANTED)
-        assertEquals(PushSetup.AUTO, pushSetup(on, runtimePermission = true, asked = true, choiceMade = false))
-        assertEquals(PushSetup.NONE, pushSetup(on, runtimePermission = true, asked = false, choiceMade = false))
-        assertEquals(PushSetup.CARD, pushSetup(on, runtimePermission = false, asked = false, choiceMade = false))
+        assertEquals(PushSetup.AUTO, pushSetup(on, runtimePermission = true, asked = true, consent = null))
+        assertEquals(PushSetup.NONE, pushSetup(on, runtimePermission = true, asked = false, consent = null))
+        assertEquals(PushSetup.CARD, pushSetup(on, runtimePermission = false, asked = false, consent = null))
         for (runtime in listOf(false, true)) {
-            assertEquals(PushSetup.NONE, pushSetup(on, runtime, asked = true, choiceMade = true))
-            assertEquals(PushSetup.NONE, pushSetup(on.copy(enabled = false), runtime, asked = true, choiceMade = false))
-            assertEquals(PushSetup.NONE, pushSetup(on.copy(permission = LocalNotificationPermission.DENIED), runtime, true, false))
+            // The phone's answer survives account retirement; a new binding still needs both switches.
+            assertEquals(PushSetup.AUTO, pushSetup(on, runtime, asked = false, consent = true))
+            assertEquals(PushSetup.NONE, pushSetup(on.copy(enabled = false), runtime, true, true))
+            assertEquals(PushSetup.NONE, pushSetup(on.copy(permission = LocalNotificationPermission.DENIED), runtime, true, true))
+            assertEquals(PushSetup.NONE, pushSetup(on, runtime, asked = true, consent = false))
+            assertEquals(PushSetup.NONE, pushSetup(on.copy(enabled = false), runtime, asked = true, consent = null))
+            assertEquals(PushSetup.NONE, pushSetup(on.copy(permission = LocalNotificationPermission.DENIED), runtime, true, null))
         }
     }
 }

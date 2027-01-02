@@ -55,7 +55,7 @@ internal class PushCoordinator(
         }
     }
 
-    fun retire(account: String? = null) = store.change { state ->
+    fun retire(account: String? = null) = store.retire { state ->
         if (state.has("account") && (account == null || state.getString("account") == account)) {
             if (state.optBoolean("bindSent")) state.put("revoke", state.generation())
             val pending = state.optJSONObject("deletions") ?: JSONObject().also { state.put("deletions", it) }

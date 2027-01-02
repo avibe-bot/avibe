@@ -29,11 +29,18 @@ background notifications. On Android 13 or later, a prior grant in response to
 this app's permission request counts as consent while the app switch is on.
 An inherited permission alone does not. On Android 12 or earlier the user can
 opt in from Settings or a dismissible, one-time Home card. No extra dialog is
-shown. Turning off notifications or retiring the account stops push and queues
-remote cleanup. The app binds through the current account profile and uses the
+shown. The card offers only enable and dismiss. Turning off notifications or
+retiring the account stops push and queues remote cleanup. A prior yes belongs
+to this phone. After signing in again, the app registers anew only if both the
+local switch and the system permission are still on. A refusal stays off.
+The app binds through the current account profile and uses the
 same Web Push relay endpoint as iOS. A confirmed instance subscription replaces
 local unread alerts. An authenticated first delivery also confirms enrollment on
 older instances. Only the test notification can appear in the foreground.
+The Android `push: 2` bridge requests a pending tap when a listener mounts and
+acknowledges it after delivery. This works with older Workbench pages. A tap
+can retry for three minutes, but choosing another instance cancels navigation.
+The notification itself remains available for another press until read or dismissed.
 Without Google services or a working relay, notifications remain local and stop
 when the system closes the app. The local test stays local.
 

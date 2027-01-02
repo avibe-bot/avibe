@@ -15,8 +15,12 @@ internal class PushBridge(
 ) {
     fun reconcile(params: JSONObject): Boolean {
         val snapshot = unreadSnapshot(params) ?: return false
-        runtime.delivery.reconcileUnread(scope, snapshot.sessions, snapshot.asOf)
-        return true
+        return try {
+            runtime.delivery.reconcileUnread(scope, snapshot.sessions, snapshot.asOf)
+            true
+        } catch (_: PushStorageException) {
+            false
+        }
     }
 
     fun call(method: String, params: JSONObject, reply: (Result<JSONObject>) -> Unit) {
@@ -58,7 +62,7 @@ internal class PushBridge(
             })
             "push.openedReady" -> reply(runCatching {
                 require(params.length() == 0)
-                val tap = opened()?.takeIf { it.scope == scope && runtime.delivery.take(it.id)?.scope == scope }
+                val tap = opened()?.takeIf { it.scope == scope && runtime.delivery.take(it.id, fresh = false)?.scope == scope }
                 JSONObject().apply { if (tap != null) put("id", tap.id).put("url", tap.route) }
             })
             "push.openedAck" -> reply(runCatching {

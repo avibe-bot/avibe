@@ -48,9 +48,10 @@ internal fun pushSetup(
     status: LocalNotificationStatus,
     runtimePermission: Boolean,
     asked: Boolean,
-    choiceMade: Boolean,
+    consent: Boolean?,
 ): PushSetup = when {
-    choiceMade || status.state != "on" -> PushSetup.NONE
+    status.state != "on" || consent == false -> PushSetup.NONE
+    consent == true -> PushSetup.AUTO
     !runtimePermission -> PushSetup.CARD
     asked -> PushSetup.AUTO
     else -> PushSetup.NONE

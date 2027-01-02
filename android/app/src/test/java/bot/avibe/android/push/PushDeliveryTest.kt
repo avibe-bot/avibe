@@ -205,6 +205,24 @@ class PushDeliveryTest {
         assertTrue(tray.active.isEmpty())
     }
 
+    @Test fun oldLaunchIntentsAndDelayedDiscoveryCannotReopenAnAbandonedTap() {
+        delivery.receive(envelope(message("tap")))
+        val id = tray.history.single().id
+        assertNotNull(delivery.take(id))
+        clock += 120_000L
+        assertNotNull(delivery.take(id, fresh = false))
+        clock += 60_000L
+        assertNull(delivery.take(id, fresh = false))
+        assertEquals(1, tray.active.size)
+        assertNotNull(delivery.take(id)) // A new press starts its own window.
+        delivery.release(id)
+        assertNull(delivery.take(id, fresh = false))
+        assertNotNull(delivery.take(id))
+        delivery.acknowledge(id)
+        assertNull(delivery.take(id))
+        assertTrue(tray.active.isEmpty())
+    }
+
     @Test fun reconciliationOnlyClearsReadSessionAlertsCoveredByTheSnapshot() {
         confirm()
         delivery.receive(envelope(message("already read")))

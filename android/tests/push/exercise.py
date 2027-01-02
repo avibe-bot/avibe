@@ -70,12 +70,13 @@ def main():
         adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/bot.avibe.android.MainActivity", "--ez", "fixture_compatibility", "true")
         forward()
 
+    def process():
+        try:
+            return adb("shell", "pidof", f"{PACKAGE}:account_webview")
+        except subprocess.CalledProcessError:
+            return None
+
     def forward():
-        def process():
-            try:
-                return adb("shell", "pidof", f"{PACKAGE}:account_webview")
-            except subprocess.CalledProcessError:
-                return None
         pid = wait(process, "isolated account process")
         assert pid.isdecimal()
         adb("forward", "tcp:19547", f"localabstract:webview_devtools_remote_{pid}")
@@ -116,6 +117,18 @@ def main():
         evaluate(page, "document.querySelector('a[href=\"/inbox\"]').click()")
         press(page, "Notification settings")
 
+    def login(email):
+        account = wait(lambda: target("https://appassets.androidplatform.net/mobile/mobile.html"), "account")
+        press(account, "Continue with email")
+        fill(account, "#mobile-login-email", email)
+        press(account, "Sign in with password")
+        fill(account, "#mobile-login-password", "fixture-password")
+        press(account, "Sign in")
+        press(account, "Personal workstation", prefix=True)
+        page = wait(lambda: target(ORIGIN), "Workbench")
+        wait(lambda: evaluate(page, "!!window.avibeAndroidVoice"), "compatibility bridge")
+        return page
+
     scenario = runpy.run_path(str(ROOT / "tests/scenarios/auth_setup/test_android_compat_account_scenario.py"))
     for name in ("press", "fill"):
         scenario[name].__globals__.update(evaluate=evaluate, wait_for=wait)
@@ -134,15 +147,7 @@ def main():
             command = f"mkdir -p shared_prefs && printf %s {shlex.quote(xml)} > shared_prefs/instances.xml"
             adb("shell", "run-as", PACKAGE, "sh", "-c", shlex.quote(command))
         launch()
-        account = wait(lambda: target("https://appassets.androidplatform.net/mobile/mobile.html"), "account")
-        press(account, "Continue with email")
-        fill(account, "#mobile-login-email", "normal@example.test")
-        press(account, "Sign in with password")
-        fill(account, "#mobile-login-password", "fixture-password")
-        press(account, "Sign in")
-        press(account, "Personal workstation", prefix=True)
-        page = wait(lambda: target(ORIGIN), "Workbench")
-        wait(lambda: evaluate(page, "!!window.avibeAndroidVoice"), "compatibility bridge")
+        page = login("normal@example.test")
         if previous:
             wait(lambda: relay()["active"] == 1, "pre-existing explicit permission enrolled without another press")
             assert evaluate(page, "window.avibeAndroidVoice.call('localNotifications.status').then(s=>!s.pushOptInRequired && s.state==='on')")
@@ -244,6 +249,28 @@ def main():
         wait(lambda: target(ORIGIN + "settings/remote-access"), "new-device tap opens the devices page")
         wait(lambda: "tag=push:" not in tray(), "the page acknowledged the new-device tap")
         print("New-device notification opened remote access settings")
+        page = target(ORIGIN + "settings/remote-access")
+        for email, expected in [("normal@example.test", 3), ("password@example.test", 4), ("normal@example.test", None)]:
+            if expected is None:
+                await_disable = "window.avibeAndroidVoice.call('localNotifications.disable').then(s=>s.state==='off')"
+                assert evaluate(page, await_disable)
+            old_process = process()
+            evaluate(page, "window.avibeAndroidVoice.call('app.showAccount',{start:'account'})")
+            sheet = wait(lambda: target("https://appassets.androidplatform.net/mobile/mobile.html"), "account sheet")
+            press(sheet, "Sign out on this device")
+            wait(lambda: (pid := process()) and pid != old_process, "new compatibility process")
+            forward()
+            wait(lambda: not relay()["provider"] and not relay()["active"], "retired account's subscription")
+            page = login(email)
+            if expected is None:
+                assert evaluate(page, "window.avibeAndroidVoice.call('localNotifications.status').then(s=>s.state==='off')")
+                assert not evaluate(page, "window.avibeAndroidVoice.call('push.subscribe',{vapidPublicKey:'test'}).then(()=>true,()=>false)")
+                assert relay()["requests"].count("PATCH provider") == 4 and not relay()["active"]
+                break
+            wait(lambda: relay()["active"] == 1 and relay()["requests"].count("PATCH provider") == expected,
+                 "fresh account binding without another prompt")
+            assert evaluate(page, "window.avibeAndroidVoice.call('localNotifications.status').then(s=>!s.pushOptInRequired)")
+        print("Same and different accounts enrolled with fresh tokens after sign-out; an explicit opt-out stayed off")
     finally:
         adb("uninstall", PACKAGE)
         adb("forward", "--remove", "tcp:19547")
