@@ -635,8 +635,8 @@ async def test_a_wrong_name_comes_back_in_the_same_turn_and_what_was_not_kept_is
                                                    [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
     assert len(harness.provider.requests) == 2 and not harness.controller.terminals[-1]['is_error']  # Once, and never a failure.
-    assert _inputs(harness)[-1] == ('[Nothing would wake you for this in your next. Your last slip was not read: it is not valid JSON. "a": "nobody/x" is neither a matter of another Session nor a message '
-                                    'you sent the user. Write it again with what is there, or with null.]')
+    assert _inputs(harness)[-1] == ('[Nothing would wake you for this in your next. Your last slip was not read: it is not valid JSON. "a": "nobody/x" is no Session that is there, '
+                                    'and no message you sent. Write it again with what is there, or with null.]')
     broken = 'Your last slip was not read: it is not valid JSON.'
 
     def told(message=None):
