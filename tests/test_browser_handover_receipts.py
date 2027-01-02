@@ -26,6 +26,36 @@ def delivery_db():
         engine.dispose()
 
 
+def test_grant_storage_probe_stops_after_one_column_in_the_current_transaction(delivery_db, monkeypatch):
+    """Reconciliation tests see the same answer if reflection fetches every
+    column, but that makes a Watch writer re-enter Python for each one.
+    """
+    from storage.models import browser_handover_grants
+
+    db = delivery_db
+    monkeypatch.setattr(receipts.device_channel_release, "SHIPS_V1", True)
+    db.exec_driver_sql("BEGIN IMMEDIATE")
+    db.exec_driver_sql("ATTACH ':memory:' AS other")
+    db.exec_driver_sql("CREATE TABLE other.browser_handover_grants (id)")
+    assert not receipts.has_grant_storage(db)
+    browser_handover_grants.create(db)
+    raw = db.connection.driver_connection
+    rows = []
+    previous = raw.row_factory
+    raw.row_factory = lambda cursor, row: rows.append(row) or row
+    try:
+        assert receipts.has_grant_storage(db)
+    finally:
+        raw.row_factory = previous
+    assert len(rows) <= 1
+    browser_handover_grants.drop(db)
+    assert not receipts.has_grant_storage(db)
+    db.exec_driver_sql("CREATE TEMP TABLE browser_handover_grants (id)")
+    assert receipts.has_grant_storage(db)
+    monkeypatch.setattr(receipts.device_channel_release, "SHIPS_V1", False)
+    assert not receipts.has_grant_storage(db)
+
+
 def _row(receipt_id, stamp):
     return {
         "id": receipt_id, "session_id": "parked", "state": "accepted", "priority": "p1",
