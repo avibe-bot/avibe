@@ -3471,6 +3471,25 @@ class Controller:
                 logger.info("System credential maintenance deferred")
                 completed = False
             self._next_credential_check = now + (600 if completed else 5)
+        if now >= getattr(self, '_next_archive_check', 0) and not (cancel_event and cancel_event.is_set()):
+            from storage import archive_startup, archive_wait
+            from vibe import runtime
+
+            self._next_archive_check = now + 60
+            if runtime.service_credential_migration_ready():
+                try:
+                    if not getattr(self, '_archive_wait_checked', False):
+                        self._archive_wait_checked = archive_wait.confirm()
+                except OSError:
+                    logger.info('Archive wait deferred')
+                try:
+                    engine = get_cached_sqlite_engine()
+                    if not getattr(self, '_archive_start_checked', False):
+                        self._archive_start_checked = archive_startup.maintain(engine, cancel_event)
+                    else:
+                        archive_startup.drain(engine, cancel_event)
+                except Exception:
+                    logger.warning('Archive maintenance deferred', exc_info=True)
         if now >= getattr(self, "_next_sqlite_backup_check", 0):
             at_start = not getattr(self, "_sqlite_backup_start_checked", False)
             result = self._run_sqlite_backup_expiry_pass(cancel_event, at_start=at_start)

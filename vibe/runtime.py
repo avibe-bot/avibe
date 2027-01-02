@@ -685,7 +685,11 @@ def _open_service_instance_lock():
         holder_pid = _lock_file_pid(lock_file)
         lock_file.close()
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
-    if not _last_service_read_moved_credentials(lock_file):
+    from storage import archive_wait
+
+    previous = _last_service_record(lock_file)
+    lock_file.archive_reader = archive_wait.begin_start(previous)
+    if previous.get('reads_moved_remote_access') is not True:
         from vibe.system_secrets import begin_move_wait_anew
 
         begin_move_wait_anew()
@@ -699,16 +703,17 @@ def _open_service_instance_lock():
 
 # Said of a home by the last version that ran in it, in the lock's record and after a clean stop in its place. An older
 # version overwrites it with its own record and leaves an empty file.
-_READS_MOVED_CREDENTIALS = {"reads_moved_remote_access": True}
+def _reader_capabilities(lock_file) -> dict:
+    return {'reads_moved_remote_access': True, 'reads_session_archive': getattr(lock_file, 'archive_reader', False)}
 
 
-def _last_service_read_moved_credentials(lock_file) -> bool:
+def _last_service_record(lock_file) -> dict:
     try:
         lock_file.seek(0)
         record = json.loads(lock_file.read() or "{}")
     except (OSError, ValueError, RecursionError):
-        return False
-    return isinstance(record, dict) and record.get("reads_moved_remote_access") is True
+        return {}
+    return record if isinstance(record, dict) else {}
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
@@ -727,7 +732,7 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
                 "avibe_version": __version__,
                 "phase": phase,
                 "command": get_process_command(os.getpid()),
-                **_READS_MOVED_CREDENTIALS,
+                **_reader_capabilities(lock_file),
             },
             indent=2,
         )
@@ -1113,7 +1118,7 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
         try:
             lock_file.seek(0)
             lock_file.truncate()
-            lock_file.write(json.dumps(_READS_MOVED_CREDENTIALS))
+            lock_file.write(json.dumps(_reader_capabilities(lock_file)))
             lock_file.flush()
         except OSError:
             logger.debug("Failed to clear service instance lock", exc_info=True)

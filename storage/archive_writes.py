@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 import logging
 import sqlite3
+import weakref
 
 from storage import session_archive as archive
 from storage.archive_rows import Rows, affected, registry
@@ -52,6 +53,35 @@ def rehydrate(conn, sid, *, ancestry=False, reserved=False):
                 db.archive_pending = True
 
 
+def install_purge_hooks(db):
+    """Cover actual DELETEs, including bulk SQL. No change to the stored schema.
+
+    Scope deletion SET NULLs the session's scope_id: capture owners BEFORE
+    that FK runs. Supersession and dismissal are UPDATEs, never purges.
+    """
+    if db.execute("""SELECT count(*) FROM main.sqlite_schema WHERE type='table'
+                       AND name IN ('agent_sessions','scopes','state_meta')""").fetchone()[0] != 3:
+        return
+    owner = weakref.ref(db)
+
+    def pending():
+        owner().archive_pending = True
+        return 1
+
+    db.create_function('archive_pending', 0, pending)
+    for table, keys in [('agent_sessions', "'archive.live:'||OLD.id"),
+                        ('scopes', "SELECT 'archive.live:'||id FROM main.agent_sessions WHERE scope_id=OLD.id")]:
+        db.execute(f"""CREATE TEMP TRIGGER retire_{table}_archive BEFORE DELETE ON main.{table}
+            BEGIN
+              INSERT INTO state_meta(key,value_json,updated_at)
+                SELECT 'archive.gc:'||json_extract(value_json,'$.generation'),
+                       json_set(value_json,'$.session_id',substr(key,14),'$.purged',1),CURRENT_TIMESTAMP
+                FROM main.state_meta WHERE key IN ({keys});
+              SELECT archive_pending() WHERE changes()>0;
+              DELETE FROM state_meta WHERE key IN ({keys});
+            END""")
+
+
 def after_commit(db):
     """Best effort. The queue, not a Python callback, owns retry after a crash."""
     try:
@@ -63,7 +93,20 @@ def after_commit(db):
         logging.getLogger(__name__).warning('Archive cleanup deferred', exc_info=True)
 
 
-def collect(db):
+def _purge_words(db, path, sid, receipt):
+    # The index deliberately survives moving its source. Trust only IDs
+    # authenticated by the retiring generation, never an orphan locator.
+    with archive.reader(path) as cold:
+        if not cold.execute('SELECT 1 FROM archived_sessions WHERE session_id=?', (sid,)).fetchone():
+            return  # Lost the ack after committing the cold delete.
+        for _, rows, _ in archive.chunks(cold, sid, receipt, select_chunk=lambda kind, *_: kind == 'messages'):
+            db.execute('BEGIN IMMEDIATE')
+            db.executemany('''DELETE FROM main.message_search_words WHERE message_id=? AND NOT EXISTS
+                (SELECT 1 FROM main.messages WHERE id=?)''', [(row['id'], row['id']) for row in rows])
+            db.execute('COMMIT')
+
+
+def collect(db, *, after='archive.gc:'):
     """Called outside a transaction under the physical pair lock.
 
     Make an actual FULL commit (not an empty checkpoint or a no-op UPDATE)
@@ -80,18 +123,25 @@ def collect(db):
     try:
         db.execute('PRAGMA synchronous=FULL')
         db.execute('BEGIN IMMEDIATE')
-        queue = db.execute("SELECT key,value_json FROM main.state_meta WHERE key GLOB 'archive.gc:*' LIMIT 16").fetchall()
+        queue = db.execute("""SELECT key,value_json FROM main.state_meta
+            WHERE key>? AND key<'archive.gc;' ORDER BY key LIMIT 16""", (after,)).fetchall()
+        following = queue[-1][0] if len(queue) == 16 else None
         pending = []
         for key, receipt in queue:
-            data = json.loads(receipt)
-            sid, generation, digest = data['session_id'], data['generation'], data['bundle_sha256']
+            try:
+                data = json.loads(receipt)
+                sid, generation, digest = data['session_id'], data['generation'], data['bundle_sha256']
+                if not all(isinstance(v, str) and v for v in (sid, generation, digest)):
+                    continue
+            except (ValueError, TypeError, KeyError, RecursionError):
+                continue
             if key != 'archive.gc:' + generation or archive.pointers(db, [sid]):
                 continue
             db.execute('UPDATE main.state_meta SET updated_at=hex(randomblob(16)) WHERE key=?', (key,))
             pending.append((key, receipt, sid, generation, digest))
         db.execute('COMMIT')
         if not pending:
-            return
+            return following
         # An older WAL snapshot may still authorize a pointer even before
         # opening cold (including a caller-owned transaction). PASSIVE cannot
         # checkpoint through the FULL barrier past such a reader. Defer rather
@@ -100,6 +150,15 @@ def collect(db):
         if busy or copied != frames:
             return
         done = []
+        for item in pending.copy():
+            _, receipt, sid, _, _ = item
+            if json.loads(receipt).get('purged'):
+                try:
+                    _purge_words(db, path, sid, receipt)
+                except archive.ArchiveUnavailable:
+                    if db.in_transaction:
+                        db.execute('ROLLBACK')
+                    pending.remove(item)
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)) as cold, cold:
             cold.execute('PRAGMA trusted_schema=OFF')
             archive.check_schema(cold)
@@ -116,6 +175,7 @@ def collect(db):
         db.execute('BEGIN IMMEDIATE')
         db.executemany('DELETE FROM main.state_meta WHERE key=? AND value_json=?', done)
         db.execute('COMMIT')
+        return following
     finally:
         if db.in_transaction:
             db.execute('ROLLBACK')

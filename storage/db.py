@@ -312,8 +312,11 @@ def _create_sqlite_engine(
         cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
-        if not read_only and journal_mode == "wal":
-            dbapi_connection.definition_path = path
+        if not read_only:
+            from storage.archive_writes import install_purge_hooks
+            install_purge_hooks(dbapi_connection)
+            if journal_mode == "wal":
+                dbapi_connection.definition_path = path
 
     loop_writers.watch_engine(engine)
     return engine

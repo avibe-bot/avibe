@@ -764,6 +764,49 @@ def _notices_to(engine, session_id):
         ).all()
 
 
+@pytest.mark.parametrize('outage', [True, False])
+def test_cold_sender_does_not_undo_other_settlement_and_gets_one_retry(managers, outage):
+    from tests.test_archive_reads import AT, freeze
+    from tests.test_read_only_query_recall import _message
+    from tests.test_session_delivery_fsm import _seed_session
+
+    manager, restarted, engine, _, _ = managers
+    senders = ['ses_cold', 'ses_hot']
+    turn, _ = asyncio.run(_activate(manager, text='human request'))
+    for sender in senders:
+        _seed_session(engine, sender)
+        _run(engine, 'run-' + sender, _merge(manager, 'report from ' + sender),
+             callback_session_id=sender, callback_status='pending')
+    with engine.begin() as conn:
+        _message(conn.connection.driver_connection, 'old', 'ses_cold', 'user', 'user', 'prior context', AT)
+    cold = freeze(Path(engine.url.database), 'ses_cold')
+    parked = cold.rename(cold.with_suffix('.away'))
+    if outage:
+        with engine.begin() as conn:
+            manager._record_outage_action_summary(conn, 'ses_fsm', turn, run_ids=['run-' + sid for sid in senders])
+        assert manager.flush_outage_action_summaries()
+    else:
+        _fail_through_manager(manager, turn, 'auth')
+        with engine.begin() as conn:
+            successor = _start_next(conn)
+        _fail_through_manager(manager, successor, 'auth')
+
+    def callbacks():
+        with engine.connect() as conn:
+            return conn.execute(select(agent_runs.c.session_id, agent_runs.c.parent_run_id)
+                                .where(agent_runs.c.source_kind == 'callback').order_by(agent_runs.c.session_id)).all()
+
+    assert callbacks() == [('ses_hot', 'run-ses_hot')]
+    assert not manager.flush_outage_action_summaries()
+    parked.rename(cold)
+    assert restarted.has_ready_outage_action_summaries()
+    assert restarted.flush_outage_action_summaries()
+    assert not restarted.flush_outage_action_summaries()
+    assert callbacks() == [(sid, 'run-' + sid) for sid in senders]
+    with engine.connect() as conn:
+        assert conn.scalar(select(messages.c.content_text).where(messages.c.id == 'old')) == 'prior context'
+
+
 def test_a_second_failure_routes_harness_input_to_sender_callback_with_no_chat_notice(managers):
     from tests.test_session_delivery_fsm import _seed_session
 
