@@ -139,7 +139,11 @@ def test_only_a_newer_commit_with_a_green_full_run_and_no_stop(master):
         {"storage/alembic/versions/0002_x.py": 'MIGRATION_COMPATIBILITY = "additive"\n'},
         {"storage/compatibility.py": "SUPPORTED_EPOCHS = {1, 2}\n"},
         {"storage/migrations.py": "def run(db):\n    db.execute('CREATE TABLE late (a)')\n"},
+        {"storage/migrations.py": 'def mend(db):\n    db.execute("""\n        UPDATE messages\n        SET type = 1""")\n'},
+        {"storage/migration_policy.py": "MEND = 'delete from messages where type = 1'\n"},
+        {"storage/alembic/env.py": "def stamp(db, t):\n    db.execute(f'insert or ignore into {t} values (1)')\n"},
         {"storage/models.py": "1"},
+        {"storage/device_pool_erase.py": "1"},
         {"storage/pool.py": 'def opened(db):\n    db.execute("""CREATE TABLE IF NOT EXISTS\n        lines (n, more)""")\n'},
         {"core/lines.py": 'SQL = f"ALTER TABLE {NAME} ADD COLUMN extra"\n'},
         {"core/lines.py": "SQL = 'drop  trigger if exists t'\n"},
@@ -172,6 +176,11 @@ def test_a_store_may_change_around_the_statements_that_shape_it(master):
 def test_what_only_runs_the_migrations_may_change(master, path):
     there = publisher._at(BASE, path, repo=master.repo) or b""
     sha = master.merge(**{path: there.decode() + "\n\ndef run(db):\n    return db.execute('SELECT 1')\n"})
+    assert master.admit(sha).over == {"3.3.0rc11": 1}
+
+
+def test_elsewhere_a_statement_that_writes_rows_travels(master):
+    sha = master.merge(**{"core/lines.py": "SQL = 'UPDATE messages SET type = 1'\n"})
     assert master.admit(sha).over == {"3.3.0rc11": 1}
 
 

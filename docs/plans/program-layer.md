@@ -84,17 +84,21 @@ layers pause until the next release candidate. Whoever runs an older app install
 the newest first: what came into it without a yes must not reach him by a layer.
 
 The form of the database is its migrations (`storage/alembic/versions`),
-`storage/models.py`, the epochs in `storage/compatibility.py` by which an older
-program accepts or refuses it, and every statement in the program that creates,
+`storage/models.py`, `storage/device_pool_erase.py` (it builds a table with
+`CreateTable` and not by a statement, and `check` does not come by it), the
+epochs in `storage/compatibility.py` by which an older program accepts or
+refuses it, and every statement in the program that creates,
 alters or drops a table, index, trigger or view: some stores do that when they
-are opened. The statements are compared, not their files, and the code that
-runs the migrations may change. Of 452 merges in two and a half days 4 changed
-the form. `admit` and `sign` each compare for themselves, and `check` looks at a
-real database before and after the change, its epoch and its migration stamp
-with it. What this does not see: a
-statement put together from pieces in another file, one that breaks between
-its first two words in a file that holds no other, and rows rewritten without a
-change of form.
+are opened. The statements are compared, not their files. In the four files that
+run the migrations (`_RUNS_MIGRATIONS`) every statement that writes rows counts
+too: they mend old rows at a start, and going back brings back the program and
+not a row. Their other code may change. Of 452 merges in two and a half days 4
+changed the form. `admit` and `sign` each compare for themselves, and `check`
+looks at a real database before and after the change, its epoch and its
+migration stamp with it. What this does not see: a statement put together from
+pieces in another file, one that breaks between its first two words in a file
+that holds no other, rows that are rewritten anywhere else without a change of
+form, and a table that another file begins to build without a statement.
 
 **What needs a person's yes.** `KINDS` in the script names, by path, what counts
 as Vault and sign-in; the settings file is asked about too. For each
