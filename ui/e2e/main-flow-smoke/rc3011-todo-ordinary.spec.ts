@@ -115,7 +115,11 @@ test('RC11 #7260 to-do in an ordinary chat: owner, manager, viewer', async ({ br
       await saveShot(owner, out, 'a-list.png');
     });
     await step('b: after a reload it leads to its message', async () => {
-      await owner.reload({ waitUntil: 'domcontentloaded' });
+      // The test proxy drops a connection now and then, as gotoWithRetry knows: once more then, and only then.
+      await owner.reload({ waitUntil: 'domcontentloaded' }).catch((err: Error) => {
+        if (!/ERR_TOO_MANY_RETRIES|ERR_CONNECTION/.test(err.message)) throw err;
+        return owner.reload({ waitUntil: 'domcontentloaded' });
+      });
       await owner.locator('[data-inbox-filter="todo"]').first().click();
       await expect(rows(owner)).toHaveCount(1, { timeout: 15_000 });
       await rows(owner).first().click();
