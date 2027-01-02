@@ -225,7 +225,7 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'vaults.refresh' }));
     await waitFor(() => {
       expect(apiMock.syncVaultSources).toHaveBeenCalledWith({ force: true });
-      expect(apiMock.listVaultSecrets).toHaveBeenCalledWith({ quiet: true, cache: false });
+      expect(apiMock.listVaultSecrets).toHaveBeenCalledWith({ quiet: true, cache: false, unanswered: 'fail' });
     });
 
     // Searching by 1Password item title filters both lists together.
@@ -578,6 +578,28 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
       expect(screen.queryByText('waits.loadError')).toBeNull();
     });
     expect(apiMock.syncVaultSources).toHaveBeenLastCalledWith({ force: true });
+  });
+
+  it('without a line the refresh button is free again and the page says that it could not read', async () => {
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: SOURCES_OK,
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getByText('1Password · Avibe')).toBeTruthy());
+    // The line is cut: who does not say that a lost answer is a failure waits for it.
+    const cut = (opts?: { unanswered?: 'fail' }) => (
+      opts?.unanswered === 'fail' ? Promise.reject(new TypeError('Load failed')) : new Promise(() => {})
+    );
+    apiMock.syncVaultSources.mockRejectedValue(new TypeError('Load failed'));
+    apiMock.listVaultSecrets.mockImplementation(cut);
+    apiMock.getVaultGrants.mockImplementation((_params: unknown, opts?: { unanswered?: 'fail' }) => cut(opts));
+    const button = () => screen.getByRole('button', { name: 'vaults.refresh' }) as HTMLButtonElement;
+    fireEvent.click(button());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'common.retry' })).toBeTruthy());
+    await waitFor(() => expect(button().disabled).toBe(false));
   });
 
   it('shows pipe_untrusted sentence with ⓘ hint and no button above dimmed groups', async () => {

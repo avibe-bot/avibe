@@ -64,24 +64,32 @@ import type {
   VaultWebAuthnSerializedCredential,
 } from '../types';
 
+/** A list a page shows waits for its answer (`lib/unansweredReads`); a press that is held until it is here does not. */
+type ListRead = { unanswered?: 'fail' };
+
 export function createVaultApi(transport: ApiTransport) {
   const {
-    getJson,
-    getCachedJson,
+    getCachedJson: getList,
     requestJson,
     postJson,
     deleteJson,
     patchJson,
   } = transport;
+  // What the Vault reads is mostly what a press, a passkey or a sealing is held for: with no answer it
+  // ends and says so, and the tap does not hang. Only the lists of the page wait (`getList`).
+  const getJson: ApiTransport['getJson'] = (path, opts) => transport.getJson(path, { ...opts, unanswered: 'fail' });
+  const getCachedJson: ApiTransport['getCachedJson'] = (path, ttlMs, opts) => (
+    transport.getCachedJson(path, ttlMs, { ...opts, unanswered: 'fail' })
+  );
 
   return {
     ...createInitialVaultApi(transport),
     getVaultVmk: (opts?: { cache?: boolean }): Promise<VaultVmkResult> =>
       getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts }),
     listVaultSecrets: (
-      opts?: { cache?: boolean; quiet?: boolean },
+      opts?: { cache?: boolean; quiet?: boolean } & ListRead,
     ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities; sources?: VaultSourceSummary[] }> =>
-      getCachedJson('/api/vault/secrets', 1500, opts),
+      getList('/api/vault/secrets', 1500, opts),
     createVaultSourceChallenge: (
       payload: { source_id: string; replace_source_id?: string },
     ): Promise<VaultSourceChallengeResult> =>
@@ -110,7 +118,7 @@ export function createVaultApi(transport: ApiTransport) {
       // Polled while an attempt runs: a failed read rejects quietly, so the caller keeps
       // its last status and keeps polling instead of taking an error body for a status.
       const path = '/api/vault/avault-authorization';
-      const res = await apiFetch(path);
+      const res = await apiFetch(path, { unanswered: 'fail' });
       if (!res.ok) throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
       return res.json();
     },
@@ -118,7 +126,7 @@ export function createVaultApi(transport: ApiTransport) {
       postJson<AvaultAuthorizationStatus>('/api/vault/avault-authorization', {}),
     getSystemCredentialsHealth: async (): Promise<SystemCredentialsHealth | null> => {
       const path = '/api/health';
-      const res = await apiFetch(path);
+      const res = await apiFetch(path, { unanswered: 'fail' });
       if (!res.ok) return null;
       const data = await res.json();
       const health = data?.system_credentials;
@@ -536,13 +544,13 @@ export function createVaultApi(transport: ApiTransport) {
       postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/fulfill-access`, payload),
     getVaultGrants: (
       params?: { status?: string; sessionId?: string },
-      opts?: { handleError?: boolean },
+      opts?: { handleError?: boolean } & ListRead,
     ): Promise<{ ok: boolean; grants: VaultGrant[] }> => {
       const search = new URLSearchParams();
       if (params?.status) search.set('status', params.status);
       if (params?.sessionId) search.set('session_id', params.sessionId);
       const qs = search.toString();
-      return getCachedJson(qs ? `/api/vault/grants?${qs}` : '/api/vault/grants', 1500, opts);
+      return getList(qs ? `/api/vault/grants?${qs}` : '/api/vault/grants', 1500, opts);
     },
     createVaultGrant: (
       payload: Record<string, unknown>,
@@ -568,7 +576,7 @@ export function createVaultApi(transport: ApiTransport) {
       if (params?.secret) search.set('secret', params.secret);
       if (params?.limit) search.set('limit', String(params.limit));
       const qs = search.toString();
-      return getCachedJson(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500, opts);
+      return getList(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500, opts);
     },
   };
 }

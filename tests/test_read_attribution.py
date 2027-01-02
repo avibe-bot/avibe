@@ -376,14 +376,14 @@ def test_artifact_and_hub_counters_measure_real_io(tmp_path):
 def test_commit_stats_only_on_large_deltas(monkeypatch):
     import sqlite3
     from types import SimpleNamespace
-    from storage.definition_invalidation import DefinitionWriter
+    from storage.loop_writers import CensusConnection
 
     mib = 1024 * 1024
     samples = iter((0, n) for n in [0, 1, 1, mib+1, mib+1, 2*mib+1, 2*mib+1])
     monkeypatch.setattr(reads, "_reader", samples.__next__)
     times = []
-    conn = sqlite3.connect(":memory:", factory=DefinitionWriter)
-    conn.definition_path = SimpleNamespace(stat=lambda: times.append(1) or SimpleNamespace(st_mtime_ns=len(times)))
+    conn = sqlite3.connect(":memory:", factory=CensusConnection)
+    conn.wal_main_db_path = SimpleNamespace(stat=lambda: times.append(1) or SimpleNamespace(st_mtime_ns=len(times)))
     try:
         for expected in range(3):
             conn.execute("BEGIN")

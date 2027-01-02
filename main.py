@@ -20,7 +20,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from core import device_channel_release
-from core.warm_gc_baseline import observe_service_startup
+from core.warm_gc_baseline import SERVICE_GC_THRESHOLD, observe_service_startup, set_service_threshold
 from config.home_record import note_service_home
 from config.paths import ensure_data_dirs, get_logs_dir
 from vibe.logging_config import (
@@ -286,7 +286,6 @@ _DEFAULT_CPYTHON_GC_THRESHOLDS = frozenset(
         (2000, 10, 0),
     }
 )
-SERVICE_GC_THRESHOLD = (10_000, 10, 10)
 
 
 def configure_service_gc() -> bool:
@@ -314,7 +313,7 @@ def configure_service_gc() -> bool:
         if current[2] == 0
         else SERVICE_GC_THRESHOLD
     )
-    gc.set_threshold(*target)
+    set_service_threshold(target)
     return True
 
 

@@ -6,6 +6,7 @@ same moment, held by the database itself, so that no writer can forget it.
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import date, timedelta
 from pathlib import Path
 import re
 import sqlite3
@@ -226,6 +227,51 @@ async def test_a_search_gives_the_same_rows_from_both(talk, monkeypatch):  # noq
     assert {sql: ask(sql) for sql in searches} == before
     assert chosen == list(searches.values())
     in_step(engine)
+
+    # With both paths available, a recent search must still return each room's words exactly once.
+    recent = [f"SELECT * FROM transcript WHERE at >= datetime('now', '-6 hours') AND {term} ORDER BY at, message_id"
+              for term in ("text LIKE '%额度%'", "instr(text, '额度')", "text REGEXP '额.'")]
+    chosen.clear()
+    by_time = [ask(sql) for sql in recent]
+    assert not any(chosen)
+    assert {(r["topic"], r["role"]) for r in by_time[0]} >= {(here, "user"), (here, "agent"), ("main", "agent")}
+    chosen.clear()
+    monkeypatch.setattr(read_only_query, "_looks_for_a_time", lambda _: False)
+    assert [ask(sql) for sql in recent] == by_time
+    assert all(chosen)
+
+
+def test_word_search_seeks_only_a_short_time_window(engine):
+    path = Path(engine.url.database)
+
+    def plan(where, order="ORDER BY at DESC LIMIT 20"):
+        sql = f"EXPLAIN QUERY PLAN SELECT at, text FROM transcript WHERE {where} {order}"
+        return [r["detail"] for r in read_only_query.run_read_only_query(sql, db_path=path, page_request=None).rows]
+
+    def days(n):
+        return f"'{date.today() - timedelta(days=n)}'"
+
+    word = "text LIKE '%keyword%'"
+    hour = "strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour')"
+    seek = "SEARCH m USING INDEX ix_messages_session_transcript_id (session_id=? AND <expr>>?)"
+    assert seek in plan(f"at >= {days(7)} AND {word}")  # No compact copy yet.
+    assert fill(engine) == "idle"
+    for lower in (hour, "datetime('now', '-6 hours')", "datetime('now','-1 day')", "datetime('now','-2 days')",
+                  "datetime('now','-180 minutes')", "datetime('now','-30 seconds')", days(1), days(2)):
+        steps = plan(f"at >= {lower} AND {word}")
+        assert seek in steps, (lower, steps)
+        assert not any("SCAN w" in s or "message_search_words" in s for s in steps)
+
+    for lower in (days(3), days(7), days(14), "datetime('now','-49 hours')", "datetime('now','-7 days')",
+                  "datetime('now','-14 days')", "datetime('now','-30 days')", "datetime('now','-1 month')",
+                  "datetime('now','-1 year')", "datetime('now','-1 hour','-1 month')"):
+        assert "SCAN w" in plan(f"at >= {lower} AND {word}"), lower
+    assert "SCAN w" in plan(f"at >= {hour} OR {word}")
+    assert "SCAN w" in plan(f"at >= {hour} - 1 AND {word}")
+    assert "SCAN w" in plan(f"at >= {days(7)} AND {word} /* at >= {hour} */")
+    assert "SCAN w" in plan(word)
+    assert "SCAN w" in plan(f"at >= {hour} AND {word}", "LIMIT 20")
+    assert seek in plan(f"at >= {days(14)}")
 
 
 def test_his_own_search_finds_a_rare_short_word_through_the_copy(engine, monkeypatch):

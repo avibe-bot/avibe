@@ -60,7 +60,7 @@ export function NewDeviceWaitPage() {
       window.clearTimeout(timer);
       try {
         const body = await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
-          const response = await apiFetch('/auth/new-device/wait', { cache: 'no-store', signal });
+          const response = await apiFetch('/auth/new-device/wait', { cache: 'no-store', signal, unanswered: 'fail' });
           if (!response.ok) throw new Error(String(response.status));
           return await response.json() as Record<string, unknown> & { device?: Record<string, unknown> };
         });

@@ -193,7 +193,7 @@ describe('conversation prefetch', () => {
     await flushMicrotasks();
 
     expect(apiFetch.mock.calls).toEqual([
-      ['/api/sessions/ses%20a/bootstrap', { headers: { 'X-Avibe-Prefetch': '1' } }],
+      ['/api/sessions/ses%20a/bootstrap', { headers: { 'X-Avibe-Prefetch': '1' }, unanswered: 'fail' }],
     ]);
     expect(await titleOf('ses a')).toBe('live ses a');
   });
@@ -522,7 +522,7 @@ describe('conversation prefetch', () => {
     await runIdle();
 
     expect(requested()).toEqual(['ses_main']);
-    expect(apiFetch.mock.calls[0]).toEqual(['/api/sessions/ses_main/bootstrap', { headers: { 'X-Avibe-Prefetch': '1' } }]);
+    expect(apiFetch.mock.calls[0]).toEqual(['/api/sessions/ses_main/bootstrap', { headers: { 'X-Avibe-Prefetch': '1' }, unanswered: 'fail' }]);
     expect(await titleOf('ses_main')).toBe('live ses_main');
 
     await runIdle(prefetch.CHAT_PREFETCH_PACE_MS);

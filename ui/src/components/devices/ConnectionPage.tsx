@@ -307,7 +307,7 @@ export function ConnectionPage() {
 
   const readAddress = useCallback(async (): Promise<AddressState | null> => {
     try {
-      const next = await api.address();
+      const next = await api.address(true);
       if (alive.current) setAddress((prev) => keepIfEqual(prev, next));
       return next;
     } catch {

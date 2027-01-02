@@ -30,24 +30,27 @@ def counters():
     return read_stats_snapshot()["logical"]["definition_compare"]
 
 
-def test_closed_results_do_not_force_comparisons_but_open_readers_still_do(watches):
+def test_writes_do_not_poll_the_definition_mirror_before_commit(watches):
+    """A short write used to visit every mirror connection under the writer.
+
+    Reload counts alone cannot detect it: the same unrelated write still skips
+    the resident scan when the mirror checks the revision on its next poll.
+    """
     store = watches._sqlite
-    before = counters()["compares"]
-    with store.engine.begin() as conn:
-        result = conn.exec_driver_sql("UPDATE state_meta SET value_json=value_json WHERE 0")
-        conn.exec_driver_sql("INSERT INTO state_meta VALUES ('unrelated','1','now')")
-        result.close()
-    assert not watches.maybe_reload()
-    assert counters()["compares"] == before
-    with store.engine.begin() as conn:
-        rows = conn.exec_driver_sql("SELECT id FROM run_definitions")
-        conn.exec_driver_sql("UPDATE state_meta SET value_json='2' WHERE key='unrelated'")
-    rows.close()
-    assert not watches.maybe_reload()
-    assert counters()["compares"] == before + 1
+    probe = store._probe._raw_connection
+    seen = []
+    probe.set_trace_callback(seen.append)
+    try:
+        with store.engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO state_meta VALUES ('unrelated','1','now')")
+        assert not seen
+        assert not watches.maybe_reload()
+        assert seen  # The probe was live, but only the reader needed it.
+    finally:
+        probe.set_trace_callback(None)
 
 
-def test_cycle_verifies_only_the_changed_key_until_an_unknown_commit(watches):
+def test_cycle_uses_its_receipt_revision_until_an_unknown_commit(watches):
     store = watches._sqlite
     first, second = watches._watches.values()
     assert watches.mark_cycle_start(first.id)
@@ -62,11 +65,7 @@ def test_cycle_verifies_only_the_changed_key_until_an_unknown_commit(watches):
         assert not watches.maybe_reload()
     finally:
         event.remove(store.engine, "before_cursor_execute", capture)
-    [(sql, params)] = reads
-    with store.engine.connect() as conn:
-        assert len(conn.exec_driver_sql(sql, params).all()) == 1
-        plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
-        assert any("(id=?)" in row[3] for row in plan)
+    assert not reads  # Even our own key needs no reread when the receipt revision matches.
     assert watches.mark_cycle_result(first.id, exit_code=0, error=None)
     with sqlite3.connect(store.db_path) as db:
         db.execute("UPDATE run_definitions SET name='external' WHERE id=?", (second.id,))

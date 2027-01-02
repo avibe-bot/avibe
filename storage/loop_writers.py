@@ -43,16 +43,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 import sqlalchemy
 from sqlalchemy import Engine, event
 
-from core.read_attribution import db_checkout
-from storage.definition_invalidation import DefinitionWriter
+from core.read_attribution import count_logical, db_checkout, track_read_op
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ def unbind_loop_thread() -> None:
     _loop_thread = None
 
 
-class CensusConnection(DefinitionWriter):
+class CensusConnection(sqlite3.Connection):
     """A sqlite3 connection that ends the census's record of a loop transaction."""
 
     _census: list[Any] | None = None
@@ -108,8 +109,28 @@ class CensusConnection(DefinitionWriter):
 
     archive_pending = False
 
+    wal_main_db_path: Path | None = None
+    _last_large_commit_mtime: int | None = None
+
+    def _commit_transaction(self) -> None:
+        with track_read_op("db_commit") as span:
+            super().commit()
+        # Only the trailing sample tells us that the delta was large. Compare
+        # consecutive qualifying observations on this connection, not every
+        # transaction. This is a correlation signal, not a checkpoint count.
+        changed = 0
+        if span.write_delta >= 1024 * 1024 and self.wal_main_db_path is not None:
+            try:
+                current = self.wal_main_db_path.stat().st_mtime_ns
+            except OSError:
+                self._last_large_commit_mtime = None
+            else:
+                changed = int(self._last_large_commit_mtime not in (None, current))
+                self._last_large_commit_mtime = current
+        count_logical("db_commit", commits=1, main_db_mtime_changes=changed)
+
     def commit(self) -> None:
-        self._end(super().commit)
+        self._end(self._commit_transaction if self.in_transaction else super().commit)
         if self.archive_pending:
             from storage.archive_writes import after_commit
             self.archive_pending = False
@@ -300,7 +321,6 @@ def mark_writer_reserved(conn: Any) -> None:
 def _on_checkout(dbapi_connection: Any, _record: Any, _proxy: Any) -> None:
     if not isinstance(dbapi_connection, CensusConnection):
         return
-    dbapi_connection.observe_definitions()
     dbapi_connection._window = time.perf_counter(), dbapi_connection.total_changes
     with contextlib.suppress(Exception):  # Diagnostics must never refuse a checkout.
         dbapi_connection._end_checkout = db_checkout(_checkout_owner())

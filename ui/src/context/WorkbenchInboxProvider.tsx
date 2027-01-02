@@ -606,8 +606,25 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     }
   }, [pendingReadOwns]);
 
+  /** The feed's first read, or its silent catch-up, got no answer yet and waits for one. "Load more" does not wait with it. */
+  const feedUnansweredRef = useRef(false);
+  const reconcileUnansweredRef = useRef(false);
+  const mayPageMeanwhile = useCallback(() => (
+    feedUnansweredRef.current || reconcileUnansweredRef.current || cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR
+  ), []);
   const flushFeedReadIntent = useCallback(() => {
-    if (broadReadInFlightRef.current || cursorReadsInFlightRef.current > 0) return;
+    if (cursorReadsInFlightRef.current > 0) return;
+    if (broadReadInFlightRef.current) {
+      if (!loadMorePendingRef.current) return;
+      if (!isFeedActive()) {
+        loadMorePendingRef.current = false;
+        if (loadMorePursuitRef.current) endLoadMore();
+      } else if (mayPageMeanwhile()) {
+        loadMorePendingRef.current = false;
+        loadMoreRunnerRef.current();
+      }
+      return;
+    }
     // Every intent queued here reads the FEED, so the demand gate applies to it
     // exactly as it applies to a first read: with no feed consumer left, a
     // 30-row page would be fetched for a document that renders a badge. Dropping
@@ -652,7 +669,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       loadMorePendingRef.current = false;
       loadMoreRunnerRef.current();
     }
-  }, [endLoadMore, isFeedActive]);
+  }, [endLoadMore, isFeedActive, mayPageMeanwhile]);
 
   const queueRefreshIntent = useCallback(() => {
     refreshPendingRef.current = true;
@@ -995,7 +1012,16 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     try {
       // A cached read went out less than its lifetime before it is handed over.
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;
-      const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE });
+      const result = await api.listInbox({
+        platform: 'avibe',
+        limit: PAGE_SIZE,
+        // What the device has, while the read waits for its answer.
+        onUnanswered: () => {
+          feedUnansweredRef.current = true;
+          flushFeedReadIntent();
+          void hydrateOfflineFromLocalStore(read, getLocalSnapshotPrincipal(), offlineFallbackEpochRef.current);
+        },
+      });
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox response');
       }
@@ -1035,6 +1061,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if (refreshLoadingGenerationRef.current === loadingGeneration) setLoading(false);
       wholeUnreadReadsInFlightRef.current.delete(read);
       broadReadInFlightRef.current = false;
+      feedUnansweredRef.current = false;
       flushFeedReadIntent();
     }
   }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, hydrateOfflineFromLocalStore, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueRefreshIntent]);
@@ -1046,9 +1073,12 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     const pursuit = loadMorePursuitRef.current;
     if (!pursuit) return;
     if (
-      broadReadInFlightRef.current ||
-      refreshPendingRef.current ||
-      reconcilePendingRef.current
+      // What the device has is paged while a read of the whole feed still waits for its answer.
+      !mayPageMeanwhile() && (
+        broadReadInFlightRef.current ||
+        refreshPendingRef.current ||
+        reconcilePendingRef.current
+      )
     ) {
       queueLoadMoreIntent();
       return;
@@ -1061,7 +1091,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       endLoadMore();
       return;
     }
-    const read = readOwnershipRef.current.beginRead(['inbox-feed', 'inbox-feed-cursor']);
+    // Rows of the device take nothing from a read of the server that still waits for its answer.
+    const read = cursor === OFFLINE_LOCAL_STORE_CURSOR
+      ? null
+      : readOwnershipRef.current.beginRead(['inbox-feed', 'inbox-feed-cursor']);
+    const isCurrent = () => (read ? readOwnershipRef.current.isCurrent(read, 'inbox-feed') : cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR);
     const principalAtStart = getLocalSnapshotPrincipal();
     const epochAtStart = offlineFallbackEpochRef.current;
     cursorReadsInFlightRef.current += 1;
@@ -1073,7 +1107,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         refusedByServerRef.current
         || getLocalSnapshotPrincipal() !== principalAtStart
         || offlineFallbackEpochRef.current !== epochAtStart
-        || !readOwnershipRef.current.isCurrent(read, 'inbox-feed')
+        || !isCurrent()
       ) {
         return [];
       }
@@ -1112,8 +1146,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         readAgain = !shown && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR && pursuit.pages < LOAD_MORE_MAX_PAGES;
         return;
       }
+      if (!read) return;
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;
-      const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE, before: cursor });
+      // Unanswered, the next rows come from the device, and the next "more" asks the server again.
+      const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE, before: cursor, unanswered: 'fail' });
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox page response');
       }
@@ -1139,7 +1175,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         : added.length > 0;
       readAgain = !shown && result.next_cursor !== null && pursuit.pages < LOAD_MORE_MAX_PAGES;
     } catch (err) {
-      readAgain =
+      readAgain = read !== null &&
         !readOwnershipRef.current.isCurrent(read, 'inbox-feed') &&
         readOwnershipRef.current.isLatestRead(read);
       if (!readAgain) {
@@ -1160,7 +1196,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         flushFeedReadIntent();
       }
     }
-  }, [acceptFeedRows, api, applyNextCursor, endLoadMore, flushFeedReadIntent, mergeRowCategories, mergeTargetedSnapshots, queueLoadMoreIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, endLoadMore, flushFeedReadIntent, mayPageMeanwhile, mergeRowCategories, mergeTargetedSnapshots, queueLoadMoreIntent]);
 
   const loadMore = useCallback(async (goal: InboxLoadMoreGoal = 'any') => {
     loadMorePursuitRef.current = { goal, pages: 0 };
@@ -1623,6 +1659,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         limit,
         cache: false,
         quiet: true,
+        onUnanswered: () => {
+          reconcileUnansweredRef.current = true;
+          flushFeedReadIntent();
+        },
       });
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox reconcile response');
@@ -1702,6 +1742,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     } finally {
       wholeUnreadReadsInFlightRef.current.delete(read);
       broadReadInFlightRef.current = false;
+      reconcileUnansweredRef.current = false;
       flushFeedReadIntent();
     }
   }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, hydrateOfflineFromLocalStore, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueReconcileIntent]);
@@ -2261,14 +2302,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           }
         }
       }
-      // If the initial live read already failed before the reader was named,
+      // If the initial live read already failed, or waits for its answer, before the reader was named,
       // fall back to `localStore` sessions now (and enable offline paging past
       // the snapshot's first page).
       if (
         !refusedByServerRef.current
-        && feedStatusRef.current === 'failed'
+        && ((feedStatusRef.current === 'failed' && !broadReadInFlightRef.current) || feedUnansweredRef.current)
         && !feedLoadedRef.current
-        && !broadReadInFlightRef.current
       ) {
         const stored = await listLocalStoreSessions();
         if (

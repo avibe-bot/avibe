@@ -4904,6 +4904,92 @@ async fn show_intent_bound_auth_handoff_is_one_use_and_keeps_same_runtime_owner(
     }
 }
 
+/// A Show Page of another computer, clicked after the account was signed out
+/// elsewhere: the click is kept, and leads through the sign-in like any other
+/// click of somebody who is signed out.
+#[tokio::test]
+async fn show_intent_of_an_account_that_ended_elsewhere_goes_on_by_the_sign_in() {
+    use avibe_runtime_host::{instance_client::coordinator::ShowReady, show_entry::Instance};
+    let f = fixture(vec![]);
+    f.client.restore_account().await.unwrap();
+    sign_in(&f, catalog("account-a", &["one"])).await;
+    let mut entry = show_intent_entry("elsewhere");
+    entry.instance = Instance::Remote {
+        instance_id: "one".into(),
+        canonical_origin: "https://one.avibe.bot".into(),
+    };
+    f.client.receive_show(entry).unwrap();
+    let ended = Reply::Ready(response(401, json!({"error": "signed_out"}), None));
+    f.http.replies.lock().unwrap().push_back(("/api/mobile/session", ended));
+    assert!(matches!(f.client.prepare_show().await.unwrap(), ShowReady::Waiting));
+    assert_eq!(f.client.state().account.status, AccountStatus::SignedOut);
+    assert!(f.client.show_pending());
+    let ShowReady::Account(delivery) = f.client.prepare_show().await.unwrap() else {
+        panic!("the click was lost");
+    };
+    assert_eq!(delivery.entry.session_id, "elsewhere");
+    // The sign-in belongs to this click: nobody opens another one beside it.
+    assert!(f.view.told.lock().unwrap().is_empty());
+}
+
+/// The same while the click's own question stands there: "Approve" finds the
+/// account ended, and the click goes on by the sign-in. Only when the sign-out
+/// could not be finished does its own page stay, and the click ends.
+#[tokio::test]
+async fn show_intent_approved_after_the_account_ended_goes_on_unless_cleanup_failed() {
+    use avibe_runtime_host::{instance_client::coordinator::ShowReady, show_entry::Instance};
+    for erase_failure in [false, true] {
+        let f = fixture(vec![]);
+        f.client.restore_account().await.unwrap();
+        let session = catalog("account-a", &["one"]);
+        sign_in(&f, session.clone()).await;
+        let mut entry = show_intent_entry("asked");
+        entry.instance = Instance::Remote {
+            instance_id: "one".into(),
+            canonical_origin: "https://one.avibe.bot".into(),
+        };
+        f.client.receive_show(entry).unwrap();
+        let mut replies = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+        replies.truncate(2);
+        replies.extend([
+            (
+                "/api/desktop/instance-authorization",
+                ok(json!({
+                    "status":"consent_required","scope":"openid",
+                    "account":{"id":"account-a"},"instance":{"id":"one","host":"one.avibe.bot"}
+                })),
+            ),
+            (
+                "/api/desktop/instance-authorization",
+                Reply::Ready(response(401, json!({"error": "unauthorized"}), None)),
+            ),
+            (
+                "/api/mobile/session",
+                Reply::Ready(response(401, json!({"error": "signed_out"}), None)),
+            ),
+        ]);
+        f.http.replies.lock().unwrap().extend(replies);
+        assert!(matches!(f.client.prepare_show().await.unwrap(), ShowReady::Waiting));
+        let ShowReady::Account(delivery) = f.client.prepare_show().await.unwrap() else {
+            panic!("the question belongs to the click");
+        };
+        f.private.2.store(erase_failure, Ordering::SeqCst);
+        let approve = ClientRequest {
+            version: 1,
+            request_id: "approve".into(),
+            expected_generation: f.client.state().generation,
+            action: ClientAction::DecideConsent { approve: true },
+        };
+        let (reply, renewed) = f.client.request_from_show_account(delivery.receipt, approve).await;
+        assert!(!reply.ok);
+        assert_eq!(f.client.state().account.status, AccountStatus::SignedOut);
+        assert_eq!(renewed.is_none(), erase_failure);
+        assert_eq!(f.client.show_pending(), !erase_failure);
+        let next = f.client.prepare_show().await.unwrap();
+        assert_eq!(matches!(next, ShowReady::Account(_)), !erase_failure);
+    }
+}
+
 #[tokio::test]
 async fn show_intent_mfa_enrollment_keeps_codes_until_account_acknowledges() {
     let mut replies = first_factor();
@@ -5511,6 +5597,55 @@ async fn a_press_that_finds_the_account_ended_is_told_so_once() {
             [f.client.presentation_owner()],
             "{pressed}"
         );
+    }
+}
+
+/// "Approve" is answered with a bare refusal once the account was signed out
+/// elsewhere. Only avibe.bot's word on the account itself ends it here.
+#[tokio::test]
+async fn an_approval_that_is_refused_asks_whether_the_account_ended() {
+    for ended in [true, false] {
+        let f = fixture(vec![]);
+        let session = catalog("account-a", &["one"]);
+        sign_in(&f, session.clone()).await;
+        let mut replies = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+        replies.truncate(2);
+        let refused = response(401, json!({"error": "unauthorized"}), None);
+        replies.extend([
+            (
+                "/api/desktop/instance-authorization",
+                ok(json!({
+                    "status":"consent_required","scope":"openid",
+                    "account":{"id":"account-a"},"instance":{"id":"one","host":"one.avibe.bot"}
+                })),
+            ),
+            ("/api/desktop/instance-authorization", Reply::Ready(refused)),
+            (
+                "/api/mobile/session",
+                if ended {
+                    Reply::Ready(response(401, json!({"error": "signed_out"}), None))
+                } else {
+                    ok(session.clone())
+                },
+            ),
+        ]);
+        f.http.replies.lock().unwrap().extend(replies);
+        assert!(select(&f, "one").await.ok);
+        assert!(f.client.state().consent.is_some());
+        let reply = action(&f.client, ClientAction::DecideConsent { approve: true }).await;
+        let (code, status, told) = if ended {
+            (
+                "signed_out",
+                AccountStatus::SignedOut,
+                vec![f.client.presentation_owner()],
+            )
+        } else {
+            ("unauthorized", AccountStatus::SignedIn, vec![])
+        };
+        assert_eq!(reply.error.unwrap().code, code);
+        assert_eq!(f.client.state().account.status, status);
+        assert_eq!(*f.view.told.lock().unwrap(), told);
+        assert!(f.http.replies.lock().unwrap().is_empty());
     }
 }
 

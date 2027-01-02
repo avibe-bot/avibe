@@ -1088,13 +1088,15 @@ export const VaultsPage: React.FC = () => {
   );
   const onBannerOpenSettings = useCallback(() => openSettingsDialog(null), [openSettingsDialog]);
 
-  const refresh = useCallback(async (opts?: { cache?: boolean }): Promise<VaultSecret[] | null> => {
+  /** `unanswered: 'fail'`: for a press that is held until the list is here. */
+  const refresh = useCallback(async (opts?: { cache?: boolean; unanswered?: 'fail' }): Promise<VaultSecret[] | null> => {
+    const held = opts?.unanswered ? { unanswered: opts.unanswered } : {};
     let liveSecrets: VaultSecret[] | null = null;
     setLoading(true);
     setError(null);
     try {
       const requestedAt = Date.now();
-      const res = await api.listVaultSecrets({ quiet: true, ...(opts?.cache === false ? { cache: false } : {}) });
+      const res = await api.listVaultSecrets({ quiet: true, ...(opts?.cache === false ? { cache: false } : {}), ...held });
       const fetchedAt = Date.now();
       const current = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
       setSecrets(current);
@@ -1119,7 +1121,7 @@ export const VaultsPage: React.FC = () => {
     // older backend without the route) must neither blank out the secret
     // inventory nor surface an error toast, so suppress error handling here.
     try {
-      const res = await api.getVaultGrants({ status: 'active' }, { handleError: false });
+      const res = await api.getVaultGrants({ status: 'active' }, { handleError: false, ...held });
       setGrants(res.grants ?? []);
     } catch {
       setGrants([]);
@@ -1173,7 +1175,7 @@ export const VaultsPage: React.FC = () => {
       } catch {
         syncFailed = true;
       }
-      await refresh({ cache: false });
+      await refresh({ cache: false, unanswered: 'fail' });
       if (syncFailed && mountedRef.current) setListFailed(true);
     } finally {
       if (mountedRef.current) setSyncingSources(false);
@@ -1792,7 +1794,7 @@ export const VaultsPage: React.FC = () => {
       }
       if (outcome.reason === 'commit_uncertain') {
         // The commit's answer was lost: the list is the truth, so read it before saying anything.
-        const listed = await refresh();
+        const listed = await refresh({ cache: false, unanswered: 'fail' });
         const current = listed?.find((row) => row.name === active.secret.name);
         if (current?.protection === 'protected') {
           setPinnedSecretName(current.name);
