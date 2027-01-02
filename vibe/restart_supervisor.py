@@ -881,8 +881,12 @@ def _run_restart_job(
         if outcome := payload.get("upgrade_result"):
             # The old runtime has stopped; no successor is confirmed yet.
             outcome["running_version"] = None
-        if switch is not None and (refusal := switch.stopped()):
-            return fail(refusal, 2, started_at=restart_started_at)
+        if switch is not None:
+            copy_started_at = time.monotonic()
+            refusal = switch.stopped()
+            mark_duration("database_copy_seconds", copy_started_at)
+            if refusal:
+                return fail(refusal, 2, started_at=restart_started_at)
         write("starting service")
         service_start = runtime.ProcessStartInfo()
         ui_start = runtime.ProcessStartInfo()

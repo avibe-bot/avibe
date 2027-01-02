@@ -373,7 +373,11 @@ def test_complete_registered_api_management_inventory():
     # + 4 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
     # + 1 self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
     # + 1 clearing one's own Health at an address that older versions, which clear everybody's, refuse (POST /api/devices/self/health-clear).
-    assert len(endpoints) == 558
+    # + 3 Owner-only source lifecycle methods and 2 Member Vault metadata methods.
+    assert len(endpoints) == 563
+    for operation in ("sync", "item"):
+        path = f"/api/vault/sources/{operation}"
+        assert ("POST", path) in endpoints and http_authorization_policy("POST", path).minimum_role == "member"
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
                                ("PUT", "/api/devices/guard", "owner"), ("GET", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys", "owner"),
                                ("DELETE", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys/ask", "owner")):

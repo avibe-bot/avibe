@@ -536,6 +536,39 @@ class SQLiteTranscriptStore:
 
         return await asyncio.to_thread(work)
 
+    async def release_unstored_steer(
+        self, session_id: str, turn_id: str, message_id: str, expected_attempt_id: str,
+    ) -> bool:
+        """At a successful close, consume a racing receipt or release the exact untouched reservation.
+
+        The adapter has closed admission and removed this item from its queue. Nothing reached
+        the model. Reuse the Delivery (including its Run, Show event and send time); do not
+        manufacture an unconsumed Message in the old Turn. A stale receipt loses its attempt CAS.
+        """
+        from core.session_turns import SessionTurnManager
+        from storage import message_deliveries as deliveries
+
+        def work(conn: Connection) -> bool:
+            row = deliveries.get_delivery(conn, message_id)
+            if not row or row['session_id'] != session_id:
+                return False
+            if row['state'] == 'accepted':
+                return row['turn_id'] == turn_id and row['message_id'] == message_id
+            attempt = row['current_attempt_id']
+            if (attempt != expected_attempt_id or row['current_target_turn_id'] != turn_id
+                    or row['current_receipt_outcome'] != 'accepted' or row['state'] != 'reconciling_steer'):
+                return False
+            active = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)) == 'active'
+            for member in deliveries.attempt_deliveries(conn, attempt):
+                if not SessionTurnManager._record_definitive_delivery_attempt(
+                    conn, member['id'], expected_version=member['version'], expected_states=('reconciling_steer',),
+                    outcome='unread', next_state='queued' if active else 'retired',
+                ):
+                    raise RuntimeError('Lost Vibey steer reservation')
+            return False
+
+        return await self._write(session_id, work)
+
     async def consume_input(self, session_id: str, message_id: str, message: UserMessage) -> ContextEntry:
         if not isinstance(message, UserMessage):
             raise TypeError("consume_input takes a UserMessage")

@@ -98,6 +98,7 @@ from core.process_isolation import (
 from core.watch_worker import decode_watch_worker_error, localize_worker_error
 from storage.background import (
     CALLBACK_TERMINAL_TURN_ID_METADATA_KEY,
+    CallbackWriterBusy,
     COMMAND_TIMED_OUT_METADATA_KEY,
     COMMAND_WORKER_REAP_ATTEMPTS_KEY,
     DefinitionWriteConflict,
@@ -3232,7 +3233,7 @@ class ScheduledTaskService:
                 self._enqueue_callback_run,
                 run,
             )
-        except TurnInputsPending:
+        except (TurnInputsPending, CallbackWriterBusy):
             # Keep the callback pending; the lane backs off and retries this Session.
             return False
         except Exception as exc:
@@ -5387,6 +5388,10 @@ class ScheduledTaskService:
         except ValueError:
             status = "skipped"
         except Exception as exc:
+            if claim.action == "deliver" and claim.run_id and _is_sqlite_busy(exc):
+                # The next sweep reuses the claimed Run id. Never retire the
+                # continuation just because another writer won this attempt.
+                return "pending"
             logger.error(
                 "Vault request callback failed for %s: %s",
                 request_id,

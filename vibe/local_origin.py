@@ -213,7 +213,12 @@ def _generation(errors, *, settings=True):
             pass
         except Exception as exc:
             errors.append(exc)
-    for record in (state, state.get('active'), state.get('candidate'), state.get('draining')):
+    # A speed handoff can last beyond a restart. Keep the independent
+    # process identity even if the aggregate was torn or rewritten.
+    leaving = remote_access._speed_owner()
+    if leaving == {}:
+        errors.append(ValueError('damaged speed drain'))
+    for record in (state, state.get('active'), state.get('candidate'), state.get('draining'), leaving):
         if not isinstance(record, dict):
             continue
         pid = record.get('pid')

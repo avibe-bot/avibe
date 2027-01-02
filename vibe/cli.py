@@ -657,7 +657,11 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
     # payload builder below.
     from core.scheduled_tasks import UnresolvableSessionTarget
     from storage.migrations import ServiceUpdatePending
+    from storage.vault_service import SourceError
 
+    if isinstance(exc, SourceError):
+        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code, "error": str(exc),
+                **({"retry_after_secs": exc.retry_after_secs} if exc.retry_after_secs is not None else {})}
     if isinstance(exc, ServiceUpdatePending):
         return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
                 "error": str(exc), "execution": "not_executed"}
@@ -6698,6 +6702,9 @@ def _resolve_vault_run_selectors(
         "skills": skill_specs,
     }
     try:
+        if delivery_mode != "inject":
+            from vibe import vault_sources
+            vault_sources.prepare_selection(engine, selector)
         with engine.connect() as conn:
             expanded = vault_service.expand_value_delivery_selector(
                 conn,
@@ -6835,7 +6842,7 @@ def _vault_secret_row(secret: dict) -> dict:
     secret = api.vault_public_capabilities(secret)
     default_field = secret.get("default_field") or "value"
     fields = (secret.get("fields") or [default_field]) if secret.get("kind") != "keypair" else []
-    return _present_fields(
+    row = _present_fields(
         {
             "name": secret["name"],
             "kind": secret.get("kind"),
@@ -6882,24 +6889,24 @@ def _vault_secret_row(secret: dict) -> dict:
             "agent_signable": bool(secret.get("per_use_sign")) or None,
         }
     )
+    if "onepassword" in secret:
+        row.update(source=secret["source"], onepassword=secret["onepassword"], fields=secret["fields"],
+                   default_field=secret["default_field"], field_types=secret["field_types"])
+    return row
 
 
 def cmd_vault_list(args):
-    from storage import vault_service
+    from vibe import vault_sources
 
     help_command = "vibe vault list --help"
     try:
         engine = _open_vault_engine(read_only=True)
         tags = _vault_tag_filters(args)
         query = _vault_query_arg(args, help_command=help_command)
-        with engine.connect() as conn:
-            secrets = vault_service.list_secrets(
-                conn,
-                tags=tags,
-                query=query,
-                kind=getattr(args, "kind", None),
-                protection=getattr(args, "protection", None),
-            )
+        secrets = vault_sources.search(
+            engine, query=query, open_writer=_open_vault_engine, load_fields=False, tags=tags,
+            kind=getattr(args, "kind", None), protection=getattr(args, "protection", None),
+        )
         command = ["vibe", "vault", "list"]
         for tag in _vault_raw_tag_args(args):
             _add_optional_arg(command, "--tag", tag)
@@ -6929,21 +6936,17 @@ def cmd_vault_list(args):
 
 
 def cmd_vault_find(args):
-    from storage import vault_service
+    from vibe import vault_sources
 
     help_command = "vibe vault find --help"
     try:
-        engine = _open_vault_engine(read_only=True)
         tags = _vault_tag_filters(args)
         query = _vault_query_arg(args, help_command=help_command)
-        with engine.connect() as conn:
-            secrets = vault_service.list_secrets(
-                conn,
-                tags=tags,
-                query=query,
-                kind=getattr(args, "kind", None),
-                protection=getattr(args, "protection", None),
-            )
+        engine = _open_vault_engine(read_only=True)
+        secrets = vault_sources.search(
+            engine, query=query, open_writer=_open_vault_engine, load_fields=True, tags=tags,
+            kind=getattr(args, "kind", None), protection=getattr(args, "protection", None),
+        )
         command = ["vibe", "vault", "find"]
         if getattr(args, "query", None):
             command.append(getattr(args, "query"))
@@ -7297,6 +7300,8 @@ def cmd_vault_access(args):
         if not vault_crypto.is_valid_secret_name(_record_secret_name(name)):
             raise TaskCliError(f"invalid secret reference: {name!r}", code="invalid_name", help_command=help_command)
         engine = _open_vault_engine()
+        from vibe import vault_sources
+        vault_sources.prepare(engine, [name])
         with engine.begin() as conn:
             record_meta = vault_service.get_secret_record_meta(conn, name)
             secret_name = str(record_meta["name"])
@@ -8926,7 +8931,8 @@ def cmd_vault_run(args):
             # child stdout/stderr through temporary FIFOs because the resident-agent JSON protocol only
             # returns the exit code.
             try:
-                if grant is not None:
+                from vibe import vault_sources
+                if grant is not None or vault_sources.has_sources(secrets):
                     secret_env_names = {str(secret["env"]) for secret in secrets if secret.get("env")}
                     _validate_protected_agent_env_names(secret_env_names, help_command=help_command)
                     with _AgentRunOutputBridge(
@@ -8945,9 +8951,9 @@ def cmd_vault_run(args):
                         _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                         handoff_started = True
                         result = api.avault_agent_deliver_run(
-                            grant_id=grant["id"],
+                            grant_id=grant["id"] if grant else None,
                             secrets=secrets,
-                            context={"session_id": grant.get("session_id"), "purpose": "run"},
+                            context={"session_id": grant.get("session_id"), "purpose": "run"} if grant else None,
                             command=agent_command,
                         )
                     exit_code = int(result["exit_code"])
@@ -10231,7 +10237,6 @@ def cmd_vault_inject(args):
             raise TaskCliError(f"unknown --format: {fmt!r} (dotenv|json)", code="invalid_format", help_command=help_command)
         engine = _open_vault_engine()
         resolved_out = _resolve_cli_output_path(str(out))
-        _preflight_cli_output_path(resolved_out, help_command=help_command)
         selector_args = argparse.Namespace(**vars(args))
         selector_args.env = [*env_specs, *keys]
         mapping, source_selector = _resolve_vault_run_selectors(
@@ -10240,6 +10245,9 @@ def cmd_vault_inject(args):
             help_command=help_command,
             delivery_mode="inject",
         )
+        # The probe creates a temporary file. Reject source selections first,
+        # but still verify the destination before requesting or reserving grants.
+        _preflight_cli_output_path(resolved_out, help_command=help_command)
         grant, one_shot_grants, secrets, audit_identities = _resolve_vault_inject_delivery(
             engine,
             mapping,
@@ -10480,6 +10488,8 @@ def cmd_vault_totp(args):
                 help_command=help_command,
             )
         engine = _open_vault_engine()
+        from vibe import vault_sources
+        vault_sources.prepare(engine, [ref])
         with engine.connect() as conn:
             row, entry = vault_service.resolve_totp_record_ref(conn, ref, delivery_mode="totp")
             secret_name = str(row["name"])
@@ -10586,6 +10596,11 @@ def cmd_vault_totp(args):
         vault_service.TemporarySecretDeliveryError,
     ) as exc:
         _print_task_error(TaskCliError(str(exc), code="invalid_totp_target", help_command=help_command))
+        return 1
+    except vault_service.SourceError as exc:
+        if engine is not None and one_shot_grants:
+            _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed", engine=engine)
+        _print_task_error(exc, help_command=help_command)
         return 1
     except api.AvaultError as exc:
         if isinstance(exc, api.AvaultPreHandoffError) and engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
@@ -15852,6 +15867,11 @@ def cmd_version(args=None):
     return 0
 
 
+_PREVIEWS_UNREAD_MESSAGE = (
+    "\033[33mThere is no newer stable version. The list of previews could not be read; try again later.\033[0m"
+)
+
+
 def get_latest_version() -> dict:
     """Fetch latest version info from PyPI.
 
@@ -15935,6 +15955,9 @@ def cmd_check_update(args=None):
             print(f"\n{block['message']}")
         else:
             print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+    elif info.get("previews_unread"):
+        print(_PREVIEWS_UNREAD_MESSAGE)
+        return 1
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 
@@ -16008,6 +16031,7 @@ def cmd_upgrade():
         self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
+        upgrade_failure_help,
         verify_upgrade_candidate,
     )
 
@@ -16030,6 +16054,9 @@ def cmd_upgrade():
 
     if info["error"]:
         print(f"\033[33mFailed to check for updates: {info['error']}\033[0m")
+    elif info.get("previews_unread"):
+        print(_PREVIEWS_UNREAD_MESSAGE)
+        return 1
     elif not info["has_update"]:
         print("\033[32mYou are already using the latest version.\033[0m")
         return 0
@@ -16230,7 +16257,7 @@ def cmd_upgrade():
             )
             return 0
         print(f"\033[31mUpdate failed: {e}\033[0m")
-        print(upgrade_download_help(plan.method))
+        print(upgrade_failure_help(e, plan.method))
         return 1
 
 
@@ -18618,6 +18645,10 @@ def build_parser(*, account_browser: bool = False):
     vault_edit_parser.add_argument("--metadata-json", help="Inline JSON object with description, tags, and/or policy")
     _add_json_noop(vault_edit_parser)
 
+    source_bulk_help = (
+        "From 1Password: --tag/--skill give NAME (the entry's value), --env-from USERNAME, PASSWORD, "
+        "CREDENTIAL, HOSTNAME, PORT, DATABASE, URL; other fields are ONEPW_<NAME>_<FIELD>."
+    )
     vault_run_parser = vault_subparsers.add_parser(
         "run",
         help="Run a command with secrets injected into its environment",
@@ -18626,7 +18657,7 @@ def build_parser(*, account_browser: bool = False):
             "does not print values itself, but the command's own stdout/stderr passes through; "
             "avoid commands that print env vars, config, or secret-bearing errors."
         ),
-        epilog="Example: vibe vault run --env OPENAI_API_KEY --tag deploy --skill github-release -- python sync.py",
+        epilog=source_bulk_help + "\nExample: vibe vault run --env OPENAI_API_KEY --tag deploy --skill github-release -- python sync.py",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe vault run --help",
     )
@@ -18828,6 +18859,7 @@ def build_parser(*, account_browser: bool = False):
             "Advanced/not recommended: render secrets into a file for tools that read config files. "
             "The value lands on disk; prefer 'run' (env-only) where possible."
         ),
+        epilog="Not for entries from 1Password: hand those to a command with vibe vault run.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe vault inject --help",
     )

@@ -6937,7 +6937,8 @@ def test_quiet_push_pickup_uses_exact_head_and_only_probes_missing_checks_at_dea
         with patch.object(module, "_utc_now", return_value=start + timedelta(minutes=minutes)):
             return _ci_cycle(module, path, [state], delivery=delivery, extra_args=options)[:2]
 
-    def get(url, token):
+    def get(url, token, *, cache):
+        assert cache is not None  # An unchanged answer costs nothing of the shared budget.
         assert f"/commits/{head}/" in url
         if "check-runs" in url:
             return {"check_runs": [{"conclusion": "skipped"}] if pickup in {"check", "previous-codex"} else []}

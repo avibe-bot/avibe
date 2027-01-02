@@ -694,6 +694,22 @@ only after sustained degradation and rejected quickly when unhealthy.
 
 ### Promotion and drain
 
+For automatic `latency` and `tail_latency` only, defer admission and each
+new trial leg (including rollback) unless a fresh read of the active process's
+own loopback `cloudflared_tunnel_concurrent_requests_per_tunnel` gauge is zero.
+A missing or ambiguous reading is busy. A quiet upgraded connection is still
+open. Either replica can serve traffic during comparison. Keep the retiring
+one registered in `draining` with `speed_drain` until **its** gauge is zero;
+there is no age limit. Ask once, record `signalled`, and observe exit. No
+further speed trial or sole-route measurement while both are alive. A tail
+rollback marked `speed_trial` follows the same rule and never adopts a
+signalled replica. Old records lacking these marks keep their prior semantics.
+
+Manual optimization, errors, loss of service, secret renewal and startup
+cleanup can preempt that wait. Stop, disable, withdrawal and reset retain
+normal shutdown of all slots. No setting changes. A revert retains a readable
+drain record; ordinary reconciliation then retires it without the idle check.
+
 If availability recovery keeps the original, its active record, credential
 hash and remembered transport stay in place. Retire only the candidate using
 the same 35-second drain allowance. No third connector is tried for that
@@ -706,16 +722,12 @@ the loser tracked for reconciliation rather than starting another).
 2. Emit `tunnel_recovery_started` and an immediate cloud status update.
 3. Send `SIGTERM` to the old connector. Do not call the current generic
    eight-second `stop_pid` path.
-4. Allow cloudflared's 30-second grace period to stop accepting new requests and
-   drain in-progress requests. Wait up to 35 seconds before escalating.
-5. Long-lived SSE/WebSocket clients may reconnect once when the grace period
-   expires. The hostname, DNS, OIDC session, CSRF state, and local Avibe session
-   secret do not change.
+4. For immediate promotion allow up to 35 seconds before escalating. Only
+   automatic speed retirement leaves the grace entirely to cloudflared.
+5. New connectors request 180 seconds of grace, the stock maximum. A request
+   racing the last idle read and termination can outlast that grace; Windows
+   terminates immediately. Reused connectors keep their original launch flags.
 6. Emit `tunnel_recovered`, update the quality snapshot, and clear retry debt.
-
-This sequence removes the current break-before-make window and the mismatch in
-which Avibe escalates after 8 seconds while cloudflared defaults to a 30-second
-grace period.
 
 During the overlap, the expected cost is four additional outbound connections,
 one extra metrics endpoint, and one extra process. The observed macOS connector
@@ -1109,6 +1121,7 @@ the active Connector currently demonstrates QUIC. An unobserved UDP path stays
 | RA-TQ-027 | Optimization policies change recovery sensitivity without changing measurements | evaluator policy test |
 | RA-TQ-028 | Live control changes replace a ready Connector before drain and roll back failed candidates | supervisor scenario tests |
 | RA-TQ-042 | An availability handoff retains a clearly faster recovered original, otherwise follows existing selection | paired metrics timeline and connector lifecycle tests |
+| RA-TQ-043 | Only idle routes enter automatic speed trials; either replica can retain a live request until idle | admission, stream, rollback and preemption tests |
 | RA-TQ-029 | Edge IP and source-address controls accept only live assigned addresses | config and network-policy tests |
 | RA-TQ-030 | Connectivity diagnostics distinguish proven from unobserved paths | diagnostics contract test |
 | RA-TQ-031 | Tunnel controls remain usable on desktop and mobile | browser/runtime proof |
