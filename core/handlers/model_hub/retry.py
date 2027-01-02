@@ -616,6 +616,12 @@ class RecoveryPolicy:
             if (observation := self._cooldown_observation(source, model_id)) is not None:
                 self._retired_cooldowns[source.id, model_id] = observation
         elif state is not None:
+            if mono < state.eligible_at and eligible_at <= state.eligible_at:
+                # Refused together with the one that began this rest, and it asks for no longer one. What the rest
+                # knows stays: a bare 429 must not wipe out the time another answer has named.
+                state.refused_at, state.failed_generation = turn_clock(), generation
+                self.notify()
+                return state.retry_at, False
             eligible_at = max(eligible_at, state.eligible_at)
             deadline = max(deadline, state.retry_at, now + timedelta(seconds=eligible_at - mono))
         if reason != "quota_exhausted":

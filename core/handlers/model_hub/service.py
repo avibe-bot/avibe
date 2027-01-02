@@ -1798,7 +1798,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """
         attempt = self._model_attempts.get((source.id, model_id))
         return (
-            attempt is not None and attempt[1] == source_identity(source)
+            source.supply_channel == "hub"  # Nobody here asks again for a program on its own sign-in.
+            and attempt is not None and attempt[1] == source_identity(source)
             and generation >= self._source_fences.get(source.id, generation)
             and generation >= self._model_fences.get((source.id, model_id), generation)
             # Whoever tries it at the end of a rest, or asks for a person, is about to say how it stands.
