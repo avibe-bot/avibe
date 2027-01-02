@@ -763,11 +763,11 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.LETTERS_OF), {'ids': '["d"]', 'sid': DESIGN}).all())
     assert 'uq_agent_runs_delivery (delivery_id=?)' in plan and '(run_id=?)' in plan and 'SCAN' not in plan.replace('SCAN i', ''), plan
-    for which, asked in ((matters._ANSWERED_JUST_NOW, {'sid': LEAD, 'n': 332}), (matters.ON_ITS_WAY, {'sid': LEAD, 'to': DESIGN}),
+    for which, asked in ((matters._ANSWERED_JUST_NOW, {'sid': LEAD, 'n': 332}), (matters.ON_ITS_WAY, {'sid': LEAD, 'to': DESIGN, 'n': 332}),
                          (f'SELECT started_at FROM session_turns WHERE {matters._RUNS}', {'sid': LEAD})):
         _, plan = _plan(h, lambda conn: conn.execute(text(which), asked).all())
         assert 'session_turns USING INDEX uq_session_turns_live_session (session_id=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
-    _, plan = _plan(h, lambda conn: conn.execute(text(matters.ON_ITS_WAY), {'sid': LEAD, 'to': DESIGN}).all())
+    _, plan = _plan(h, lambda conn: conn.execute(text(matters.ON_ITS_WAY), {'sid': LEAD, 'to': DESIGN, 'n': 332}).all())
     assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan and 'ix_agent_messages_in (receiver_session_id=? AND held_state=?)' in plan, plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room=LEAD, at='a', last='z', heard='topic:')).all())
     assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in plan and 'SCAN' not in plan.replace('SCALAR', '').replace('SCAN h', ''), plan
@@ -868,6 +868,21 @@ def test_a_letter_brings_the_words_that_were_written_for_it(h, after, sender, an
         assert matters.before(conn, DESIGN, ['d_t_second']) == []  # Once.
 
 
+@pytest.mark.parametrize('inbox', [True, False])
+@pytest.mark.parametrize('after,brings', [('332', False), ('sesA/332', False), ('sesA', True)])
+def test_a_letter_that_crossed_the_question_is_not_its_answer(h, inbox, after, brings):
+    """Written before the question and read after it. The note stays for the answer."""
+    with h.engine.begin() as conn:
+        _letter(conn, 331, LEAD, DESIGN, held='waiting' if inbox else None, tid=None if inbox else 't_crossed')
+        _letter(conn, 332, DESIGN, LEAD)
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+        notes = matters.read_in_the_inbox(conn, DESIGN, LEAD, 331, None) if inbox else matters.before(conn, DESIGN, ['d_t_crossed'])
+        assert len(notes) == brings
+        if not inbox:
+            matters.take_over(conn, DESIGN, ['d_t_crossed'], 'msg_crossed')
+        assert len(matters.waits(conn, DESIGN)) == (not brings)
+
+
 @pytest.mark.parametrize('had_a_note', [True, False])
 @pytest.mark.parametrize('inbox', [True, False])
 def test_got_it_i_start_is_not_what_it_waits_for(h, had_a_note, inbox):
@@ -880,7 +895,7 @@ def test_got_it_i_start_is_not_what_it_waits_for(h, had_a_note, inbox):
             turn(conn, DESIGN, 't_letter', state='active')
             _letter(conn, 333, LEAD, DESIGN, answers=332, held='read')
             conn.exec_driver_sql("UPDATE agent_messages SET settled_at = ? WHERE number = 333", ((NOW + timedelta(minutes=1)).isoformat(),))
-            assert len(matters.read_in_the_inbox(conn, DESIGN, LEAD, 332)) == had_a_note
+            assert len(matters.read_in_the_inbox(conn, DESIGN, LEAD, 333, 332)) == had_a_note
         else:
             _letter(conn, 333, LEAD, DESIGN, answers=332, tid='t_letter')
             conn.exec_driver_sql("UPDATE session_turns SET state = 'active', terminal_at = NULL, terminal_outcome = NULL WHERE id = 't_letter'")
@@ -926,7 +941,7 @@ async def test_words_with_less_rights_come_by_themselves_behind_the_letter(h, in
     with h.engine.begin() as conn:
         _letter(conn, 701, LEAD, DESIGN, tid='t_letter')
         if inbox:
-            assert matters.read_in_the_inbox(conn, DESIGN, LEAD, None) == []
+            assert matters.read_in_the_inbox(conn, DESIGN, LEAD, 701, None) == []
         else:
             assert matters.before(conn, DESIGN, ['d_t_letter']) == []
             matters.take_over(conn, DESIGN, ['d_t_letter'], 'msg_letter')
@@ -1001,6 +1016,19 @@ async def test_the_note_stays_with_a_letter_that_is_on_its_way(h, way, answers, 
     assert [(sid, above) for sid, above, _ in await told(h)] == ([] if stays else [(DESIGN, '"rc36" of sesA is done: "signed"')])
     with h.engine.connect() as conn:
         assert len(matters.waits(conn, DESIGN)) == stays
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('after', ['sesA/332', 'sesA'])
+async def test_an_old_letter_in_the_inbox_does_not_keep_the_note_from_the_end(h, after):
+    with h.engine.begin() as conn:
+        _letter(conn, 330, LEAD, DESIGN, held='waiting')
+        turn(conn, LEAD, 't_work', began=DESIGN)
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work')
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    hold(h, LEAD, {'rc36': {'done': 'signed'}}, tid='t_work')
+    assert [(sid, above) for sid, above, _ in await told(h)] == [(DESIGN, '"rc36" of sesA is done: "signed"')]
 
 
 @pytest.mark.asyncio
