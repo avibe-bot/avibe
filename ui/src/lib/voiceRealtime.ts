@@ -618,8 +618,9 @@ export class VoiceRealtimeSession {
 
   private fail(error: unknown): Error {
     const normalized = error instanceof Error ? error : asError('realtime_failed');
+    const cancelledByCaller = this.aborted || Boolean(this.options.signal?.aborted);
     if (this.finished || this.aborted) {
-      this.releaseStandbySession(false);
+      this.releaseStandbySession(cancelledByCaller);
       return normalized;
     }
     const firstFailure = this.terminalError === null;
@@ -629,7 +630,9 @@ export class VoiceRealtimeSession {
     }
     const pendingStandbyFail = this.standbyFailHook;
     this.standbyFailHook = null;
-    this.releaseStandbySession(false);
+    // User cancellation via AbortSignal still re-warms one standby socket for the next press;
+    // real network/quota failures do not immediately re-warm.
+    this.releaseStandbySession(cancelledByCaller);
     // A socket that never became ready may have been refused for its token: drop it synchronously
     // BEFORE notifying `onError` so a mid-take reconnect mints a fresh token instead of retrying
     // with the refused one.
