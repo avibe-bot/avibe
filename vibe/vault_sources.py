@@ -8,7 +8,7 @@ import secrets
 import time
 from typing import Any, Callable
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.engine import Engine
 
 from storage import vault_crypto, vault_service as vs, vault_sources as store
@@ -39,7 +39,23 @@ def _available() -> None:
 
 
 def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
-    """Count *before* unwrapping, including failures. Never forward the agent's error string."""
+    """Busy alone proves refusal before source admission or any handoff."""
+    for delay in (2, 4):
+        try:
+            return _exchange_once(engine, ids, payload)
+        except SourceError as exc:
+            if exc.code != "busy":
+                raise
+        time.sleep(delay)
+        if payload["type"] == "source.connect":
+            _require(int(time.time()) < payload["approval"]["expires_at_unix"])
+        if not payload["type"].startswith("source."):
+            _require_current_sources(engine, payload)
+    return _exchange_once(engine, ids, payload)
+
+
+def _exchange_once(engine: Engine, ids: set[str], payload: dict) -> dict:
+    """Meter each frame before unwrapping it. Never forward provider text."""
     _available()
     manager = api._avault_agent_manager()
     try:
@@ -83,7 +99,7 @@ def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
                     raise api.AvaultError(detail)
             if not isinstance(code, str) or code not in store.CODES:
                 raise api.AvaultError("avault agent request failed")
-        if not isinstance(code, str):
+        if not isinstance(code, str) or frame.get("ok") is not False:
             code = "failed"
         retry = frame.get("retry_after_secs")
         raise SourceError(code, retry if _number(retry) else None, operation=payload["type"])
@@ -96,20 +112,26 @@ def has_sources(inputs: list[dict]) -> bool:
     return any(isinstance(s["envelope"], store.SourceInput) for s in inputs)
 
 
-def deliver(payload: dict) -> dict:
-    """Send only after ordinary Standard policy and grant checks. No standalone fallback."""
+def _require_current_sources(engine: Engine, payload: dict) -> set[str]:
     inputs = payload.get("secrets") or [payload.get("auth", payload)]
-    ids = {s["source_envelope"]["source"] for s in inputs if s.get("tier") == "source"}
     if not payload.get("grant_id"):
         _require(not any(s.get("tier") == "protected" for s in inputs), "wrong_kind")
         payload.pop("grant_id", None)
-    engine = api._vault_engine()
-    with engine.connect() as conn:
+    current = {}
+    with engine.connect() as conn, conn.begin_nested():
         for s in inputs:
             if s.get("tier") == "source":
-                current = store.envelope(conn, s["source_envelope"]["source"])
-                _require(current == s["source_envelope"], "not_found")
-    return _exchange(engine, ids, payload)
+                sid = s["source_envelope"]["source"]
+                if sid not in current:
+                    current[sid] = store.envelope(conn, sid)
+                _require(current[sid] == s["source_envelope"], "not_found")
+    return set(current)
+
+
+def deliver(payload: dict) -> dict:
+    """Send only after ordinary Standard policy and grant checks. No standalone fallback."""
+    engine = api._vault_engine()
+    return _exchange(engine, _require_current_sources(engine, payload), payload)
 
 
 def _remote_rows(rows: Any, *, field: bool = False) -> list[dict]:
@@ -153,10 +175,14 @@ def challenge(engine: Engine, data: dict, *, user_context: Any, binding: str) ->
     _available()
     key = api.avault_agent_pubkey()
     nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
-    end = int(time.time()) + 300
+    now = int(time.time())
+    end = now + 300
     record = dict(nonce=nonce, expires_at_unix=end, binding=binding, replaces=old)
     with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == _challenge_key(sid)))
+        c = state_meta.c
+        valid = case((func.json_valid(c.value_json), c.value_json), else_="{}")
+        conn.execute(state_meta.delete().where(c.key.op("GLOB")(_challenge_key("*")),
+                     (c.key == _challenge_key(sid)) | (func.json_extract(valid, "$.expires_at_unix") <= now)))
         _require(not conn.scalar(select(accounts.c.source_id).where(accounts.c.source_id == sid)))
         _require(not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == store.FORGET_KEY + sid)))
         if old:
@@ -289,6 +315,31 @@ def sync(engine: Engine, *, reason: str, user_context: Any = None) -> dict:
         return {"ok": True, "sources": store.summaries(conn, user_context=user_context)}
 
 
+def search(engine: Engine, *, query: str | None, open_writer: Callable[[], Engine], load_fields: bool,
+           **filters: Any) -> list[dict]:
+    """CLI only: try all local metadata first. Titles are never delivery selectors."""
+    def local_matches() -> list[dict]:
+        with engine.connect() as conn:
+            return vs.list_secrets(conn, query=query, **filters)
+
+    rows = local_matches()
+    if not query:
+        return rows
+    writer = None
+    if not rows:
+        with engine.connect() as conn:
+            if not conn.scalar(select(accounts.c.source_id).limit(1)):
+                return rows
+        writer = open_writer()
+        sync(writer, reason="miss")
+        rows = local_matches()
+    if load_fields and any(row["name"] == query and store.is_source(row) and not row["onepassword"]["fields_known"]
+                           for row in rows):
+        prepare(writer or open_writer(), [query])
+        rows = local_matches()
+    return rows
+
+
 def prepare_selection(engine: Engine, selector: dict | None, *, name: str = "", user_context: Any = None) -> None:
     normalized = vs._source_selector_payload(selector)
     refs = [vs._parse_env_selector(spec)[1] for spec in normalized.get("env", [])]
@@ -299,8 +350,8 @@ def prepare_selection(engine: Engine, selector: dict | None, *, name: str = "", 
 
 
 def prepare(engine: Engine, refs: list[str], *, tags: list[str] | None = None, user_context: Any = None,
-            opening: bool = False, open_writer: Callable[[], Engine] | None = None) -> None:
-    """Demand load before delivery/approval. Keep local and cached find read-only."""
+            opening: bool = False) -> None:
+    """Demand load before opening delivery/approval transactions; never on a bulk list."""
     names = {ref.split(".", 1)[0] for ref in refs if vault_crypto.is_valid_secret_name(ref.split(".", 1)[0])}
     with engine.connect() as conn:
         if not conn.scalar(select(accounts.c.source_id).limit(1)):
@@ -310,8 +361,6 @@ def prepare(engine: Engine, refs: list[str], *, tags: list[str] | None = None, u
                                .where(c.name.in_(names))).mappings()
         missing = names.difference(r["name"] for r in matches if r["has_value"] or not store.gone(r))
     if missing:
-        if open_writer:
-            engine, open_writer = open_writer(), None
         sync(engine, reason="miss", user_context=user_context)
     with engine.connect() as conn:
         if tags:
@@ -327,8 +376,6 @@ def prepare(engine: Engine, refs: list[str], *, tags: list[str] | None = None, u
             if not store.is_source(before) or store.fields_known(meta):
                 continue
             sealed = store.envelope(conn, meta["source_id"])
-        if open_writer:
-            engine, open_writer = open_writer(), None
         if opening and not vs.resolve_resource_access_context(user_context).is_instance_owner:
             with engine.begin() as conn:
                 _require(store.begin_look(conn, meta["source_id"], "item"), "limit")

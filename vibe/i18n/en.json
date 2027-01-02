@@ -628,7 +628,7 @@
       "revoked": "1Password no longer accepts this access. The owner needs to give Avibe a new token.",
       "token_refused": "1Password does not accept this token. Check that all of it was pasted, or create a new one.",
       "vault_gone": "1Password no longer gives access to this vault.",
-      "cannot_open": "This is another computer, so the old token doesn't work here. The owner needs to give Avibe a new token.",
+      "cannot_open": "The old token doesn't work on this computer. The owner needs to give Avibe a new token.",
       "not_found": "This entry is no longer found in 1Password.",
       "too_many_vaults": "This token opens more than 64 vaults. Use one that opens fewer.",
       "too_large": "This value is too large to use.",
@@ -638,7 +638,9 @@
       "use_totp": "This field is a one-time code. Use vibe vault totp for it.",
       "not_totp": "This field is not a one-time code.",
       "wrong_kind": "This is an entry in 1Password. Its value is viewed and changed there.",
-      "failed": "Something went wrong while asking 1Password for this entry. Try again later."
+      "failed": "Something went wrong while asking 1Password for this entry. Try again later.",
+      "busy": "Too many uses are waiting for 1Password just now. Try again in a moment.",
+      "memory_limit": "This computer cannot give more locked memory: too many 1Password fields are in use at once. Use fewer and try again."
     },
     "policy": {
       "invalid_request": "This signing-policy request is invalid. Refresh and try again.",

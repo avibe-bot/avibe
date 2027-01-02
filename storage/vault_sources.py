@@ -10,6 +10,7 @@ import json
 import re
 import time
 from typing import Any
+import unicodedata
 import uuid
 
 from sqlalchemy import func, select
@@ -32,7 +33,7 @@ SOURCE_ID = re.compile(r"[0-9a-f]{32}")
 REMOTE_ID = re.compile(r"[a-z0-9]{26}")
 FIELD = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CODES = frozenset({
-    "unreachable", "limit", "busy", "token_refused", "revoked", "vault_gone", "too_many_vaults",
+    "unreachable", "limit", "busy", "memory_limit", "token_refused", "revoked", "vault_gone", "too_many_vaults",
     "not_found", "too_large", "failed", "agent_required", "helper_unavailable", "cannot_open", "wrong_kind",
 })
 
@@ -112,21 +113,35 @@ def capture(conn: Connection, row: dict, entry: dict) -> SourceInput:
     return SourceInput(sealed, meta["vault_id"], meta["item_id"], entry["field_id"])
 
 
-def _slug(title: str, fallback: str) -> str:
-    slug = re.sub("[^a-zA-Z0-9]+", "_", title).strip("_") or fallback
-    if slug[0].isdigit():
-        slug = fallback + "_" + slug
+def _slug(title: str, fallback: str = "") -> str:
+    plain = "".join(c for c in unicodedata.normalize("NFKD", title) if not unicodedata.combining(c))
+    slug = re.sub("[^a-zA-Z0-9]+", "_", plain).strip("_") or fallback
+    if slug and slug[0].isdigit():
+        slug = (fallback or "item") + "_" + slug
     return slug[:64]
 
 
-def _safe_label(label: str) -> str:
+def _entry_name(entry: dict, hosts: list[str]) -> str:
     from core.avault_verification import _POSIX_STRIPPED_ENV_EXACT
-    upper = label.upper()
-    if (upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith(("LD_", "DYLD_", "PYTHON", "BASH_FUNC_"))
-            or upper in {"PATH", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "RUBYOPT", "PERL5OPT", "LANG",
-                         "LC_ALL", "LC_CTYPE", "SHELLOPTS", "BASHOPTS", "JAVA_TOOL_OPTIONS", "GIT_SSH_COMMAND"}):
-        return ("op_" + label)[:64]
+    category = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", entry["category"])
+    label = (_slug(entry["title"]) or _slug(hosts[0] if hosts else "") or _slug(category, "item")).upper()
+    if (label in _POSIX_STRIPPED_ENV_EXACT or label.startswith(("LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "OP_", "NPM_CONFIG_"))
+            or label in {"PATH", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "RUBYOPT", "PERL5OPT", "LANG",
+                         "LC_ALL", "LC_CTYPE", "SHELLOPTS", "BASHOPTS", "JAVA_TOOL_OPTIONS", "GIT_SSH_COMMAND",
+                         "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_ASKPASS", "PERL5LIB", "PROMPT_COMMAND",
+                         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}):
+        return ("ONEPW_" + label)[:64]
     return label
+
+
+def bulk_env_name(row: dict, entry: dict, *, env_from: bool) -> str:
+    """Do not let a shared-vault writer supply arbitrary new variable names."""
+    name, field = row["name"], entry["field"]
+    if env_from and field in {"username", "password", "credential", "hostname", "port", "database", "url"}:
+        return field.upper()
+    if not env_from and entry["name"] == name:
+        return name
+    return f"ONEPW_{name}_{field.upper()}"
 
 
 def _taken(conn: Connection) -> set[str]:
@@ -175,7 +190,7 @@ def adopt_local_edits(conn: Connection) -> None:
         if not meta.get("source_id") or not conn.scalar(select(accounts.c.source_id).where(accounts.c.source_id == meta["source_id"])):
             continue
         meta.pop("fields_updated", None)
-        name = _claim(_safe_label(_slug(meta["title"], "item")).upper(), _taken(conn))
+        name = _claim(row["name"], _taken(conn))
         now = vs._now()
         rid = vs._id("sec")
         conn.execute(vault_secrets.insert().values(id=rid, source=REFERENCE, name=name, policy=row["policy"],
@@ -226,7 +241,7 @@ def store_fields(conn: Connection, before: dict, fields: list[dict]) -> None:
         if fid not in by_id:
             # Random custom ids are not labels, even if they consist of lowercase letters.
             base = fid if FIELD.fullmatch(fid) and not REMOTE_ID.fullmatch(fid) else _slug(f["title"], "field").lower()
-            by_id[fid] = {"name": _claim("totp" if kind == "Totp" else _safe_label(base), taken)}
+            by_id[fid] = {"name": _claim("totp" if kind == "Totp" else base, taken)}
         by_id[fid].update(gone=False, type=kind, empty=f["empty"])
     # Built-in field ids observed for Login, ApiCredentials and SshKey only.
     meta["default_field"] = next((by_id[fid]["name"] for fid in ("password", "credential", "private_key")
@@ -306,13 +321,15 @@ def reconcile(conn: Connection, sid: str, changes: dict[str, dict | None], *, re
     adopt_local_edits(conn)
     existing = {(m["vault_id"], m["item_id"]): (r, m) for r, m in _rows(conn, replaces or sid)}
     incoming = {(vid, e["id"]): e for vid, data in changes.items() if data for e in data["entries"]}
-    lost_ask = set()
+    # A move may become visible as a copy before the original disappears.
+    # Never wait for removal to set the approval floor on a new identity.
+    ask_titles = {m["title"] for r, m in existing.values() if vs._secret_always_ask(r)}
     for key, (row, meta) in existing.items():
         if not replaces and key[0] not in changes:
             continue
         entry = incoming.get(key)
-        if entry is None and vs._secret_always_ask(row):
-            lost_ask.add(meta["title"])
+        if entry and vs._secret_always_ask(row):
+            ask_titles.add(entry["title"])
         if not replaces and entry is None and meta["gone"]:
             continue
         if replaces or not entry or entry["updated"] != meta["updated"]:
@@ -326,8 +343,6 @@ def reconcile(conn: Connection, sid: str, changes: dict[str, dict | None], *, re
         if meta != vs._public_meta(row["public_meta"]):
             conn.execute(vault_secrets.update().where(vault_secrets.c.id == row["id"]).values(
                 public_meta=json.dumps(meta), updated_at=vs._next_updated_at(row["updated_at"])))
-    # Ask is a floor, not identity. Include earlier tombstones in other vaults, even across look boundaries.
-    lost_ask.update(m["title"] for r, m in existing.values() if m["gone"] and vs._secret_always_ask(r))
     taken = _taken(conn)
     now = vs._now()
     new_rows = []
@@ -335,9 +350,9 @@ def reconcile(conn: Connection, sid: str, changes: dict[str, dict | None], *, re
         if (vid, iid) in existing:
             continue
         title = entry["title"]
-        name = _claim(_safe_label(_slug(title, "item")).upper(), taken)
         policy = vs._normalize_fetch_policy({"allowed_hosts": entry["hosts"]})
-        if title in lost_ask:
+        name = _claim(_entry_name(entry, policy.get("allowed_hosts", [])), taken)
+        if title in ask_titles:
             policy["always_ask"] = True
         meta = dict(source_id=sid, vault_id=vid, vault_title=changes[vid]["title"], item_id=iid,
                     title=title, category=entry["category"], updated=entry["updated"], gone=False)

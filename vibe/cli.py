@@ -6895,21 +6895,17 @@ def _vault_secret_row(secret: dict) -> dict:
 
 
 def cmd_vault_list(args):
-    from storage import vault_service
+    from vibe import vault_sources
 
     help_command = "vibe vault list --help"
     try:
         engine = _open_vault_engine(read_only=True)
         tags = _vault_tag_filters(args)
         query = _vault_query_arg(args, help_command=help_command)
-        with engine.connect() as conn:
-            secrets = vault_service.list_secrets(
-                conn,
-                tags=tags,
-                query=query,
-                kind=getattr(args, "kind", None),
-                protection=getattr(args, "protection", None),
-            )
+        secrets = vault_sources.search(
+            engine, query=query, open_writer=_open_vault_engine, load_fields=False, tags=tags,
+            kind=getattr(args, "kind", None), protection=getattr(args, "protection", None),
+        )
         command = ["vibe", "vault", "list"]
         for tag in _vault_raw_tag_args(args):
             _add_optional_arg(command, "--tag", tag)
@@ -6939,24 +6935,17 @@ def cmd_vault_list(args):
 
 
 def cmd_vault_find(args):
-    from storage import vault_service
+    from vibe import vault_sources
 
     help_command = "vibe vault find --help"
     try:
-        from vibe import vault_sources
         tags = _vault_tag_filters(args)
         query = _vault_query_arg(args, help_command=help_command)
         engine = _open_vault_engine(read_only=True)
-        if query:
-            vault_sources.prepare(engine, [query], open_writer=_open_vault_engine)
-        with engine.connect() as conn:
-            secrets = vault_service.list_secrets(
-                conn,
-                tags=tags,
-                query=query,
-                kind=getattr(args, "kind", None),
-                protection=getattr(args, "protection", None),
-            )
+        secrets = vault_sources.search(
+            engine, query=query, open_writer=_open_vault_engine, load_fields=True, tags=tags,
+            kind=getattr(args, "kind", None), protection=getattr(args, "protection", None),
+        )
         command = ["vibe", "vault", "find"]
         if getattr(args, "query", None):
             command.append(getattr(args, "query"))
@@ -18660,14 +18649,19 @@ def build_parser(*, account_browser: bool = False):
         metavar="NAME[,N2]|LOCAL=NAME",
         help="Inject secret NAME or NAME.field as env var NAME (NAME.field defaults to NAME_FIELD; LOCAL=NAME[.field] to rename; comma-separates several). Repeatable.",
     )
+    source_env_from_help = (
+        " For an entry from 1Password, only username, password, credential, hostname, port, database and url come under "
+        "their own names; every other field comes as ONEPW_<NAME>_<FIELD>. To name a variable yourself: --env LOCAL=NAME.field."
+    )
+    source_tag_help = " For an entry from 1Password, its own value comes as NAME; every other field of it comes as ONEPW_<NAME>_<FIELD>."
     vault_run_parser.add_argument(
         "--env-from",
         action="append",
         metavar="NAME[,N2]",
-        help="Expand every field of multi-field secret NAME directly as uppercase env vars (e.g. database_url -> DATABASE_URL, no secret-name prefix). Repeatable.",
+        help="Expand every field of multi-field secret NAME directly as uppercase env vars (e.g. database_url -> DATABASE_URL, no secret-name prefix). Repeatable." + source_env_from_help,
     )
-    vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable.")
-    vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
+    vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable." + source_tag_help)
+    vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable." + source_tag_help)
     vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
                                   help="Require the selected temporary record from this fulfilled request (repeatable)")
     vault_run_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
@@ -18870,10 +18864,10 @@ def build_parser(*, account_browser: bool = False):
         "--env-from",
         action="append",
         metavar="NAME[,N2]",
-        help="Expand every field of multi-field secret NAME directly as uppercase keys (no secret-name prefix). Repeatable.",
+        help="Expand every field of multi-field secret NAME directly as uppercase keys (no secret-name prefix). Repeatable." + source_env_from_help,
     )
-    vault_inject_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable records from secrets with this tag. Repeatable.")
-    vault_inject_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
+    vault_inject_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable records from secrets with this tag. Repeatable." + source_tag_help)
+    vault_inject_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable." + source_tag_help)
     vault_inject_parser.add_argument("--out", required=True, metavar="FILE", help="Output file (written 0600)")
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
     vault_inject_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")

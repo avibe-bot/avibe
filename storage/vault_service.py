@@ -239,7 +239,7 @@ class SourceError(VaultServiceError):
         self.code = code if code in vault_sources.CODES else "failed"
         self.retry_after_secs = retry_after_secs if type(retry_after_secs) is int and 0 <= retry_after_secs <= 2**31 - 1 else None
         self.message_args = {}
-        key = "failed" if self.code == "busy" else self.code
+        key = self.code
         if key == "limit" and self.retry_after_secs is not None:
             key = "limit_time"
             self.message_args["time"] = (datetime.now() + timedelta(seconds=self.retry_after_secs)).strftime("%H:%M")
@@ -9400,11 +9400,11 @@ def _searchable_secret_text(secret: dict[str, Any]) -> str:
         fields.append(addresses)
     if secret.get("signer_kind") == vault_hd.SIGNER_KIND:
         fields.extend({key: account.get(key) for key in ("account", "name", "eth", "btc_taproot", "btc_legacy", "btc_segwit", "solana")} for account in secret.get("accounts", []))
-    return json.dumps(fields, sort_keys=True, default=str).lower()
+    return json.dumps(fields, sort_keys=True, default=str, ensure_ascii=False).casefold()
 
 
 def _matches_secret_query(secret: dict[str, Any], query: str | None) -> bool:
-    raw = (query or "").strip().lower()
+    raw = (query or "").strip().casefold()
     if not raw:
         return True
     haystack = _searchable_secret_text(secret)
@@ -9454,8 +9454,13 @@ def list_secrets(
         if normalized_protection not in {"standard", "protected"}:
             raise VaultServiceError("protection must be standard or protected")
         rows = [row for row in rows if row.get("protection") == normalized_protection]
-    rows = [row for row in rows if _matches_secret_query(row, query)]
-    return rows
+    # Titles are search labels only. Return all exact title matches, not
+    # unrelated partials, without hiding a local secret of that exact name.
+    needle = (query or "").strip().casefold()
+    if needle and any((r.get("onepassword") or {}).get("title", "").casefold() == needle for r in rows):
+        return [r for r in rows if r["name"].casefold() == needle
+                or (r.get("onepassword") or {}).get("title", "").casefold() == needle]
+    return [row for row in rows if _matches_secret_query(row, query)]
 
 
 def list_secret_tags(
@@ -10596,14 +10601,16 @@ def expand_value_delivery_selector(
     env_by_record: dict[str, str] = {}
     record_by_env: dict[str, str] = {}
 
-    def add_selection(row: dict[str, Any], entry: dict[str, Any], env_name: str, *, bulk: bool) -> None:
+    def add_selection(row: dict[str, Any], entry: dict[str, Any], env_name: str, *, bulk: str | None = None) -> None:
         _require_secret_resource_access(conn, row, context)
         secret_name = str(row["name"])
         _reject_keypair_value_delivery(row, secret_name)
         # Explicit records must survive approval expansion. _resolve_record_ref
         # rejects explicit non-TOTP delivery of a code before it gets here.
-        if bulk and vault_sources.is_source(row) and field_type_for(row, entry["field"]) == "totp":
-            return
+        if bulk and vault_sources.is_source(row):
+            if field_type_for(row, entry["field"]) == "totp":
+                return
+            env_name = vault_sources.bulk_env_name(row, entry, env_from=bulk == "env_from")
         record = str(entry["name"])
         existing_env = env_by_record.get(record)
         if existing_env is not None:
@@ -10631,7 +10638,7 @@ def expand_value_delivery_selector(
     for env_spec in selector.get("env") or []:
         env_name, record_ref = _parse_env_selector(str(env_spec))
         row, entry = _resolve_record_ref(conn, record_ref, user_context=context, delivery_mode=delivery_mode)
-        add_selection(row, entry, env_name, bulk=False)
+        add_selection(row, entry, env_name)
 
     for raw_secret_name in selector.get("env_from") or []:
         secret_name = str(raw_secret_name or "").strip()
@@ -10649,7 +10656,7 @@ def expand_value_delivery_selector(
         for entry in _record_entries(row, strict=True):
             field = str(entry["field"])
             env_name = field.upper()
-            add_selection(row, entry, env_name, bulk=True)
+            add_selection(row, entry, env_name, bulk="env_from")
 
     for tag in selector.get("tags") or []:
         normalized = _normalize_tag(str(tag))
@@ -10663,7 +10670,7 @@ def expand_value_delivery_selector(
             for entry in _record_entries(row, strict=True):
                 field = str(entry["field"])
                 env_name = str(row["name"]) if entry["name"] == row["name"] else f"{row['name']}_{field.upper()}"
-                add_selection(row, entry, env_name, bulk=True)
+                add_selection(row, entry, env_name, bulk="tag")
 
     return {"source_selector": selector, "secrets": selections}
 

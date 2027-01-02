@@ -11,7 +11,7 @@ from sqlalchemy import func, inspect, select
 from core.handlers.vault_requests import _fetch
 from storage import migrations, vault_generation, vault_service as vs, vault_sources as store
 from storage.db import create_sqlite_engine
-from storage.models import metadata, vault_operation_challenges, vault_source_requests, vault_secrets, vault_sources
+from storage.models import metadata, state_meta, vault_operation_challenges, vault_source_requests, vault_secrets, vault_sources
 from storage.vault_crypto import Sealed
 from vibe import api, cli, vault_sources as op
 from vibe.avault_agent import AvaultAgentClient
@@ -36,10 +36,13 @@ class Agent:
     def __init__(self):
         self.calls = []
         self.entries = {A: [_entry()], B: []}
+        self.titles = {A: "Group", B: "Other group"}
         self.versions = {A: 2, B: 3}
+        self.commands_started = 0
         self.fields = [_field("password"), _field("TOTP_" + A, kind="Totp"), _field(OTHER, "Custom Key")]
         self.failure = None
         self.delivery_failure = None
+        self.busy = 0
 
     def direct_client(self, *, timeout):
         client = AvaultAgentClient(timeout=timeout)
@@ -53,6 +56,9 @@ class Agent:
         self.calls.append(p)
         verb = p["type"]
         vid = p.get("vault_id")
+        if self.busy:
+            self.busy -= 1
+            return dict(ok=False, code="busy", error="busy", requests=0, requests_by_source={})
         if self.delivery_failure and verb == "deliver.run":
             return dict(ok=False, requests_by_source={SID: 9}, requests=9, **self.delivery_failure)
         if self.failure and self.failure[0] == verb:
@@ -63,10 +69,10 @@ class Agent:
             result = dict(source_id=sid, may_write=None,
                           envelope=dict(v=1, domain="external-source", provider="onepassword", scheme="machine-aesgcm-v1",
                                         source=sid, vaults=sorted(self.entries), ciphertext="fixture-cipher", nonce="n", wrap_meta="m"),
-                          vaults=[dict(id=k, title="Group", content_version=self.versions[k], active_items=len(v))
+                          vaults=[dict(id=k, title=self.titles[k], content_version=self.versions[k], active_items=len(v))
                                   for k, v in self.entries.items()])
         elif verb == "source.list":
-            result = dict(content_version=self.versions[vid], title="Group", entries=self.entries[vid])
+            result = dict(content_version=self.versions[vid], title=self.titles[vid], entries=self.entries[vid])
         elif verb == "source.status":
             assert p["probe"] is True
             result = dict(last_code=None, vaults=[dict(id=k, content_version=self.versions.get(k), gone=k not in self.versions)
@@ -76,6 +82,7 @@ class Agent:
         elif verb == "source.forget":
             result = dict(forgotten=True)
         elif verb == "deliver.run":
+            self.commands_started += 1
             result = dict(exit_code=0)
         elif verb == "deliver.fetch":
             result = dict(status=200, headers={}, body="response")
@@ -198,6 +205,38 @@ def test_owner_clock_single_use_binding_and_http_projection(home, monkeypatch):
     assert agent.verbs[-1] == "source.forget" and api.get_vault_secrets()["secrets"] == []
 
 
+def test_new_challenge_reaps_only_expired_source_challenges(home, monkeypatch):
+    engine, _ = home
+    now = int(op.time.time())
+    monkeypatch.setattr(op.time, "time", lambda: now)
+    old = op.challenge(engine, {"source_id": SID}, user_context=OWNER, binding="first")
+    now += 10
+    op.challenge(engine, {"source_id": SECOND}, user_context=OWNER, binding="second")
+    now = old["expires_at_unix"]
+    third = "3" * 32
+    op.challenge(engine, {"source_id": third}, user_context=OWNER, binding="third")
+    with engine.connect() as conn:
+        pending = set(conn.scalars(select(state_meta.c.key).where(state_meta.c.key.startswith("vault.source-challenge."))))
+        assert pending == {"vault.source-challenge." + sid for sid in (SECOND, third)}
+
+
+def test_copy_visible_before_move_finishes_already_requires_approval(home):
+    engine, agent = home
+    _connect(engine)
+    with engine.begin() as conn:
+        vs.update_secret_metadata(conn, "WORK", always_ask=True)
+    agent.entries[B] = [_entry(OTHER)]
+    agent.versions[B] += 1
+    op.sync(engine, reason="manual")
+    with engine.connect() as conn:
+        assert vs.get_secret_meta(conn, "WORK_2")["policy"].get("always_ask") is True
+    agent.entries[A] = []
+    agent.versions[A] += 1
+    op.sync(engine, reason="manual")
+    with engine.connect() as conn:
+        assert vs.get_secret_meta(conn, "WORK_2")["policy"].get("always_ask") is True
+
+
 def test_identity_tombstone_ask_and_replacement_are_atomic(home):
     engine, agent = home
     with engine.begin() as conn:
@@ -298,6 +337,68 @@ def test_look_cadence_incremental_versions_gone_and_cost_even_on_error(home, cap
     assert _spent(engine) == 807
 
 
+def test_unicode_names_and_titles_are_separate_from_approval_identity(home, capsys):
+    engine, agent = home
+    agent.entries[A] = [dict(_entry(LOGIN, "淘宝"), hosts=["taobao.com"]),
+                        dict(_entry(OTHER, "招商银行", category="CreditCard"), hosts=[]),
+                        _entry("e" * 26, "ＡＷＳ"), _entry("f" * 26, "Café"),
+                        dict(_entry("g" * 26, "公司卡", category="CreditCard"), hosts=[]),
+                        _entry("h" * 26, "淘宝商城")]
+    _connect(engine)
+    rows = api.get_vault_secrets()["secrets"]
+    assert {s["onepassword"]["title"]: s["name"] for s in rows} == {
+        "淘宝": "TAOBAO_COM", "招商银行": "CREDIT_CARD", "ＡＷＳ": "AWS", "Café": "CAFE",
+        "公司卡": "CREDIT_CARD_2", "淘宝商城": "EXAMPLE_TEST"}
+    assert cli.cmd_vault_find(_parse("find", "淘宝")) == 0
+    assert [r["name"] for r in json.loads(capsys.readouterr().out)["secrets"]] == ["TAOBAO_COM"]
+    with engine.begin() as conn:
+        for name in ("CREDIT_CARD", "CREDIT_CARD_2"):
+            vs.update_secret_metadata(conn, name, always_ask=True, tags=["cards"])
+    op.prepare_selection(engine, {"tags": ["cards"]})
+    with engine.begin() as conn:
+        req = vs.create_access_request(conn, None, source_selector={"tags": ["cards"]}, purpose="run")
+        fields = vs.get_request(conn, req["id"])["card"]["grant_options"][0]["member_fields"]
+        assert [(m["name"], m["onepassword"]["title"], m["onepassword"]["vault_title"]) for m in fields] == [
+            ("CREDIT_CARD", "招商银行", "Group"), ("CREDIT_CARD_2", "公司卡", "Group")]
+
+
+@pytest.mark.parametrize("command", ["find", "list"])
+def test_title_miss_looks_once_and_returns_both_groups_without_using_either(home, capsys, command):
+    engine, agent = home
+    _connect(engine)
+    with engine.begin() as conn:
+        conn.execute(vault_sources.update().values(last_look=0))
+    agent.entries[A] = [_entry(), _entry(OTHER, "淘宝")]
+    agent.entries[B] = [_entry("e" * 26, "淘宝")]
+    agent.versions.update({A: 3, B: 4})
+    agent.calls.clear()
+    action = cli.cmd_vault_find if command == "find" else cli.cmd_vault_list
+    assert action(_parse(command, "--q", "淘宝")) == 0
+    rows = json.loads(capsys.readouterr().out)["secrets"]
+    assert {(s["onepassword"]["vault_id"], s["onepassword"]["vault_title"], s["onepassword"]["title"]) for s in rows} == {
+        (A, "Group", "淘宝"), (B, "Other group", "淘宝")}
+    assert len({s["name"] for s in rows}) == 2
+    assert action(_parse(command, "--q", "别的")) == 0
+    assert agent.verbs == ["source.status", "source.list", "source.list"]
+    with engine.connect() as conn:
+        with pytest.raises(vs.InvalidSecretNameError):
+            vs.capture_deliveries(conn, ["淘宝"])
+
+
+@pytest.mark.parametrize("query", ["github", "git token", "github_token"])
+def test_local_search_hit_never_waits_for_a_silent_account(home, capsys, query):
+    engine, agent = home
+    _connect(engine)
+    with engine.begin() as conn:
+        vs.create_secret(conn, name="GITHUB_TOKEN", sealed=LOCAL)
+        conn.execute(vault_sources.update().values(last_look=0))
+    agent.calls.clear()
+    agent.failure = ("source.status", "unreachable")
+    assert cli.cmd_vault_find(_parse("find", query)) == 0
+    assert [s["name"] for s in json.loads(capsys.readouterr().out)["secrets"]] == ["GITHUB_TOKEN"]
+    assert not agent.calls
+
+
 def test_lazy_fields_do_not_rebind_after_rename_or_backward_time(home, capsys):
     engine, agent = home
     _connect(engine)
@@ -343,26 +444,51 @@ def test_legacy_value_survives_recovery_and_is_never_replaced_or_disconnected(ho
     assert agent.verbs.count("source.forget") == 2
 
 
+@pytest.mark.parametrize("mode", ["run", "inject"])
+def test_only_explicit_env_names_and_known_bare_fields_escape_source_namespace(home, mode):
+    engine, agent = home
+    bare = ("username", "password", "credential", "hostname", "port", "database", "url")
+    extras = ("git_ssh", "git_external_diff", "perl5lib", "https_proxy", "prompt_command", "npm_config_script_shell", "ssh")
+    agent.fields = [_field(name) for name in (*bare, *extras)]
+    agent.entries[A] = [_entry(title="GIT"), _entry(OTHER, "GITHUB_TOKEN")]
+    _connect(engine)
+    with engine.begin() as conn:
+        vs.update_secret_metadata(conn, "GIT", tags=["team", vs.skill_tag("demo")])
+
+    def mapping(*args):
+        options = _parse(mode, *args, *(["--", "true"] if mode == "run" else ["--out", "output"]))
+        return cli._resolve_vault_run_selectors(engine, options, delivery_mode=mode)[0]
+
+    assert mapping("--env", "GITHUB_TOKEN") == {"GITHUB_TOKEN": "GITHUB_TOKEN"}
+    assert mapping("--env", "GIT.ssh") == {"GIT_SSH": "GIT.ssh"}
+    assert mapping("--env", "LOCAL=GIT.ssh") == {"LOCAL": "GIT.ssh"}
+    assert set(mapping("--env-from", "GIT")) == {k.upper() for k in bare} | {"ONEPW_GIT_" + k.upper() for k in extras}
+    for option, label in (("--tag", "team"), ("--skill", "demo")):
+        assert set(mapping(option, label)) == {"GIT"} | {"ONEPW_GIT_" + k.upper() for k in (*bare, *extras) if k != "password"}
+
+
 def test_program_names_are_prefixed_and_explicit_local_create_wins_over_gone(home):
     engine, agent = home
-    agent.entries[A] = [_entry(LOGIN, "PATH"), _entry(OTHER, "LD_PRELOAD")]
+    steering = ["PATH", "LD_PRELOAD", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "GIT_SSH_COMMAND",
+                "GIT_PAGER", "NPM_CONFIG_SCRIPT_SHELL", "OP_SERVICE_ACCOUNT_TOKEN"]
+    agent.entries[A] = [_entry(c * 26, name) for c, name in zip("cdefghijk", steering, strict=True)]
     _connect(engine)
-    assert {r["name"] for r in api.get_vault_secrets()["secrets"]} == {"OP_PATH", "OP_LD_PRELOAD"}
+    assert {r["name"] for r in api.get_vault_secrets()["secrets"]} == {"ONEPW_" + name for name in steering}
     agent.entries[A] = []
     agent.versions[A] += 1
     op.sync(engine, reason="manual")
     with engine.begin() as conn:
-        vs.create_secret(conn, name="OP_PATH", sealed=LOCAL)
-        pending = vs.create_provision_request(conn, "OP_LD_PRELOAD")
+        vs.create_secret(conn, name="ONEPW_PATH", sealed=LOCAL)
+        pending = vs.create_provision_request(conn, "ONEPW_LD_PRELOAD")
         assert pending["status"] == "pending"
         vs.fulfill_provision(conn, pending["id"], LOCAL)
     agent.entries[A] = [_entry(LOGIN, "Renamed"), _entry(OTHER, "Changed")]
     agent.versions[A] += 1
     op.sync(engine, reason="manual")
     with engine.connect() as conn:
-        assert vs.get_envelope(conn, "OP_PATH") == LOCAL
-        assert vs.get_secret_meta(conn, "OP_PATH_2")["onepassword"]["item_id"] == LOGIN
-        assert vs.get_secret_meta(conn, "OP_LD_PRELOAD_2")["onepassword"]["item_id"] == OTHER
+        assert vs.get_envelope(conn, "ONEPW_PATH") == LOCAL
+        assert vs.get_secret_meta(conn, "ONEPW_PATH_2")["onepassword"]["item_id"] == LOGIN
+        assert vs.get_secret_meta(conn, "ONEPW_LD_PRELOAD_2")["onepassword"]["item_id"] == OTHER
 
 
 def test_member_budget_and_guest_visibility(home):
@@ -417,6 +543,50 @@ def test_remote_owner_acl_survives_replacement_without_granting_an_unrelated_pri
     with engine.connect() as conn:
         assert vs.require_secret_access(conn, "WORK", user_context=owner)["id"] == rid
         assert get_resource_policy("vault_secret", rid, connection=conn) == policy
+
+
+def test_busy_retries_are_bounded_before_handoff_on_page_and_use_but_no_other_failure(home, monkeypatch, capsys):
+    engine, agent = home
+    _connect(engine)
+    delays = []
+    monkeypatch.setattr(op.time, "sleep", delays.append)
+    agent.calls.clear()
+    agent.busy = 1
+    op.prepare(engine, ["WORK"], opening=True)
+    assert agent.verbs == ["source.item", "source.item"] and len(delays) == 1 and 1 < delays[0] <= 5
+    from contextlib import nullcontext
+    from vibe.i18n import t
+    bridge = Mock(stdout_path="out", stderr_path="err", stdin_path="in", env_path="env", keep_env_path="keep")
+    monkeypatch.setattr(cli, "_AgentRunOutputBridge", lambda *a, **kw: nullcontext(bridge))
+    agent.busy = 2
+    assert cli.cmd_vault_run(_parse("run", "--env", "WORK", "--", "true")) == 0
+    assert agent.verbs.count("deliver.run") == 3 and agent.commands_started == 1
+    assert delays[1:] == [2, 4]
+    with engine.connect() as conn:
+        assert vs.get_secret_meta(conn, "WORK")["use_count"] == 1
+    agent.busy = 3
+    assert cli.cmd_vault_totp(_parse("totp", "WORK")) == 1
+    refusal = json.loads(capsys.readouterr().err)
+    assert refusal["code"] == "busy" and refusal["error"] == t("vault.onepassword.busy", "en")
+    assert agent.verbs.count("totp") == 3 and len(delays) == 5
+    agent.failure = ("totp", "memory_limit")
+    assert cli.cmd_vault_totp(_parse("totp", "WORK")) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error["code"] == "memory_limit" and "discard-this" not in str(error)
+    assert agent.verbs.count("totp") == 4 and len(delays) == 5
+
+
+def test_local_delivery_failure_is_not_a_source_error(home, monkeypatch, capsys):
+    from contextlib import nullcontext
+    engine, agent = home
+    _connect(engine)
+    bridge = Mock(stdout_path="out", stderr_path="err", stdin_path="in", env_path="env", keep_env_path="keep")
+    monkeypatch.setattr(cli, "_AgentRunOutputBridge", lambda *a, **kw: nullcontext(bridge))
+    agent.delivery_failure = {"code": "delivery_failed", "error": "local command unavailable"}
+    assert cli.cmd_vault_run(_parse("run", "--env", "WORK", "--", "true")) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert "local command unavailable" in error["error"] and "1Password" not in str(error)
+    assert agent.verbs.count("deliver.run") == 1
 
 
 def test_no_fallback_or_raw_agent_error_on_source_use(home, monkeypatch, capsys, caplog):
@@ -558,6 +728,8 @@ def test_source_totp_approval_is_required_and_used_only_once(home, capsys):
         request = vs.get_request(conn, error["details"]["request_id"])
         option = request["card"]["grant_options"][0]
         assert option["member_snapshot"] == ["WORK"] and option["purpose"] == "totp"
+        label = option["member_fields"][0]["onepassword"]
+        assert (label["title"], label["vault_title"]) == ("Work", "Group")
         grant = vs.create_grant(conn, member_names=option["member_snapshot"], source_selector=option["source_selector"],
                                 purpose="totp", request_id=request["id"], session_id="ses_requester")
     assert grant["one_shot"]

@@ -20,7 +20,13 @@ one-shot fallback. The release pin and browser changes ship independently.
 
 - Keep one Standard policy/ACL and global name per reference in `vault_secrets`.
   Preserve names across title edits; tombstone missing ids, including fields.
-  Never use a title to redirect a name or transfer an authorization.
+  Never use a title to redirect a name or transfer an authorization. Search
+  locally first; labels and group names are untrusted display metadata. Use
+  normalized letters, the first website, then the category to assign names.
+  A copy can appear before removal: apply the approval floor on first sight.
+- Keep automatic variables derived from shared fields under `ONEPW_` except
+  for the seven known `--env-from` labels. Preserve explicit selections and
+  the default name for a tag. Local records use the ordinary expansion.
 - Exchange only projected metadata. List without waiting on the network; probe on
   page open (coalesced), explicit refresh or unknown-name lookup. Load fields
   on demand. No polling. Only avault proves freshness and holds values. Account
@@ -30,7 +36,10 @@ one-shot fallback. The release pin and browser changes ship independently.
   Only CLI TOTP may issue a source code, under the entry's approval policy.
   Exclude code fields from bulk selectors, not explicit approval membership.
   Browser TOTP refuses references before loading fields. A mixed delivery must
-  distinguish a missing Protected grant from a source failure.
+  distinguish a missing Protected grant from a source failure. Only `busy`
+  proves refusal before admission; wait 2 then 4 seconds before giving up.
+  `memory_limit` and provider errors never replay a request. The first pin
+  of a build containing a source helper requires the matching staging rules.
 - Check with a fake socket peer: owner/session and nonce checks, replacement
   atomicity, incremental sync and tombstones, restricted projections, grants,
   selected field ids, sanitized errors and counting. Verify migration round trip,
