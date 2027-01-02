@@ -1931,6 +1931,96 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertEqual(cards.count, 1)
         await owner.endAll(reason: "logout")
     }
+
+    func testVoiceTargetCarriesInstanceIDAndDefaultsEmptyWhenAbsent() throws {
+        let storeID = UUID()
+        let withID = TurnActivityCoordinator.Target(
+            accountID: "account-a", instanceOrigin: "https://one.example", storeID: storeID, instanceID: "inst-42"
+        )
+        let voiceWithID = try XCTUnwrap(TurnActivityCoordinator.voiceTarget(for: withID))
+        XCTAssertEqual(voiceWithID.accountID, "account-a")
+        XCTAssertEqual(voiceWithID.instanceID, "inst-42")
+        XCTAssertEqual(voiceWithID.origin.serialized, "https://one.example")
+        XCTAssertEqual(voiceWithID.storeIdentifier, storeID)
+
+        let legacy = TurnActivityCoordinator.Target(
+            accountID: "account-a", instanceOrigin: "https://one.example", storeID: storeID
+        )
+        let voiceLegacy = try XCTUnwrap(TurnActivityCoordinator.voiceTarget(for: legacy))
+        XCTAssertEqual(voiceLegacy.instanceID, "")
+        XCTAssertTrue(withID.matches(legacy))
+        XCTAssertTrue(legacy.matches(withID))
+        let otherID = TurnActivityCoordinator.Target(
+            accountID: "account-a", instanceOrigin: "https://one.example", storeID: storeID, instanceID: "inst-99"
+        )
+        XCTAssertFalse(withID.matches(otherID))
+    }
+
+    func testLegacyLedgerWithoutInstanceIDDecodesAndBackfillsOnReconcile() async throws {
+        let storeID = UUID()
+        let card = FakeTurnActivity(
+            attributes: TurnActivityAttributes(
+                agentName: "Agent", sessionTitle: nil,
+                accountID: "account-a", instanceOrigin: "https://one.example",
+                sessionID: "ses-1", turnID: "turn-1"
+            ),
+            content: TurnActivityAttributes.ContentState(
+                phase: .working, startedAt: 1795000000, endedAt: nil, confirmedAt: 1795000900
+            )
+        )
+        cards = [card]
+        let tokenBase64 = Data([1, 2, 255]).base64EncodedString()
+        let legacyLedgerJSON = """
+        {
+          "records": {
+            "\(card.id)": {
+              "id": "\(card.id)",
+              "target": {
+                "accountID": "account-a",
+                "instanceOrigin": "https://one.example",
+                "storeID": "\(storeID.uuidString)"
+              },
+              "sessionID": "ses-1",
+              "turnID": "turn-1",
+              "registrationID": "reg-1",
+              "requestedAt": 1795000000,
+              "registeredAt": 1795000005,
+              "observedToken": "\(tokenBase64)",
+              "isPartner": false
+            }
+          }
+        }
+        """
+        defaults.set(Data(legacyLedgerJSON.utf8), forKey: "avibe.liveActivities.turns.v1")
+
+        var seenTargets: [TurnActivityCoordinator.Target] = []
+        let owner = TurnActivityCoordinator(
+            defaults: defaults,
+            now: { Date(timeIntervalSince1970: 1_795_000_010) },
+            enabled: { true },
+            activities: { self.cards },
+            request: { target, _, _, _ in
+                seenTargets.append(target)
+                return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, n in n }], redirected: false)
+            },
+            mayRequest: { _ in true },
+            available: true,
+            isActive: { true },
+            beginBackgroundTask: { _ in {} }
+        )
+        let liveTarget = TurnActivityCoordinator.Target(
+            accountID: "account-a", instanceOrigin: "https://one.example", storeID: storeID, instanceID: "inst-42"
+        )
+        owner.selectTarget(liveTarget)
+        await owner.reconcile(target: liveTarget)
+
+        XCTAssertEqual(seenTargets.count, 1)
+        XCTAssertEqual(seenTargets.first?.instanceID, "inst-42")
+        // Persisted ledger now carries the backfilled instanceID for later runs.
+        let reloaded = try XCTUnwrap(defaults.data(forKey: "avibe.liveActivities.turns.v1"))
+        let text = String(decoding: reloaded, as: UTF8.self)
+        XCTAssertTrue(text.contains("inst-42"))
+    }
 }
 
 @MainActor

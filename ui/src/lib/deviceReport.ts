@@ -1,4 +1,4 @@
-import { desktopDeviceDescription, nativeDeviceDescribe, type NativeDeviceDescription } from './native';
+import { isAndroidNativeShell, desktopDeviceDescription, nativeDeviceDescribe, type NativeDeviceDescription } from './native';
 
 /** What an older shell, or one that can't say, is called in push settings. */
 const FALLBACK_NATIVE_DEVICE_LABEL = 'iPhone App';
@@ -84,6 +84,7 @@ function nativeDeviceDescription(): Promise<NativeDeviceDescription | null> {
 
 /** The name push settings show for this device: the iPhone's model when the shell says. */
 export async function nativeDeviceLabel(): Promise<string> {
+  if (isAndroidNativeShell()) return 'Android App';
   return (await nativeDeviceDescription())?.display_name ?? FALLBACK_NATIVE_DEVICE_LABEL;
 }
 

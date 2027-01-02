@@ -22,6 +22,9 @@
 //! `AVIBE_VAULT_WINDOW_PROBE_SHIPPING=1` runs the shell's own install, admission
 //! included. This executable is signed ad hoc, as a development build is, so it
 //! must come out exactly as a shell without the feature.
+//!
+//! `AVIBE_VAULT_WINDOW_PROBE_PAGE` runs other cases: the real name, with the
+//! page out of the app (`support/vault_page_cases.rs`).
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
@@ -29,7 +32,17 @@ fn main() {}
 #[cfg(target_os = "macos")]
 fn main() {
     macos_vault_window::app_lock_did_unlock();
+    if let Some(page) = std::env::var_os("AVIBE_VAULT_WINDOW_PROBE_PAGE") {
+        vault_page_cases::run(&page.to_string_lossy());
+        return;
+    }
     probe::run();
+}
+
+/// The macro may stand only once in a program: it embeds `Info.plist`.
+#[cfg(target_os = "macos")]
+fn context() -> tauri::Context {
+    tauri::generate_context!()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -42,6 +55,15 @@ mod macos_vault_window;
 #[cfg(acceptance_web_inspector)]
 #[path = "../src/macos_web_inspector.rs"]
 mod macos_web_inspector;
+#[cfg(target_os = "macos")]
+#[path = "../src/store_routes.rs"]
+mod store_routes;
+#[cfg(target_os = "macos")]
+#[path = "../src/vault_page.rs"]
+mod vault_page;
+#[cfg(target_os = "macos")]
+#[path = "support/vault_page_cases.rs"]
+mod vault_page_cases;
 
 // This standalone Vault boundary probe has no App Lock owner. Temporary
 // concealment is never authorized here; every hidden view follows retirement.
@@ -288,7 +310,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         let (report_tx, report_rx) = mpsc::channel();
         std::thread::spawn(move || serve(listener, port, report_tx));
 
-        let mut app = tauri::Builder::default().build(tauri::generate_context!()).unwrap();
+        let mut app = tauri::Builder::default().build(crate::context()).unwrap();
         if !focus {
             // The event loop activates the app at launch unless it cannot be.
             app.set_activation_policy(tauri::ActivationPolicy::Prohibited);

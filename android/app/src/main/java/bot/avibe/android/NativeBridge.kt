@@ -9,6 +9,7 @@ import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import bot.avibe.android.direct.WorkbenchRouteReady
+import bot.avibe.android.push.PushBridge
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
@@ -32,12 +33,15 @@ internal class NativeBridge(
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
     private val instanceName: String? = null,
     private val compatibility: Boolean = false,
+    private val push: PushBridge? = null,
+    private val dismissPushSetup: (() -> LocalNotificationStatus)? = null,
 ) {
     private val capabilities = JSONObject().apply {
         put("haptics", 1)
             .put("localNotifications", 1)
             .put("localNotificationSettings", 1)
             .put("documentSave", 1)
+        if (push != null) put("push", 2).put("notifications", 1)
         if (!compatibility) put("app", 1).put("badge", 1)
         if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
@@ -166,6 +170,24 @@ internal class NativeBridge(
             send(unsupported())
             return
         }
+        if (method in pushMethods) {
+            if (push == null) send(unsupported())
+            else if (!isForegroundInstance()) send(inactive())
+            else runCatching {
+                checkNotNull(push).call(method, params) { result ->
+                    val value = result.getOrNull()
+                    if (value == null) send(error("unavailable", "Push is unavailable."))
+                    else {
+                        if (method == "push.openedReady" && sourceDocument == document && value.has("url")) {
+                            // The first listener can mount before the standard bridge's pageshow subscription.
+                            reply.postMessage(JSONObject().put("event", "push.opened").put("payload", value).toString())
+                        }
+                        send(if (method == "push.openedReady") success() else success(value))
+                    }
+                }
+            }.onFailure { send(error("invalid_argument", "Invalid push request.")) }
+            return
+        }
         if (method == "voice.captureStart") {
             val take = takeId(params)
             when {
@@ -239,6 +261,18 @@ internal class NativeBridge(
                 setUnreadSessions(counts)
                 success()
             }
+        }
+        "notifications.reconcile" -> when {
+            push == null -> unsupported()
+            !canOpenExternal() -> inactive()
+            push.reconcile(params) -> success()
+            else -> error("invalid_argument", "Expected an unread snapshot.")
+        }
+        "localNotifications.dismissSetup" -> when {
+            dismissPushSetup == null -> unsupported()
+            params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
+            !isForegroundInstance() -> inactive()
+            else -> success(dismissPushSetup().toJson())
         }
         "localNotifications.status" -> when {
             params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
@@ -316,12 +350,14 @@ internal class NativeBridge(
         const val PORT = "avibeNativePort"
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
         val documentSaveMethods = setOf("documentSave.begin", "documentSave.append", "documentSave.finish", "documentSave.cancel")
-        val compatibilityMethods = documentSaveMethods + setOf(
+        val pushMethods = setOf("push.status", "push.subscribe", "push.unsubscribe", "push.confirm", "push.openedReady", "push.openedAck")
+        val compatibilityMethods = documentSaveMethods + pushMethods + setOf(
             "app.info", "app.setAccountActionAvailable", "app.showAccount", "app.showInstances",
             "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
             "localNotifications.status", "localNotifications.enable",
             "localNotifications.test", "localNotifications.disable",
+            "localNotifications.dismissSetup", "notifications.reconcile",
         )
     }
 }

@@ -36,6 +36,12 @@ describe('the device report', () => {
     vi.unstubAllGlobals();
   });
 
+  it('labels an Android push device without an iPhone description', async () => {
+    installShell(null, { push: 1 });
+    window.avibeNative!.platform = 'android';
+    await expect(nativeDeviceLabel()).resolves.toBe('Android App');
+  });
+
   it('sends what the App describes to the instance once per page', async () => {
     const call = installShell(described);
 

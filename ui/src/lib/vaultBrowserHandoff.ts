@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from 'react';
 
-import { canRunDesktopVaultPasskey, isDesktopShell } from './desktopShell';
+import { canRunDesktopVaultPasskey, desktopVaultPages, isDesktopShell } from './desktopShell';
 import { openLinkInNewContext } from './pwaNavigation';
 import { noteVaultHandoff } from './vaultHandoffReturn';
+import { getProtectedVaultCopies } from './vaultPasskeys';
 
 /**
  * Why this document hands protected-vault passkey steps to the user's browser, or null when it
@@ -34,6 +35,32 @@ let fallbackReason: 'prf' | 'other' | null = null;
 // user cancel and switches to the browser on the first occurrence (see `immediateFallback`).
 let cancelsInARow = 0;
 const CANCELS_BEFORE_BROWSER = 2;
+// An app that serves the sandbox itself remembers, on this Mac, with which of the vault's passkeys a
+// step has worked in it. While the vault has these, a later refusal is no reason to go to the browser,
+// which would load the sandbox from the network. Any change of them (a new one may live only in a
+// browser) brings the offer back, as does a passkey without PRF; someone whose passkey only the browser
+// has never gets here.
+const WORKED_IN_APP_KEY = 'avibe.vault.passkeyWorkedInApp';
+function vaultPasskeyIds(): string | null {
+  const ids = getProtectedVaultCopies().map((copy) => copy.credentialId);
+  return ids.length && ids.every(Boolean) ? [...ids].sort().join(' ') : null;
+}
+function workedInApp(): boolean {
+  try {
+    const ids = desktopVaultPages() && vaultPasskeyIds();
+    return !!ids && window.localStorage.getItem(WORKED_IN_APP_KEY) === ids;
+  } catch {
+    return false;
+  }
+}
+function rememberWorkedInApp(): void {
+  try {
+    const ids = desktopVaultPages() && vaultPasskeyIds();
+    if (ids) window.localStorage.setItem(WORKED_IN_APP_KEY, ids);
+  } catch {
+    // Without storage the browser stays on offer, as before.
+  }
+}
 // The failure that moved the page, so only the attempt it ended says so (see `isVaultPasskeyFallback`).
 const movedBy = new WeakSet<object>();
 const listeners = new Set<() => void>();
@@ -82,6 +109,8 @@ const NOT_WHERE_IT_RUNS = new Set([
   'policy_downgrade_unavailable', 'protected_hd_unavailable', 'standard_upgrade_unavailable', 'passkey_rotate_unavailable', 'sandbox_curve_unsupported',
   'standard_upgrade_verify_failed', 'standard_upgrade_authorization_failed',
   'sandbox_not_visible',
+  // The app serves the sandbox itself and could not: that is the app's to mend.
+  'sandbox_app_unavailable', 'sandbox_app_outdated',
   'sandbox_browser_required', 'sandbox_entry_unavailable', 'sandbox_browser_unavailable',
 ]);
 const notWhereItRuns = (code: string): boolean =>
@@ -107,6 +136,7 @@ export function recordVaultPasskeyOutcome(
   if (!canRunDesktopVaultPasskey() || fallbackReason) return false;
   if (error == null) {
     cancelsInARow = 0;
+    rememberWorkedInApp();
     return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
@@ -119,10 +149,27 @@ export function recordVaultPasskeyOutcome(
       return false;
     }
   }
+  if (code !== 'passkey_prf_unavailable' && workedInApp()) return false;
   fallbackReason = code === 'passkey_prf_unavailable' ? 'prf' : 'other';
   if (typeof error === 'object') movedBy.add(error);
   for (const listener of [...listeners]) listener();
   return true;
+}
+
+/**
+ * Whether passkey steps keep ending as a cancel in an app where they have worked. The system may be
+ * refusing without ever showing its sheet, so calling it a cancel once more would explain nothing.
+ */
+export function passkeyKeepsBeingRefused(): boolean {
+  return cancelsInARow >= CANCELS_BEFORE_BROWSER && workedInApp();
+}
+
+/**
+ * Why there is no secure window when the click opened none. A browser may have blocked it, which the
+ * user can change there; an app that serves the sandbox itself and keeps the step has no such setting.
+ */
+export function refusedWindowReason(): 'popup_blocked' | 'app_unavailable' {
+  return desktopVaultPages() && !vaultPasskeyHandoff() ? 'app_unavailable' : 'popup_blocked';
 }
 
 /**

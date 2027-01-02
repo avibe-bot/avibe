@@ -1335,16 +1335,20 @@ export function useVaultLock(): { unlocked: boolean; remainingMs: number; lockNo
   return { unlocked, remainingMs, lockNow: () => void lockVault(true) };
 }
 
-/** Whether the pinned sandbox build can create protected seed-phrase wallets; null while unknown. */
-export function useProtectedHdSupported(enabled: boolean): boolean | null {
+/** Whether the pinned sandbox build can create protected seed-phrase wallets; null while unknown, and
+ *  `app_unavailable` when the app that serves the sandbox could not show it, which says nothing about
+ *  the build. */
+export function useProtectedHdSupported(enabled: boolean): boolean | null | 'app_unavailable' {
   const allowed = enabled && !vaultEntryIssue();
-  const [supported, setSupported] = useState<boolean | null>(null);
+  const [supported, setSupported] = useState<boolean | null | 'app_unavailable'>(null);
   useEffect(() => {
     if (!allowed) return;
     let alive = true;
     getVaultSandboxClient()
       .then((client) => client.supports(PROTECTED_HD_OP))
-      .then((value) => { if (alive) setSupported(value); }, () => { if (alive) setSupported(false); });
+      .then((value) => { if (alive) setSupported(value); }, (error: { code?: unknown } | null) => {
+        if (alive) setSupported(error?.code === 'sandbox_app_unavailable' ? 'app_unavailable' : false);
+      });
     return () => {
       alive = false;
     };
