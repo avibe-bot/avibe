@@ -300,7 +300,7 @@ def test_member_approval_replay_rotation_expansion_and_recent_evidence(phones):
 
 def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
     store, add = phones
-    a, b = add('owner','alpha').enroll(), add('member','beta').enroll()
+    a, b = add('member','alpha').enroll(), add('member','beta').enroll()
     ca, cb = a.claim(a.enqueue()), b.claim(b.enqueue())
     pa, pb = a.approve(ca,['sleep']), b.approve(cb,['steps'])
     ga = a.consume(ca,['sleep'],pa)
@@ -333,7 +333,7 @@ def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
 @pytest.mark.parametrize('by_id', [True, False], ids=['exact-id', 'next-pending'])
 def test_displaced_expansion_reclaims_as_new_offer_without_inheriting_approval(phones, by_id):
     store, add = phones
-    a, b = add('member','expanding').enroll(), add('owner','replacement').enroll()
+    a, b = add('member','expanding').enroll(), add('member','replacement').enroll()
     first, _, ga = a.setup(['steps'])
     a.upload(ga,21,['steps'])
     refresh = a.claim(a.enqueue('health.refresh',['steps']))

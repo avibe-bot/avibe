@@ -114,7 +114,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "avault_supports_onepassword", lambda: True)
     monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: {"public_key": "test", "fingerprint": "fixture"})
-    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **_: None)
+    monkeypatch.setattr("vibe.internal_client.publish_event_sync", lambda *a, **kw: None)
+    monkeypatch.setattr("vibe.inbox_bridge.remember_local_event", lambda event_id: None)
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **_: None)
     monkeypatch.setattr(cli, "_publish_cli_vault_request_notification", lambda *a, **kw: None)
     monkeypatch.setattr(api, "_run_avault", lambda *a, **kw: pytest.fail("standalone fallback"))
@@ -211,6 +212,90 @@ def test_owner_clock_single_use_binding_and_http_projection(home, monkeypatch):
         assert BOX["ct"] not in str(list(conn.connection.driver_connection.iterdump()))
     assert client.delete(prefix + SID, headers=headers).status_code == 200
     assert agent.verbs[-1] == "source.forget" and api.get_vault_secrets()["secrets"] == []
+
+
+@pytest.mark.asyncio
+async def test_source_commits_invalidate_an_open_vault_reader_once(home, monkeypatch):
+    import asyncio
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import sse_broker, ui_server
+
+    engine, agent = home
+    writer, reader = ui_server.app.test_client(), ui_server.app.test_client()
+    headers = csrf_headers(writer)
+    prefix = "/api/vault/sources/"
+    broker = sse_broker.SSEBroker()
+    monkeypatch.setattr(sse_broker, "broker", broker)
+    subscription, events = broker.subscribe()
+    snapshots = []
+
+    def inventory(rows):
+        return sorted((r["onepassword"]["source_id"], r["onepassword"]["title"]) for r in rows)
+
+    def relay(kind, data, **kwargs):
+        # Synchronous relay: a second connection must already see the commit,
+        # not just see it later when the notification reaches the reader.
+        with engine.connect() as conn:
+            snapshots.append((kind, set(data), inventory(vs.list_secrets(conn))))
+
+    monkeypatch.setattr("vibe.internal_client.publish_event_sync", relay)
+
+    async def check(expected=None):
+        await asyncio.sleep(0)  # Drain the broker's call_soon_threadsafe callbacks.
+        if expected is not None:
+            assert snapshots == [("vaults.updated", {"scope", "_event_id"}, expected)]
+            snapshots.clear()
+            kind, frame = events.get_nowait()
+            assert kind == "vaults.updated" and json.loads(frame) == {"type": kind, "data": {"scope": "secret"}}
+            listed = reader.get("/api/vault/secrets").get_json()
+            assert inventory(listed["secrets"]) == expected
+        assert not snapshots and events.empty()
+
+    def connect(sid, replaces=None):
+        body = dict(source_id=sid, replace_source_id=replaces)
+        key = writer.post(prefix + "challenge", json=body, headers=headers).get_json()
+        body.update(approval={k: key[k] for k in ("nonce", "expires_at_unix")}, blind_box=BOX)
+        return writer.post(prefix + "connect", json=body, headers=headers)
+
+    assert reader.get("/api/vault/secrets").get_json()["secrets"] == []
+    agent.failure = ("source.connect", "token_refused")
+    assert connect(SID).status_code == 409
+    await check()
+    agent.failure = None
+    assert connect(SID).status_code == 200
+    await check([(SID, "Work")])
+    agent.entries[A] = [_entry(title="Renamed")]
+    agent.failure = ("source.list", "revoked")
+    assert connect(SECOND, SID).status_code == 409
+    await check()
+    agent.failure = None
+    assert connect(SECOND, SID).status_code == 200
+    await check([(SECOND, "Renamed")])
+    assert writer.post(prefix + "sync", headers=headers, json={}).status_code == 200  # throttled
+    await check()
+    agent.versions[A] += 1
+    agent.entries[A] = [_entry(title="Updated")]
+    agent.failure = ("source.list", "unreachable")
+    failed = writer.post(prefix + "sync", headers=headers, json={"force": True}).get_json()
+    assert failed["sources"][0]["last_code"] == "unreachable"
+    await check()
+    agent.failure = None
+    assert writer.post(prefix + "sync", headers=headers, json={"force": True}).status_code == 200
+    await check([(SECOND, "Updated")])
+    assert writer.delete(prefix + SID, headers=headers).status_code == 404
+    await check()
+    assert connect(SID).status_code == 200
+    await check([(SID, "Updated"), (SECOND, "Updated")])
+    agent.versions[A] += 1
+    agent.entries[A] = [_entry(title="Both")]
+    assert writer.post(prefix + "sync", headers=headers, json={"force": True}).status_code == 200
+    await check([(SID, "Both"), (SECOND, "Both")])
+    assert writer.delete(prefix + SID, headers=headers).status_code == 200
+    await check([(SECOND, "Both")])
+    agent.failure = ("source.forget", "agent_required")  # The disconnect still committed.
+    assert writer.delete(prefix + SECOND, headers=headers).status_code == 200
+    await check([])
+    broker.unsubscribe(subscription)
 
 
 def test_new_challenge_reaps_only_expired_source_challenges(home, monkeypatch):

@@ -114,3 +114,145 @@ def test_read_only_query_notes_tool_results_view_for_agent_events(tmp_path: Path
         page_request=PageRequest(),
     )
     assert other.note is None
+
+
+def test_read_only_query_wall_clock_timeout_and_leading_filter_hints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from storage import read_only_query
+
+    db_path = tmp_path / "state.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("create table messages (id text primary key, session_id text, author text, scope_id text, created_at text)")
+        conn.executemany(
+            "insert into messages values (?, ?, 'user', 'sc1', '2027-01-02T00:00:00Z')",
+            [(f"m{i}", f"s{i % 10}") for i in range(4000)],
+        )
+        conn.commit()
+
+    # Deterministic monotonic clock: starts at 100.0, jumps past the 10s deadline on the second read (inside progress()).
+    ticks = iter([100.0, 110.5, 111.0, 112.0])
+    monkeypatch.setattr(read_only_query.time, "monotonic", lambda: next(ticks, 120.0))
+
+    with pytest.raises(ReadOnlyQueryError, match=r"Query timed out after 10s\.") as exc_info:
+        run_read_only_query(
+            "SELECT COUNT(*) AS n FROM messages WHERE created_at >= '2027-01-02T00:00:00Z'",
+            db_path=db_path,
+            page_request=None,
+        )
+    assert exc_info.value.code == "query_timeout"
+    assert exc_info.value.hint is not None
+    assert "messages has no standalone index on created_at" in exc_info.value.hint
+    assert "author IN ('user','agent','system','harness') AND created_at" in exc_info.value.hint
+    assert "session_id" in exc_info.value.hint
+
+    # Explicit timeout_seconds=None disables the wall-clock deadline (still bounded by step_limit).
+    result = run_read_only_query(
+        "SELECT COUNT(*) AS n FROM messages WHERE created_at >= '2027-01-02T00:00:00Z'",
+        db_path=db_path,
+        page_request=None,
+        timeout_seconds=None,
+    )
+    assert result.rows == [{"n": 4000}]
+
+
+def test_read_only_query_timeout_hint_covers_views_step_limit_and_cache_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from core.handlers import cache_metrics
+    from storage.db import create_sqlite_engine
+    from storage.models import metadata
+    from storage.read_only_query import _interrupted_hint
+    from vibe import cli_data_runs
+
+    transcript_hint = _interrupted_hint("SELECT * FROM transcript WHERE text LIKE '%foo%'")
+    assert "session_id" in transcript_hint
+    assert "topic's id goes in session_id" in transcript_hint
+    assert "topic = " not in transcript_hint
+    assert "LIKE" in transcript_hint
+
+    tool_calls_hint = _interrupted_hint("SELECT * FROM tool_calls WHERE name = 'bash'")
+    assert "session_id" in tool_calls_hint
+    assert "event_type" not in tool_calls_hint
+
+    events_hint = _interrupted_hint("SELECT * FROM agent_events WHERE event_type = 'tool_call'")
+    assert "created_at >= '...'" in events_hint
+    assert "session_id" in events_hint
+
+    turns_hint = _interrupted_hint("SELECT * FROM turns WHERE outcome = 'done'")
+    assert "turn_id = '...'" in turns_hint
+    assert " or id = " not in turns_hint
+
+    session_turns_hint = _interrupted_hint("SELECT * FROM session_turns WHERE terminal_outcome = 'done'")
+    assert "id = '...'" in session_turns_hint
+
+    generic_hint = _interrupted_hint("WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT x FROM c")
+    assert "leading indexed filter" in generic_hint
+
+    # Execute every hinted filter against a real schema built from storage.models.metadata
+    # and verify none fail with 'no such column' and all use indexed plans.
+    real_db = tmp_path / "real_schema.sqlite"
+    engine = create_sqlite_engine(real_db)
+    try:
+        metadata.create_all(engine)
+    finally:
+        engine.dispose()
+
+    hinted_queries = [
+        ("messages by session_id", "SELECT id FROM messages WHERE session_id = 'ses_1' LIMIT 5"),
+        ("messages by author+created_at", "SELECT COUNT(*) FROM messages WHERE author IN ('user','agent','system','harness') AND created_at >= '2027-01-02T00:00:00Z'"),
+        ("messages by scope_id+created_at", "SELECT id FROM messages WHERE scope_id = 'sc_1' AND created_at >= '2027-01-02T00:00:00Z' LIMIT 5"),
+        ("transcript by session_id", "SELECT message_id FROM transcript WHERE session_id = 'top_1' LIMIT 5"),
+        ("transcript by recent at", "SELECT message_id FROM transcript WHERE at >= '2027-01-02T00:00:00Z' ORDER BY at LIMIT 5"),
+        ("tool_calls by session_id", "SELECT id FROM tool_calls WHERE session_id = 'ses_1' LIMIT 5"),
+        ("agent_events by created_at", "SELECT id FROM agent_events WHERE created_at >= '2027-01-02T00:00:00Z' LIMIT 5"),
+        ("tool_results by session_id", "SELECT id FROM tool_results WHERE session_id = 'ses_1' LIMIT 5"),
+        ("turns by turn_id", "SELECT turn_id FROM turns WHERE turn_id = 't_1' LIMIT 5"),
+        ("session_turns by id", "SELECT id FROM session_turns WHERE id = 't_1' LIMIT 5"),
+        ("agent_runs by status", "SELECT id FROM agent_runs WHERE status = 'running' LIMIT 5"),
+    ]
+    for label, sql in hinted_queries:
+        res = run_read_only_query(sql, db_path=real_db, page_request=None)
+        assert isinstance(res.rows, list), label
+        plan = run_read_only_query("EXPLAIN QUERY PLAN " + sql, db_path=real_db, page_request=None).rows
+        details = " ".join(str(r.get("detail", "")) for r in plan)
+        assert "SEARCH" in details or "INDEX" in details, f"{label} plan had no index seek: {details}"
+
+    # Verify step-limit interruption and invalid timeout validation before monkeypatching _query.
+    db_path = tmp_path / "state.sqlite"
+    _seed_db(db_path)
+    with pytest.raises(ReadOnlyQueryError) as exc_info:
+        run_read_only_query(
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 1000000) SELECT COUNT(*) FROM c",
+            db_path=db_path,
+            page_request=None,
+            step_limit=2,
+            timeout_seconds=None,
+        )
+    assert exc_info.value.code == "query_interrupted"
+    assert exc_info.value.hint is not None
+    assert "leading indexed filter" in exc_info.value.hint
+
+    for bad in (0, -1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            run_read_only_query("SELECT 1", db_path=db_path, page_request=None, timeout_seconds=bad)  # type: ignore[arg-type]
+
+    # Verify cache_metrics.report passes its explicit finite timeout (30s) to _query,
+    # and cmd_data_cache replaces SQL advice with CLI-flag advice on query_timeout.
+    seen_timeouts: list[float | None] = []
+
+    def _fake_query(_sql, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout_seconds"))
+        raise ReadOnlyQueryError("Query timed out after 30s.", code="query_timeout", hint="SQL hint")
+
+    monkeypatch.setattr("storage.read_only_query._query", _fake_query)
+    args = SimpleNamespace(since="7d", until=None, session_id=None, model=None, creation_window=False, lookback_hours=None, print_sql=False)
+    assert cli_data_runs.cmd_data_cache(args) == 1
+    assert seen_timeouts == [cache_metrics.CACHE_REPORT_TIMEOUT_SECONDS]
+    captured = capsys.readouterr()
+    out = json.loads(captured.err or captured.out)
+    assert out["code"] == "query_timeout"
+    assert "--session-id <id>" in out["hint"]
+    assert "--creation-window" in out["hint"]
+    assert "whatever --since or --model says" in out["hint"]
+    assert "SELECT" not in out["hint"]

@@ -91,9 +91,21 @@ def stage(db, grant, confirmed, *, previous, mode, request=None):
     return grant
 
 
+def enrollment_key(instance, owner, account):
+    # SQLite never compares a BLOB equal to a Cloud instance (TEXT). This
+    # keeps even retired member phones out of a predecessor's day reducer.
+    if owner == account:
+        return instance
+    return hashlib.sha256(encode(['person', instance, owner, account]).encode()).digest()
+
+
+def private_key(grant):
+    return enrollment_key(grant.instance, grant.owner, grant.account)
+
+
 def _live_row(grant, mobile, source):
     predicate = 'id=? AND instance_id=? AND revoked_at IS NULL'
-    args = (mobile, grant.instance)
+    args = (mobile, private_key(grant))
     if source is None:
         return predicate + ' AND owner_subject=?', (*args, grant.owner)
     return predicate, args
@@ -140,7 +152,7 @@ def activate(db, grant, link, now, *, on_applied=None, source=None):
             # bearer or a digest the old authenticator could match.
             db.execute('INSERT INTO devices(id,credential_hash,instance_id,owner,owner_subject,name,app_version,'
                        'metrics,created_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       (grant.mobile,'channel:'+grant.id,grant.instance,'',grant.owner if source is None else None,link['display_name'] or 'iPhone',
+                       (grant.mobile,'channel:'+grant.id,private_key(grant),'',grant.owner if source is None else None,link['display_name'] or 'iPhone',
                         stored_manifest(link).get('app_version',''),p['metrics'],stamp,stamp))
         elif p['mode'] == 'expand' and device:
             where, args = _live_row(grant, grant.mobile, source)

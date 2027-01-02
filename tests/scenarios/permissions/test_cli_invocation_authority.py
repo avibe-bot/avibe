@@ -211,10 +211,19 @@ def test_permissions_026_personal_health_authority_preserves_read_roles_without_
     owner = _caller_env('owner', instance_id=instance, instance_kind='personal', subject='owner', access_source='owner')
     caller = _caller_env(role, instance_id=instance, instance_kind='personal')
 
+    if role == 'viewer':
+        for operation, args in [(devices.health_people, ()), (devices.health_status, ()), (devices.health_read, (['steps'],))]:
+            with pytest.raises(MobileError, match='health_read_forbidden'):
+                _as_caller(caller, operation, *args)
+        return
+    assert not _as_caller(caller, devices.health_status)['connected']
+    who, = _as_caller(caller, devices.health_people)['people']
+
     def compare(operation, *args, **kwargs):
         expected = _as_caller(owner, operation, *args, **kwargs)
-        actual = _as_caller(caller, operation, *args, **kwargs)
-        assert actual == expected
+        actual = _as_caller(caller, operation, *args, person=who['id'], **kwargs)
+        assert expected['person']['self'] and not actual['person']['self']
+        assert actual == {**expected, 'person': {**expected['person'], 'self': False}}
         return actual
 
     assert compare(devices.health_status)['connected']
@@ -233,13 +242,13 @@ def test_permissions_026_personal_health_authority_preserves_read_roles_without_
                 _as_caller(caller, fn, req['id'], *tail)
     for env in (owner, caller):
         with pytest.raises(MobileError, match='invalid_window'):
-            _as_caller(env, devices.health_read, ['steps'], period='not-a-period')
+            _as_caller(env, devices.health_read, ['steps'], period='not-a-period', person=who['id'])
     data = compare(devices.health_read, ['steps'], period='today')
     watch = background_command_env(session_id=None, source='watch', metadata={
         'resource_user_context': _snapshot(role, instance_id=instance, instance_kind='personal')})
     expected_role = 'member' if role == 'editor' else role
     assert cli._cli_invocation_authority(watch).instance_role == expected_role
-    assert _as_caller(watch, devices.health_read, ['steps'], period='today') == data
+    assert _as_caller(watch, devices.health_read, ['steps'], period='today', person=who['id']) == data
     assert data['metrics']['steps']['items'][0]['value']['count'] == 987654321
 
 
@@ -337,8 +346,7 @@ def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, mon
     monkeypatch.setattr(remote_access, '_device_json_request', offline)
     caller = _caller_env(role, instance_id=instance, access_source='owner' if role == 'owner' else 'email')
     if role in ('member', 'viewer'):
-        with pytest.raises(MobileError, match='health_clear_owner_only'):
-            _as_caller(caller, devices.erase_health)
+        assert _as_caller(caller, devices.erase_health)['purged'] is True
         with store.transaction(read_only=True) as conn:
             assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
         return

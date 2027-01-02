@@ -1177,6 +1177,43 @@ scenarios:
       - tests/test_avault_agent.py
       - tests/test_local_deps.py
       - ui/src/components/ui/avault-authorization-notice.test.tsx
+  # One owner, one SQLite home. The resident wire and the Keychain dialog are
+  # simulated; real-account access and browser sealing are separate checks.
+  - id: AUTH-SETUP-217
+    name: After avault asks for Keychain access the owner authorizes it and retries 1Password setup with a fresh challenge
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_onepassword_setup_recovery_replacement_and_disconnect
+  - id: AUTH-SETUP-004
+    name: A sealed 1Password token and its challenge approval connect both vaults and a new reader sees the saved inventory
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_onepassword_setup_recovery_replacement_and_disconnect
+  - id: AUTH-SETUP-168
+    name: When 1Password refuses a replacement token the existing connection and entry settings survive
+    status: covered
+    kind: negative_path
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_onepassword_setup_recovery_replacement_and_disconnect
+  - id: AUTH-SETUP-005
+    name: Replacing the 1Password token keeps the same entry's name, tags, allowed hosts and approval requirement
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_onepassword_setup_recovery_replacement_and_disconnect
+  - id: AUTH-SETUP-006
+    name: Disconnecting 1Password removes the replacement and its entries and asks the resident to forget it
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_onepassword_setup_recovery_replacement_and_disconnect
   - id: AUTH-SETUP-135
     name: MCP Hub HTTP OAuth login publishes needs_login then completes through GET start and callback
     status: covered
@@ -1767,8 +1804,9 @@ scenarios:
     reason: >-
       Instance-side checks cover the represented caller and retained data erasure
       for both instance kinds, including email-only and subject-based predecessor
-      records. Personal Health metrics survive adoption; an organization link
-      publishes no Health grant and cannot read or sync. Native link and consent
+      records. Personal Health metrics survive adoption; clear removes their read
+      audits, retaining the revoke receipt. An organization link publishes no
+      Health grant and cannot read or sync. Native link and consent
       presentation are covered by the App tests; instance consent and retry by
       test_device_health_consent.py.
   - id: AUTH-SETUP-943

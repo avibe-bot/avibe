@@ -120,8 +120,8 @@ def forbidden(*args, **kwargs):
 
 @pytest.mark.parametrize('role,source', [('viewer', 'email'), ('editor', 'email'), ('member', 'email'),
                                           ('owner', 'email'), ('owner', 'owner')])
-def test_only_the_owner_can_erase(install, monkeypatch, role, source, moved_clear_seed):
-    """Not a member or a viewer, and not an administrator put there: one clear takes the whole Avibe's Health."""
+def test_only_the_owner_can_erase_the_owners_days(install, monkeypatch, role, source, moved_clear_seed):
+    """Even a viewer can clear their own data, never the owner's."""
     from core.handlers import device_health_transaction, mobile_health
 
     store, owner_cookie, target = moved_clear_seed()
@@ -145,16 +145,12 @@ def test_only_the_owner_can_erase(install, monkeypatch, role, source, moved_clea
             assert all(r['account']['subject'] == subject for r in rows) and rows
             assert not data['others'] and not data['unattributed'] and 'unbind' not in data
             assert sign_out(browser, target + '/health/revoke').status_code == 403
+            calls.clear()
         before = counts(store)
         response = clear(browser)  # Even the owner's POST does not ask who owns it.
-        if not owner:
-            assert response.status_code == 403 and counts(store) == before and published == []
-            # Below the owner's role the door is shut before anybody is asked; above it the live answer decides.
-            assert calls == ([{'sub': subject, 'email': subject + '@test.invalid'}] if role == 'owner' else [])
-            return
         assert response.status_code == 200 and response.get_json() == {'ok': True, 'purged': True}
         assert response.headers['Cache-Control'] == 'no-store' and published == [True]
-        assert counts(store) == (0, 0, 0, 0, 0, 1)
+        assert counts(store) == ((0, 0, 0, 0, 0, 1) if owner else before)
         assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}]  # the clear's own proof
 
 
@@ -339,7 +335,7 @@ def test_every_remote_action_requires_this_requests_answer_despite_current_cache
     monkeypatch.setattr(remote_access, '_device_json_request', offline)
     monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
     assert clear(browser).status_code == 403
-    assert calls == (['person'] if role == 'owner' else []) and counts(store) == before
+    assert calls == ['person'] and counts(store) == before
 
 
 @pytest.mark.parametrize('proof', ['offline', 'wrong-subject', 'wrong-email', 'wrong-instance', 'revoked'])
@@ -539,7 +535,8 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
     from core.handlers import device_health_transaction
 
     store, cookie, _ = moved_clear_seed()
-    original = MobileStore.revoke_locked
+    from storage import device_health_personal as personal
+    original = personal._purge
     request = remote_access._device_json_request
     ordering = []
     def begin_signout():
@@ -549,17 +546,17 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
         begin_signout()
         ordering.append('unlocked proof')
         return request(*args, **kwargs)
-    def revoke(store, conn, **kwargs):
+    def revoke(conn, store, intent):
         with pytest.raises(sqlite3.OperationalError, match='locked'):
             begin_signout()
         ordering.append('guarded revoke')
-        return original(store, conn, **kwargs)
+        return original(conn, store, intent)
     def notify():
         begin_signout()
         ordering.append('unlocked notification')
     with serving_paired_origin(monkeypatch, install):
         monkeypatch.setattr(remote_access, '_device_json_request', issuer)
-        monkeypatch.setattr(MobileStore, 'revoke_locked', revoke)
+        monkeypatch.setattr(personal, '_purge', revoke)
         monkeypatch.setattr(device_health_transaction, 'changed', notify)
         assert clear(client(cookie)).status_code == 200
         assert ordering == ['unlocked proof', 'guarded revoke', 'unlocked notification'] and not counts(store)[1]

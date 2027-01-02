@@ -532,21 +532,52 @@ class ReleaseTests(unittest.TestCase):
         (self.directory / release.RELEASE_NAME).write_text(json.dumps(candidate, indent=2), encoding="utf-8")
 
         class FakeClient:
-            def __init__(self, *, fail_ref=False, existing_draft=False, move_ref_before_finalize=False):
+            def __init__(
+                self,
+                *,
+                fail_ref=False,
+                existing_draft=False,
+                move_ref_before_finalize=False,
+                mutate_draft_assets=None,
+                draft_turned_public=False,
+            ):
                 self.fail_ref = fail_ref
                 self.existing_draft = existing_draft
                 self.move_ref_before_finalize = move_ref_before_finalize
+                self.mutate_draft_assets = mutate_draft_assets
+                self.draft_turned_public = draft_turned_public
                 self.calls = []
                 self.uploaded = []
                 self.draft_created = False
+                self._next_asset_id = 100
+
+            def _draft_assets(self):
+                assets = [dict(item) for item in self.uploaded]
+                if self.mutate_draft_assets is not None:
+                    self.mutate_draft_assets(assets)
+                return assets
 
             def list_releases(self):
                 self.calls.append("list_releases")
                 if self.existing_draft:
                     return [{"id": 99, "tag_name": "iroh-android-v1.2.0-1", "draft": True}]
                 if self.draft_created:
-                    return [{"id": 42, "tag_name": "iroh-android-v1.2.0-1", "draft": True}]
+                    return [{
+                        "id": 42,
+                        "tag_name": "iroh-android-v1.2.0-1",
+                        "draft": not self.draft_turned_public,
+                        "assets": self._draft_assets(),
+                    }]
                 return []
+
+            def get_release(self, release_id):
+                self.calls.append(("get_release", release_id))
+                return {
+                    "id": release_id,
+                    "tag_name": "iroh-android-v1.2.0-1",
+                    "draft": not self.draft_turned_public,
+                    "assets": self._draft_assets(),
+                }
 
             def create_tag_ref(self, tag, sha):
                 self.calls.append(("create_tag_ref", tag, sha))
@@ -566,8 +597,17 @@ class ReleaseTests(unittest.TestCase):
                 }
 
             def upload_asset(self, upload_url, path):
-                self.uploaded.append(path.name)
-                return {"name": path.name}
+                data = path.read_bytes()
+                self._next_asset_id += 1
+                receipt = {
+                    "id": self._next_asset_id,
+                    "name": path.name,
+                    "state": "uploaded",
+                    "size": len(data),
+                    "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
+                }
+                self.uploaded.append(receipt)
+                return dict(receipt)
 
             def get_tag_ref(self, tag):
                 self.calls.append(("get_tag_ref", tag))
@@ -579,7 +619,7 @@ class ReleaseTests(unittest.TestCase):
                     "id": release_id,
                     "tag_name": "iroh-android-v1.2.0-1",
                     "draft": False,
-                    "assets": [{"name": name} for name in self.uploaded],
+                    "assets": self._draft_assets(),
                 }
 
         ok_client = FakeClient()
@@ -587,9 +627,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(finalized["id"], 42)
         self.assertFalse(finalized["draft"])
         self.assertEqual(
-            set(ok_client.uploaded),
+            {item["name"] for item in ok_client.uploaded},
             set(candidate["assets"].keys()) | {release.RELEASE_NAME},
         )
+        self.assertIn(("get_release", 42), ok_client.calls)
         self.assertIn(("finalize_release", 42), ok_client.calls)
 
         # Existing draft blocks before tag creation.
@@ -609,6 +650,30 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(publish_release.PublishError, "moved before finalization"):
             publish_release.publish_release(moved_client, self.directory, self.tag, self.env)
         self.assertNotIn(("finalize_release", 42), moved_client.calls)
+
+        # Release already turned public blocks before finalize.
+        public_client = FakeClient(draft_turned_public=True)
+        with self.assertRaisesRegex(publish_release.PublishError, "non-draft"):
+            publish_release.publish_release(public_client, self.directory, self.tag, self.env)
+        self.assertNotIn(("finalize_release", 42), public_client.calls)
+
+        # Removed, extra, replaced-ID, wrong-digest, wrong-size, or non-uploaded draft asset blocks before finalize.
+        draft_tamper_cases = [
+            ("removed_asset", lambda assets: assets.pop(), "asset set differs"),
+            ("extra_asset", lambda assets: assets.append({
+                "id": 999, "name": "evil.aar", "state": "uploaded", "size": 4, "digest": "sha256:" + "0" * 64,
+            }), "asset set differs"),
+            ("replaced_id", lambda assets: assets[0].__setitem__("id", 9999), "asset id mismatch"),
+            ("replaced_digest", lambda assets: assets[0].__setitem__("digest", "sha256:" + "0" * 64), "digest mismatch"),
+            ("replaced_size", lambda assets: assets[0].__setitem__("size", assets[0]["size"] + 1), "size mismatch"),
+            ("incomplete_state", lambda assets: assets[0].__setitem__("state", "starter"), "not in uploaded state"),
+        ]
+        for label, mutator, expected_error in draft_tamper_cases:
+            with self.subTest(tamper=label):
+                tampered_client = FakeClient(mutate_draft_assets=mutator)
+                with self.assertRaisesRegex(publish_release.PublishError, expected_error):
+                    publish_release.publish_release(tampered_client, self.directory, self.tag, self.env)
+                self.assertNotIn(("finalize_release", 42), tampered_client.calls)
 
         # Extra unvalidated file in dist blocks before touching GitHub.
         (self.directory / "stray.aar").write_bytes(b"extra")
