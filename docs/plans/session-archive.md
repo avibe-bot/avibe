@@ -31,6 +31,14 @@ Repair only the sibling, never the registry or device evidence. Under the pair l
 
 Check unknown IDs followed by real hits, empty wrong companions on native misses, platform-filtered outage cards, reply admission before durable refusal, cross-room answers, and retryable carry and outage notices with one unreadable recipient. The previous single-room fixtures do not exercise these boundaries.
 
+## Offline rehearsal and recovery
+
+The offline tools exercise the write path only on an explicitly selected, isolated rehearsal copy. There is no background movement, normal-home move command or epoch change. The stored epoch stays at 4. Enabling movement is a separate breaking change after the independent rehearsal and downgrade checks. Whole-home restore is not part of sibling recovery; the device-cut veto stays in force.
+
+- Recover only the physical sibling from a matching standalone image. Hold offline, migration and pair admission, verify the staging copy against **every** current pointer, retain exact pending collection generations for search cleanup, and preserve a displaced file family before publication. Check a damaged sibling, partial coverage, active writer, low space, and a crash before replacement; neither the registry bytes nor device evidence may change.
+- Move only idle, complete sessions without unread badges or pending work. Reject scope divergence or a foreign-key effect outside the verified rows. Test concurrent inserts and edits, a backup between commits, and an unpublished orphan after interruption. Keep search words and favorite ownership hot.
+- On the isolated copy, compact into one new image under offline exclusion. Check size headroom, every table count, integrity, row order and pair coverage before replacing anything. Preserve the original. Verify move → compact → full rollback → move with interleaved owners, payload references and exact row bytes. Offline rollback can recover original global order on the unchanged copy only; never overwrite a reused slot. Ordinary on-demand rehydration continues to allocate fresh rowids in per-session order.
+
 ## Ownership and format
 
 Only `state_meta['archive.live:' + session_id]` authorizes a generation and its bundle digest. Hot rows win by primary key. No pointer means no cold history, even if an aborted write left a complete bundle. Never reuse a generation or replace a referenced one. Stage and durably commit cold first, reopen and verify. Under the hot writer lock recheck the entire snapshot and eligibility before deleting only verified keys, retaining search words and publishing the pointer atomically. An unread badge, open work, an unresolved foreign key, or a mismatch prevents movement.

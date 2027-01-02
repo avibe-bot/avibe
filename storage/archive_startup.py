@@ -82,7 +82,16 @@ def _daily_files(directory):
     return tuple(sorted(files))
 
 
-def _prune_staged(staged, live, cancel_event):
+def _pending_generations(db):
+    """A committed purge may still need its original frames to unindex words."""
+    return {(sid, generation, digest) for key, sid, generation, digest in db.execute('''
+        SELECT key, json_extract(value_json,'$.session_id'), json_extract(value_json,'$.generation'),
+               json_extract(value_json,'$.bundle_sha256') FROM main.state_meta
+        WHERE key GLOB 'archive.gc:*' AND json_valid(value_json)''')
+        if isinstance(generation, str) and key == 'archive.gc:' + generation}
+
+
+def _prune_staged(staged, live, cancel_event, *, pending):
     # A valid older daily can contain generations since purged or rehydrated.
     # Scrub their bytes on the private copy, not on the backup. No second
     # full-size VACUUM image: secure_delete clears the freed cells in place.
@@ -93,7 +102,12 @@ def _prune_staged(staged, live, cancel_event):
         # Each SID has one generation, already matched by deep verification.
         # No trigger may suppress a deletion or modify a retained generation.
         archive._require(not cold.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' LIMIT 1").fetchone())
-        ids = json.dumps(list(live))
+        keep = set(live)
+        if pending:
+            keep.update(sid for sid, gen, digest in cold.execute(
+                'SELECT session_id,generation,bundle_sha256 FROM archived_sessions')
+                if (sid, gen, digest) in pending)
+        ids = json.dumps(sorted(keep))
         cold.execute('PRAGMA secure_delete=ON')
         # The unpublished staging copy can be discarded on any interruption.
         cold.execute('PRAGMA journal_mode=OFF')
@@ -152,7 +166,7 @@ def _repair(db, path, directory, live, cancel_event, wait):
                     out.write(block)
             backups._fsync_file(staged)
             archive._require(archive.verify_pointers(live, staged, deep=True, cancel_event=cancel_event) == expected)
-            _prune_staged(staged, live, cancel_event)
+            _prune_staged(staged, live, cancel_event, pending=_pending_generations(db))
             _promote(db, path, original, staged, live)
             logger.info('Restored archive.sqlite from %s for all %d archived sessions', candidate.name, len(live))
             return True
