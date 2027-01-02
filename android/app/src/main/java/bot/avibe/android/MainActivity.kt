@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -478,11 +479,17 @@ open class MainActivity : Activity() {
         }
     }
 
-    /** The store page of the component that is this phone's WebView, often Chrome. Null without a store. */
+    /**
+     * Google Play's page of the component that is this phone's WebView, often Chrome. Null unless Google Play came with
+     * the phone: any other store that takes the link may offer something else (Honor's shows eight other apps, ticked,
+     * and "install"), and an installed stand-in for Google Play, such as microG's, hands the link on to that store.
+     */
     private fun webViewStorePage(): Intent? {
         val provider = WebViewCompat.getCurrentWebViewPackage(this)?.packageName ?: return null
-        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            .takeIf { it.resolveActivity(packageManager) != null }
+        val page = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).setPackage("com.android.vending")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val store = packageManager.resolveActivity(page, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.applicationInfo
+        return page.takeIf { store != null && store.flags and ApplicationInfo.FLAG_SYSTEM != 0 }
     }
 
     internal fun closeAccountForRestart() {
