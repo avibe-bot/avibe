@@ -8,10 +8,13 @@ sign-in or sign-out it belongs to, so a session never exists without its device.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
+import time
 from typing import Any, Mapping, NamedTuple
 
 from sqlalchemy import and_, exists, literal, or_, select
+from sqlalchemy.dialects.sqlite import insert
 
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
@@ -25,6 +28,7 @@ SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
 EXTENSION = "browser_extension"
 _CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
+_BEFORE_MARKS = "remote_access.device_numbers_before_marks.v1"
 _SAYS_WHO_SECONDS = 25  # Measured 2026-12-31: 29 of 30 Desktop sign-ins named themselves within 11 seconds, the slowest in 23.
 
 
@@ -63,14 +67,20 @@ def held_by(conn, binding: str, subject: str, browser: str) -> str | None:
     return conn.scalar(select(known.c.session_id).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser))
 
 
-def came_before_marks(conn, binding: str, browser: str, subject: str | None) -> bool:
-    """A device stands here under a number that has no mark of this Avibe's. ``subject``: of this account; None: of any.
-
-    A Desktop app's entry says nothing about a browser: that app brings a number of its own making. And who was signed out or
-    refused is new in any case."""
-    of = () if subject is None else (known.c.subject == subject,)
-    return bool(conn.scalar(select(exists().where(known.c.binding == binding, known.c.browser == browser, *of, known.c.kind != "desktop_app",
-                                                  known.c.standing.not_in((GONE, "refused"))))))
+def before_marks(engine) -> list[str]:
+    """Which numbers stood here when this Avibe began to mark those it gives: written down once, before the first without a mark is entered since,
+    and never added to. A Desktop app's are left out: it makes them itself, and what an entry calls itself can change later."""
+    kept = select(state_meta.c.value_json).where(state_meta.c.key == _BEFORE_MARKS)
+    with engine.connect() as conn:
+        value = conn.scalar(kept)
+    if value is None:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            stood = conn.scalars(select(known.c.browser).where(known.c.browser.is_not(None), known.c.kind != "desktop_app").distinct()).all()
+            conn.execute(insert(state_meta).values(key=_BEFORE_MARKS, value_json=json.dumps(sorted(stood)), updated_at=str(int(time.time())))
+                         .on_conflict_do_nothing())
+            value = conn.scalar(kept)
+    return json.loads(value)
 
 
 def still_known(conn, row, now: int) -> bool:

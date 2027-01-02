@@ -13,6 +13,7 @@ from tests.test_device_guard import answer, his, is_in, knock, sign_in, stands, 
 from tests.test_instance_device_registry import ORIGIN, install, login, report  # noqa: F401 - install is a fixture
 from tests.test_known_devices import DESKTOP, SAFARI, TUNNEL, fresh, lapse, new_browser, rows  # noqa: F401 - fresh runs for each
 from tests.test_remote_access_vibe_cloud import _session_claims
+from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access, ui_server
 
 FORMER = "the-number-a-former-avibe-gave-it"
@@ -58,6 +59,7 @@ def signs_in(monkeypatch, config, browser, *, who="owner", **more):
 def older(monkeypatch):
     """As a version before the marks gave its numbers."""
     monkeypatch.setattr(ui_server, "_new_device_id", lambda _secret, number=None: number or ui_server.secrets.token_urlsafe(24))
+    monkeypatch.setattr(ui_server, "_own_device_id", lambda *_a: ui_server._oauth_device_id())
 
 
 def test_a_former_avibes_number_is_replaced_before_the_sign_in_begins(install, monkeypatch):  # noqa: F811
@@ -97,6 +99,18 @@ def test_another_account_makes_no_number_known_for_the_owner(install, monkeypatc
     assert signs_in(monkeypatch, install, browser).startswith("/new-device/wait")
     assert number(browser) != FORMER and [row["subject"] for row in entered(browser)] == ["owner"]
     assert {row["subject"] for row in rows(remote_known_devices) if row["browser"] == known_devices.browser_hash(FORMER)} == {"guest"}
+
+
+def test_what_an_entry_calls_itself_later_makes_no_number_known(install, monkeypatch):  # noqa: F811
+    """The same account: in as the Desktop app, named otherwise, and out by itself. What is left of it vouches for no browser."""
+    app = bring(new_browser())
+    assert signs_in(monkeypatch, install, app, **DESKTOP) == "/inbox" and report(app, "installation-1", kind="home_screen_app").status_code == 200
+    assert app.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(app, ORIGIN), json={}).status_code == 200
+    left, = entered(app)
+    assert (number(app), left["kind"], left["standing"]) == (FORMER, "home_screen_app", "seen")
+    browser = bring(new_browser())
+    assert signs_in(monkeypatch, install, browser) == "/inbox" and number(browser) != FORMER
+    assert len(entered(browser)) == 1 and len(rows(remote_known_devices)) == 2
 
 
 def test_the_number_chosen_at_the_start_is_the_one_entered(install, monkeypatch):  # noqa: F811
@@ -155,6 +169,9 @@ def test_an_older_versions_number_stays_where_it_is_written_down(install, monkey
     assert len(entered(waits)) == 1 and stands(waits)["state"] == "waiting" and len(waiting(his)) == 1
     assert sign_in(monkeypatch, install, confirmed).headers["Location"] == "/inbox" and is_in(confirmed)
     assert (number(waits), number(confirmed)) == numbers
+    # Another account in the same browser takes nobody's place.
+    assert signs_in(monkeypatch, install, confirmed, who="guest").startswith("/new-device/wait")
+    assert signs_in(monkeypatch, install, confirmed) == "/inbox" and number(confirmed) == numbers[1]
 
 
 @pytest.mark.parametrize("written_down", [True, False])
@@ -163,7 +180,6 @@ def test_a_sign_in_that_an_older_version_began(install, monkeypatch, written_dow
     cookie = ui_server._make_oauth_cookie
     with monkeypatch.context() as before:
         older(before)
-        before.setattr(ui_server, "_own_device_id", lambda *_a: ui_server._oauth_device_id())
         before.setattr(ui_server, "_make_oauth_cookie", lambda secret, said: cookie(secret, {k: v for k, v in said.items() if k != "device"}))
         if written_down:
             sign_in(before, install, browser)
@@ -187,7 +203,7 @@ def test_a_store_that_does_not_answer_has_not_said_no(install, monkeypatch):  # 
     had = number(browser)
     for each, known in ((browser, True), (bring(new_browser()), False)):
         with monkeypatch.context() as busy:
-            busy.setattr(known_devices, "came_before_marks", silent)
+            busy.setattr(known_devices, "before_marks", silent)
             began = start(each)
             # At the return nothing is entered on a guess: he reads that it did not go through, and tries again.
             assert come_back(busy, install, each, began).status_code >= 400 and len(rows(remote_known_devices)) == 1
@@ -198,11 +214,24 @@ def test_a_store_that_does_not_answer_has_not_said_no(install, monkeypatch):  # 
     assert nobody_is(FORMER)
 
 
+def test_a_number_nobody_could_look_up_proves_no_browser(install, monkeypatch):  # noqa: F811
+    """The state cookie is gone, as in the home-screen app of an iPhone, and the handshake this Avibe kept is asked instead."""
+    for quiet in (False, True):
+        browser = bring(new_browser())
+        with monkeypatch.context() as busy:
+            if quiet:
+                busy.setattr(known_devices, "before_marks", silent)
+            began = start(browser)
+        browser.set_cookie(ui_server.REMOTE_OAUTH_COOKIE_NAME, "", domain="alex.avibe.bot")
+        assert come_back(monkeypatch, install, browser, began).headers["Location"].startswith("/inbox?" if quiet else "/inbox")
+        assert is_in(browser) is not quiet
+
+
 def test_the_new_number_is_not_overwritten_in_the_answer_that_brings_it(install, monkeypatch):  # noqa: F811
     """The same answer takes an old session over and renews it."""
     browser = bring(new_browser())
     browser.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
-    monkeypatch.setattr(ui_server, "_own_device_id", lambda _config, _subject=None, told=[""]: told.pop() if told else FORMER)  # noqa: B006
+    monkeypatch.setattr(ui_server, "_own_device_id", lambda _config, told=[""]: told.pop() if told else FORMER)  # noqa: B006
     monkeypatch.setattr(remote_access, "session_needs_renewal", lambda *_a, **_k: True, raising=False)
     answered = browser.get("/api/devices", base_url=ORIGIN)
     assert answered.status_code == 200 and number(browser) != FORMER and len(entered(browser)) == 1
@@ -218,6 +247,14 @@ def test_a_session_from_before_is_taken_over_under_a_number_of_this_avibes(insta
     assert len(rows(remote_known_devices)) == 1
 
 
+def test_a_desktop_apps_entry_from_before_the_marks_vouches_for_no_browser(install, monkeypatch):  # noqa: F811
+    with monkeypatch.context() as before:
+        older(before)
+        assert signs_in(before, install, bring(new_browser()), **DESKTOP) == "/inbox"
+    browser = bring(new_browser())
+    assert signs_in(monkeypatch, install, browser) == "/inbox" and number(browser) != FORMER
+
+
 def test_a_desktop_app_keeps_the_number_it_makes_for_each_avibe(install, monkeypatch):  # noqa: F811
     for _ in range(2):
         app = bring(new_browser(), "what-the-app-made-for-this-avibe")
@@ -228,14 +265,10 @@ def test_a_desktop_app_keeps_the_number_it_makes_for_each_avibe(install, monkeyp
 
 def test_a_pass_to_a_new_address_goes_to_a_number_of_this_avibes(install, monkeypatch, his):  # noqa: F811
     """The new name was another Avibe's before, and this browser still has what that one gave it."""
-    mine, = rows(remote_known_devices)
-    with get_cached_sqlite_engine().begin() as conn:  # And somebody else came here with it.
-        conn.execute(remote_known_devices.insert().values({**mine, "key": "b" * 32, "subject": "guest", "session_id": None,
-                                                           "link_hash": None, "browser": known_devices.browser_hash(FORMER)}))
-    sid = mine["session_id"]
+    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["session_id"])
     carried = ui_server._device_pass_now(ui_server._device_of_session(sid))
     device_registry.sign_out(remote_access.device_binding(install), None, owner=True, caller=None, device_id=None, now=int(time.time()),
                              lifetime=90 * 86400, address_change=True)
     there = bring(new_browser())
     assert sign_in(monkeypatch, install, there, carry="&carry=" + carried).headers["Location"] == "/inbox" and is_in(there)
-    assert number(there) != FORMER and [row["subject"] for row in entered(there)] == ["owner"]
+    assert len(entered(there)) == 1 and nobody_is(FORMER)
