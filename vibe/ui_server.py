@@ -4953,7 +4953,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     )
     if not new_device_cookie:
         try:
-            if device_id := _own_device_id(config, str(g.remote_session_identity["sub"])):
+            if device_id := _own_device_id(config, str(renew.get("sub") or "")):
                 _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
         except (OSError, SQLAlchemyError):
             pass  # It is renewed with the next one.
