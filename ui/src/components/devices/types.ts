@@ -209,7 +209,7 @@ export type DeviceChannelWait = { pid: number; label: string; since: string };
  *  absent (e.g. an unlink/reset is already in progress), show no clear sentence and no Clear action. */
 export type DeviceStorageState =
   | { state: 'ready' }
-  | { state: 'waiting'; next?: string }
+  | { state: 'waiting'; next?: string; key?: string }
   | { state: 'unusable'; next?: string };
 
 /** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).

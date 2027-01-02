@@ -1,9 +1,11 @@
 /** @vitest-environment jsdom */
 
 import { cleanup, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import i18n from '../../i18n';
+import { SERVICE_RUNTIME_RESTART_PATH } from '../RestartAvibeSentence';
 import { DevicesPageView } from './DevicesPageView';
 import type { Device, Reach } from './types';
 import { devicesFromWire } from './wire';
@@ -51,6 +53,80 @@ describe('DevicesPageView · restart once to link a phone', () => {
     expect(devicesFromWire({ mine: [], device_channel_restart: true }).deviceChannelRestart).toBe(true);
     for (const value of [false, 1, 'true', null, undefined]) {
       expect(devicesFromWire({ mine: [], device_channel_restart: value })).not.toHaveProperty('deviceChannelRestart');
+    }
+  });
+
+  it('links the restart phrase to Settings > Service for owners only, and leaves low-space, Windows-unavailable, and older servers plain', async () => {
+    for (const [lang, sentence, label] of [
+      ['zh', '重启一次 Avibe，手机功能就能用了。', '重启一次 Avibe'],
+      ['en', 'Restart Avibe once to use phone features.', 'Restart Avibe once'],
+    ] as const) {
+      await i18n.changeLanguage(lang);
+
+      // 1. AddDevice iPhone precondition (deviceChannelRestart): owner gets the link; member stays plain.
+      const { unmount: u1 } = render(
+        <MemoryRouter>
+          <DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart viewer="owner" />
+        </MemoryRouter>,
+      );
+      const addLink = screen.getByRole('link', { name: label });
+      expect(addLink.getAttribute('href')).toBe(SERVICE_RUNTIME_RESTART_PATH);
+      expect(addLink.closest('p')?.textContent).toBe(sentence);
+      u1();
+
+      const { unmount: u2 } = render(
+        <MemoryRouter>
+          <DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart viewer="member" />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByRole('link', { name: label })).toBeNull();
+      expect(screen.getByText(sentence)).toBeTruthy();
+      u2();
+
+      // 2. Settings > Devices waiting notice with key === 'device.storageWaiting': owner gets the link; member stays plain.
+      const { unmount: u3 } = render(
+        <MemoryRouter>
+          <DevicesPageView
+            reach={on}
+            devices={[macbook]}
+            viewer="owner"
+            deviceStorage={{ state: 'waiting', next: sentence, key: 'device.storageWaiting' }}
+          />
+        </MemoryRouter>,
+      );
+      const noticeLink = screen.getByRole('link', { name: label });
+      expect(noticeLink.getAttribute('href')).toBe(SERVICE_RUNTIME_RESTART_PATH);
+      expect(noticeLink.closest('div')?.textContent).toBe(sentence);
+      u3();
+
+      const { unmount: u4 } = render(
+        <MemoryRouter>
+          <DevicesPageView
+            reach={on}
+            devices={[macbook]}
+            viewer="member"
+            deviceStorage={{ state: 'waiting', next: sentence, key: 'device.storageWaiting' }}
+          />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByRole('link', { name: label })).toBeNull();
+      u4();
+    }
+
+    // 3. Non-linked waiting states stay plain even for owners: older server (no key), low_space, Windows unavailable.
+    await i18n.changeLanguage('zh');
+    for (const deviceStorage of [
+      { state: 'waiting' as const, next: '重启一次 Avibe，手机功能就能用了。' },
+      { state: 'waiting' as const, next: '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。', key: 'device.storageLowSpace' },
+      { state: 'waiting' as const, next: 'iPhone 上的闹钟、提醒和健康，在 Windows 上暂时还用不了，正在修。打开 Avibe、聊天都不受影响。', key: 'device.storageWindowsUnavailable' },
+    ]) {
+      const { unmount } = render(
+        <MemoryRouter>
+          <DevicesPageView reach={on} devices={[macbook]} viewer="owner" deviceStorage={deviceStorage} />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByRole('link')).toBeNull();
+      unmount();
     }
   });
 });

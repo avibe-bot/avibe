@@ -103,6 +103,7 @@ import { appLanguageFor } from '../i18n/options';
 import { isChatRoutePath } from '../lib/mobileProjectsListMemory';
 import { abandonCarriedKeyboard } from '../lib/softKeyboard';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
+import { DEVICE_STORAGE_WAITING_KEY, RestartAvibeSentence } from './RestartAvibeSentence';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
@@ -118,7 +119,9 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
   const { t, i18n } = useTranslation();
   const api = useApi();
   // Only who may restart Avibe is told, and only they may ask.
-  const mayAsk = useInstanceAuthorization().capabilities.can_manage_instance;
+  const { capabilities } = useInstanceAuthorization();
+  const mayAsk = capabilities.can_manage_instance;
+  const isOwner = capabilities.is_instance_owner;
   const [answered, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
   const state = mayAsk ? answered : null;
 
@@ -150,13 +153,17 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
   // Keychain is out of reach, so that one is a warning. The restart sentence is a warning too.
   // Any other state shows nothing.
   const stale = state === 'stale_login_session';
+  const restartNotice = !stale && state !== 'outside_gui_session' && restartHint
+    ? {
+        text: restartHint[appLanguageFor(i18n.resolvedLanguage ?? i18n.language)],
+        linkable: isOwner && restartHint.key === DEVICE_STORAGE_WAITING_KEY,
+      }
+    : null;
   const message = stale
     ? t('errors.stale_login_session')
     : state === 'outside_gui_session'
       ? t('errors.outside_gui_session')
-      : restartHint
-        ? restartHint[appLanguageFor(i18n.resolvedLanguage ?? i18n.language)]
-        : null;
+      : restartNotice?.text ?? null;
   const noticeRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -193,7 +200,13 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
       )}
     >
       <AlertTriangle className={clsx('mt-0.5 size-4 shrink-0', !stale && 'text-gold-ink')} />
-      <span>{message}</span>
+      <span>
+        {restartNotice ? (
+          <RestartAvibeSentence fallback={restartNotice.text} linkable={restartNotice.linkable} />
+        ) : (
+          message
+        )}
+      </span>
     </div>
   );
   return toolbar ? <div className="pt-[var(--desktop-chat-toolbar-h)]">{line}</div> : line;
