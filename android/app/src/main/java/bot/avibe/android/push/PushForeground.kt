@@ -1,36 +1,81 @@
 package bot.avibe.android.push
 
 import java.io.File
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 
 /** A process death releases its lock. Never persist a foreground bit across a crash. */
-internal class PushForeground(private val file: File) {
-    private var held: FileChannel? = null
+internal class PushForeground(file: File) {
+    private val path = file.toPath().toAbsolutePath().normalize()
+    private var requested = false
 
-    private fun channel() = FileChannel.open(file.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+    private fun channel() = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
 
-    @Synchronized fun set(active: Boolean) {
-        if (!active) {
-            held?.close()
-            held = null
-        } else if (held == null) {
-            val next = channel()
-            try {
-                if (next.tryLock() != null) held = next
-            } finally {
-                if (held !== next) next.close()
+    fun set(active: Boolean): Unit = synchronized(leases) {
+        if (active) {
+            val lease = leases.getOrPut(path, ::Lease)
+            if (!requested) lease.owners++
+            requested = true
+            if (lease.channel == null) lease.channel = acquire()
+        } else if (requested) {
+            requested = false
+            val lease = leases.getValue(path)
+            if (--lease.owners == 0) {
+                leases.remove(path)
+                quietIo { lease.channel?.close() }
             }
         }
     }
 
-    @Synchronized fun active(): Boolean {
-        if (held != null) return true
-        return try {
-            channel().use { it.tryLock() == null }
-        } catch (_: OverlappingFileLockException) {
-            true
+    fun active(): Boolean = synchronized(leases) {
+        // Closing a second descriptor for the same file can release this process's OS lock.
+        if (path in leases) return@synchronized true
+        quietIo { channel().use { it.tryLock() == null } } ?: true
+    }
+
+    private fun acquire(): FileChannel? = quietIo {
+        val next = channel()
+        var acquired = false
+        try {
+            // Foreground processes can coexist. Only an exclusive receiver probe can delay us.
+            repeat(ATTEMPTS) { index ->
+                if (next.tryLock(0, Long.MAX_VALUE, true) != null) {
+                    acquired = true
+                    return@quietIo next
+                }
+                if (index < ATTEMPTS - 1) {
+                    try {
+                        Thread.sleep(RETRY_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@quietIo null
+                    }
+                }
+            }
+            null
+        } finally {
+            if (!acquired) next.close()
         }
+    }
+
+    private inline fun <T> quietIo(block: () -> T): T? = try {
+        block()
+    } catch (_: IOException) {
+        null
+    } catch (_: OverlappingFileLockException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    }
+
+    private class Lease(var owners: Int = 0, var channel: FileChannel? = null)
+
+    private companion object {
+        const val ATTEMPTS = 5
+        const val RETRY_MS = 4L
+        val leases = mutableMapOf<Path, Lease>()
     }
 }
