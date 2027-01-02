@@ -3021,22 +3021,26 @@ describe('mobile launch second factor', () => {
 });
 
 describe('sign-in Terms of Use and Privacy Policy line', () => {
-  it('stays hidden on iPhone sign-in', async () => {
+  it('stays hidden and keeps original Welcome spacing on iPhone sign-in', async () => {
     mobile.platform.mockReturnValue('ios');
     mobile.bootstrap.mockResolvedValueOnce({ status: 'signedOut', providers: ['google', 'github', 'apple'], passkey: true });
-    render(<MobileOnboarding />);
+    const view = render(<MobileOnboarding />);
     expect(await screen.findByRole('button', { name: 'mobileApp.welcome.continueWithEmail' })).toBeTruthy();
     expect(screen.queryByText('signIn.legal')).toBeNull();
     expect(screen.queryByRole('button', { name: 'signIn.legal.terms' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'signIn.legal.privacy' })).toBeNull();
+    expect(view.container.querySelector('.py-8')).toBeTruthy();
+    expect(view.container.querySelector('.py-4')).toBeNull();
   });
 
   it('opens Terms and Privacy as native pages on Android Welcome, ignores busy retries, and hides on later steps', async () => {
     mobile.platform.mockReturnValue('android');
     mobile.bootstrap.mockResolvedValueOnce({ status: 'signedOut' });
-    render(<MobileOnboarding />);
+    const view = render(<MobileOnboarding />);
     const terms = await screen.findByRole('button', { name: 'signIn.legal.terms' });
     const privacy = screen.getByRole('button', { name: 'signIn.legal.privacy' });
+    expect(view.container.querySelector('.py-4')).toBeTruthy();
+    expect(view.container.querySelector('.py-8')).toBeNull();
 
     fireEvent.click(terms);
     await waitFor(() => expect(mobile.openPage).toHaveBeenCalledWith('termsOfUse'));

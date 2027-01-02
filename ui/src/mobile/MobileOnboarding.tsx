@@ -290,12 +290,12 @@ function RecoveryCard({
  * mobile-app/welcome/providers-row). Email is the one primary action; Google, GitHub and Apple
  * follow below avibe.bot's 「或」 as one row of marks.
  */
-function WelcomeHero({ children }: { children: ReactNode }) {
+function WelcomeHero({ hasLegal = false, children }: { hasLegal?: boolean; children: ReactNode }) {
   const { t } = useTranslation();
   return (
     <CloudScreen>
       <Brand />
-      <SignInWelcome subtitle={[t('mobileApp.welcome.bodyLine1'), t('mobileApp.welcome.bodyLine2')]}>
+      <SignInWelcome hasLegal={hasLegal} subtitle={[t('mobileApp.welcome.bodyLine1'), t('mobileApp.welcome.bodyLine2')]}>
         {children}
       </SignInWelcome>
     </CloudScreen>
@@ -324,7 +324,7 @@ export function WelcomeScreen({
   legal?: SignInLegalLinks;
 }) {
   return (
-    <WelcomeHero>
+    <WelcomeHero hasLegal={Boolean(legal)}>
       <SignInStart
         locked={locked}
         errorKey={errorKey}
@@ -1286,6 +1286,15 @@ function MobileOnboardingScreens() {
   } = owner;
 
   const signedIn = session.status === 'signedIn' ? session : null;
+  // Keep the line hidden on iPhone until the build in App Store review settles and `AvibePage`
+  // adds `termsOfUse` + language query; Android opens both pages in a Custom Tab.
+  const signInLegal: SignInLegalLinks | undefined = mobilePlatform() === 'android'
+    ? {
+      kind: 'actions',
+      onTerms: () => openSignInLegal('termsOfUse'),
+      onPrivacy: () => openSignInLegal('privacyPolicy'),
+    }
+    : undefined;
   // The sign-in steps are the shared flow's (#3946); this page keeps the session and what follows.
   const signIn = useSignInFlow<MobileSessionState, BusyAction>({
     adapter: mobileSignInAdapter,
@@ -1311,15 +1320,7 @@ function MobileOnboardingScreens() {
     },
     onDifferentAccount: () => void logout(),
     onOpenSecurity: () => openAccountSecurity(),
-    // Keep the line hidden on iPhone until the build in App Store review settles and `AvibePage`
-    // adds `termsOfUse` + language query; Android opens both pages in a Custom Tab.
-    legal: mobilePlatform() === 'android'
-      ? {
-        kind: 'actions',
-        onTerms: () => openSignInLegal('termsOfUse'),
-        onPrivacy: () => openSignInLegal('privacyPolicy'),
-      }
-      : undefined,
+    legal: signInLegal,
   });
   const { follow: followSignIn, reset: resetSignIn } = signIn;
   // The start step asks again when it appears and whenever the App returns to the foreground on
@@ -1681,7 +1682,7 @@ function MobileOnboardingScreens() {
     );
   }
   if (screen === 'signIn' || !signedIn) {
-    return signIn.render((actions) => <WelcomeHero>{actions}</WelcomeHero>);
+    return signIn.render((actions) => <WelcomeHero hasLegal={Boolean(signInLegal)}>{actions}</WelcomeHero>);
   }
   if (screen === 'weakPassword') {
     return (
