@@ -116,7 +116,8 @@ def phones(install, monkeypatch, prepare_moved_device):
         sid = remote_access.parse_session_identity(install,cookie)['browser_session_id']
         with get_cached_sqlite_engine().connect() as db:
             row = db.execute(select(registry.sessions).where(registry.sessions.c.session_id == sid)).mappings().one()
-        ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal')
+        ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal',
+                                   instance_access_source='owner' if role == 'owner' else 'email')
         return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx,paired=True)
     return store, add
 

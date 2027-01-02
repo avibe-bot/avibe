@@ -107,6 +107,7 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     headers = csrf_headers(signed, ORIGIN)
     issue = signed.post(path, base_url=ORIGIN, headers=headers, json=approval)
     assert issue.status_code == 200, issue.text
+    accept_instance_account(p.ctx.instance_id, 'member', 'viewer')  # the Session checks below are a viewer's
     scope = {'id': preserved, 'lease_token': claim['lease_token']}
     consent = {**scope, 'metrics':['steps'], 'approval':issue.json()['approval']}
     committed = post(routes.CONSENT_PATH, consent)

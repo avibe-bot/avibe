@@ -1068,8 +1068,6 @@ def _asks(person, role='member'):
 @pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
 def test_only_the_owner_connects_stops_and_clears_health(phones, role):
     """One Avibe holds one person's Health: nobody else ends the owner's connection, joins his days or clears them."""
-    from dataclasses import replace
-
     store, add = phones
     his = add('owner','his-phone').enroll()
     grant = connect(his,invocation(),['steps'])
@@ -1091,7 +1089,7 @@ def test_only_the_owner_connects_stops_and_clears_health(phones, role):
         assert (refused.value.code,refused.value.status,refused.value.details) == (refused_code,403,None)
     assert values(store) == before and before
     assert his.upload(grant,2,['steps'])['accepted_seq'] == 2  # still the connected phone
-    signed_owner = schedule.Invocation(None, replace(his.ctx, instance_access_source='owner'), open_source=asked.open_source)
+    signed_owner = schedule.Invocation(None, his.ctx, open_source=asked.open_source)
     assert devices.disconnect_health(signed_owner) == {'disconnected':True}
     assert devices.erase_health(signed_owner) == {'purged':True} and not values(store)
 
@@ -1103,8 +1101,8 @@ def test_whose_phone_is_connected_may_stop_his_own(phones):
     _, _, grant = his.setup(['steps'])
     his.upload(grant,1,['steps'])
     before = values(store)
+    from dataclasses import replace
     with pytest.raises(MobileError,match='health_stop_owner_only'):
-        from dataclasses import replace
         devices.disconnect_health(_asks(replace(third, ctx=replace(third.ctx, subject='somebody-else'))))
     assert devices.disconnect_health(_asks(his)) == {'disconnected':True}
     with pytest.raises(MobileError):
