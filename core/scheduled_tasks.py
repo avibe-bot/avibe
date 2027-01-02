@@ -1637,11 +1637,22 @@ class ScheduledTaskService:
             return
         self._retired_device_retry_after = now + 60
         try:
+            from storage.device_health_handover import reconcile
+            await self._run_runtime_sync(reconcile)
+        except Exception:
+            # A missing proof cannot strand an already isolated directory.
+            logger.warning('device handover check unavailable')
+        try:
             await self._run_runtime_sync(cleanup)
         except Exception:
             # A committed receipt survives restarts. Never let an erasure failure
             # disable unrelated dispatch or open the current generation's store.
             logger.warning('retired device storage cleanup unavailable')
+        try:
+            from vibe.mail_identity import finish_handover
+            await self._run_runtime_sync(finish_handover)
+        except Exception:
+            logger.warning('retired receive key cleanup unavailable')
 
     async def _retry_device_notices(self) -> None:
         from storage.device_legacy_notice import retry_pending

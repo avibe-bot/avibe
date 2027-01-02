@@ -8477,6 +8477,16 @@ def _persist_pairing_impl(
                     options = {'validate_remote_access_network': False} if pins else {}
                     if prepared is not None:
                         options['_pairing_prepared'] = prepared
+                    # Commit intent with the credentials on every publication, even
+                    # when there was no readable predecessor. Session rotation (Off)
+                    # does not change the issuer pairing epoch. No Health I/O here.
+                    from vibe.account_session_revoke import pairing_epoch_for_identity
+                    epoch = pairing_epoch_for_identity(
+                        target_identity['backend_url'], target_identity['instance_id'], target_identity['instance_secret'])
+                    prior = pairing_epoch_for_identity(current_identity.get('backend_url') or '',
+                                                       current_identity.get('instance_id'),
+                                                       current_identity.get('instance_secret')) or ''
+                    options['_pairing_handover'] = f'{prior}:{epoch}:{target_fingerprint}'
                     config = api.save_config(payload, **options)
                     if prepared and all(prepared.values()):
                         from vibe.system_secrets import pin_pairing_publication

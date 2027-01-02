@@ -315,6 +315,91 @@ def retire_foreign_slot(*, config: V2Config | None = None) -> MailKeySnapshot:
         return _publish(scope, raw, None, None)
 
 
+_HANDOVER = 'mail.receive-key-handover.v1'
+
+
+def _verified_owner(reg, slot, predecessor):
+    # Written by remember() only after the live owner and the relay's registered
+    # key agreed. A Health observation by itself says nothing about a mail key.
+    from core import mail_friends, mail_handover
+
+    address = dict(backend_origin=slot.backend_origin, local_instance_id=slot.instance_id)
+    row = mail_friends._entry(reg, address, mail_handover.KIND, '')
+    fact = json.loads(row.payload_json) if row else {}
+    if predecessor and fact.get('epoch') == predecessor and fact.get('key_id') == slot.key_id:
+        return fact.get('owner')
+    return None
+
+
+def finish_handover() -> None:
+    """Forget replay admissions only *after* retiring their exact foreign receive key."""
+    from storage.db import try_admitted_sqlite_writer
+    from storage.device_pool_erase import _get, _remove, _set
+    from storage.models import mail_decisions
+
+    from core.handlers.mobile_health import live_owner
+    from storage.mobile_read_proof import _scope as pairing_scope
+
+    cfg = V2Config.load()
+    receipt = cfg.remote_access.vibe_cloud._health_handover
+    if not receipt or cfg.remote_access.vibe_cloud.backend_url.rstrip('/') != 'https://avibe.bot':
+        return
+    prior, successor, publication = receipt.split(':')
+    done = _HANDOVER + '.checked'
+    with get_cached_sqlite_engine().connect() as reg:
+        order = _get(reg, _HANDOVER)
+        if not order and (not prior or _get(reg, done) == publication):
+            return
+    expected = pairing_scope(cfg, health=False)
+    if not expected or expected[1] != successor:
+        return
+    if not order:
+        with _locked_state(cfg) as (scope, _, raw):
+            old, candidate = _slots(raw)
+            if not _foreign(scope, old) or candidate or old.backend_origin != scope.backend_origin:
+                with try_admitted_sqlite_writer() as reg:
+                    _set(reg, done, publication)
+                return
+        with get_cached_sqlite_engine().connect() as reg:
+            owner = _verified_owner(reg, old, prior)
+        if not isinstance(owner, str) or not owner or owner.strip() != owner:
+            return
+        subject = live_owner(cfg).get('owner_subject')
+        if not subject:
+            return
+        if subject == owner:
+            with try_admitted_sqlite_writer() as reg:
+                _set(reg, done, publication)
+            return
+    # Same lock order as candidate creation, including its out-of-process step.
+    with _registration_lock('mail-provision.lock'), _locked_state(cfg, writing=True) as (scope, _, raw):
+        if pairing_scope(V2Config.load(), health=False) != expected:
+            return
+        current, candidate = _slots(raw)
+        if not order:
+            if candidate or current != old:
+                return
+            with try_admitted_sqlite_writer() as reg:
+                if _get(reg, _HANDOVER) or _verified_owner(reg, current, prior) != owner:
+                    return
+                order = dict(instance=current.instance_id, key=current.key_id, publication=publication)
+                _set(reg, _HANDOVER, order)
+        if current and current.key_id == order['key']:
+            if (candidate or not _foreign(scope, current) or current.instance_id != order['instance']
+                    or current.backend_origin != scope.backend_origin or publication != order['publication']):
+                return
+            _publish(scope, raw, None, None)
+        with try_admitted_sqlite_writer() as reg:
+            if _get(reg, _HANDOVER) != order:
+                return
+            reg.execute(mail_decisions.delete().where(
+                mail_decisions.c.backend_origin == scope.backend_origin,
+                mail_decisions.c.local_instance_id == order['instance'],
+                mail_decisions.c.recipient_key_id == order['key']))
+            _set(reg, done, order['publication'])
+            _remove(reg, _HANDOVER)
+
+
 def create_candidate(*, config: V2Config | None = None) -> MailKeySnapshot:
     """Save one candidate before registration. Call outside config_file_lock()."""
     # Serialize only competing provisioners across IPC. The publisher lock
