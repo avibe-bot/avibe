@@ -644,6 +644,14 @@ def format_human_result(
     else:
         lines = [translate("computer.cli.result.succeeded", tool=tool)]
     rendered = False
+    if tool == "get_session_state":
+        content = result.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    text = item.get("text")
+                    if isinstance(text, str) and text and not text.startswith("Structured content:"):
+                        lines.append(text)
     for payload in _structured_payloads(result):
         diagnostic = _render_dialog_evidence(payload, translate)
         if diagnostic:

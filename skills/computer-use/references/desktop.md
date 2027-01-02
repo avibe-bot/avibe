@@ -46,22 +46,21 @@ vibe computer observe desktop --output /tmp/desk-1 --json
 vibe computer desktop-input --args-json '{"frame_id":"6f1e2d3c-4b5a-4c7d-8e9f-0a1b2c3d4e5f","action":{"kind":"click","point":{"display_id":1,"x":1200,"y":800}}}' --output /tmp/desk-2 --json
 ```
 
-Refusals carry `code` and `dispatched` (`false`: nothing sent; `null`: some
-may have been). The CLI exits 1 and, with `--json`, prints no next step:
+Refusals carry `code` and `dispatched` (`false`: none sent; `null`: maybe
+partly sent). The CLI exits 1; `--json` prints no next step:
 
 - `desktop_mode_disabled`: switch is off; only the owner turns it on.
-- `desktop_target_changed`: decide from the fresh frame (`observation` in JS),
-  or observe again if absent.
+- `desktop_target_changed`: use the fresh frame (`observation` in JS), or
+  observe again if absent.
 - `desktop_target_unverified`: bad action, text too long, point off-image or
-  on bare desktop (except drag `to`), or no focused window for keys; fix and
-  observe again.
-- `desktop_input_failed`, `desktop_worker_failed`: input may be partly sent;
-  observe first.
-- `target_busy` (or `desktop_busy`): another Computer Use call holds the
-  desktop; observe once it ends.
-- `desktop_scene_unavailable`: ask the user to check Computer Use (and macOS
-  permissions on Mac; Windows has none), then observe again.
-- `protected_window`, `desktop_unavailable`, `administrator_runtime_refused`
-  (Windows): see the Windows section of `SKILL.md`.
-- `desktop_audit_unavailable`: Avibe cannot record input; stop and tell the
-  user.
+  on bare desktop (except drag `to`), or no focus for keys; fix and observe.
+- `desktop_input_failed`, `desktop_worker_failed`: may be partly sent; observe
+  first.
+- `target_busy` / `desktop_busy`: another call holds the desktop; wait and
+  observe.
+- `desktop_scene_unavailable`: run `vibe computer observe session`; ask for a
+  permission only if reported missing, else retry or report.
+- `desktop_unavailable`: screen locked or unavailable; ask the user to unlock
+  or reconnect; stop until ready.
+- `protected_window`, `administrator_runtime_refused` (Windows): see `SKILL.md`.
+- `desktop_audit_unavailable`: cannot record input; stop and tell the user.
