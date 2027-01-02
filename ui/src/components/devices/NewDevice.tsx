@@ -10,7 +10,7 @@ import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { KeptTail } from '../ui/kept-tail';
-import { deviceTime, longDay, recordFrom, recordSeen, regionName, timeParts } from './format';
+import { deviceTime, joinParts, longDay, recordFrom, recordSeen, regionName, timeParts } from './format';
 import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
 import { IconTile } from './parts';
 import { knockTitle, untilText } from './rules';
@@ -493,7 +493,7 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
       </div>
       <span className="flex shrink-0 items-center gap-2.5">
         {!asks && (held
-          ? <span role={passkey.fresh ? 'status' : undefined} className={cn('text-right leading-relaxed', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{[keeper, made].filter(Boolean).join(' · ')}</span>
+          ? <span role={passkey.fresh ? 'status' : undefined} className={cn('text-right leading-relaxed', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{joinParts(t, [keeper, made])}</span>
           : state === 'none' && <span>{t('devices.guard.passkey.none')}</span>)}
         {asks ? <>
           {button(t('common.cancel'), () => setRemoving(false), 'ghost')}
