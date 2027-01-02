@@ -551,10 +551,13 @@ def test_a_key_of_somebody_else_counts_for_nobody(install, monkeypatch, db):  # 
 
 
 def test_not_for_an_organization(install, monkeypatch, his, here):  # noqa: F811
-    person = here()
+    """Also where there was one before it became an organization's."""
+    person, laptop = here(), knock(install, monkeypatch)
+    makes(his, new_key())
     install.remote_access.vibe_cloud.instance_kind = "organization"
     install.save()
     assert post(person, "/api/devices/passkeys/ask", {"do": "make"}, HERE).status_code == 409 and read(person, HERE) == {"state": "off"}
+    assert "passkey" not in stands(laptop) and post(laptop, "/auth/new-device/passkey/ask").get_json() == {"state": "none"}
 
 
 def test_no_other_address_is_lent_his_passkey(install, his):  # noqa: F811

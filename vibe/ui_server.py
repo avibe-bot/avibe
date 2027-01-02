@@ -12220,7 +12220,7 @@ def devices_guard():
             owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
             # `touch`: this page can make the passkey, and asks for it once; he may skip it. With nobody in from afar it draws no lines to ask in.
-            his = device_guard.owner_of(conn) if body.get('touch') and known and config and passkeys.place(config.remote_access.vibe_cloud.public_url) else None
+            his = device_guard.owner_of(conn) if body.get('touch') and known and _passkey_place(config) else None
             touch = his is not None and passkeys.offer(conn, viewer[0], his)
         else:
             pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
@@ -12291,13 +12291,21 @@ def new_device_waits():
         state = device_guard.state_of(row, now)
         if state == 'none':
             return _new_device_link_answer({'state': state})
-        at = device_passkeys.place(config.remote_access.vibe_cloud.public_url)
+        at = _passkey_place(config)
         way = device_passkeys.way(conn, row, at) if at else None
         return _new_device_link_answer({
             'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
             'invited': device_guard.of_another(conn, row['subject']), **({'passkey': way} if way else {}),
             'device': {'name': row['display_name'], 'kind': row['kind'], 'at': row['first_at'], 'ip': row['ip'],
                        'country': row['country'], 'via': row['via']}})
+
+
+def _passkey_place(config):
+    """Where his passkey for new devices is made and touched: a page at this Avibe's own address. None where there is no such way."""
+    from storage.device_passkeys import place
+
+    cloud = config.remote_access.vibe_cloud if config is not None else None
+    return place(cloud.public_url) if cloud and cloud.instance_kind != 'organization' else None
 
 
 def _passkey_answer():
@@ -12329,7 +12337,7 @@ def new_device_passkey():
     if _auth_rate_limited(waits=True):
         return _auth_rate_limit_response()
     config = _load_remote_access_config()
-    at = passkeys.place(config.remote_access.vibe_cloud.public_url) if config is not None and _is_remote_access_request(config) else None
+    at = _passkey_place(config) if config is not None and _is_remote_access_request(config) else None
     if at is None:
         return _new_device_link_answer({'state': 'none'})
     asks = request.path.endswith('/ask')
@@ -12410,8 +12418,7 @@ def devices_passkeys():
     elif request.method == 'POST' and (credential := _passkey_answer()) is None:
         return jsonify({'error': 'invalid_passkey_answer'}), 400
     ensure_sqlite_state()
-    binding, now, cloud = viewer[0], int(time.time()), config.remote_access.vibe_cloud
-    at = None if cloud.instance_kind == 'organization' else passkeys.place(cloud.public_url)
+    binding, now, at = viewer[0], int(time.time()), _passkey_place(config)
     here = f'session:{viewer[3]}' if viewer[3] else passkeys.HOST  # Whoever asks brings the answer.
     engine = get_cached_sqlite_engine()
     with engine.connect() if reads else engine.begin() as conn:
@@ -12433,6 +12440,7 @@ def devices_passkeys():
             return _passkeys_said({'question': question} if viewer[3] else {'go': f"{at.origin}/new-device/passkey#{'.'.join(question.values())}"})
         state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)
         device, name = _caller_device(conn, viewer)
+    _tell_devices_waiting()  # His other open pages show the row as well.
     if state == 'made':
         _tell_a_passkey_was_made(config, device, name)
     return _passkeys_said({'state': state})
