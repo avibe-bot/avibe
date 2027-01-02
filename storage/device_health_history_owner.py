@@ -33,6 +33,17 @@ class HistoryOwner:
                 contrary |= grant.owner != subject
             except (ValueError, KeyError, TypeError, RecursionError):
                 contrary = True  # uncertainty is not a clean negative
+        # A new binding starts a new observation history, even at the same
+        # instance ID. Neither a recycled email nor silence about the old
+        # owner proves continuity. Keep the legacy fallbacks only across
+        # positively matching retirements. Explicit subjects and checked
+        # channel grants still select their own rows independently below.
+        prefix = links.device_registry._RETIRED_REGISTRY
+        if run(f'''SELECT 1 FROM state_meta r WHERE r.key GLOB ? AND NOT EXISTS (
+                    SELECT 1 FROM {links.observations.name} o
+                    WHERE o.binding=substr(r.key,?) AND o.instance_id=? AND o.applied>0 AND o.subject=?
+                ) LIMIT 1''', (prefix + '*', len(prefix) + 1, instance, subject)).fetchone():
+            email, contrary = '', True
         foreign = tuple(r[0] for r in run('SELECT mobile_id FROM device_health_links WHERE linked_at IS NOT NULL '
                                           'AND subject IS NOT ? ORDER BY mobile_id', (subject,)))
         return cls(instance, subject, email or '', contrary, foreign)
