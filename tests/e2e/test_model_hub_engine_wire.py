@@ -292,7 +292,8 @@ def _upstream_error(status: int, body_kind: str):
     return handler
 
 
-async def _healthy(protocol: str):
+async def _healthy(protocol: str, *, read: int = 3):
+    """One that answers, and reports that it ``read`` so many tokens."""
     async def handler(request, body):
         frames = list(_partial_frames(protocol))
         if protocol == "openai_chat":
@@ -312,6 +313,8 @@ async def _healthy(protocol: str):
                                                 "finishReason": "STOP"}], "modelVersion": MODEL,
                                 "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1,
                                                   "totalTokenCount": 4}}))
+        for name in (b"input_tokens", b"prompt_tokens", b"promptTokenCount"):
+            frames = [frame.replace(b'"%s": 3' % name, b'"%s": %d' % (name, read)) for frame in frames]
         return await _stream(request, frames)
 
     return handler
@@ -707,7 +710,7 @@ def _long(protocol: str) -> dict:
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 async def test_a_large_request_to_a_relay_goes_compressed_and_arrives_whole(tmp_path, monkeypatch, protocol) -> None:
     """MH-GZIP-001: and a small one stays as it is."""
-    async with _through_engine(tmp_path, monkeypatch, protocol, await _healthy(protocol)) as harness:
+    async with _through_engine(tmp_path, monkeypatch, protocol, await _healthy(protocol, read=30_000)) as harness:
         seen = []
         for extra in (_long(protocol), {}, _long(protocol)):
             url, body = _frontend_request(protocol, harness.hop, stream=True, extra=extra)
@@ -723,7 +726,7 @@ async def test_a_large_request_to_a_relay_goes_compressed_and_arrives_whole(tmp_
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 async def test_a_relay_that_takes_no_compressed_request_serves_as_before(tmp_path, monkeypatch, protocol, refusal) -> None:
     """MH-GZIP-002: nobody notices, and it is not asked again."""
-    healthy = await _healthy(protocol)
+    healthy = await _healthy(protocol, read=30_000)
 
     async def handler(request, body):
         if request.headers.get("Content-Encoding"):
@@ -740,6 +743,53 @@ async def test_a_relay_that_takes_no_compressed_request_serves_as_before(tmp_pat
     _record(tmp_path, {"protocol": protocol, "encodings": [call["encoding"] for call in calls], "outcome": outcome})
     assert [observed["status"] for observed in seen] == [200, 200, 200], seen
     assert [call["encoding"] for call in calls] == ["gzip", None, None, None]
+    assert outcome["failed_attempts"] == []
+
+
+def _in_one_piece(protocol: str, read: int) -> dict:
+    """The answer of ``_healthy`` to a request that asks for no stream."""
+    return {
+        "anthropic": {"id": "msg_fixture", "type": "message", "role": "assistant", "model": MODEL,
+                      "content": [{"type": "text", "text": "."}], "stop_reason": "end_turn",
+                      "usage": {"input_tokens": read, "output_tokens": 1}},
+        "openai_chat": {"id": "chatcmpl-fixture", "object": "chat.completion", "created": 1700000000, "model": MODEL,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": read, "completion_tokens": 1, "total_tokens": read + 1}},
+        "openai_responses": {"id": "resp_fixture", "object": "response", "status": "completed", "model": MODEL,
+                             "output": [{"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
+                                         "content": [{"type": "output_text", "text": ".", "annotations": []}]}],
+                             "usage": {"input_tokens": read, "output_tokens": 1, "total_tokens": read + 1}},
+        "google": {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "."}]},
+                                   "finishReason": "STOP"}], "modelVersion": MODEL,
+                   "usageMetadata": {"promptTokenCount": read, "candidatesTokenCount": 1, "totalTokenCount": read + 1}},
+    }[protocol]
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_a_relay_that_answers_without_having_read_gets_plain_ones_from_the_next_request_on(
+    tmp_path, monkeypatch, protocol, stream,
+) -> None:
+    """MH-GZIP-003: its answer looks like any other; only the tokens it reports tell."""
+
+    async def handler(request, body):
+        read = 12 if request.headers.get("Content-Encoding") else 30_000
+        if body.get("stream") or "stream" in request.path:
+            return await (await _healthy(protocol, read=read))(request, body)
+        return web.json_response(_in_one_piece(protocol, read))
+
+    async with _through_engine(tmp_path, monkeypatch, protocol, handler) as harness:
+        seen = []
+        for _ in range(3):
+            url, body = _frontend_request(protocol, harness.hop, stream=stream, extra=_long(protocol))
+            seen.append(await _post(url, harness.hop, body))
+        outcome = await harness.outcome()
+    calls = harness.requests[0]
+    _record(tmp_path, {"protocol": protocol, "stream": stream, "encodings": [call["encoding"] for call in calls],
+                       "outcome": outcome, "seconds": [observed["seconds"] for observed in seen]})
+    assert [observed["status"] for observed in seen] == [200, 200, 200], seen
+    assert [call["encoding"] for call in calls] == ["gzip", None, None]
+    assert _LONG in json.dumps(calls[1]["body"]) and _LONG in json.dumps(calls[2]["body"])
     assert outcome["failed_attempts"] == []
 
 

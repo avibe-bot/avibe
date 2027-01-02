@@ -49,3 +49,10 @@ def test_a_public_page_keeps_its_own_limit(install):  # noqa: F811
     body = lambda size: b'{"a": "' + b"x" * size + b'"}'  # noqa: E731
     assert send("/p/nothing/here", body(ui_server._UNSIGNED_BODY_BYTES * 2)).status_code == 404
     assert send("/p/nothing/here", body(MAX_BODY_BYTES)).status_code == 413
+
+
+def test_nor_does_a_read_of_it_bring_more(install):  # noqa: F811
+    from core.show_api import MAX_BODY_BYTES
+
+    read = lambda size: new_browser()._client.request("GET", f"{ORIGIN}/p/nothing/here", content=b"x" * size)  # noqa: E731
+    assert read(10).status_code == 404 and read(MAX_BODY_BYTES + 1).status_code == 413

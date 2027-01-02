@@ -176,13 +176,15 @@ async def show_browser_env(tmp_path, monkeypatch):
             _record_nav_headers(scope)
         await ui_server.app(scope, receive, send)
 
+    remote = {"app": ui_server.app}
+
     async def remote_app(scope, receive, send):
         if scope["type"] == "http":
             _record_nav_headers(scope)
             headers = [(k, v) for k, v in scope.get("headers", ()) if k.lower() != b"host"]
             headers.append((b"host", b"alex.avibe.bot"))
             scope = {**scope, "scheme": "https", "client": ("203.0.113.10", 54321), "headers": headers}
-        await ui_server.app(scope, receive, send)
+        await remote["app"](scope, receive, send)
 
     with socket.socket() as listener, socket.socket() as remote_listener:
         listener.bind(("127.0.0.1", 0))
@@ -210,6 +212,7 @@ async def show_browser_env(tmp_path, monkeypatch):
             yield {
                 "origin": f"http://127.0.0.1:{port}",
                 "remote_origin": f"http://127.0.0.1:{remote_port}",
+                "remote": remote,
                 "restart_url": f"http://127.0.0.1:{control_port}/restart-runtime",
                 "headers_url": f"http://127.0.0.1:{control_port}/last-nav-headers",
                 "node": node,
@@ -683,6 +686,75 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
     )
 
     return pages
+
+
+async def test_show_worker_updates_across_homes(show_browser_env, monkeypatch, capsys):
+    """Observe the browser's first document separately from the server's update response."""
+    from starlette.responses import JSONResponse, Response
+    from tests.test_instance_address import OLD, _configure_address, sign_in
+    from vibe import remote_access
+
+    env = show_browser_env
+    _configure_address(monkeypatch)
+    session, _ = sign_in("viewer", "viewer")
+    live, _ = _create_public_page("seslive")
+    (live / "public").mkdir(exist_ok=True)
+    (live / "public/worker.js").write_text(
+        "self.addEventListener('fetch', e => e.respondWith(new Response('live B')));", encoding="utf-8",
+    )
+    checks = []
+    clears = []
+    home = "A"
+
+    async def homes(scope, receive, send):
+        nonlocal home
+        path = scope["path"]
+        if path in {"/A", "/B"}:
+            home = path[1:]
+            checks.clear()
+            return await Response(status_code=204)(scope, receive, send)
+        if path == "/observed":
+            return await JSONResponse(checks)(scope, receive, send)
+        if home == "A":
+            response = Response("seed", media_type="text/html")
+            if path.endswith("/worker.js"):
+                response = Response(
+                    "self.addEventListener('fetch', e => e.respondWith(new Response('old A',"
+                    " {headers:{'Content-Type':'text/html'}})));", media_type="text/javascript",
+                )
+            response.headers["Cache-Control"] = "no-store"
+            return await response(scope, receive, send)
+
+        # Loopback HTTP in the browser; the ASGI boundary supplies the managed
+        # Host and a real signed viewer session, not a login or HTTPS test.
+        headers = [(k, v) for k, v in scope["headers"] if k not in {b"host", b"cookie"}]
+        headers.append((b"host", OLD.encode()))
+        if not path.startswith("/show/sesstranger/"):
+            headers.append((b"cookie", f"{remote_access.SESSION_COOKIE_NAME}={session}".encode()))
+
+        async def observe(message):
+            if message["type"] == "http.response.start":
+                if b"clear-site-data" in dict(message["headers"]):
+                    clears.append(path)
+                if path.endswith("/worker.js") or path.startswith("/show/sesgone/fresh-"):
+                    checks.append([path, dict(headers).get(b"service-worker", b"").decode(), message["status"]])
+            await send(message)
+
+        await ui_server.app({**scope, "headers": headers}, receive, observe)
+
+    env["remote"]["app"] = homes
+    with capsys.disabled():
+        proc = await asyncio.create_subprocess_exec(
+            env["node"], str(BROWSER_SUITE.with_name("worker_updates.mjs")), env["remote_origin"], str(env["tmp_path"]),
+            cwd=str(ROOT), env=env["playwright_env"],
+        )
+        try:
+            assert await asyncio.wait_for(proc.wait(), timeout=150) == 0
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    assert not clears
 
 
 async def test_every_kind_of_show_page_opens_in_browser(show_browser_env):

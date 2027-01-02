@@ -3,7 +3,7 @@
 // asserts the owner's Passkey in the top-level sandbox.avibe.bot window, fetches
 // HPKE-reboxed ciphertext from Avibe, decrypts in browser memory only, and drops
 // the ephemeral private key immediately.
-import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
+import { isVaultPasskeyFallback, refusedWindowReason } from './vaultBrowserHandoff';
 import { generateStandardRevealKeypair, type BlindBox } from './vaultCrypto';
 import { vaultRecordName } from './vaultFields';
 import {
@@ -26,6 +26,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 export type StandardRevealFailure =
   | 'cancelled'
   | 'popup_blocked'
+  | 'app_unavailable'
+  | 'passkey_refused'
   | 'browser_fallback'
   | 'passkey_wrong_credential'
   | 'passkey_uv_missing'
@@ -81,6 +83,8 @@ const SANDBOX_REASONS: Record<string, StandardRevealFailure> = {
   passkey_prf_mismatch: 'passkey_prf_mismatch',
   sandbox_reset: 'cancelled',
   authorization_popup_blocked: 'popup_blocked',
+  sandbox_app_unavailable: 'app_unavailable',
+  passkey_refused_in_app: 'passkey_refused',
   authorization_window_timeout: 'expired',
   standard_reveal_context_expired: 'expired',
   standard_reveal_context_clock_skew: 'clock_skew',
@@ -163,7 +167,7 @@ export async function revealStandardSecret(
   secretName: string,
   authorizationWindow: string | undefined,
 ): Promise<StandardRevealOutcome> {
-  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+  if (!authorizationWindow) return { ok: false, reason: refusedWindowReason() };
 
   const keypair = await generateStandardRevealKeypair();
   try {

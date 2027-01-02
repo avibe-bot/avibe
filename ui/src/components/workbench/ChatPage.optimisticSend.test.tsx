@@ -824,6 +824,113 @@ describe('ChatPage optimistic send', () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(words);
   });
 
+  describe('refused after another message was begun', () => {
+    const begunSince = async (refuse: (post: ReturnType<typeof send>['post']) => void) => {
+      mocks.readerPrincipal = 'local';
+      await openChat();
+      const { post, result } = send('the first one');
+      mocks.api.getCachedSessionDraft.mockReturnValue('the second one');
+      await act(async () => refuse(post));
+      await expect(result).resolves.toBe('kept');
+      return String((post.body as { metadata: { client_message_id: string } }).metadata.client_message_id);
+    };
+
+    it.each([
+      ['by the server', (post: ReturnType<typeof send>['post']) => post.reply.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 }))],
+      ['by the net', (post: ReturnType<typeof send>['post']) => post.reply.reject(new Error('Failed to fetch'))],
+    ])('comes back into the box once the instance says it has it not: %s', async (_name, refuse) => {
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await begunSince(refuse);
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+      expect(mocks.restoreUnsent).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'the first one' }));
+      expect(unsentKept()).toEqual([]);
+      // While the instance is away these reads fail again and again: never a toast for each.
+      const asked = mocks.api.listSessionMessages.mock.calls.filter(([, params]) => params?.tail && params.cache === false);
+      expect(asked.length).toBeGreaterThan(0);
+      for (const [, params] of asked) expect(params).toMatchObject({ quiet: true });
+      expect(mocks.api.listSessionQueue).toHaveBeenCalledWith(SESSION, { cache: false, quiet: true });
+    });
+
+    it('keeps it also when the next one was begun before this page sent the first', async () => {
+      mocks.readerPrincipal = 'local';
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await openChat();
+      mocks.api.getCachedSessionDraft.mockReturnValue('the second one');
+      const { post, result } = send('the first one');
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe('kept');
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    });
+
+    it('comes back to him when he left the chat and is in it again before the answer', async () => {
+      mocks.readerPrincipal = 'local';
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await openChat();
+      const { post, result } = send('the first one');
+      cleanup();
+      live = deferred();
+      await openChat();
+      mocks.api.getCachedSessionDraft.mockReturnValue('the second one');
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe('kept');
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    });
+
+    const goAway = {
+      'through another chat': async () => {
+        fireEvent.click(screen.getByText('open chat b'));
+        await waitFor(() => expect(screen.queryByText('earlier answer')).toBeNull());
+        live = deferred();
+        fireEvent.click(screen.getByText('open chat a'));
+        await act(async () => live.resolve(bootstrap([message('m1', 'earlier answer')])));
+        await screen.findByText('earlier answer');
+      },
+      'on a page of its own': async () => {
+        cleanup();
+        live = deferred();
+        await openChat();
+      },
+    };
+    it.each(Object.entries(goAway))('comes back into the empty box of the chat he left and is in again: %s', async (_name, leaveAndReturn) => {
+      mocks.readerPrincipal = 'local';
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await openChat();
+      const { post, result } = send('the first one');
+      await leaveAndReturn();
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe('kept');
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+      expect(mocks.restoreUnsent).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'the first one' }));
+      expect(unsentKept()).toEqual([]);
+    });
+
+    it('goes to the saved draft as before when he has left and is not back', async () => {
+      mocks.readerPrincipal = 'local';
+      await openChat();
+      const { post, result } = send('the first one');
+      fireEvent.click(screen.getByText('open chat b'));
+      await waitFor(() => expect(screen.queryByText('earlier answer')).toBeNull());
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe(false);
+      expect(unsentKept()).toEqual([]);
+    });
+
+    it('does not come back when the instance has it after all', async () => {
+      let clientId = '';
+      mocks.api.listSessionMessages.mockImplementation(async () => ({
+        messages: [message('m9', 'the first one', { type: 'user', author: 'user', metadata: { client_message_id: clientId } })],
+        next_after_id: null,
+        next_before_id: null,
+      }));
+      clientId = await begunSince((post) => {
+        clientId = String((post.body as { metadata: { client_message_id: string } }).metadata.client_message_id);
+        post.reply.reject(new Error('Failed to fetch'));
+      });
+      await waitFor(() => expect(unsentKept()).toEqual([]), { timeout: 3000 });
+      expect(mocks.restoreUnsent).not.toHaveBeenCalled();
+    });
+  });
+
   it('says of a message the server has not answered for a while that it has not arrived, and shows the eyes once it has', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');

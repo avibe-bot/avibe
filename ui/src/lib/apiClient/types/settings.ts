@@ -262,6 +262,8 @@ export type RemoteAccessStatus = {
   pid_state?: string;
   /** Any tracked connector slot (`active`/`candidate`/`draining`); only `'stopped'` confirms gone. */
   connector_presence?: 'running' | 'unknown' | 'stopped';
+  /** It once worked here and cannot start again by itself; off and on again on this computer helps. */
+  local_reconnect_available?: boolean;
   transport_protocol?: 'auto' | 'quic' | 'http2';
   settings?: RemoteAccessSettings;
   tunnel_quality?: TunnelQualitySnapshot;

@@ -21,6 +21,8 @@ from sqlalchemy.engine import Connection
 
 from config.json_time import utc_now_iso_z
 from core.read_attribution import outside_read_family
+from storage import archive_reads
+from storage.archive_writes import rehydrate
 from storage.db import try_read_index
 from storage.models import agent_events
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
@@ -93,6 +95,7 @@ def append(
     context_seq: Optional[int] = None,
     created_at: str | None = None,
 ) -> dict[str, Any]:
+    rehydrate(conn, session_id)
     body: dict[str, Any] = {}
     if content:
         body.update(content)
@@ -163,6 +166,7 @@ def _session_event_rows(conn, session_id, event_types, limit, newest_first):
     return conn.execute(stmt)
 
 
+@archive_reads.session
 @outside_read_family("event_list")
 def list_session_events(
     conn: Connection,

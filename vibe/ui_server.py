@@ -2213,6 +2213,36 @@ def _oauth_device_id() -> str:
     return getattr(g, "device_id_here", None) or request.cookies.get(REMOTE_OAUTH_DEVICE_COOKIE_NAME) or ""
 
 
+def _new_device_id(cloud, number: str | None = None) -> str:
+    """A number of this Avibe's own. It knows it again by the mark, also while nothing is written down about the browser.
+
+    The key is the one devices are filed under, as long as the pairing lasts: the one that signs changes when it is sealed."""
+    number = number or secrets.token_urlsafe(24)
+    signed = hmac.digest(cloud.session_secret.encode("utf-8"), f"known-device-number:v1:{number}".encode("utf-8"), "sha256")
+    return f"{number}.{_b64url_encode(signed[:16])}"
+
+
+def _own_device_id(config: V2Config) -> str:
+    """The number this browser brought, where it is one of this Avibe's; else "", and the browser gets a fresh one.
+
+    An address can have belonged to another Avibe before: what that one gave is not entered here. What counts: the mark, the
+    Desktop app, which makes a number of its own for each Avibe, and what stood here before there were marks. A store that
+    does not answer raises: it has not said no."""
+    from storage import known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import device_metadata
+
+    brought = _oauth_device_id()
+    marked = _new_device_id(resolve_remote_access(config)[0], brought.rpartition(".")[0] or "-")
+    if not brought or hmac.compare_digest(brought.encode("utf-8"), marked.encode("utf-8")):
+        return brought
+    ensure_sqlite_state()
+    older = known_devices.before_marks(get_cached_sqlite_engine())  # Also for the Desktop app's: before the first of them is entered.
+    desktop = device_metadata.describe(request.headers)["kind"] == "desktop_app"
+    return brought if desktop or known_devices.browser_hash(brought) in older else ""
+
+
 _DEVICE_PASS_SECONDS = 600
 
 
@@ -2238,12 +2268,13 @@ def _use_device_pass(config: V2Config, value: str) -> None:
     now = int(time.time())
     if not match or not now < int(match[2]) <= now + _DEVICE_PASS_SECONDS:
         return
-    token = _oauth_device_id() or secrets.token_urlsafe(24)
+    cloud = resolve_remote_access(config)[0]
     try:
+        token = _own_device_id(config) or _new_device_id(cloud)
         with get_cached_sqlite_engine().begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             browser = conn.scalar(select(known.c.browser).where(known.c.key == match[1])) or ""
-            expected = _device_pass(resolve_remote_access(config)[0].signing_secret, (match[1], browser), int(match[2]))
+            expected = _device_pass(cloud.signing_secret, (match[1], browser), int(match[2]))
             if hmac.compare_digest(value, expected) and known_devices.move(
                     conn, binding=remote_access.device_binding(config), key=match[1], from_browser=browser,
                     to_browser=known_devices.browser_hash(token), now=now):
@@ -2392,6 +2423,7 @@ def _redirect_to_vibe_cloud_login(
     *,
     next_target: Any | None = None,
 ):
+    from sqlalchemy.exc import SQLAlchemyError
     from vibe import remote_access
 
     cloud, custody = resolve_remote_access(config)
@@ -2417,8 +2449,15 @@ def _redirect_to_vibe_cloud_login(
     redirect_uri = _remote_access_oauth_redirect_uri(config)
     # Stable per-browser binding id: reuse the existing device cookie so it stays
     # consistent across the iOS authorize excursion (it is NOT regenerated per flow,
-    # unlike the handshake state), generating one only on first use.
-    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
+    # unlike the handshake state), generating one only on first use and in the place of
+    # one that another Avibe gave at this address.
+    try:
+        device_id = _own_device_id(config) or _new_device_id(cloud)
+        proves = True
+    except (OSError, SQLAlchemyError):
+        # Nothing is entered here, and it is asked again at the return. Until then it proves no browser to the handshake store.
+        device_id, proves = _oauth_device_id(), False
+    device_hash = _oauth_device_hash(cloud.signing_secret, device_id)
     # Persist the handshake server-side keyed by the state id, so the callback can
     # recover the PKCE secrets by the signed URL state even when the cookie desyncs
     # (iOS standalone PWA runs authorize in a separate in-app-browser context). The
@@ -2429,7 +2468,7 @@ def _redirect_to_vibe_cloud_login(
         nonce=nonce,
         code_verifier=code_verifier,
         next_target=next_target,
-        device_hash=_oauth_device_hash(cloud.signing_secret, device_id),
+        device_hash=device_hash if proves else None,
         redirect_uri=redirect_uri,
     )
     oauth_cookie = _make_oauth_cookie(
@@ -2440,6 +2479,7 @@ def _redirect_to_vibe_cloud_login(
             "code_verifier": code_verifier,
             "next": next_target,
             "redirect_uri": redirect_uri,
+            "device": device_hash,
             "exp": int(datetime.now().timestamp()) + REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS,
         },
     )
@@ -2524,12 +2564,11 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
         with engine.connect() as conn:
             done = known_devices.recorded(conn, sid)
         if not done:
-            token = _oauth_device_id()
+            token = _own_device_id(config)
             if not token:
                 # The same for every request of this session, however many arrive before the first cookie is stored.
-                secret = resolve_remote_access(config)[0].signing_secret
-                token = base64.urlsafe_b64encode(
-                    hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")).rstrip(b"=").decode("ascii")
+                cloud = resolve_remote_access(config)[0]
+                token = _new_device_id(cloud, _b64url_encode(hmac.digest(cloud.signing_secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")))
                 g.new_device_cookie = token
             with engine.connect() as conn:
                 if not try_reserve_write_lock(conn):
@@ -3213,7 +3252,12 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
-        _remember_device(config, identity)
+        # A legacy session's first device record must travel with its cookie.
+        # Wait for routing on possible cookie-free Show worker answers only.
+        if request.path.startswith("/show/"):
+            g.show_worker_fallback = _show_worker_fallback(request._request.scope, retired=False)
+        if getattr(g, "show_worker_fallback", None) is None:
+            _remember_device(config, identity)
         _note_direct_carrier(identity)
         if remote_access.session_needs_renewal(
             payload,
@@ -4018,7 +4062,7 @@ async def add_api_timing_headers(response: Response) -> Response:
 
 @app.after_request
 async def add_csrf_cookie(response: Response) -> Response:
-    if getattr(g, "mobile_device_route", False):
+    if getattr(g, "mobile_device_route", False) or isinstance(response, _RetiringShowWorker):
         return response
     return _ensure_csrf_cookie(response)
 
@@ -4184,6 +4228,41 @@ def _start_instance_address(*, binding_changed: bool = False) -> bool:
         return False
 
 
+class _RetiringShowWorker(Response):
+    """An update at the old URL, not an origin cleanup or a session refresh."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));\n"
+            "self.addEventListener('activate', e => e.waitUntil(self.registration.unregister()));\n",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+
+def _show_worker_fallback(scope: Any, *, retired: bool) -> Response | None:
+    """Prepare, but do not select, a complete answer before any cookie work."""
+    try:
+        req = FastAPIRequest(scope)
+        if req.method != "GET" or not re.fullmatch(r"/(?:show|p)/[^/]+/.+", scope["path"]):
+            return None
+        if [v.strip().lower() for v in req.headers.getlist("service-worker")] != ["script"]:
+            return None
+        if any(v.strip().lower() != "serviceworker" for v in req.headers.getlist("sec-fetch-dest")):
+            return None
+        if not retired and not (
+            getattr(req.state, "show_remote", False)
+            and instance_address.is_managed_name(_effective_normalized_host())
+            and getattr(g, "remote_session_payload", None)
+            and g.authorization_context.can_read_instance
+        ):
+            return None
+        return _RetiringShowWorker()
+    except Exception:
+        # Optional: never drop the ordinary answer on a construction failure.
+        return None
+
+
 class _InstanceAddressRoleMiddleware:
     """Give every request's Host its role before anything else sees the request.
 
@@ -4310,6 +4389,16 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
+        if path.startswith(("/show/", "/p/")):
+            worker = _show_worker_fallback(scope, retired=True)
+            if worker is not None:
+                if not await self._begin_cleanup(host):
+                    return False
+                try:
+                    await worker(scope, receive, send)
+                finally:
+                    instance_address.end_cleanup_response(host)
+                return True
         raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
         request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
         cookie_header = "; ".join(
@@ -4860,8 +4949,10 @@ def _observe_device_proof(response, config, *, session_cookie=None, identity=Non
 @app.after_request
 def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
-    if getattr(g, "remote_session_logout", False):
+    if getattr(g, "remote_session_logout", False) or isinstance(response, _RetiringShowWorker):
         return response
+    if getattr(g, "show_worker_fallback", None) is not None:
+        _remember_device(g.proof_config, g.remote_session_identity)
     if new_device_cookie := getattr(g, "new_device_cookie", None):
         _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
@@ -4893,7 +4984,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     if config is None or not config.remote_access.vibe_cloud.has_credential('session_secret'):
         return response
     from vibe import remote_access
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
     if not isinstance(renew, dict):
         return response
@@ -4915,8 +5006,12 @@ def renew_remote_access_cookie(response: Response) -> Response:
         path="/",
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
-    if device_id := _oauth_device_id():
-        _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
+    if not new_device_cookie:
+        try:
+            if device_id := _own_device_id(config):
+                _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
+        except (OSError, SQLAlchemyError):
+            pass  # It is renewed with the next one.
     return response
 
 
@@ -5038,6 +5133,10 @@ def handle_exception(e):
     from storage.migrations import ServiceUpdatePending
     from vibe.authorization import InstanceAuthorizationError
 
+    from storage.session_archive import ArchiveUnavailable
+    if isinstance(e, ArchiveUnavailable):
+        return _coded_error_response(e.code, e.code, 503, session_id=e.session_id,
+                                     affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
     if device_channel_release.SHIPS_V1:
@@ -10901,6 +11000,7 @@ def remote_access_auth_callback():
         code_verifier = cookie_state["code_verifier"]
         handshake_nonce = cookie_state.get("nonce")
         next_target = cookie_state.get("next")
+        began_with = cookie_state.get("device") or (store_record or {}).get("device_hash")
         redirect_uri = str(cookie_state.get("redirect_uri") or cloud.redirect_uri)
     elif store_record is not None and _oauth_store_record_device_bound(cloud.signing_secret, store_record):
         # Store-fallback for the iOS standalone PWA case, where the handshake cookie's
@@ -10913,6 +11013,7 @@ def remote_access_auth_callback():
         code_verifier = store_record["code_verifier"]
         handshake_nonce = store_record.get("nonce")
         next_target = store_record.get("next")
+        began_with = store_record["device_hash"]
         redirect_uri = str(store_record.get("redirect_uri") or cloud.redirect_uri)
     else:
         # Neither the cookie nor the server-side store yielded the handshake.
@@ -10932,6 +11033,11 @@ def remote_access_auth_callback():
         # recovering the original destination from the signed state when possible.
         next_target = url_state.get("next") if url_state else "/"
         return _oauth_callback_error_response("invalid_oauth_state", next_target=next_target)
+    # The number this sign-in began with is entered, and no other that came into the browser meanwhile: then it begins once more, by itself.
+    # An older version's start may not have said it.
+    if began_with and not hmac.compare_digest(str(began_with), _oauth_device_hash(cloud.signing_secret, _oauth_device_id())) and (
+            once_more := _restart_vibe_cloud_login_from_state(config, url_state_token)) is not None:
+        return once_more
     try:
         result = remote_access.exchange_oauth_code(
             config,
@@ -10951,8 +11057,8 @@ def remote_access_auth_callback():
     if claims.get("nonce") != handshake_nonce:
         return _oauth_callback_error_response("invalid_oauth_nonce", next_target=next_target)
     from vibe.account_session_revoke import verified_reference
-    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
     try:
+        device_id = _own_device_id(config) or _new_device_id(cloud)
         session_cookie = remote_access.make_session_cookie(
             config,
             str(claims.get("email", "")),
@@ -22486,6 +22592,10 @@ async def serve_private_show_page(session_id, asset_path):
             if markdown_requested:
                 return _show_page_markdown_error_response("forbidden", 403)
             return _show_page_access_forbidden_response()
+        # Only this store result proves absence. A runtime 404 or unknown
+        # public share can be indistinguishable from a deliberate denial.
+        if exc.code == "show_page_not_found" and getattr(g, "show_worker_fallback", None) is not None:
+            return g.show_worker_fallback
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()

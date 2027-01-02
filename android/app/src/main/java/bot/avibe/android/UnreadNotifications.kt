@@ -145,7 +145,7 @@ internal class UnreadNotifications(
     companion object {
         const val OPEN_REPLY = "bot.avibe.android.OPEN_LOCAL_REPLY"
         private const val OPEN_TOKEN = "local_reply_token"
-        private const val CHANNEL_ID = "unread_replies"
+        const val CHANNEL_ID = "unread_replies"
         private const val NOTIFICATION_ID = 1
         private const val TEST_NOTIFICATION_ID = 2
     }

@@ -536,14 +536,15 @@ export function VoiceWeakConnectionBanner({ className }: { className?: string })
 export interface ComposerProps {
   /** Fired with the trimmed text (+ ready attachments) when the user sends.
    *  Return (or resolve to) ``false`` to signal the send couldn't start, so the
-   *  box keeps the text + attachments. */
+   *  box keeps the text + attachments. ``'kept'``: it did not go either, and the
+   *  caller gives it back itself, under the message begun since. */
   onSend: (
     text: string,
     attachments?: ComposerAttachment[],
     references?: MentionReference[],
     /** Set on spoken messages (``{ input: 'voice' }`` plus optional ``held_revision`` when supplied). */
     metadata?: Record<string, unknown>,
-  ) => boolean | void | Promise<boolean | void>;
+  ) => boolean | 'kept' | void | Promise<boolean | 'kept' | void>;
   /** A turn is running: the box says so, and a message may wait for it. Ignored while
    *  ``disabled`` (see the ``busyControls`` note in the body). */
   busy?: boolean;
@@ -572,6 +573,8 @@ export interface ComposerProps {
   disabled?: boolean;
   /** Keep a retained draft editable while an uncertain send is inspected. */
   sendDisabled?: boolean;
+  /** The page draws a spoken message that is on its way to the server now. */
+  drawsSent?: boolean;
   /** Override the row container — e.g. a narrower max-width on the home canvas. */
   className?: string;
   /** ``inline`` (default): one row — Attach and Voice, the input, Send.
@@ -714,6 +717,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   busySendsNow = false,
   disabled = false,
   sendDisabled = false,
+  drawsSent = false,
   className,
   layout = 'inline',
   actions,
@@ -2220,7 +2224,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         releaseCounters();
       },
       send: async (text: string, metadata: VoiceMessageMetadata) => {
-        let started: boolean | void;
+        let started: boolean | 'kept' | void; // A spoken one is never `kept`: its take keeps the words.
         try {
           // Read the newest `onSend` at dispatch time so a queued voice take in a pending topic
           // sends through the adopted real-session handler once take 1 finishes topic creation.
@@ -2772,11 +2776,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     try {
       // If the caller reports the send couldn't start (home no-project nudge),
       // restore the prompt + attachments for retry — unless the user typed anew.
-      let started: boolean | void;
+      // `kept`: it did not go, and the page itself puts it back under what was typed since.
+      let started: boolean | 'kept' | void;
       try {
         started = await onSend(submitted, sent, useMentions ? sentRefs : undefined,
           inputSurface ? { input_surface: inputSurface } : undefined);
-        if (started !== false) standbySurfaceRef.current?.nudge();
+        if (started !== false && started !== 'kept') standbySurfaceRef.current?.nudge();
       } catch {
         showToast(t('chat.compose.sendFailed'), 'error');
         started = false;
@@ -2825,7 +2830,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           const notifyDraft = adoptedNow ? onDraftChangeRef.current : onDraftChange;
           notifyDraft?.(submitted);
         }
-      } else {
+      } else if (started !== 'kept') {
         void nativeHapticImpact('light');
         for (const attachment of sent) {
           if (stagedUrlsRef.current.delete(attachment.url)) URL.revokeObjectURL(attachment.url);
@@ -3202,6 +3207,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       to={holdTarget}
       attachments={readyAttachments.map((attachment) => attachment.name)}
       onEditFirst={putHeardInDraft}
+      drawsSent={drawsSent}
       pending={{
         target: voiceKeepTarget,
         onInsert: insertKeptVoiceText,

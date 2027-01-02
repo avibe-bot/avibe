@@ -110,6 +110,8 @@ def caller_for_pid(pid: int) -> Caller:
     roots = _roots()
     if any(each.pid in roots for each in line):
         return Caller(name, "started by Avibe", session)
+    if _is_connector(line):
+        return Caller(name, "Avibe's connector", session)
     if session:
         return Caller(name, "carries a Session", session)
     if _leader_is_ours(pid, roots):
@@ -117,6 +119,40 @@ def caller_for_pid(pid: int) -> Caller:
     if _kept_with_ours(process, roots):
         return Caller(name, "kept with Avibe by the system")
     return Caller(name)
+
+
+def _is_connector(line: list[psutil.Process]) -> bool:
+    """Whether one of these is the connector of remote access. Avibe starts it, and it outlives a restart of Avibe.
+
+    After that restart it has no parent among the roots and carries no mark, and it is no person: what comes through it comes from
+    elsewhere. The listener knows it already (``vibe/local_origin.py``), and this asks what that asks, from the same records: the
+    number with the start written beside it in the record; and the program file, Avibe's own copy, the one the record names or the
+    one the settings name. A number whose recorded start is another program's by now is none. What the record says comes first: it
+    costs no look at a file or at the settings.
+    """
+    from vibe import local_origin
+
+    local_origin._prepare()
+    unread: list = []
+    hints, _ = local_origin._generation(unread, settings=False)
+    for process in line:
+        starts, _, tokens = hints.get(process.pid, ((), None, ()))
+        try:
+            # As at the listener: where the system's own start is recorded, the wall clock is not asked as well.
+            if (tokens and getattr(process, "_ident", (None, None))[1] in tokens) or any(
+                abs(process.create_time() - started) <= local_origin._START_SLACK for started in starts
+            ):
+                return True
+        except (psutil.Error, OSError, ValueError):
+            continue
+    programs = local_origin._Binaries(local_origin._generation(unread)[1], unread.append)
+    for process in line:
+        try:
+            if programs.matches(os.path.normcase(process.exe())):
+                return True
+        except (psutil.Error, OSError, ValueError):
+            continue  # It does not let us look: what cannot be seen is not taken for the connector.
+    return False
 
 
 def agent_at_terminal() -> bool:

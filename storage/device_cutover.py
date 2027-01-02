@@ -911,6 +911,9 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
     with _not_ready():
         with _serving_main_sql():
             db = _registry_transaction(registry)
+            # A committed handover may be waiting for the OS to release the
+            # old directory. No new producer may enter the condemned pool.
+            _require(not db.execute("SELECT 1 FROM state_meta WHERE key='device.health.handover.v1'").fetchone())
             record = _completed_main(db)
             main, old = _paired_paths(db, record)
         cut, file = record['cut'], record['file']

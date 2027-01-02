@@ -85,7 +85,8 @@ A bare `code+state` callback URL must not log a *different* browser in. The
 store-fallback is therefore bound to a **stable per-browser device cookie**
 (`__Host-vibe_oauth_device`):
 
-- The login redirect sets it once (reused on later flows, 180-day TTL). Unlike the
+- The login redirect sets it once (reused on later flows, 180-day TTL; one that another Avibe gave at this
+  address is replaced first, `docs/plans/new-device-sign-in.md`). Unlike the
   per-flow handshake *state*, it is not regenerated per `GET /`, so it stays
   consistent across the iOS authorize excursion.
 - The handshake record stores `hmac(session_secret, device_id)`. The callback's

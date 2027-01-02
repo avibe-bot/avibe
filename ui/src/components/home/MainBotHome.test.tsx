@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
-import { type ComponentType } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { type ComponentType, useImperativeHandle } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   loadHomeGuide: vi.fn<() => Promise<ComponentType<GuideProps>>>(),
   reportNativePageReloadReason: vi.fn(),
   apiFetch: vi.fn(),
+  setDraft: vi.fn(),
   composerProps: null as ComposerProps | null,
   api: {
     getVersion: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock('../../lib/apiFetch', () => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
@@ -89,14 +90,15 @@ vi.mock('../workbench/AgentRoutePicker', () => ({
 }));
 
 vi.mock('../workbench/Composer', () => ({
-  Composer: (props: ComposerProps) => {
+  Composer: ({ ref, ...props }: ComposerProps & { ref?: React.Ref<unknown> }) => {
     mocks.composerProps = props;
+    useImperativeHandle(ref, () => ({ setDraft: mocks.setDraft }));
     return <div data-testid="home-composer" />;
   },
 }));
 
 vi.mock('./HomeAsks', () => ({
-  HomeAsks: () => <div data-testid="home-asks" />,
+  HomeAsks: ({ onAsk }: { onAsk: (ask: string) => void }) => <button type="button" data-testid="home-asks" onClick={() => onAsk('a suggestion')} />,
 }));
 
 vi.mock('./homeCopy', () => ({
@@ -267,5 +269,47 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
       text: 'Spoken home',
       metadata: { input: 'voice' },
     });
+  });
+
+  it('takes no suggestion while a message is on its way, whose words may come back into the box', async () => {
+    mocks.setDraft.mockReset();
+    mocks.loadHomeGuide.mockResolvedValueOnce(() => null);
+    let answer!: (response: Response) => void;
+    mocks.apiFetch.mockReturnValue(new Promise<Response>((resolve) => { answer = resolve; }));
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <RouteSurfaceActiveContext.Provider value><MainBotHome /></RouteSurfaceActiveContext.Provider>
+      </MemoryRouter>,
+    );
+    let sending!: Promise<unknown>;
+    act(() => { sending = Promise.resolve(mocks.composerProps!.onSend('Hello main')); });
+    fireEvent.click(screen.getByTestId('home-asks'));
+    expect(mocks.setDraft).not.toHaveBeenCalled();
+    await act(async () => {
+      answer(Response.json({ error: 'bad_request_shape' }, { status: 400 }));
+      await sending;
+    });
+    fireEvent.click(screen.getByTestId('home-asks'));
+    expect(mocks.setDraft).toHaveBeenCalledWith('a suggestion');
+  });
+
+  it.each([
+    [{ error: 'bad_request_shape' }, undefined, 'chat.compose.sendFailed'],
+    [null, undefined, 'chat.compose.sendFailed'],
+    [{ error: { code: 'x_y', message: 'The file is too large.' } }, { input: 'voice' }, 'The file is too large.'],
+    // The card of a spoken message says it itself.
+    [{ error: 'bad_request_shape' }, { input: 'voice' }, null],
+  ])('says in words that a message was refused, never the name the program has for it: %j %j', async (body, metadata, words) => {
+    mocks.loadHomeGuide.mockResolvedValueOnce(() => null);
+    mocks.apiFetch.mockResolvedValue(body ? Response.json(body, { status: 400 }) : new Response('<html>', { status: 404 }));
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <RouteSurfaceActiveContext.Provider value><MainBotHome /></RouteSurfaceActiveContext.Provider>
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await expect(mocks.composerProps!.onSend('Hello main', [], undefined, metadata)).resolves.toBe(false);
+    });
+    expect(screen.queryByRole('alert')?.textContent ?? null).toBe(words);
   });
 });

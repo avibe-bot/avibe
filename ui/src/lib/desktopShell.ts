@@ -19,6 +19,9 @@ declare global {
      *  versions its window checks have passed on, signed with the sandbox association. A display
      *  capability, not a security decision. */
     readonly __AVIBE_DESKTOP_VAULT_PASSKEY__?: true;
+    /** The macOS shell serves the vault sandbox's page itself: the build hashes of the releases it
+     *  carries, empty when it cannot serve any. Without it the page comes from the network. */
+    readonly __AVIBE_DESKTOP_VAULT_PAGES__?: readonly string[];
     /** The shell brings its main window forward on the Workbench's request (`focus_main_window`). */
     readonly __AVIBE_DESKTOP_FOCUS__?: true;
     /** The shell owns App Lock and answers `app_lock_status` / `app_lock_set_policy` on the
@@ -104,6 +107,12 @@ export function canConfigureDesktopPet(): boolean {
  */
 export function canRunDesktopVaultPasskey(): boolean {
   return isDesktopShell() && window.__AVIBE_DESKTOP_VAULT_PASSKEY__ === true;
+}
+
+/** The sandbox releases this shell serves itself, or null where the sandbox comes from the network. */
+export function desktopVaultPages(): readonly string[] | null {
+  const pages = isDesktopShell() ? window.__AVIBE_DESKTOP_VAULT_PAGES__ : undefined;
+  return Array.isArray(pages) ? pages : null;
 }
 
 /** Probe the native desktop notification settings contract before rendering its switch. */

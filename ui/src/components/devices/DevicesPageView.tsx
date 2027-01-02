@@ -20,6 +20,8 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 import { KeptTail } from '../ui/kept-tail';
+import { DEVICE_STORAGE_WAITING_KEY } from '@/lib/restartAvibeSentence';
+import { RestartAvibeSentence } from '../RestartAvibeSentence';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
@@ -388,12 +390,14 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   const on = reach.state === 'on';
   const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';
+  // The switch is on: what the line asks for begins with turning it off.
+  const stuck = reach.state === 'paused' && reach.stuck === true;
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
   const hasNativeRouteSlot = showRouteBand || showRouteSkeleton;
   const onDirectOrRelay = showRouteBand && thisDeviceRoute?.using.kind !== 'tunnel';
   const status = reach.state === 'paused'
-    ? t('devices.reach.paused')
+    ? t(stuck ? 'devices.reach.stuck' : 'devices.reach.paused')
     : down
       ? t('devices.reach.down')
       : reach.tunnel === 'unknown'
@@ -415,7 +419,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
           <IconTile tone={on && !down && !damaged ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
-            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
+            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged && !stuck ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
             <div
               className={hasNativeRouteSlot
                 ? 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-relaxed text-muted'
@@ -425,7 +429,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
               {reach.account && <span aria-hidden className={hasNativeRouteSlot ? undefined : 'max-md:hidden'}>{t('devices.dot')}</span>}
               {damaged
                 ? <span className="text-destructive-ink">{t('devices.reach.held.statusDamaged')}</span>
-                : <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
+                : <span className={down || stuck || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
             </div>
           </div>
         </div>
@@ -439,14 +443,14 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           {down && !damaged && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
-            enabled={on}
+            enabled={on || stuck}
             disabled={reach.busy || (damaged && !on)}
-            onClick={() => actions.onRemoteAccessChange?.(!on)}
+            onClick={() => actions.onRemoteAccessChange?.(!(on || stuck))}
             label={t('devices.reach.title')}
           />
         </div>
       </div>
-      {reach.state === 'paused' && !damaged && ownStay ? (
+      {reach.state === 'paused' && !damaged && !stuck && ownStay ? (
         <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
       ) : null}
       {showRouteBand && thisDeviceRoute && (
@@ -854,8 +858,8 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, storageWaiting = false, proposed, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
+function AddDevice({ kind, host, account, inline = false, restart = false, owner = false, computerOnly = false, storageWaiting = false, proposed, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; owner?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
   proposed?: DevicesProposal['addOption']; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
@@ -891,7 +895,11 @@ function AddDevice({ kind, host, account, inline = false, restart = false, compu
       {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
           unmoved at its start. */}
       {proposed ? <div className="mt-4">{proposed.body}</div> : <>
-      {restart && effectiveKind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
+      {restart && effectiveKind === 'iphone' && (
+        <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">
+          <RestartAvibeSentence fallback={t('errors.restart_to_link_phone')} linkable={owner} />
+        </p>
+      )}
       <div className={`${computerOnly ? 'mt-2' : 'mt-4'} flex flex-col gap-5 md:flex-row md:items-start`}>
         {effectiveKind === 'computer' ? (
           <div className="flex shrink-0 flex-col gap-2 md:w-[132px]">
@@ -1211,7 +1219,11 @@ export function DevicesPageView({
       {deviceStorage?.state === 'waiting' && deviceStorage.next && (
         /* ui/design: settings/devices/storage-waiting-phone */
         <Notice tone="plain">
-          <KeptTail text={deviceStorage.next} />
+          <RestartAvibeSentence
+            fallback={deviceStorage.next}
+            linkable={owner && deviceStorage.key === DEVICE_STORAGE_WAITING_KEY}
+            keepTail
+          />
         </Notice>
       )}
       {deviceStorage?.state === 'unusable' && deviceStorage.next && (
@@ -1280,13 +1292,13 @@ export function DevicesPageView({
           ) : (
             <p className="px-5 py-3 text-[12px] text-muted">{t(list === 'loading' ? 'common.loading' : 'devices.list.empty')}</p>
           ))}
-          {owner && (reach.state === 'off' || reach.state === 'paused') && mine.length === 1 && onlyHost && (
+          {owner && (reach.state === 'off' || (reach.state === 'paused' && !reach.stuck)) && mine.length === 1 && onlyHost && (
             <p className="px-5 py-3 text-[12px] text-muted">{t('devices.list.emptyOff')}</p>
           )}
           {on && onlyHost && (
             <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
               <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-              <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
+              <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />
             </div>
           )}
           {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -1359,7 +1371,7 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
+      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />}
       {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />

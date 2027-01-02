@@ -75,6 +75,32 @@ def test_unit_shard_has_an_outer_deadline_without_weakening_failure_propagation(
     assert all(not step.get("continue-on-error") for step in shard["steps"])
 
 
+def test_unit_shard_rejects_opus_skips_even_when_pytest_succeeds(tmp_path: Path) -> None:
+    from scripts.ci_device_opus import check_reports
+
+    steps = _jobs()["unit-test-shards"]["steps"]
+    install, = [s for s in steps if "libopus0" in s.get("run", "")]
+    run, = [s for s in steps if "scripts/ci_unit_test_lanes.py" in s.get("run", "")]
+    check, = [s for s in steps if s.get("run") == "python -I scripts/ci_device_opus.py ci-junit"]
+    assert steps.index(install) < steps.index(run) < steps.index(check)
+    assert "if" not in install and "if" not in check
+
+    (tmp_path / "ok.xml").write_text(
+        '<testsuite><testcase classname="tests.test_device_listener"><skipped message="macOS only"/></testcase>'
+        '<testcase classname="tests.scenarios.auth_setup.test_auth_setup_scenarios">'
+        '<skipped message="no libopus resolvable here without a child process"/></testcase></testsuite>'
+    )
+    check_reports(tmp_path)
+    (tmp_path / "voice.xml").write_text(
+        '<testsuite><testcase classname="tests.test_device_streaming_speech_contract" name="test_stream">'
+        '<skipped message="no libopus on this machine"/></testcase>'
+        '<testcase classname="tests.test_voice_codec_runtime" name="test_codec">'
+        '<skipped message="libopus found by name only"/></testcase></testsuite>'
+    )
+    with pytest.raises(SystemExit, match="Missing Opus skipped 2 device tests"):
+        check_reports(tmp_path)
+
+
 @pytest.mark.parametrize("phase", ["collection", "test", "shutdown"])
 def test_unit_file_watchdog_dumps_stacks_and_continues_fail_closed(tmp_path: Path, phase: str) -> None:
     sources = {
@@ -1102,7 +1128,9 @@ def test_ios_app_builds_carry_their_webcredentials_domains() -> None:
 
     avibe.bot is the account passkey's relying party, used natively.
     sandbox.avibe.bot is the Protected Vault passkey's, used by the sandbox in
-    the web view. Simulator CI builds without signing, so a configuration that
+    the web view. *.avibe.bot covers each Avibe's own address, the relying party
+    of the passkey that lets in a new device; its association file is the one of
+    avibe.bot. Simulator CI builds without signing, so a configuration that
     loses one still passes there while that passkey fails on a device. Each
     host's apple-app-site-association lists this app.
     """
@@ -1114,6 +1142,7 @@ def test_ios_app_builds_carry_their_webcredentials_domains() -> None:
         "com.apple.developer.associated-domains": [
             "webcredentials:avibe.bot",
             "webcredentials:sandbox.avibe.bot",
+            "webcredentials:*.avibe.bot",
         ],
         "com.apple.security.application-groups": ["group.bot.avibe.ios"],
         "keychain-access-groups": [
@@ -2769,6 +2798,7 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert staged.resolve().is_relative_to(staged_root.resolve())
     assert not (staged / "target").exists() and not (staged / "node_modules").exists()
     assert (staged_root / "ui/src/i18n/en.json").is_file()
+    assert (staged_root / "vibe/data/vault_sandbox_release.json").is_file()
     assert (staged_root / "ui/src/i18n/zh.json").is_file()
     assert (staged / "src-tauri/examples/dsmoke_runner.rs").is_file()
     assert not (ROOT / "desktop/src-tauri/examples/dsmoke_runner.rs").exists()
@@ -3538,7 +3568,9 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
         win_update = find_indices(records, lambda r: r["tool"] == "test-windows-update.ps1")
 
         if runner_os == "macOS":
-            assert len(vault_probes) == 3, matrix_os
+            assert len(vault_probes) == 6, matrix_os
+            pages = [a.partition("=")[2] for i in vault_probes for a in records[i]["argv"] if a.startswith("AVIBE_VAULT_WINDOW_PROBE_PAGE=")]
+            assert sorted(pages) == ["carried", "none", "used"], matrix_os
             assert sdk_check and retired_probe and show_probe, matrix_os
             assert (bool(composer_probe)) == (matrix_os == "macos-26"), matrix_os
             composer_prebuild = find_indices(

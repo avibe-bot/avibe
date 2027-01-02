@@ -63,6 +63,41 @@ def test_controller_import_overlaps_one_joined_config_read(monkeypatch, failure)
     read.assert_called_once_with(config)
 
 
+def test_transport_code_not_clients_overlaps_runtime_config(monkeypatch):
+    import importlib
+    from config.platform_registry import PlatformDescriptor
+
+    started, loaded = threading.Event(), threading.Event()
+    config = SimpleNamespace(enabled_platforms=lambda: ['wechat', 'lark', 'avibe'])
+    runtime = SimpleNamespace(enabled_platforms=lambda: [])  # Both transports paused.
+    requested = []
+    original = importlib.import_module
+
+    def resolve(source):
+        assert source is config
+        started.set()
+        assert loaded.wait(20), 'waited for config before importing transport code'
+        return runtime
+
+    def load(name, *args, **kwargs):
+        if name in {'modules.im.wechat', 'modules.im.feishu', 'modules.im.discord',
+                    'modules.im.slack', 'modules.im.telegram', 'modules.im.avibe'}:
+            requested.append((name, threading.current_thread(), started.wait(5)))
+            if name == 'modules.im.wechat':
+                raise ImportError('paused transport unavailable')
+            loaded.set()
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(system_secrets, 'controller_config', resolve)
+    monkeypatch.setattr(importlib, 'import_module', load)
+    create = Mock(side_effect=AssertionError('created a client before resolving runtime config'))
+    monkeypatch.setattr(PlatformDescriptor, 'create_client', create)
+    _, result = main._load_controller(config, logging.getLogger(__name__))
+    assert result is runtime
+    assert requested == [(name, threading.main_thread(), True) for name in ('modules.im.wechat', 'modules.im.feishu')]
+    create.assert_not_called()
+
+
 def test_storage_refusal_never_resolves_credentials(monkeypatch):
     from core import managed_skills, process_diagnostics
 

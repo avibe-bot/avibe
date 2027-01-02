@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 
 import { useApi, type VaultSecret } from '@/context/ApiContext';
 import { getVaultSandboxClient, openVaultAuthorizationWindow } from './vaultSandboxClient';
-import { useVaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { refusedWindowReason, useVaultPasskeyHandoff } from './vaultBrowserHandoff';
 import { setupVaultDurably } from './useProtectedVault';
 import { POLICY_DOWNGRADE_OP, policyFailureFromSandbox, turnOffAskBeforeSigning, type PolicyTurnOffFailure } from './vaultSigningPolicy';
 
@@ -84,7 +84,7 @@ export function useAskTurnOff(target: { name: string; account?: number }, enable
     // there is no confirmation: say the browser blocked it and ask nothing of the server.
     const authorizationWindow = openVaultAuthorizationWindow('policy');
     if (!authorizationWindow) {
-      setAttempt({ key: started, id, phase: 'done', failure: 'popup_blocked' });
+      setAttempt({ key: started, id, phase: 'done', failure: refusedWindowReason() });
       return;
     }
     setAttempt({ key: started, id, phase: 'working' });
