@@ -186,6 +186,7 @@ class RelayDouble:
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
+        self.deleted = set()
         self.owned = None  # Whose they are: {Avibe: person}. None: a build that cannot say which are his.
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
         self.outgoing = None  # Ordinary mail that went out: {letter_id: [whose, call, state, reason, number, change]}. None: not for them.
@@ -288,6 +289,12 @@ class RelayDouble:
         if transfer:
             self.barred[name] = self.devices[name]
             self.state[name] = uuid4().hex
+
+    def delete(self, name):
+        """Its entry at avibe.bot. What waits for it goes with it, and nobody is told."""
+        self.keys.pop(name, None), self.registered.pop(name, None)
+        self.rows = {key: row for key, row in self.rows.items() if row.to != name}
+        self.deleted.add(name)
 
     def visible(self, name):
         for key, (owner, item) in list(self.notes.items()):
@@ -500,6 +507,9 @@ class RelayDouble:
             if self.owned is None:
                 return 404, {"error": "not_found"}
             return 200, {"avibes": sorted(other for other in self.keys if other != name and self.live(other) and self.owned.get(other) == self.owned[name])}
+        if action == "gone":  # Rules of avibe-backend's lib/mail/gone.ts.
+            assert body.keys() == {"avibes"} and 0 < len(body["avibes"]) <= 64
+            return 200, {"gone": sorted(set(body["avibes"]) & self.deleted)}
         if action == "lookup":
             return self.apply_lookup(body)
         if action == "report":  # Rules of avibe-backend's lib/mail/report.ts.

@@ -1505,6 +1505,56 @@ async def test_source_add_wait_for_a_routine_engine_swap_is_bounded(tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["reopened", "too long", "withdrawn"])
+async def test_a_save_waits_out_a_routine_engine_swap_before_the_lock_of_the_requests(tmp_path, monkeypatch, ends):
+    """A route saved in the seconds of a swap said engine_down. Waiting under the lock would hold up every model request."""
+    import vibe.model_hub_runtime.adapter as adapter_module
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+    from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
+
+    monkeypatch.setattr(adapter_module, "ENGINE_OPERATION_ORDERS_WAIT_SECONDS", 0.05 if ends == "too long" else 5)
+
+    class GatedAdapter(FakeAdapter):
+        lifecycle = None
+        wait_out_routine_swap = adapter_module.CLIProxyEngineAdapter.wait_out_routine_swap
+
+        def __init__(self):
+            super().__init__()
+            self._engine_admission = EngineAdmission()
+            self.withdrawn = self._engine_admission.withdrawn
+
+        def engine_release(self):
+            return "fixture-release"
+
+        @engine_operation
+        async def sync_sources(self, bindings):
+            return await super().sync_sources(bindings)
+
+    service, store, adapter = _service(tmp_path, GatedAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001", "src_second001"), model)
+    gate = adapter._engine_admission
+    gate.close("engine_updating")
+    save = asyncio.create_task(dispatch_model_hub_rpc(
+        service, "add_custom_model", {"source_id": "src_first0001", "model": {"model_id": "one-more", "reasoning_efforts": []}}))
+    if ends == "reopened":
+        await asyncio.sleep(0.02)
+        assert not save.done() and not service._mutation_lock.locked()
+        assert await asyncio.wait_for(dispatch_model_hub_rpc(service, "list_sources", {}), 2)  # Reading goes on.
+        gate.reopen()
+    elif ends == "withdrawn":
+        await asyncio.sleep(0.02)
+        gate.close("engine_withdrawn")
+    if ends == "reopened":
+        await asyncio.wait_for(save, 2)
+    else:
+        with pytest.raises(ModelHubError) as error:
+            await asyncio.wait_for(save, 2)
+        assert error.value.code == "engine_down"
+    assert ("one-more" in [model.id for model in store.config.sources[0].models]) is (ends == "reopened")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["off", "withdrawn"])
 async def test_no_wait_for_disabled_or_withdrawn_engine(tmp_path, caplog, state):
     service, store, adapter = _service(tmp_path, _StartingAdapter())

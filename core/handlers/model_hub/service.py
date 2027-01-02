@@ -1209,6 +1209,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # and a restart rediscovers stale Sources one tick after startup.
         self._background_discovery_checked: dict[str, datetime] = {}
         self.on_verified_route_inference: Callable[[str, str, datetime], Awaitable[None]] | None = None
+        self.on_source_recovered: Callable[[str, str], Awaitable[None]] | None = None  # The Source and its model.
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
@@ -8780,6 +8781,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     agent=backend, kind="recover", model_id=model_id,
                     reason="recovery", to_source=source.id, to_label=source.display_name, now=self.now(),
                 )
+        if recovered and self.on_source_recovered is not None:
+            try:
+                await self.on_source_recovered(source_id, target)
+            except Exception:
+                logger.exception("Could not free the chats that wait for a recovered Source")
 
     @staticmethod
     def _verified_recovery_outcome(outcome: RawCallOutcome) -> bool:
@@ -11004,14 +11010,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
     ) -> QuotaCutEvidence | None:
         """What the request's own attempt proved, else the wait that stands: after a person's question, and where its own
-        attempt broke off while another request's refusal put the route to rest (Claude Code asks for a title beside the answer)."""
+        attempt broke off while another request's refusal put the route to rest (Claude Code asks for a title beside the answer).
+        Where the last one it asked is out of quota and one before it is only away, it waits for that one."""
 
-        if pending is None or (attempted is not None and not pending.asked):
+        if pending is None or (attempted is not None and attempted.away and not pending.asked):
             return attempted
-        return quota_cut_or_none(
+        standing = quota_cut_or_none(
             lambda: blocked_quota_cut(resolution, self.recovery),
             context=f"backend={resolution.backend} model={resolution.requested_model}",
         )
+        if attempted is None or pending.asked or (standing is not None and standing.away):
+            return standing
+        return attempted
 
     async def _person_may_ask(self, request: object, hops: tuple[ExactHopInspection, ...]) -> PersonQuestion | None:
         """The resting Source a person's message asks once, before its known reset (docs/plans/quota-auto-continue.md).

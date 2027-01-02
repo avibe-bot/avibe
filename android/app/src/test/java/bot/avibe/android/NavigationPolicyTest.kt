@@ -166,4 +166,19 @@ class NavigationPolicyTest {
             assertFalse(url, isExternalAppUrl(url))
         }
     }
+
+    @Test
+    fun `account pages allow terms and privacy with the app language pinned`() {
+        assertEquals(setOf("privacyPolicy", "termsOfUse", "accountDeletion"), MobileOnboardingView.ACCOUNT_PAGES)
+        assertEquals("https://avibe.bot/terms?lang=zh", accountPageUrl("https://avibe.bot", "termsOfUse", "zh"))
+        assertEquals("https://avibe.bot/terms?lang=zh", accountPageUrl("https://avibe.bot", "termsOfUse", "ZH"))
+        assertEquals("https://avibe.bot/terms?lang=en", accountPageUrl("https://avibe.bot", "termsOfUse", "en"))
+        assertEquals("https://avibe.bot/terms?lang=en", accountPageUrl("https://avibe.bot", "termsOfUse", "fr"))
+        assertEquals("https://avibe.bot/terms?lang=en", accountPageUrl("https://avibe.bot", "termsOfUse", null))
+        assertEquals("https://avibe.bot/privacy?lang=zh", accountPageUrl("https://avibe.bot", "privacyPolicy", "zh"))
+        assertEquals("https://avibe.bot/privacy?lang=en", accountPageUrl("https://avibe.bot", "privacyPolicy", "en"))
+        assertEquals("https://avibe.bot/account/delete", accountPageUrl("https://avibe.bot", "accountDeletion", "zh"))
+        assertEquals("https://avibe.bot/account/delete", accountPageUrl("https://avibe.bot", "accountDeletion", "en"))
+        assertNull(accountPageUrl("https://avibe.bot", "unknown", "en"))
+    }
 }

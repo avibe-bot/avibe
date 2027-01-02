@@ -281,7 +281,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
         : typeof dialog.holdDays === 'number'
           ? t('devices.rebind.asNewCloud.loseNameDays', { host: domain, count: dialog.holdDays })
           : t('devices.rebind.asNewCloud.loseNamePlain', { host: domain }))
-      : unbindNameKeptText(t, domain, date, dialog.holdDays);
+      : unbindNameKeptText(t, domain, date);
     return (
       <Dialog open onOpenChange={(open) => { if (!busy) close(open); }}>
         <DialogContent

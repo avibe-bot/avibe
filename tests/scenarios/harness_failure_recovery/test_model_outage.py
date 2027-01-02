@@ -456,7 +456,7 @@ async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch,
     spec = context.platform_specific
     assert not spec["vibey_resume"] and spec["delivery_source"] == "harness"
     wire = AgentInputMetadata(harness_source=harness_label(spec)).render(body, None)
-    assert wire.startswith("[Harness: continuation after a quota stop, 20")
+    assert wire.startswith("[Harness: continuation after a cut, 20")
     assert "the quota of Fixture ran out" in wire and "one external effect" not in wire
     with engine.connect() as conn:
         assert not deliveries.get_delivery_by_dedupe(conn, f"quota:{sid}")

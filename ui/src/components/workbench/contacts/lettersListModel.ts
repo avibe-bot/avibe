@@ -18,13 +18,14 @@ export const EXCHANGED_STATE_KEYS = {
   keyReplaced: 'contacts.mailFriends.exchanged.keyReplaced',
   keyChanged: 'contacts.mailFriends.exchanged.keyChanged',
   expired: 'contacts.mailFriends.exchanged.expired',
+  avibeGone: 'contacts.mailFriends.exchanged.avibeGone',
   notSent: 'contacts.mailFriends.exchanged.notSent',
   unknown: 'contacts.mailFriends.exchanged.unknown',
 } as const satisfies Record<ExchangedLetterState, string>;
 
 /** It did not arrive, and will not by itself. */
 export const NOT_DELIVERED: ReadonlySet<ExchangedLetterState> = new Set<ExchangedLetterState>([
-  'noMailbox', 'full', 'refused', 'unreadable', 'keyReplaced', 'keyChanged', 'expired', 'notSent',
+  'noMailbox', 'full', 'refused', 'unreadable', 'keyReplaced', 'keyChanged', 'expired', 'avibeGone', 'notSent',
 ]);
 /** Not known yet, or still on its way. */
 export const ON_ITS_WAY: ReadonlySet<ExchangedLetterState> = new Set<ExchangedLetterState>(['waiting', 'uncertain', 'unknown']);

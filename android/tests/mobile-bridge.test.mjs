@@ -41,9 +41,13 @@ test('a browser reply survives the deadline for account network requests', async
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { bridge, sent, answer } = install();
   const page = bridge.call('app.openPage', { page: 'privacyPolicy' });
+  const terms = bridge.call('app.openPage', { page: 'termsOfUse' });
   const timedOut = assert.rejects(bridge.call('session.refresh'), { code: 'network' });
   t.mock.timers.tick(91_000);
   await timedOut;
   answer({ id: sent[0].id, ok: true, result: { completed: false } });
+  answer({ id: sent[1].id, ok: true, result: { completed: false } });
   assert.equal((await page).completed, false);
+  assert.equal((await terms).completed, false);
+  assert.deepEqual(sent[1].params, { page: 'termsOfUse' });
 });

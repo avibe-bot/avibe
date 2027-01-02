@@ -457,11 +457,16 @@ def _direct(predicate):
     return predicate()
 
 
+def pending_health_at_revision(db, target, operation, revision):
+    """Read the exact link's pending Health requests of one operation at a revision."""
+    return list(_rows(db, f"SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) "
+                      "AND operation=? AND grant_revision=? ORDER BY created,id",
+                      (*target.work_scope, *PENDING, operation, revision), **_scope(target)))
+
+
 def pending_connects_at_revision(db, target, revision):
     """Read the exact link's pending offers through the normal queue decoder."""
-    return list(_rows(db, f"SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) "
-                      "AND operation='health.connect' AND grant_revision=?",
-                      (*target.work_scope, *PENDING, revision), **_scope(target)))
+    return pending_health_at_revision(db, target, 'health.connect', revision)
 
 
 def request_dedup(target, operation, args, session):

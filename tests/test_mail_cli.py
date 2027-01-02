@@ -328,6 +328,10 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         Outcome.EXPIRED: (
             "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same."
         ),
+        Outcome.AVIBE_GONE: (
+            "Not confirmed, and no confirmation can come any more: the Avibe that this letter to bob@other was left for has been deleted at avibe.bot. "
+            "If the letter still waited there, it was deleted too, unread."
+        ),
         Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
         Outcome.FILES: "Not sent yet: its files go to avibe.bot first. Then the letter goes by itself.",
         Outcome.FILES_MISSING: "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",

@@ -655,7 +655,23 @@ def test_no_other_address_is_lent_his_passkey(install, his):  # noqa: F811
         assert said.status_code == 404 and "origins" not in json.dumps(said.get_json())
 
 
-@pytest.mark.parametrize("body", [{}, {"answer": None}, {"answer": "x"}, {"answer": {}, "more": 1}, {"answer": {"x": "y" * 20000}}])
+def test_why_the_browser_gave_none_is_in_the_log_and_nothing_a_stranger_makes_up(install, monkeypatch, his, caplog):  # noqa: F811
+    from vibe import ui_server
+
+    monkeypatch.setattr(ui_server, "_oauth_diag_log_state", {})
+    laptop = knock(install, monkeypatch)
+    given = post(laptop, "/auth/new-device/passkey/ask").get_json()["state"] if "passkey" in stands(laptop) else "none"
+    refused = {"name": "NotAllowedError", "after": 41, "do": "make", "pressed": True}
+    for broken in (refused, refused, {**refused, "after": 8000}, {"name": "Forged\nERROR", "text": "a letter to his Agents", "after": 10**12, "pressed": False, "do": "touch"}):
+        assert post(new_browser(), "/auth/new-device/passkey", {"broken": broken}).get_json() == {"state": "noted"}
+    first, closed, made_up = [each.getMessage().split("not given: ")[1] for each in caplog.records if "a passkey for new devices was asked for" in each.getMessage()]
+    assert first.startswith("NotAllowedError after 41 ms, making it, on ")
+    assert closed.startswith("NotAllowedError after 8000 ms, "), "one he closed hides none that never came"
+    assert made_up.startswith("other after -1 ms, touching it, on ") and made_up.endswith(", too long after the press") and "Forged" not in made_up and "letter" not in made_up
+    assert given == "none" and stands(laptop)["state"] == "waiting", "it changes nothing"
+
+
+@pytest.mark.parametrize("body", [{}, {"answer": None}, {"answer": "x"}, {"answer": {}, "more": 1}, {"answer": {"x": "y" * 20000}}, {"broken": "x"}, {"broken": {}, "answer": {}}])
 def test_what_is_no_answer_is_refused(install, monkeypatch, his, body):  # noqa: F811
     assert post(knock(install, monkeypatch), "/auth/new-device/passkey", body or {"nothing": 1}).status_code == 400
     assert post(his, "/api/devices/passkeys", body or {"nothing": 1}).status_code == post(his, "/api/devices/passkeys/ask", body or {"do": "else"}).status_code == 400
