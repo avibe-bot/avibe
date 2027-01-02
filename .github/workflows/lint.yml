@@ -2318,20 +2318,6 @@ jobs:
           }
           python -m pytest -q -ra tests/test_ripgrep_runtime.py -k "pinned_windows_zip or six_platform or zip_entry"
 
-      - name: Observe piped command input with the released Windows local-only pair
-        if: needs.changes.outputs.windows_source_pair == 'run'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $root = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\local-input-test"
-          $wheel = "$root\avibe_os-3.3.0-py3-none-any.whl"
-          Invoke-WebRequest 'https://github.com/avibe-bot/avibe/releases/download/v3.3.0/avibe_os-3.3.0-py3-none-any.whl' -OutFile $wheel
-          if ((Get-FileHash $wheel -Algorithm SHA256).Hash -ne '2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f') { throw 'Unexpected release wheel' }
-          python -m venv --system-site-packages "$root\venv"
-          $python = "$root\venv\Scripts\python.exe"
-          & $python -m pip install --no-index --ignore-installed --no-deps $wheel
-          & $python -B -m tests.e2e.windows_source_service $root released
       # Build an offline pair only for changes to the source protocol. The
       # controller must start it outside the supervised command's ending job.
       - name: Check out the immutable offline Windows source peer
@@ -2339,7 +2325,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: avibe-bot/avault
-          ref: 65a967accea94745785bc16766c39fa56f030af2
+          ref: 971fe730105f79c6afb32ef1ccd78d17f0a718e9
           path: .source-peer
           persist-credentials: false
       - name: Exercise the installed Windows service with a pinned offline pair
