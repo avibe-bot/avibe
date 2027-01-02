@@ -4932,6 +4932,64 @@ async fn show_intent_of_an_account_that_ended_elsewhere_goes_on_by_the_sign_in()
     assert!(f.view.told.lock().unwrap().is_empty());
 }
 
+/// The same while the click's own question stands there: "Approve" finds the
+/// account ended, and the click goes on by the sign-in. Only when the sign-out
+/// could not be finished does its own page stay, and the click ends.
+#[tokio::test]
+async fn show_intent_approved_after_the_account_ended_goes_on_unless_cleanup_failed() {
+    use avibe_runtime_host::{instance_client::coordinator::ShowReady, show_entry::Instance};
+    for erase_failure in [false, true] {
+        let f = fixture(vec![]);
+        f.client.restore_account().await.unwrap();
+        let session = catalog("account-a", &["one"]);
+        sign_in(&f, session.clone()).await;
+        let mut entry = show_intent_entry("asked");
+        entry.instance = Instance::Remote {
+            instance_id: "one".into(),
+            canonical_origin: "https://one.avibe.bot".into(),
+        };
+        f.client.receive_show(entry).unwrap();
+        let mut replies = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+        replies.truncate(2);
+        replies.extend([
+            (
+                "/api/desktop/instance-authorization",
+                ok(json!({
+                    "status":"consent_required","scope":"openid",
+                    "account":{"id":"account-a"},"instance":{"id":"one","host":"one.avibe.bot"}
+                })),
+            ),
+            (
+                "/api/desktop/instance-authorization",
+                Reply::Ready(response(401, json!({"error": "unauthorized"}), None)),
+            ),
+            (
+                "/api/mobile/session",
+                Reply::Ready(response(401, json!({"error": "signed_out"}), None)),
+            ),
+        ]);
+        f.http.replies.lock().unwrap().extend(replies);
+        assert!(matches!(f.client.prepare_show().await.unwrap(), ShowReady::Waiting));
+        let ShowReady::Account(delivery) = f.client.prepare_show().await.unwrap() else {
+            panic!("the question belongs to the click");
+        };
+        f.private.2.store(erase_failure, Ordering::SeqCst);
+        let approve = ClientRequest {
+            version: 1,
+            request_id: "approve".into(),
+            expected_generation: f.client.state().generation,
+            action: ClientAction::DecideConsent { approve: true },
+        };
+        let (reply, renewed) = f.client.request_from_show_account(delivery.receipt, approve).await;
+        assert!(!reply.ok);
+        assert_eq!(f.client.state().account.status, AccountStatus::SignedOut);
+        assert_eq!(renewed.is_none(), erase_failure);
+        assert_eq!(f.client.show_pending(), !erase_failure);
+        let next = f.client.prepare_show().await.unwrap();
+        assert_eq!(matches!(next, ShowReady::Account(_)), !erase_failure);
+    }
+}
+
 #[tokio::test]
 async fn show_intent_mfa_enrollment_keeps_codes_until_account_acknowledges() {
     let mut replies = first_factor();

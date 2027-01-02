@@ -218,6 +218,11 @@ impl Coordinator {
                 | ClientAction::FinishTotpEnrollment { .. }
         );
         let reply = self.request_owned(request, false).await;
+        if self.credential_io.lock().await.cleanup_error.is_some() {
+            // What was left behind has a page of its own, and nothing else can
+            // be done before it: this click does not come in front of that.
+            self.discard_show(receipt.serial);
+        }
         let cleanup = self.view.settle_retired().await.err();
         let renewed = self.transfer_show(receipt);
         if completes_login && reply.ok && reply.state.account.status == AccountStatus::SignedIn {
