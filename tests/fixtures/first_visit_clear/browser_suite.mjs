@@ -184,30 +184,15 @@ async function runSuiteForEngine(browser, engine, origin) {
   {
     const ctx = await newIsolatedContext(browser)
     try {
+      // Browser signs in on the version BEFORE first-visit clear rolled out (ENABLED=False, no marker cookie).
       await setControl({ phase: "home-b", enabled: false, drop_marker: false, reset: true })
-      await ctx.addCookies([
-        {
-          name: sessionName,
-          value: homeBSession,
-          url: origin,
-          httpOnly: true,
-          secure: engine === "chromium",
-          sameSite: "Lax"
-        },
-        {
-          name: "vibe_csrf_token",
-          value: "live-home-b-csrf",
-          url: origin,
-          secure: engine === "chromium",
-          sameSite: "Strict"
-        }
-      ])
       const page = await ctx.newPage()
-      await page.goto(`${origin}/`)
+      await page.goto(`${origin}/auth/login`)
       assert.equal(await page.locator("#authed").textContent(), "yes")
+      assert.equal((await ctx.cookies(origin)).find((c) => c.name === markerName), undefined)
       await page.evaluate(() => localStorage.setItem("avibe.session-drafts.v1", "my-half-written-message"))
 
-      // Enable the real middleware.
+      // New version rolls out (ENABLED=True).
       await setControl({ phase: "home-b", enabled: true, drop_marker: false })
       await page.goto(`${origin}/`)
       assert.equal(await page.locator("#authed").textContent(), "yes")

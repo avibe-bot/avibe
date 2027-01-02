@@ -291,6 +291,7 @@ async def test_first_visit_origin_clear_real_browsers(tmp_path: Path, monkeypatc
                 [
                     (b"location", b"/?signed_in=1"),
                     (b"set-cookie", session_hdr.encode("ascii")),
+                    (b"set-cookie", b"vibe_csrf_token=live-home-b-csrf; Path=/; Secure; SameSite=Strict"),
                 ],
                 b"",
             )
