@@ -1,16 +1,18 @@
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
-@@ -6,6 +6,8 @@
+@@ -6,6 +6,10 @@
  use crate::ax::bindings::*;
  use crate::windows::{self, WindowBounds, WindowInfo};
  use core_foundation::base::{CFRelease, CFTypeRef};
 +use cua_driver_core::protocol::ToolResult;
 +use serde::Deserialize;
  use serde_json::{json, Value};
++use std::collections::VecDeque;
++use std::sync::Mutex;
  use std::time::{Duration, Instant};
 
-@@ -35,6 +37,9 @@
+@@ -35,6 +39,9 @@
  pub(super) struct Blocker {
      kind: Kind,
      owner: String,
@@ -20,7 +22,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  impl Blocker {
-@@ -54,6 +59,11 @@
+@@ -54,6 +61,11 @@
              "buttons": null,
              "screenshot": null,
              "next_action": "human_action_required",
@@ -32,7 +34,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
          })
      }
  }
-@@ -127,7 +137,13 @@
+@@ -127,7 +139,13 @@
      } else {
          (Kind::Unknown, "Unclassified dialog".into())
      };
@@ -47,7 +49,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  fn examine(
-@@ -199,7 +215,7 @@
+@@ -199,7 +217,7 @@
      }
  }
 
@@ -56,7 +58,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
      if Instant::now() >= deadline {
          return None;
      }
-@@ -222,7 +238,11 @@
+@@ -222,7 +240,11 @@
              Some(deadline.saturating_duration_since(Instant::now())),
          );
          let element = AxRef::new(element?)?;
@@ -69,7 +71,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
              return None;
          }
          let role = copy_string_attr(element.0, "AXRole")?;
-@@ -276,9 +296,14 @@
+@@ -276,9 +298,14 @@
      }
      let scene = windows::desktop_visible_windows();
      let deadline = Instant::now() + READ_BUDGET;
@@ -87,7 +89,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  pub(super) async fn diagnose(pid: i32, window_id: Option<u32>, degraded: bool) -> Option<Blocker> {
-@@ -290,6 +315,193 @@
+@@ -290,6 +317,261 @@
      .ok()
      .and_then(Result::ok)
      .flatten()
@@ -99,6 +101,9 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    pid: i32,
 +    window_id: u32,
 +    space_id: u64,
++    /// Seen by this driver while it was open, never taken from the caller.
++    #[serde(skip)]
++    sheet: bool,
 +}
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,22 +168,21 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    target_id: u32,
 +    probe: DialogProbe,
 +    unlocked: bool,
-+    space_of: impl Fn(u32) -> Option<u64>,
++    space: Option<u64>,
 +    mut read: impl FnMut(&WindowInfo) -> Option<Facts>,
 +) -> Clearance {
-+    // Use more than on-screen membership. A covered old window stays on screen,
-+    // and one on another Space still exists: neither counts as dismissed. Chrome
-+    // keeps a closed panel, off screen on the Space where its parent is visible.
-+    if scene.iter().any(|window| {
-+        window.window_id == probe.window_id
-+            && (window.is_on_screen
-+                || window.pid != pid
-+                || space_of(window.window_id) != Some(probe.space_id))
-+    }) {
++    // Use more than on-screen membership. A hidden or covered old window
++    // still exists in the all-layer inventory and cannot count as dismissed.
++    // Only a sheet can: it is on screen whenever its parent is, and Chrome
++    // keeps a closed one, hidden. The parent is checked below.
++    if scene
++        .iter()
++        .any(|window| window.window_id == probe.window_id && !(probe.sheet && !window.is_on_screen))
++    {
 +        return Clearance::Blocked;
 +    }
 +    if !unlocked
-+        || space_of(target_id) != Some(probe.space_id)
++        || space != Some(probe.space_id)
 +        || scene.iter().any(|window| {
 +            window.window_id == 0 || (window.is_on_screen && window.app_name == "loginwindow")
 +        })
@@ -194,12 +198,9 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    if !read(target).is_some_and(|facts| !facts.dialog) {
 +        return Clearance::Inconclusive;
 +    }
-+    // The driver's own cursor lies over every window, and macOS sometimes
-+    // describes it as a dialog.
-+    let own_pid = std::process::id() as i32;
 +    for (index, window) in scene
 +        .iter()
-+        .filter(|window| window.pid != own_pid && candidate_for(window, pid, Some(target), false))
++        .filter(|window| candidate_for(window, pid, Some(target), false))
 +        .enumerate()
 +    {
 +        if index >= MAX_CANDIDATES {
@@ -219,7 +220,46 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    Clearance::Clear
 +}
 +
-+pub(super) async fn probe(pid: i32, target_id: u32, probe: DialogProbe) -> ToolResult {
++/// The driver's own cursor lies over every window, and macOS sometimes
++/// describes it as a dialog.
++fn without_cursor(mut scene: Vec<WindowInfo>, cursor: Option<u32>) -> Vec<WindowInfo> {
++    scene.retain(|window| Some(window.window_id) != cursor);
++    scene
++}
++
++fn sheet_of(facts: &Facts, pid: i32, target_id: u32) -> bool {
++    facts.sheet && facts.parent_pid == Some(pid) && facts.parent_window == Some(target_id)
++}
++
++/// Whether the window still carries a sheet, shown or not. An app can order a
++/// sheet out without ending it: then nobody sees it, and it still blocks.
++fn carries_sheet(window: &WindowInfo, deadline: Instant) -> Option<bool> {
++    unsafe {
++        let list = |element: AXUIElementRef, name| {
++            let (items, diagnostics) = copy_element_list_diagnosed(element, name, 64);
++            let items: Vec<_> = items
++                .into_iter()
++                .filter_map(|ptr| AxRef::new(ptr))
++                .collect();
++            (diagnostics.status == "ok").then_some(items)
++        };
++        let app = AxRef::new(AXUIElementCreateApplication(window.pid))?;
++        let original = list(app.0, "AXWindows")?
++            .into_iter()
++            .find(|item| ax_get_window_id(item.0) == Some(window.window_id))?;
++        let roles = list(original.0, "AXChildren")?
++            .iter()
++            .map(|child| copy_string_attr(child.0, "AXRole"))
++            .collect::<Option<Vec<_>>>()?;
++        (Instant::now() < deadline).then(|| roles.iter().any(|role| role == "AXSheet"))
++    }
++}
++
++/// Sheets seen on their parent while open: (pid, parent, sheet). WindowServer
++/// does not use a window ID twice, so an old entry can only go unused.
++static SHEETS: Mutex<VecDeque<(i32, u32, u32)>> = Mutex::new(VecDeque::new());
++
++pub(super) async fn probe(pid: i32, target_id: u32, mut probe: DialogProbe) -> ToolResult {
 +    let permission_error = || {
 +        ToolResult::error("Computer Use permissions are unavailable.")
 +            .with_structured(json!({"code": "computer_use_unavailable", "dispatched": false}))
@@ -238,15 +278,45 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +        READ_BUDGET + Duration::from_millis(150),
 +        tokio::task::spawn_blocking(move || {
 +            let deadline = Instant::now() + READ_BUDGET;
++            let scene = without_cursor(
++                windows::all_windows_any_layer(),
++                crate::cursor::overlay::overlay_window_id(),
++            );
++            let sheet = (pid, target_id, probe.window_id);
++            probe.sheet = SHEETS.lock().unwrap().contains(&sheet);
 +            let evidence = evaluate_clearance(
-+                &windows::all_windows_any_layer(),
++                &scene,
 +                pid,
 +                target_id,
 +                probe,
 +                on_unlocked_console(),
-+                active_window_space,
++                active_window_space(target_id),
 +                |window| read_facts(window, deadline, true),
 +            );
++            if evidence == Clearance::Blocked && !probe.sheet {
++                let open = scene.iter().find(|window| {
++                    window.window_id == probe.window_id && window.pid == pid && window.is_on_screen
++                });
++                if open
++                    .and_then(|window| read_facts(window, deadline, true))
++                    .is_some_and(|facts| sheet_of(&facts, pid, target_id))
++                {
++                    let mut sheets = SHEETS.lock().unwrap();
++                    sheets.truncate(15);
++                    sheets.push_front(sheet);
++                }
++            }
++            let kept = scene
++                .iter()
++                .any(|window| window.window_id == probe.window_id);
++            if evidence == Clearance::Clear && kept {
++                let original = scene.iter().find(|window| window.window_id == target_id);
++                match original.and_then(|window| carries_sheet(window, deadline)) {
++                    Some(false) => {}
++                    Some(true) => return Clearance::Blocked,
++                    None => return Clearance::Inconclusive,
++                }
++            }
 +            if evidence == Clearance::Clear
 +                && (Instant::now() >= deadline
 +                    || active_window_space(target_id) != Some(probe.space_id)
@@ -281,7 +351,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  #[cfg(test)]
-@@ -326,6 +538,101 @@
+@@ -326,6 +608,110 @@
              parent_pid: None,
              parent_window: None,
          }
@@ -310,41 +380,49 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +            pid: 7,
 +            window_id: 2,
 +            space_id: 10,
++            sheet: false,
 +        };
-+        for (pid, expected) in [
-+            (std::process::id() as i32, Clearance::Clear),
-+            (8, Clearance::Inconclusive),
++        let scene = vec![window(7, 1, "Fixture", 1), window(50, 9, "cua-driver", 2)];
++        for (cursor, expected) in [
++            (Some(9), Clearance::Clear),
++            (Some(8), Clearance::Inconclusive),
++            (None, Clearance::Inconclusive),
 +        ] {
-+            let scene = [window(7, 1, "Fixture", 1), window(pid, 9, "Overlay", 2)];
 +            let read = |row: &WindowInfo| Some(facts(row.window_id == 9, false));
-+            let answer = evaluate_clearance(&scene, 7, 1, probe, true, |_| Some(10), read);
-+            assert_eq!(answer, expected);
++            let scene = without_cursor(scene.clone(), cursor);
++            let answer = evaluate_clearance(&scene, 7, 1, probe, true, Some(10), read);
++            assert_eq!(answer, expected, "{cursor:?}");
 +        }
 +    }
 +
 +    #[test]
-+    fn a_panel_its_own_app_took_off_the_screen_is_dismissed() {
-+        for (owner, on_screen, space, expected) in [
-+            (7, false, Some(10), Clearance::Clear),
-+            (7, true, Some(10), Clearance::Blocked),
-+            (7, false, Some(11), Clearance::Blocked),
-+            (7, false, None, Clearance::Blocked),
-+            (8, false, Some(10), Clearance::Blocked),
++    fn only_a_sheet_seen_on_its_parent_is_dismissed_when_hidden() {
++        for (sheet, on_screen, parent_on_screen, expected) in [
++            (true, false, true, Clearance::Clear),
++            (true, true, true, Clearance::Blocked),
++            (true, false, false, Clearance::Inconclusive),
++            // A panel can hide while its app is in the background.
++            (false, false, true, Clearance::Blocked),
 +        ] {
 +            let probe = DialogProbe {
-+                pid: owner,
++                pid: 7,
 +                window_id: 2,
 +                space_id: 10,
++                sheet,
 +            };
-+            let mut old = window(owner, 2, "Fixture", 2);
++            let mut parent = window(7, 1, "Fixture", 1);
++            parent.is_on_screen = parent_on_screen;
++            let mut old = window(7, 2, "Fixture", 2);
 +            old.is_on_screen = on_screen;
-+            let scene = [window(7, 1, "Fixture", 1), old];
-+            let space_of = |id| if id == 2 { space } else { Some(10) };
-+            let answer = evaluate_clearance(&scene, 7, 1, probe, true, space_of, |_| {
-+                Some(facts(false, false))
-+            });
-+            assert_eq!(answer, expected, "{owner} {on_screen} {space:?}");
++            let read = |_: &WindowInfo| Some(facts(false, false));
++            let answer = evaluate_clearance(&[parent, old], 7, 1, probe, true, Some(10), read);
++            assert_eq!(answer, expected, "{sheet} {on_screen} {parent_on_screen}");
 +        }
++        let mut seen = facts(true, true);
++        assert!(!sheet_of(&seen, 7, 1));
++        (seen.sheet, seen.parent_pid, seen.parent_window) = (true, Some(7), Some(1));
++        assert!(sheet_of(&seen, 7, 1));
++        assert!(!sheet_of(&seen, 7, 3));
 +    }
 +
 +    #[test]
@@ -357,10 +435,11 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +            pid: 8,
 +            window_id: 2,
 +            space_id: 10,
++            sheet: false,
 +        };
 +        let check = |scene: &[WindowInfo], unlocked, space| {
 +            let read = |row: &WindowInfo| Some(facts(row.window_id == 3, row.window_id == 3));
-+            evaluate_clearance(scene, 7, 1, probe, unlocked, |_| space, read)
++            evaluate_clearance(scene, 7, 1, probe, unlocked, space, read)
 +        };
 +        assert_eq!(
 +            check(&[target.clone(), hidden], true, Some(10)),
