@@ -24,7 +24,8 @@ def _candidate(reg, instance, account=None):
     # can be inferred from a matching subject or from the private enrollment.
     if former is None or pairing_epoch(V2Config.load(), instance_id=former.instance) != former.pairing_epoch:
         return None
-    grant = sources.current(reg, former, time.time(), account).grant
+    # Retirement needs the exact former grant, never permission to read its days.
+    grant = sources.current(reg, former, time.time(), account, allow_closed=True).grant
     if grant is None or (grant.id, grant.mobile) != (row['grant_id'], row['health_device_id']):
         return None
     return former, grant
