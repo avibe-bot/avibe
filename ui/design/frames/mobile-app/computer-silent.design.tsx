@@ -1,8 +1,9 @@
-// Proposed: the App when the computer does not answer. A: a kept conversation, as the shipped ChatPage
-// draws it inside the App, with the App's own card above the field and no second line from the page;
-// what he sends then comes back to the field, as the page does today. B: nothing kept: the App's screen
-// with one new button, with and without the shipped line under the title. C: the scanner and what a
-// scan can end in. Both languages: `npm run design:shot -- mobile-app/computer-silent --lang en`.
+// Proposed: the App when the computer does not answer, in two states. Nobody answers: the shipped
+// ChatPage inside the App with the App's own card above the field and no second line from the page
+// (what he sends then comes back to the field, as the page does today), and the App's screen when
+// nothing is kept. The way on is the code on the computer: the scan stands in Retry's place, in the
+// card and on the screen, and opens the scanner. Both languages:
+// `npm run design:shot -- mobile-app/computer-silent --lang en`.
 import { frames } from '../../frame';
 import { CodeScanner, KeptPageCard, NothingKeptScreen, type ScanState } from '../../kit/app-computer-silent';
 import { IOS_APP_CAPABILITIES, IPHONE_17_PRO } from '../../shell/fixtures';
@@ -34,10 +35,10 @@ const kept = (api: Record<string, unknown> = {}) => chatFixtures({
   api: { ...config, ...api },
   extra: { nativeShell: IOS_APP_CAPABILITIES, nativeInstanceName: NAME },
 });
-const conversation = (asBuilt = false) => () => (
+const conversation = (scan = false) => () => (
   <>
     {chatPhone()}
-    <KeptPageCard instance={NAME} asBuilt={asBuilt} />
+    <KeptPageCard instance={NAME} scan={scan} />
   </>
 );
 
@@ -52,22 +53,22 @@ const scan = (name: string, title: string, state: ScanState) => ({
 
 const designFrames = frames([
   { ...base, name: 'kept', title: 'App · 电脑没有回应 · 留着的对话：输入框上方一张 App 自己的卡片', route: chatRoute(), fixtures: kept(), render: conversation() },
-  { ...base, name: 'kept-as-built', title: 'App · 电脑没有回应 · 留着的对话：卡片按 App 今天的固定距离，压到输入框上', route: chatRoute(), fixtures: kept(), render: conversation(true) },
   {
     ...base,
     name: 'kept-unsent',
-    title: 'App · 电脑没有回应 · 这时发一句：没有发出，话回到输入框',
+    title: 'App · 电脑没有回应 · 这时发一句：没有发出，文字回到输入框',
     route: chatRoute(),
     fixtures: kept(silent),
     click: [{ fill: '[contenteditable="true"]', text: TEXT }, 'role=button[name="{t:chat.compose.send}"]'],
     wait: 400,
     render: conversation(),
   },
-  { ...base, name: 'empty-today', title: 'App · 电脑没有回应 · 没有留着的内容：今天的页面加一个按钮', render: () => <NothingKeptScreen instance={NAME} /> },
-  { ...base, name: 'empty-short', title: 'App · 电脑没有回应 · 没有留着的内容：更短的一版，不猜原因', render: () => <NothingKeptScreen instance={NAME} detail={false} /> },
+  { ...base, name: 'empty', title: 'App · 电脑没有回应 · 没有留着的内容：App 自己的页面', render: () => <NothingKeptScreen instance={NAME} /> },
+  { ...base, name: 'kept-scan', title: 'App · 要扫电脑上的二维码 · 留着的对话：卡片上「扫码」换下「重试」', route: chatRoute(), fixtures: kept(), render: conversation(true) },
+  { ...base, name: 'empty-scan', title: 'App · 要扫电脑上的二维码 · 没有留着的内容：「扫描电脑上的二维码」换下「重试」', render: () => <NothingKeptScreen instance={NAME} scan /> },
   scan('scan', 'App · 扫描电脑上的二维码：相机，一行字，取消', 'scanning'),
-  scan('scan-wrong', 'App · 扫描 · 不是这个 Avibe 的码：同一行说明，相机继续', 'wrong'),
-  scan('scan-expired', 'App · 扫描 · 码已失效', 'expired'),
+  scan('scan-wrong', 'App · 扫描 · 不是这个 Avibe 的二维码：同一行说明，相机继续', 'wrong'),
+  scan('scan-expired', 'App · 扫描 · 二维码已过期', 'expired'),
   scan('scan-no-camera', 'App · 扫描 · 没有相机权限：去 iPhone 的设置', 'noCamera'),
 ]);
 

@@ -1,52 +1,49 @@
 // Proposed: the App when the computer does not answer. Native iOS chrome the web cannot render, drawn
-// from the SwiftUI views in ios/Avibe/RootView.swift: the card over a kept page and the screen with
-// nothing kept are shipped (their words are the App's own); the button that opens the scanner and the
-// scanner are new. Static: no handlers, no effects, tokens from ui/src/index.css only.
+// from the SwiftUI views in ios/Avibe/RootView.swift. The card over a kept page and the screen with
+// nothing kept are shipped (their words are the App's own). New: where the way on is the code on the
+// computer, the scan stands in Retry's place, and the scanner. Static: no handlers, no effects, tokens
+// from ui/src/index.css only.
 import { CameraOff, WifiOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
 
-/** The App's card over a kept page (`RuntimeCachedPageTimeoutBanner`): shipped; one line each, as the
- *  App cuts them. It stands clear of the field by default; `asBuilt` puts it where the App's fixed
- *  distance from the bottom edge puts it today. */
-export function KeptPageCard({ instance, asBuilt = false }: { instance: string; asBuilt?: boolean }) {
+/** The App's card over a kept page (`RuntimeCachedPageTimeoutBanner`): one line each, as the App cuts
+ *  them, clear of the field. `scan`: the way on is the code on the computer. */
+export function KeptPageCard({ instance, scan = false }: { instance: string; scan?: boolean }) {
   const t = useDraft();
   return (
-    <div
-      className={cn(
-        'pointer-events-none fixed inset-x-4 z-[60]',
-        asBuilt ? 'bottom-[calc(env(safe-area-inset-bottom)+4.5rem)]' : 'bottom-[calc(env(safe-area-inset-bottom)+6.375rem)]',
-      )}
-    >
+    <div className="pointer-events-none fixed inset-x-4 bottom-[calc(env(safe-area-inset-bottom)+6.375rem)] z-[60]">
       <div
         role="status"
         data-kept-page-card=""
         className="flex items-center gap-2.5 rounded-2xl border border-edge bg-surface/80 px-3.5 py-3 text-foreground shadow-elevation-2 backdrop-blur-xl"
       >
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[15px] font-semibold leading-5">{t(`暂时连不上 ${instance}`, `Can't reach ${instance} right now`)}</p>
+          <p className="truncate text-[15px] font-semibold leading-5">{t(`暂时连不上 ${instance}`, `Can't reach ${instance}`)}</p>
           <p className="mt-0.5 truncate text-xs leading-4 text-muted">{t('显示的是上次的内容', 'Showing what was here last')}</p>
         </div>
-        <span className="shrink-0 rounded-full bg-primary/15 px-3 py-1 text-[15px] leading-5 text-primary-ink">{t('重试', 'Retry')}</span>
+        <span className="shrink-0 rounded-full bg-primary/15 px-3 py-1 text-[15px] leading-5 text-primary-ink">
+          {scan ? t('扫码', 'Scan') : t('重试', 'Retry')}
+        </span>
         <X aria-hidden className="size-4 shrink-0 text-muted" />
       </div>
     </div>
   );
 }
 
-/** The App's screen when nothing is kept (`ListenerRecoveryFailure`, the system's empty-state view),
- *  with the one new button. `detail` keeps the shipped line under the title. */
-export function NothingKeptScreen({ instance, detail = true }: { instance: string; detail?: boolean }) {
+/** The App's screen when nothing is kept (`ListenerRecoveryFailure`, the system's empty-state view).
+ *  `scan`: the way on is the code on the computer. */
+export function NothingKeptScreen({ instance, scan = false }: { instance: string; scan?: boolean }) {
   const t = useDraft();
   return (
     <div className="flex h-full flex-col items-center justify-center bg-background px-6 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-center text-foreground">
       <WifiOff aria-hidden className="size-12 text-muted" />
       {/* The name stays whole when the title takes two lines. */}
       <h1 className="mt-4 text-[22px] font-bold leading-7">{t('暂时连不上', "Can't reach")} <span className="inline-block">{instance}</span></h1>
-      {detail && <p className="mt-2 text-[15px] leading-5 text-muted">{t('请检查网络连接后重试。', 'Check the connection and try again.')}</p>}
       <div className="mt-6 flex flex-col items-center gap-3 text-[15px] leading-5">
-        <span className="rounded-full bg-primary px-4 py-2 font-medium text-primary-foreground">{t('重试', 'Try Again')}</span>
-        <span data-scan-entry="" className="rounded-full bg-primary/15 px-4 py-2 text-primary-ink">{t('扫描电脑上的二维码', 'Scan the code on your computer')}</span>
+        <span data-way-on="" className="rounded-full bg-primary px-4 py-2 font-medium text-primary-foreground">
+          {scan ? t('扫描电脑上的二维码', 'Scan the code on your computer') : t('重试', 'Try Again')}
+        </span>
         <span className="px-4 py-2 text-primary-ink">{t('其他实例', 'Other Instances')}</span>
       </div>
     </div>
@@ -62,8 +59,8 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
   // Each part stays whole when the line breaks.
   const line = {
     scanning: [t('在电脑上打开', 'On your computer, open'), t('设置 › 设备 › 添加设备', 'Settings › Devices › Add a device')],
-    wrong: [t(`这不是 ${instance} 的二维码`, `This code isn't ${instance}'s`)],
-    expired: [t('二维码已失效，', 'This code has expired.'), t('请在电脑上重新打开「添加设备」', 'Reopen “Add a device” on your computer')],
+    wrong: [t(`这不是 ${instance} 的二维码。`, `This code isn't ${instance}'s.`)],
+    expired: [t('二维码已过期，', 'This code has expired.'), t('请扫电脑上现在这个。', 'Scan the one on your computer now.')],
     noCamera: [],
   }[state];
   return (
@@ -72,7 +69,9 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
       {state === 'noCamera' ? (
         <div className="flex flex-1 flex-col items-center justify-center px-10 pb-11 text-center">
           <CameraOff aria-hidden className="size-12 text-island-foreground/60" />
-          <p className="mt-4 text-[22px] font-bold leading-7">{t('Avibe 无法使用相机', 'Avibe can’t use the camera')}</p>
+          <p className="mt-4 text-[17px] font-semibold leading-6">
+            <span className="inline-block">{t('要扫码，', 'To scan,')}</span> <span className="inline-block">{t('请允许 Avibe 使用相机。', 'allow Avibe to use the camera.')}</span>
+          </p>
           <span className="mt-6 rounded-full bg-island-foreground px-4 py-2 text-[15px] font-medium leading-5 text-island">{t('打开设置', 'Open Settings')}</span>
         </div>
       ) : (
