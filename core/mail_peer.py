@@ -962,10 +962,11 @@ class PeerMailStore:
 
     def unconfirmed_at(self, after: str, page: int = 256) -> tuple[list[str], str]:
         """The Avibes that have not said yet that they have a letter of ours, for one page of such letters, and where the next page begins. One of a minute ago
-        is no reason to ask, and after fourteen days it is closed anyway. Of a stranger's nothing more is ever told: looked at here, for no index knows it."""
+        is no reason to ask, and after fourteen days it is closed anyway. A page begins with the moment in which the last one ended, or two of one moment could
+        part there and one never be read. Of a stranger's nothing more is ever told: looked at here, for no index knows it."""
         c, now = outbox.c, mail._now()
         rows = select(c.target_id, c.stranger, c.accepted_at).filter_by(**asdict(self.binding), state="accepted").where(
-            c.accepted_at > max(after, (now - timedelta(days=14)).isoformat()), c.accepted_at <= (now - timedelta(minutes=10)).isoformat()).order_by(c.accepted_at).limit(page)
+            c.accepted_at >= max(after, (now - timedelta(days=14)).isoformat()), c.accepted_at <= (now - timedelta(minutes=10)).isoformat()).order_by(c.accepted_at).limit(page)
         with self.store._connection() as conn:
             found = conn.execute(rows).all()
         return sorted({row.target_id for row in found if row.target_id and not row.stranger}), found[-1].accepted_at if len(found) == page else ""
