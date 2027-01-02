@@ -12861,24 +12861,29 @@ class SessionTurnManager:
         if supervisor is not None:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
-    async def free_recovered_routes(self) -> None:
-        """A provider answers again, whoever asked. Who waits for it with another program need not sit out a distance:
+    async def free_recovered_routes(self, source_id: str, model_id: str) -> None:
+        """A Source answers again, whoever asked. Who waits for it with another program need not sit out a distance:
         one of each route tries now, and its success frees the others as always."""
         hub = getattr(self.controller, "model_hub_service", None)
 
-        def spaced() -> list[tuple[str, str]]:
+        def spaced() -> dict[tuple[str, str], str | None]:
             with self._sqlite_engine().connect() as conn:
                 return delivery_store.spaced_outage_routes(conn)
 
-        well = [route for route in await self._run_off_loop(spaced) if hub is not None and await hub.route_is_well(*route)]
+        well = {}
+        for route, generation in (await self._run_off_loop(spaced)).items() if hub is not None else ():
+            if models := await hub.models_well_at(source_id, *route):
+                # Another model there is worth a try too, but what fails then does not fail alone.
+                well[route] = generation, model_id in models
         if not well:
             return
 
         def free() -> None:
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
-                for route in well:
-                    delivery_store.forget_quota_distance(conn, route, others_got_through=True)
+                for route, (generation, same_model) in well.items():
+                    if delivery_store.outage_hold_generation(conn, route) == generation:  # Nobody was refused meanwhile.
+                        delivery_store.forget_quota_distance(conn, route, others_got_through=same_model)
 
         await self._run_off_loop(free)
         quota.try_wake(self.controller)

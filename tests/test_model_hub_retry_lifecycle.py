@@ -18,7 +18,9 @@ import aiohttp
 from aiohttp import web
 import pytest
 
-from config.v2_config import ModelHubConfig, ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceStateConfig
+from config.v2_config import (
+    ModelHubBackendModelConfig, ModelHubConfig, ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceStateConfig,
+)
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.provenance import render_turn_outcome_copy
 from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
@@ -517,43 +519,64 @@ async def test_cancelled_queued_outage_probe_does_not_poison_route(monkeypatch, 
     manager._run_off_loop.assert_awaited_once()
 
 
-async def test_a_success_of_one_program_frees_who_waits_for_that_provider_with_another(tmp_path, sqlite_db_factory):
-    """HFR-519: the provider answers Claude Code. Codex need not sit out its own half an hour."""
+@pytest.mark.parametrize("case", ["same model", "another model", "another provider", "refused meanwhile"])
+async def test_a_success_of_one_program_frees_who_waits_for_that_provider_with_another(tmp_path, sqlite_db_factory, case):
+    """HFR-519: the provider answers Claude Code. Vibey need not sit out its own half an hour, unless it waits elsewhere."""
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries as deliveries
     from storage.db import sqlite_engine_scope
 
-    service, clock, models = configured_service(tmp_path)
-    source = service.store.load().sources[0]
-    waits, unknown = ("codex", models["codex"]), ("opencode", "a-model-of-another-provider")
+    other = {"another model": "src_recovery01", "another provider": "src_elsewhere1"}.get(case)
+    asks = "one-more-model" if other else "shared-model"
+    source = _source("src_recovery01", "Relay")
+    if case == "another model":
+        source.models.append(replace(source.models[0], id=asks))
+    service, clock, models = configured_service(tmp_path, sources=[
+        source, *([_source(other, "Elsewhere", model_id=asks)] if case == "another provider" else [])])
+    config = service.store.load()
+    vibey = config.agents["vibey"]
+    vibey.models = [ModelHubBackendModelConfig(id="menu-alias")]
+    vibey.routes["menu-alias"] = ModelHubRouteConfig((ModelHubRouteHopConfig(other or source.id, asks),))
+    service.store.requested_models["vibey"] = "menu-alias"
+    waits = ("vibey", "menu-alias")
     manager = SessionTurnManager(SimpleNamespace(model_hub_service=service, runtime_work_supervisor=None))
     service.on_verified_route_inference = manager.record_verified_outage_recovery
     service.on_source_recovered = manager.free_recovered_routes
     cut = {"at": clock.now().isoformat(), "away": True, "turn_id": "turn"}
 
-    def spaced(engine):
-        with engine.connect() as conn:
-            return set(deliveries.spaced_outage_routes(conn))
-
-    def answer(generation):
-        return service._record_recovery_success(
-            source.id, generation, backend="claude", model_id=models["claude"], target_model_id="shared-model")
-
     with sqlite_engine_scope(sqlite_db_factory(tmp_path / "freed.db")) as engine:
         manager._engine = engine
-        await fail(service, source)
-        with engine.begin() as conn:
-            for route in (waits, unknown):
-                deliveries.mark_outage_route_waiting(conn, route)
-                deliveries.record_quota_distance(conn, route, cut, trial=True, person=False)
-        clock.advance(61)  # Its rest is over, and nobody has asked yet: that is no proof.
-        await manager.free_recovered_routes()
-        assert spaced(engine) == {waits, unknown}
-        await answer(service._reserve_settlement_generation(source.id, model_id="shared-model"))
-        assert spaced(engine) == {unknown}
-        with engine.connect() as conn:
-            state = deliveries.outage_route_state(conn, waits)
-            assert state["others_got_through"] and not state.get("verified")  # One tries. Its own success frees the rest.
+
+        def refused():
+            with engine.begin() as conn:
+                deliveries.mark_outage_route_waiting(conn, waits)
+                deliveries.record_quota_distance(conn, waits, cut, trial=True, person=False)
+
+        def state():
+            with engine.connect() as conn:
+                return deliveries.outage_route_state(conn, waits)
+
+        await fail(service, source)  # Of the other model and the other provider the Hub knows nothing, as after a restart.
+        refused()
+        clock.advance(61)
+        if case == "same model":  # Its rest is over, and nobody has asked yet: that is no proof.
+            await manager.free_recovered_routes(source.id, "shared-model")
+            assert "quota_pace" in state()
+        if case == "refused meanwhile":
+            look = service.models_well_at
+
+            async def then_refused(*asked):
+                found = await look(*asked)
+                refused()
+                return found
+
+            service.models_well_at = then_refused
+        await service._record_recovery_success(
+            source.id, service._reserve_settlement_generation(source.id, model_id="shared-model"),
+            backend="claude", model_id=models["claude"], target_model_id="shared-model")
+        freed = case in ("same model", "another model")
+        assert ("quota_pace" not in state()) is freed and not state().get("verified")  # One tries; its success frees the rest.
+        assert bool(state().get("others_got_through")) is (case == "same model")
 
 
 @pytest.mark.parametrize("late_proof", [False, True])

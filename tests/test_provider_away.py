@@ -149,7 +149,7 @@ def test_after_the_success_of_another_program_one_tries_and_whoever_fails_then_f
         _cut(gate, _try(gate, engine), away=True)
     policy_clock[0] = 9
     with engine.begin() as conn:
-        assert store.quota_trial_deferred(conn, ROUTE) and store.spaced_outage_routes(conn) == [ROUTE]
+        assert store.quota_trial_deferred(conn, ROUTE) and list(store.spaced_outage_routes(conn)) == [ROUTE]
         store.forget_quota_distance(conn, ROUTE, others_got_through=True)
         assert not store.quota_trial_deferred(conn, ROUTE)
     turn = _try(gate, engine)

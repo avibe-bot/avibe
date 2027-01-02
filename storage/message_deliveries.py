@@ -3588,12 +3588,13 @@ def _outage_success_key(route: tuple[str, str]) -> str:
     return _OUTAGE_SUCCESS + _canonical_json(route)
 
 
-def spaced_outage_routes(conn: Connection) -> list[tuple[str, str]]:
-    """The routes whose next try waits for its distance."""
+def spaced_outage_routes(conn: Connection) -> dict[tuple[str, str], str | None]:
+    """The routes whose next try waits for its distance, each with the generation of its last cut."""
     rows = conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(
         state_meta.c.key >= _OUTAGE_SUCCESS, state_meta.c.key < _OUTAGE_SUCCESS[:-1] + ";"))
     states = [(json.loads(row.key.removeprefix(_OUTAGE_SUCCESS)), _json_object(row.value_json)) for row in rows]
-    return [(backend, model) for (backend, model), state in states if "quota_pace" in state and not state.get("verified")]
+    return {(backend, model): state.get("generation") for (backend, model), state in states
+            if "quota_pace" in state and not state.get("verified")}
 
 
 def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | None:
