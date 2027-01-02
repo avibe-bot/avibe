@@ -92,7 +92,11 @@ def _fsync_dir_best_effort(directory: Path) -> None:
 
 
 def _truncate_fd_in_chunks(fd: int, *, chunk_bytes: int, pause_seconds: float) -> None:
-    remaining = os.fstat(fd).st_size
+    info = os.fstat(fd)
+    # Never truncate a multiply-linked inode: doing so would destroy another hard link's data.
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return
+    remaining = info.st_size
     if remaining <= 0:
         return
     with _background_disk_priority():
@@ -127,7 +131,7 @@ def gentle_unlink(
     if not stat.S_ISREG(info.st_mode):
         return False
 
-    if info.st_size < threshold_bytes or chunk_bytes <= 0:
+    if info.st_nlink != 1 or info.st_size < threshold_bytes or chunk_bytes <= 0:
         try:
             path.unlink()
         except FileNotFoundError:
@@ -193,7 +197,7 @@ def gentle_unlink_at(
     if not stat.S_ISREG(info.st_mode):
         return False
 
-    if info.st_size >= threshold_bytes and chunk_bytes > 0:
+    if info.st_nlink == 1 and info.st_size >= threshold_bytes and chunk_bytes > 0:
         flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(name, flags, dir_fd=dir_fd)

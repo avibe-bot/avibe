@@ -68,6 +68,32 @@ def test_gentle_unlink_never_truncates_symlink_target(tmp_path: Path) -> None:
     assert real.read_bytes() == b"important" * 1000
 
 
+def test_gentle_unlink_and_dir_fd_unlink_multiply_hardlinked_files_without_truncating(tmp_path: Path) -> None:
+    payload = b"retained-snapshot-bytes" * 400
+    a = tmp_path / "backup_a.sqlite"
+    b = tmp_path / "retained_link.sqlite"
+    a.write_bytes(payload)
+    os.link(a, b)
+    assert a.stat().st_nlink == 2
+
+    assert gu.gentle_unlink(a, threshold_bytes=100, chunk_bytes=128, pause_seconds=0) is True
+    assert not a.exists()
+    assert b.read_bytes() == payload
+    assert b.stat().st_nlink == 1
+
+    # Also test gentle_unlink_at (dir_fd variant) on a multiply-linked file.
+    c = tmp_path / "backup_c.sqlite"
+    os.link(b, c)
+    assert c.stat().st_nlink == 2
+    dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        assert gu.gentle_unlink_at(dir_fd, "backup_c.sqlite", threshold_bytes=100, chunk_bytes=128, pause_seconds=0) is True
+    finally:
+        os.close(dir_fd)
+    assert not c.exists()
+    assert b.read_bytes() == payload
+
+
 def test_sweep_deleting_files_finishes_interrupted_truncation_and_ignores_other_files(tmp_path: Path) -> None:
     keep = tmp_path / "2027-01-03.sqlite"
     keep.write_bytes(b"live-copy")
