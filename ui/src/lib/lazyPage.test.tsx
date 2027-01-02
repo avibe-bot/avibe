@@ -6,7 +6,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ErrorBoundary } from '@/components/ui/error-boundary';
-import { lazyPage } from './lazyPage';
+import { lazyPage, routePage } from './lazyPage';
 
 // Routed pages and the chat composer's editor load on demand (lazyPage). What
 // the reader must not see from it: a page whose code is already here flashing
@@ -184,8 +184,9 @@ describe('lazyPage', () => {
       await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
     };
     const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-    // The line stands: a file that does not come is gone.
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })));
+    // A part of a page does not ask whether the line stands.
+    const line = vi.fn(async () => { throw new TypeError('Load failed'); });
+    vi.stubGlobal('fetch', line);
     try {
       const once = vi.fn<() => Promise<typeof Counter>>().mockRejectedValueOnce(lost).mockResolvedValue(Counter);
       await open(once);
@@ -214,6 +215,18 @@ describe('lazyPage', () => {
       expect(screen.queryByText('failed')).toBeNull();
       await pass(12_000);
       expect(screen.getByText('failed')).toBeTruthy();
+      expect(line).not.toHaveBeenCalled();
+      cleanup();
+
+      // The page of a route, and the line stands: the file is gone.
+      vi.setSystemTime(Date.now() + 3_600_000);
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })));
+      const goneForGood = vi.fn<() => Promise<typeof Counter>>().mockRejectedValue(lost);
+      const Gone = routePage<{ label: string }>(goneForGood);
+      await mount(<Boundary><Suspense fallback={<p>loading</p>}><Gone label="page" /></Suspense></Boundary>);
+      await pass(1_000);
+      expect(screen.getByText('failed')).toBeTruthy();
+      expect(goneForGood).toHaveBeenCalledTimes(2);
     } finally {
       errorSpy.mockRestore();
       vi.unstubAllGlobals();
@@ -233,7 +246,7 @@ describe('lazyPage', () => {
       if (away) throw new TypeError('Importing a module script failed.');
       return Counter;
     });
-    const Page = lazyPage<{ label: string }>(load);
+    const Page = routePage<{ label: string }>(load);
     try {
       await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });

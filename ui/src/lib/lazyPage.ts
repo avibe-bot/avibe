@@ -30,21 +30,23 @@ let leavingAt = -Infinity;
 globalThis.addEventListener?.('beforeunload', () => { leavingAt = Date.now(); });
 
 /**
- * Loads a page a render waits for, with one quiet second try. Code that was cut on
- * its way waits for the line to come back, like a read (`lib/unansweredReads`), and is
- * tried again: only a file this instance does not have any more, since it was updated,
- * is a reason to ask for a reload. From the start of a reload until the next document arrives, WebKit answers every import with an error
+ * Loads a page a render waits for, with one quiet second try. From the start of a
+ * reload until the next document arrives, WebKit answers every import with an error
  * and asks the server for nothing, and that reload can be slow or never come: then
  * the tries go on for a while, since the first one after it succeeds.
+ *
+ * With `waitsForLine`, code that was cut on its way waits for the line to come back,
+ * like a read (`lib/unansweredReads`), and is tried again: only a file this instance
+ * does not have any more, since it was updated, is a reason to ask for a reload.
  */
-async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean): Promise<T> {
+async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean, waitsForLine: boolean): Promise<T> {
   for (let tries = 1; ; tries += 1) {
     try {
       return await load();
     } catch (error) {
       if (!awaited() || !isChunkLoadError(error)) throw error;
       const leaving = Date.now() - leavingAt < LEAVING_MS;
-      if (!leaving && await whenLineStands()) {
+      if (waitsForLine && !leaving && await whenLineStands()) {
         tries = 0;
         continue;
       }
@@ -66,13 +68,13 @@ async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean):
  * render waited for, a prefetch, leaves nothing behind: the first opening
  * fetches anew.
  */
-export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>): LazyPage<P> {
+export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>, { waitsForLine = false } = {}): LazyPage<P> {
   let loaded: ComponentType<P> | null = null;
   let pending: Promise<ComponentType<P>> | null = null;
   let failed = false;
   let usedSuspense = false;
   const preload = () => {
-    pending ??= loadPatiently(load, () => usedSuspense).then(
+    pending ??= loadPatiently(load, () => usedSuspense, waitsForLine).then(
       (component) => {
         loaded = component;
         return component;
@@ -108,4 +110,13 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
     return createElement(use(preload()), props);
   };
   return Object.assign(Page, { preload, reset });
+}
+
+/**
+ * The page of a route: with no line there is nothing to show in its place, so it waits for
+ * the line. A dialog or a part of a page (`lazyPage`) does not: it has words or a plainer
+ * form for code that did not come, and nothing that was pressed opens by itself later.
+ */
+export function routePage<P extends object>(load: () => Promise<ComponentType<P>>): LazyPage<P> {
+  return lazyPage(load, { waitsForLine: true });
 }
