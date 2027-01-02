@@ -2759,6 +2759,7 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert staged.resolve().is_relative_to(staged_root.resolve())
     assert not (staged / "target").exists() and not (staged / "node_modules").exists()
     assert (staged_root / "ui/src/i18n/en.json").is_file()
+    assert (staged_root / "vibe/data/vault_sandbox_release.json").is_file()
     assert (staged_root / "ui/src/i18n/zh.json").is_file()
     assert (staged / "src-tauri/examples/dsmoke_runner.rs").is_file()
     assert not (ROOT / "desktop/src-tauri/examples/dsmoke_runner.rs").exists()
