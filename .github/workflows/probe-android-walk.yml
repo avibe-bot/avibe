@@ -15,7 +15,7 @@ env:
   NEW_VERSION: '0.1.4'
   NEW_CODE: '5'
   # Commit the new App and the served Workbench are built from. Master with #7720, #7764, #7765 and #7775.
-  NEW_SHA: '7a7ce3053f37a17cf8d9538c6e4c86110de13bc8'
+  NEW_SHA: '764685e2b24327661d7bf87f0fdf106908d9d384'
   # Empty: rehearsal, both Apps built from source with one throwaway key. Else the signed file of that run over the public ones.
   RELEASE_RUN_ID: ''
   SIGNED_NEW_SHA256: ''
@@ -28,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: keyboard, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
+          - { leg: card, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
     env:
       OLD_VERSION: ${{ matrix.old }}
       OLD_CODE: ${{ matrix.code }}
@@ -349,7 +349,7 @@ jobs:
           NEW_APK="$new_apk" \
           CA_CERT_PATH="$tls/ca.pem" \
           HTTPS_PORT="18443" \
-            bash -c 'if [ "${{ matrix.leg }}" = keyboard ]; then adb install -r "$NEW_APK"; exec python3 -u probe-push-mock/keyboard.py; else exec python3 -u probe-push-mock/mock.py repaired; fi'
+            python3 -u probe-push-mock/${{ matrix.leg == 'card' && 'logincard.py' || matrix.leg == 'keyboard' && 'keyboard.py' || 'mock.py repaired' }}
 
       - name: Upload walk evidence
         if: always()

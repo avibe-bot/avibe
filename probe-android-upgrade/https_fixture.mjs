@@ -59,6 +59,7 @@ const instances = [
 const account = { id: 'account-normal', email: 'normal@example.test' };
 const sessions = new Map();
 let nextSessionId = 0;
+let loginCard = false;
 let notificationPreferences = { enabled: true, bots: true, sessions: true };
 let instanceConfig = {
   version: 'v2',
@@ -180,6 +181,25 @@ const server = createServer({ cert, key }, async (req, res) => {
     });
     res.end(JSON.stringify(data));
   };
+
+  if (path === '/__fixture/login-card') {
+    loginCard = url.searchParams.get('on') === '1';
+    return sendJson(200, { loginCard });
+  }
+  // An Avibe whose web session has ended sends its visitor to avibe.bot's card.
+  if (loginCard && req.method === 'GET' && host === 'workstation.avibe.bot' && !path.startsWith('/api') && !path.includes('.')) {
+    record(host, req.method, path, 302, null);
+    res.writeHead(302, { Location: `${CONTROL_ORIGIN}/login?next=${encodeURIComponent('/')}` });
+    return res.end();
+  }
+  // The card and the two pages are the live ones: GET only, without cookies.
+  if (loginCard && req.method === 'GET' && host === 'avibe.bot' && !path.startsWith('/api/')) {
+    const live = await fetch(CONTROL_ORIGIN + req.url, { headers: { accept: req.headers.accept || '*/*', 'user-agent': req.headers['user-agent'] || '' } });
+    const data = Buffer.from(await live.arrayBuffer());
+    record(host, req.method, path, live.status, null);
+    res.writeHead(live.status, { 'Content-Type': live.headers.get('content-type') || 'text/plain', 'Cache-Control': 'no-store' });
+    return res.end(data);
+  }
 
   if (req.method === 'GET' && path === '/__fixture/state') {
     return sendJson(200, { stats, notificationPreferences, activeSessions: sessions.size });
