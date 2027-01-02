@@ -286,6 +286,7 @@ describe('VoiceCard in-place streaming cleanup while settling', () => {
         <VoiceCard
           to={{ name: 'Vibey' }}
           phase="settling"
+          streamTidy
           text=""
           stash={'这是一段很长的语音原话，用来测试松手后先淡色留在原地并回到第一行。'.repeat(4)}
           seconds={55}
@@ -317,6 +318,7 @@ describe('VoiceCard in-place streaming cleanup while settling', () => {
         <VoiceCard
           to={{ name: 'Vibey' }}
           phase="settling"
+          streamTidy
           text="第一句整理好了，"
           stash={'剩余的原话继续留在后面。'.repeat(8)}
           seconds={55}
@@ -333,6 +335,7 @@ describe('VoiceCard in-place streaming cleanup while settling', () => {
         <VoiceCard
           to={{ name: 'Vibey' }}
           phase="settling"
+          streamTidy
           text={'第一句整理好了。\n\n1. 列表第一条。\n2. 列表第二条。'}
           stash="最后剩下的原话。"
           seconds={55}
@@ -342,16 +345,36 @@ describe('VoiceCard in-place streaming cleanup while settling', () => {
     expect(scrollTo).toHaveBeenLastCalledWith({ top: 116, behavior: 'smooth' });
     expect(fadeBelow.hidden).toBe(false);
 
-    // Short take (stash empty) hides lower fade and never triggers seam scroll-follow.
-    scrollTo.mockClear();
+    // Final stretch turns all ink (stash="") while streamTidy stays true -> scrolls cleanly to the end and hides fadeBelow.
+    Object.defineProperty(seam, 'offsetTop', { configurable: true, value: 380 });
     rerender(
       <I18nextProvider i18n={i18n}>
         <VoiceCard
           to={{ name: 'Vibey' }}
           phase="settling"
-          text="短句原话留在正常墨色"
+          streamTidy
+          text={'第一句整理好了。\n\n1. 列表第一条。\n2. 列表第二条。\n3. 全部整理完成。'}
           stash=""
-          seconds={2}
+          seconds={55}
+        />
+      </I18nextProvider>,
+    );
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 240, behavior: 'smooth' });
+    expect(fadeBelow.hidden).toBe(true);
+
+    // Non-streaming settling (e.g. Edit release with a long muted recognizer tail, or short take):
+    // streamTidy=false never runs seam scroll-follow and keeps fadeBelow hidden.
+    scrollTo.mockClear();
+    Object.defineProperty(seam, 'offsetTop', { configurable: true, value: 40 });
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard
+          to={{ name: 'Vibey' }}
+          phase="settling"
+          streamTidy={false}
+          text="前面已认出"
+          stash={'仍在改动的长尾词'.repeat(15)}
+          seconds={15}
         />
       </I18nextProvider>,
     );

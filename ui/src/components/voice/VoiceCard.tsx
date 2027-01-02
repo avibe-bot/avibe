@@ -58,6 +58,7 @@ export function VoiceCard({
   captureState = 'live',
   starting = false,
   onCancel,
+  streamTidy = false,
 }: {
   to: VoiceTarget;
   phase: VoiceCardPhase;
@@ -85,6 +86,8 @@ export function VoiceCard({
   /** Settling: stop waiting for the take's words (`useHoldToTalk().cancelSettling`), the × at the
    *  end of the "Finishing…" line (ui/design: composer/hold-mobile/f-settling). */
   onCancel?: (() => void) | null;
+  /** True while a long hold-to-send take is streaming tidied stretches in place over muted raw speech. */
+  streamTidy?: boolean;
 }) {
   const { t } = useTranslation();
   const scroller = useRef<HTMLDivElement | null>(null);
@@ -111,7 +114,7 @@ export function VoiceCard({
       return;
     }
     if (running) node.scrollTop = node.scrollHeight;
-    if (settling && Boolean(stash) && seam.current) {
+    if (settling && streamTidy && seam.current) {
       // The tidied words arrive from the first line, which a long take has scrolled out of sight: the card
       // goes to where they end (on release, the first line) and keeps that place on its third line, with
       // whole lines at its top edge.
@@ -135,7 +138,7 @@ export function VoiceCard({
     }
     if (fadeBelow.current) fadeBelow.current.hidden = true;
     if (fade.current) fade.current.hidden = !long && node.scrollHeight <= node.clientHeight + 1;
-  }, [long, running, settling, text, stash]);
+  }, [long, running, settling, streamTidy, text, stash]);
   // What the card says about a cut-off take never points at words that are not there.
   const heard = Boolean(`${text}${stash}`.trim());
   const reasonCopy: Record<HoldInterruptReason, string> = heard
