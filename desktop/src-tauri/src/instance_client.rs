@@ -2218,7 +2218,7 @@ fn claim_source_allowed(state: &Presentation, local: Option<&LoopbackOrigin>, so
 }
 
 /// The page whose request for the claim dialog is turned down is told, so its button does not seem dead.
-/// The event carries nothing, and grants nothing. The Workbench listens for it in `useDesktopClaimRequest.ts`.
+/// The event carries nothing, and grants nothing. The Workbench listens for it by the same name (`ui/src/desktop/claimContract.ts`).
 const CLAIM_REFUSED_EVENT: &str = "avibe:desktop-claim-refused";
 fn claim_refused(app: &AppHandle, label: &str) {
     let (app, label) = (app.clone(), label.to_owned());
@@ -2482,7 +2482,10 @@ pub fn presentation_request(
         let queue = client.presentations.lock().expect("presentation intent");
         let views = client.view.views.lock().expect("views");
         let Some(origin) = views.workbench(label, queue.window) else {
-            claim_refused(app, label);
+            // A dialog that is still opening is no refusal: a second press came too early.
+            if views.account.is_none() {
+                claim_refused(app, label);
+            }
             return true;
         };
         Some((queue.window, queue.document, queue.sequence, origin))
@@ -6145,17 +6148,20 @@ mod tests {
         let source = Url::parse("http://127.0.0.1:1984/settings/remote-access").unwrap();
         let allows = |p: &Presentation| claim_source_allowed(p, Some(&local), &source);
         assert!(allows(&p));
-        // The pages with the button, by the Workbench's own names for their paths.
-        let paths = include_str!("../../../ui/src/components/devices/paths.ts");
-        for name in ["DEVICES_PATH", "SETUP_REMOTE_ACCESS_PATH"] {
-            let path = paths
-                .split(&format!("export const {name} = '"))
-                .nth(1)
-                .and_then(|rest| rest.split('\'').next())
-                .expect(name);
+        // What the Workbench counts on: its pages with the button, and the name of our refusal.
+        let agreed = include_str!("../../../ui/src/desktop/claimContract.ts");
+        let pages = agreed
+            .split("DESKTOP_CLAIM_PAGES = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("pages");
+        let pages: Vec<_> = pages.split('\'').skip(1).step_by(2).collect();
+        assert!(pages.len() > 1, "{pages:?}");
+        for path in pages {
             let source = Url::parse(&format!("http://127.0.0.1:1984{path}")).unwrap();
             assert!(claim_source_allowed(&p, Some(&local), &source), "{path}");
         }
+        assert!(agreed.contains(&format!("'{CLAIM_REFUSED_EVENT}'")));
         assert!(!claim_source_allowed(&p, None, &source));
         for url in [
             "http://127.0.0.1:1985/",

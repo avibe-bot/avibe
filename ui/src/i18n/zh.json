@@ -10173,7 +10173,7 @@
       "firstTime": "只有第一次：去 avibe.bot 起个名字、领取域名，然后自动回到这里。以后开关都不再离开本页。",
       "unreachable": "暂时连不上 avibe.bot。检查这台电脑的网络后再试。",
       "desktopHint": "领一个专属域名，手机和其他电脑就能打开这台电脑上的 Avibe。",
-      "dialogNotOpened": "App 没有打开登录窗口，稍后再试一次。",
+      "dialogNotOpened": "开启远程访问的窗口没有打开，稍后再试一次。",
       "starting": "正在开启…",
       "paused": "已关闭，域名为你保留",
       "down": "连不上 Cloudflare，其他设备暂时打不开",

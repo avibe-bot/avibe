@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { desktopLocale, hasDesktopClient, presentDesktopClaim } from './bridge';
+import { DESKTOP_CLAIM_REFUSED_EVENT } from './claimContract';
 
 /** How long a request the shell did not act on keeps the button from asking again. */
 const REQUEST_HOLD_MS = 3000;
-/** The shell turned the page's request for the claim dialog down. An older shell says nothing. */
-export const DESKTOP_CLAIM_REFUSED_EVENT = 'avibe:desktop-claim-refused';
 
 /**
  * 「开启远程访问」 in the Desktop's Workbench (Settings › Devices, Setup's optional step): asks the
@@ -20,8 +19,15 @@ export function useDesktopClaimRequest() {
   const { i18n } = useTranslation();
   const [requested, setRequested] = useState(false);
   const [refused, setRefused] = useState(false);
+  // Whether this page has asked and had no answer. The shell may take longer than the button is held.
+  const asked = useRef(false);
   useEffect(() => {
-    const turnedDown = () => { setRequested(false); setRefused(true); };
+    const turnedDown = () => {
+      if (!asked.current) return; // The answer to a page left meanwhile is not this page's.
+      asked.current = false;
+      setRequested(false);
+      setRefused(true);
+    };
     window.addEventListener(DESKTOP_CLAIM_REFUSED_EVENT, turnedDown);
     return () => window.removeEventListener(DESKTOP_CLAIM_REFUSED_EVENT, turnedDown);
   }, []);
@@ -35,7 +41,8 @@ export function useDesktopClaimRequest() {
   const request = useCallback(() => {
     if (requested || !hasDesktopClient()) return;
     setRefused(false);
-    if (presentDesktopClaim(desktopLocale(i18n.resolvedLanguage ?? i18n.language))) setRequested(true);
+    asked.current = presentDesktopClaim(desktopLocale(i18n.resolvedLanguage ?? i18n.language));
+    if (asked.current) setRequested(true);
   }, [requested, i18n]);
   return { requested, refused, request };
 }

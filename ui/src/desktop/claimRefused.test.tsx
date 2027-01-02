@@ -2,13 +2,12 @@
 // The App's shell may turn the request for its claim dialog down. It says so, and the page that asked says so too.
 import { act, cleanup, render, screen, fireEvent } from '@testing-library/react';
 import { createInstance } from 'i18next';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
-import { DESKTOP_CLAIM_REFUSED_EVENT, useDesktopClaimRequest } from './useDesktopClaimRequest';
+import { DESKTOP_CLAIM_REFUSED_EVENT } from './claimContract';
+import { useDesktopClaimRequest } from './useDesktopClaimRequest';
 import { DevicesPageView } from '../components/devices/DevicesPageView';
 import { SetupRemoteAccessView } from '../components/onboarding/SetupRemoteAccessView';
 import en from '../i18n/en.json';
@@ -55,7 +54,16 @@ it('claims nothing when the shell says nothing: an older one, or the dialog is o
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
-it('the shell and the page mean the same event', () => {
-  const shell = readFileSync(join(__dirname, '../../../desktop/src-tauri/src/instance_client.rs'), 'utf8');
-  expect(shell).toContain(`const CLAIM_REFUSED_EVENT: &str = "${DESKTOP_CLAIM_REFUSED_EVENT}";`);
+it('does not take an answer to a press on another page for its own', () => {
+  open(<Devices />);
+  refuse();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('says it also when the answer comes after the button was free again', () => {
+  open(<Setup />);
+  fireEvent.click(turnOn());
+  act(() => { vi.advanceTimersByTime(10_000); });
+  refuse();
+  expect(screen.getByRole('alert').textContent).toBe(SENTENCE);
 });
