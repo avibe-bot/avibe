@@ -199,8 +199,9 @@ export function DevicesPage() {
 
   const localOwner = !remote && owner;
 
-  /** Reads the page again. Says whether remote access's state could be read, and what it was. */
-  const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
+  /** Reads the page again. Says whether remote access's state could be read, and what it was.
+   *  `once`: after a change that may have closed the way here, where no answer is the answer. */
+  const load = useCallback(async (once = false): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
     let statusSettled = false;
@@ -271,8 +272,8 @@ export function DevicesPage() {
         .catch(() => undefined);
     }
     const [devices, remoteRead] = await Promise.allSettled([
-      api.devices(language),
-      reads ? api.status() : Promise.resolve(null),
+      once ? api.devices(language, true) : api.devices(language),
+      reads ? (once ? api.status(true) : api.status()) : Promise.resolve(null),
     ]);
     statusSettled = true;
     const read = remoteRead.status === 'fulfilled' && remoteRead.value && typeof remoteRead.value.paired === 'boolean' ? remoteRead.value : null;
@@ -755,7 +756,7 @@ export function DevicesPage() {
       // itself (Product, 2026-11-23). The state, read once more, decides: not readable is the
       // tunnel gone; read and off is off; read and still on is the only case the answer is taken
       // at its word. Whether the answer said done only picks the sentence.
-      const read = await load();
+      const read = await load(true);
       if (!alive.current) return;
       setSwitching(false);
       setConfirm(undefined);
@@ -796,7 +797,7 @@ export function DevicesPage() {
         refusal = error;
       }
     }
-    const read = await load();
+    const read = await load(true);
     restrictingFromAfar.current = false;
     if (!alive.current) return undefined;
     setBusy(false);

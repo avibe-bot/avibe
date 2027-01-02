@@ -922,7 +922,7 @@ describe('Session-switch & older-paging parallelization', () => {
 
     // Before bootstrapB resolves, getSessionActivity('session-b') MUST already be in flight in parallel.
     await waitFor(() => {
-      expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-b');
+      expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-b', expect.anything());
       expect(mocks.api.getSessionActivity).toHaveBeenCalledWith('session-b');
     });
     expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);

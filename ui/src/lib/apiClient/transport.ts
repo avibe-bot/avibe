@@ -80,6 +80,8 @@ export type ApiGetOptions = {
   quiet?: boolean;
   expectedCodes?: readonly string[];
   signal?: AbortSignal;
+  /** The read got no answer and goes on waiting for one (`apiFetch`). */
+  onUnanswered?: () => void;
 };
 
 export type ApiCachedGetOptions = {
@@ -286,9 +288,11 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
 
   const getJson = async <T = ApiJsonPayload>(
     path: string,
-    { handleError = true, quiet = false, expectedCodes, signal }: ApiGetOptions = {},
+    { handleError = true, quiet = false, expectedCodes, signal, onUnanswered }: ApiGetOptions = {},
   ): Promise<T> => {
-    const res = await (signal ? apiFetch(path, { signal }) : apiFetch(path));
+    const res = await (signal || onUnanswered
+      ? apiFetch(path, { ...(signal ? { signal } : {}), ...(onUnanswered ? { onUnanswered } : {}) })
+      : apiFetch(path));
     if (!res.ok && (handleError || quiet)) {
       await handleApiError(res, path, { expectedCodes, quiet });
     }

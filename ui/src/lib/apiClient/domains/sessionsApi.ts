@@ -221,7 +221,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         capabilities: sessionCanChatFromPayload(payload),
       };
     },
-    getSessionBootstrap: async (sessionId: string): Promise<WorkbenchSessionBootstrap> => {
+    getSessionBootstrap: async (sessionId: string, options?: { onUnanswered?: () => void }): Promise<WorkbenchSessionBootstrap> => {
       const read = drafts.persistence.beginRead(sessionId);
       const reader = sessionDraftQuotes.reader();
       const stored = beginLocalStoreRead(sessionId);
@@ -229,7 +229,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const payload = await getJson<WorkbenchSessionBootstrap>(
           `/api/sessions/${encodeURIComponent(sessionId)}/bootstrap`,
           // A chat that is gone is said by the page itself.
-          { expectedCodes: ['not_found'] },
+          { expectedCodes: ['not_found'], onUnanswered: options?.onUnanswered },
         ).catch((error) => {
           forgetRefusedSession(sessionId, error);
           throw error;

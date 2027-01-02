@@ -1778,11 +1778,11 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-old'));
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-old', expect.anything()));
     expect(mocks.api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
 
     act(() => screen.getByRole('button', { name: 'switch chat' }).click());
-    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-running'));
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-running', expect.anything()));
 
     // Switching sessions must reuse the live SSE subscription rather than tearing it
     // down and re-subscribing (which would trigger redundant gap-catchup fetches).
@@ -3295,7 +3295,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     );
 
     await screen.findByText('newest reply');
-    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-new'));
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-new', expect.anything()));
     // Must not swap in an around_id historical window or center the older message.
     expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
     expect(scrollIntoView).not.toHaveBeenCalled();

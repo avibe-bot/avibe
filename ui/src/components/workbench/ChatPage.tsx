@@ -1168,9 +1168,12 @@ export const ChatPage: React.FC = () => {
   // this device saved: it stays, readable, until a bootstrap answers.
   const [offlineSessionId, setOfflineSessionIdState] = useState<string | null>(null);
   const offlineSessionIdRef = useRef<string | null>(null);
-  const setOfflineSessionId = useCallback((id: string | null) => {
+  // Its first read got no answer yet and goes on by itself: the words come from the open chat's own notice, after its wait.
+  const [offlineUnanswered, setOfflineUnanswered] = useState(false);
+  const setOfflineSessionId = useCallback((id: string | null, unanswered = false) => {
     offlineSessionIdRef.current = id;
     setOfflineSessionIdState(id);
+    setOfflineUnanswered(id !== null && unanswered);
   }, []);
   // Rows shown from what this device saved rather than from a server answer,
   // while a painted chat could not reach the server: they leave when its
@@ -2974,6 +2977,15 @@ export const ChatPage: React.FC = () => {
     setLoading(true);
     setError(null);
     setFailedBootstrapSessionId((current) => current === sessionId ? null : current);
+    const readSavedChat = (unanswered = false) => {
+      setOfflineSessionId(sessionId, unanswered);
+      if (workingSeededRef.current) {
+        workingSeededRef.current = false;
+        workingRef.current = false;
+        setWorking(false);
+      }
+      if (unanswered) setLoading(false);
+    };
     try {
       // This component is reused across chat routes. A visibility click from the
       // previous route must settle before the next bootstrap reads global config,
@@ -3012,7 +3024,13 @@ export const ChatPage: React.FC = () => {
           backgroundSig: backgroundActivitySigRef.current,
         };
       }
-      const bootstrap = await api.getSessionBootstrap(sessionId);
+      let answered = false;
+      const bootstrap = await api.getSessionBootstrap(sessionId, {
+        onUnanswered: () => void (async () => {
+          if (!isSavedChatPainted()) await whenChatSnapshotRead();
+          if (!answered && requestIsCurrent() && isSavedChatPainted()) readSavedChat(true);
+        })(),
+      }).finally(() => { answered = true; });
       const atRest = untilFirstWindowMayLand();
       if (atRest) await atRest;
       // Drop a response if the user switched chats or a newer bootstrap for
@@ -3198,12 +3216,7 @@ export const ChatPage: React.FC = () => {
           // device saved stays readable, and the bootstrap runs again once the
           // event stream reconnects. A run only the list said was going on is
           // not one anything confirmed.
-          setOfflineSessionId(sessionId);
-          if (workingSeededRef.current) {
-            workingSeededRef.current = false;
-            workingRef.current = false;
-            setWorking(false);
-          }
+          readSavedChat();
         } else {
           // Gone: the page says so in its own words, not by the code of the answer.
           setError((err as { status?: unknown } | null)?.status === 404 ? null : errorMessage(err) ?? String(err));
@@ -6889,7 +6902,7 @@ export const ChatPage: React.FC = () => {
             ) : null}
           </div>
         )}
-        {serviceMigrating || offlineSessionId === sessionId ? (
+        {serviceMigrating || (offlineSessionId === sessionId && !offlineUnanswered) ? (
           <div className="shrink-0 px-3 pt-3 pb-2 md:px-8">
             <ChatOfflineNotice migrating={serviceMigrating} />
           </div>

@@ -154,7 +154,7 @@ export function createInitialSystemApi({
       const uncached = Boolean(options?.background || options?.cache === false);
       const request = options?.background
         ? withApiDeadline(10_000, options.signal, async (signal) => {
-          const response = await apiFetch('/api/version', { signal });
+          const response = await apiFetch('/api/version', { signal, unanswered: 'fail' });
           // Reconnect failures belong to the update status, not repeated toasts.
           if (!response.ok) throw new ApiError('Version read unavailable', response.status, null);
           const payload = await response.json();
