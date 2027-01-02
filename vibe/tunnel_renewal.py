@@ -315,8 +315,7 @@ def _lane(config, doc, request):
     thread = threading.current_thread()
     with MigrationFileLock(_lane_path(), timeout_seconds=0):
         with _admit(config, doc['epoch'], doc, request):
-            with remote._RECOVERY_LOCK:
-                remote._preempt_speed_locked()
+            remote._preempt_speed()
             if remote._reserve_recovery(thread, manual=False, emergency=True, now=time.time(), renewal=True):
                 raise _Retry
         try:
@@ -350,9 +349,11 @@ def _commit(config, doc, request, token, *, window=None):
     if not value:
         raise _Retry
     prepared[_TOKEN] = value = replace(value, masked='****')
+    if (remote._state_connector('draining') or {}).get('speed_drain') or (remote._pending_tail_rollback() or {}).get('speed_trial'):
+        with _admit(config, doc['epoch'], doc, request, window=window):
+            remote._preempt_speed()
     with _admit(config, doc['epoch'], doc, request, window=window), remote._RECOVERY_LOCK:
         from vibe.connection_settings import journal
-        remote._preempt_speed_locked()
         if remote._connector_lane_reserved_locked() or journal.owns_connector_lane():
             raise _Retry
         with try_config_file_lock():
