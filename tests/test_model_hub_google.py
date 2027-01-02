@@ -163,6 +163,7 @@ def test_google_source_roundtrips_and_uses_native_engine_registration(tmp_path, 
     assert rendered["gemini-api-key"] == [{
         "api-key": "synthetic-google-key", "prefix": "google-fixture",
         "base-url": "https://upstream.invalid/proxy",
+        "gzip-requests": True,
         "models": [{"name": "gemini-fixture", "alias": "gemini-fixture", "display-name": "gemini-fixture #0"}],
     }]
     [images] = rendered["openai-compatibility"]
