@@ -48,6 +48,8 @@ dependencies {
     implementation("com.google.firebase:firebase-messaging:24.1.2") {
         exclude(group = "com.google.firebase", module = "firebase-measurement-connector")
     }
+    // Already part of messaging; named here to delete the installation ID together with the token.
+    implementation("com.google.firebase:firebase-installations:17.2.0")
     // HttpURLConnection cannot send the relay's provider PATCH.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.12.1")
