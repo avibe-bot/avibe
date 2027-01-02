@@ -92,6 +92,12 @@ class GitHubReleaseClient:
                 return items
             page += 1
 
+    def compare_commits(self, base: str, head: str) -> dict:
+        url = f"{self.api_root}/repos/{self.repository}/compare/{base}...{head}?per_page=1"
+        data = self.request_json("GET", url, expected_status=200)
+        require(isinstance(data, dict), "invalid compare response")
+        return data
+
     def get_release(self, release_id: int) -> dict:
         url = f"{self.api_root}/repos/{self.repository}/releases/{release_id}"
         data = self.request_json("GET", url, expected_status=200)
@@ -254,16 +260,29 @@ def publish_release(
     directory: Path,
     tag: str,
     env: dict[str, str],
+    *,
+    source_sha: str | None = None,
 ) -> dict:
     release.publication_context(env, tag)
-    source_sha = env.get("GITHUB_SHA", "")
-    require(len(source_sha) == 40 and all(ch in "0123456789abcdef" for ch in source_sha), "invalid GITHUB_SHA")
+    workflow_sha = env.get("GITHUB_SHA", "")
+    require(len(workflow_sha) == 40 and all(ch in "0123456789abcdef" for ch in workflow_sha), "invalid GITHUB_SHA")
+    target_sha = source_sha or workflow_sha
+    require(len(target_sha) == 40 and all(ch in "0123456789abcdef" for ch in target_sha), "invalid source_sha")
+    if target_sha != workflow_sha:
+        comparison = client.compare_commits(target_sha, workflow_sha)
+        merge_base = comparison.get("merge_base_commit")
+        require(
+            comparison.get("status") in {"ahead", "identical"}
+            and isinstance(merge_base, dict)
+            and merge_base.get("sha") == target_sha,
+            f"source_sha {target_sha} is not an ancestor of master {workflow_sha}",
+        )
 
     manifest_path = directory / release.RELEASE_NAME
     manifest = release.read_json(manifest_path)
     require(manifest.get("release_state") == "published", "preflight must mark manifest published before upload")
     require(manifest.get("release_tag") == tag, "manifest release_tag mismatch")
-    require(manifest.get("source_commit") == source_sha, "manifest source_commit mismatch")
+    require(manifest.get("source_commit") == target_sha, "manifest source_commit mismatch")
 
     upload_paths = verified_upload_files(directory, manifest)
 
@@ -273,11 +292,11 @@ def publish_release(
 
     # Atomically reserve refs/tags/<tag> at the exact proven commit; GitHub returns
     # HTTP 422 if another writer created the tag concurrently.
-    created_ref = client.create_tag_ref(tag, source_sha)
+    created_ref = client.create_tag_ref(tag, target_sha)
     ref_obj = created_ref.get("object") or {}
     require(
-        created_ref.get("ref") == f"refs/tags/{tag}" and ref_obj.get("sha") == source_sha,
-        f"created ref does not match {tag} @ {source_sha}",
+        created_ref.get("ref") == f"refs/tags/{tag}" and ref_obj.get("sha") == target_sha,
+        f"created ref does not match {tag} @ {target_sha}",
     )
 
     # Recheck no release/draft raced in between list and ref creation.
@@ -293,7 +312,7 @@ def publish_release(
     )
     draft = client.create_draft_release(
         tag=tag,
-        sha=source_sha,
+        sha=target_sha,
         name=f"Avibe iroh Android binary {tag}",
         body=body,
     )
@@ -335,7 +354,7 @@ def publish_release(
     # remote draft asset inventory before making this release public.
     live_ref = client.get_tag_ref(tag)
     live_obj = live_ref.get("object") or {}
-    require(live_obj.get("sha") == source_sha, f"tag ref {tag} moved before finalization")
+    require(live_obj.get("sha") == target_sha, f"tag ref {tag} moved before finalization")
     matching = [item for item in client.list_releases() if item.get("tag_name") == tag]
     require(
         len(matching) == 1
@@ -367,12 +386,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--tag", required=True)
+    parser.add_argument("--source-sha", default="")
     args = parser.parse_args(argv)
     env = dict(os.environ)
     token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or ""
     client = GitHubReleaseClient(release.REPOSITORY, token)
     try:
-        finalized = publish_release(client, args.directory, args.tag, env)
+        finalized = publish_release(
+            client, args.directory, args.tag, env, source_sha=args.source_sha or None,
+        )
     except (PublishError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

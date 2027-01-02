@@ -94,10 +94,16 @@ On hosted GitHub Actions `ubuntu-24.04` runners:
 reject pending pins.
 
 A manual `workflow_dispatch` on `master` in `avibe-bot/avibe` may supply
-`release_tag=iroh-android-v1.2.0-1`. `dry_run` defaults to `true`. Tagged dry
-runs and publication preflight both require an exact-SHA passing full master
-`lint.yml` backstop (`scripts/ci_release_backstop.py --source-sha`) and refuse
-any existing tag or release (including drafts).
+`release_tag=iroh-android-v1.2.0-1` and an optional `source_sha` (full lowercase
+40-character SHA of a proven `master` ancestor commit; empty uses `master` head,
+mirroring `.github/workflows/android-release.yml`). `dry_run` defaults to
+`true`. Tagged dry runs, source-pinned runs, and publication preflight all
+require an exact-SHA passing full master `lint.yml` + `ios-gate.yml` backstop
+(`scripts/ci_release_backstop.py --source-sha`) and refuse any existing tag or
+release (including drafts). When `source_sha` is supplied, the workflow requires
+build/notice/release inputs to match `master` head (and `.github/workflows` to
+match `master` head when `dry_run=false`), builds and tests the Android App from
+`source_sha`, and tags `source_sha` on publication.
 
 Only an explicit `dry_run=false` dispatch on `master` enters `publish`. After
 `release.py preflight`, `publish_release.py` performs create-only publication

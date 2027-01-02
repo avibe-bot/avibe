@@ -388,6 +388,7 @@ def main() -> None:
     parser.add_argument("--lockfile", type=Path)
     parser.add_argument("--target", action="append")
     parser.add_argument("--tag", default="")
+    parser.add_argument("--source-sha", default="")
     args = parser.parse_args()
     if args.command == "support":
         require(args.source is not None and args.lockfile is not None and bool(args.target),
@@ -397,25 +398,29 @@ def main() -> None:
         support_bundle(args.source, args.directory, args.lockfile, args.target)
         return
     tag = args.tag or expected_tag(pins())
+    workflow_sha = os.environ["GITHUB_SHA"]
+    source_sha = args.source_sha or workflow_sha
+    require(bool(re.fullmatch(r"[0-9a-f]{40}", source_sha)), "invalid source commit")
     if args.command == "preflight":
         publication_context(dict(os.environ), tag)
         existing = read_json(args.directory / RELEASE_NAME)
         fresh = prepare(
-            args.directory, tag, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
+            args.directory, tag, source_sha, os.environ["GITHUB_RUN_ID"],
             allow_release_manifest=True,
         )
         require(existing == fresh, "release candidate differs from the same-run manifest")
-        publication_backstop(os.environ["GITHUB_SHA"])
+        publication_backstop(source_sha)
         refuse_existing_tag(tag)
         fresh["release_state"] = "published"
         (args.directory / RELEASE_NAME).write_text(json.dumps(fresh, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     else:
-        if args.tag:
+        if args.tag or source_sha != workflow_sha:
             publication_context(dict(os.environ), tag)
-            publication_backstop(os.environ["GITHUB_SHA"])
-            refuse_existing_tag(tag)
-        prepare(args.directory, tag, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"])
-    print(f"Validated {tag}; no release or tag written by this command.")
+            publication_backstop(source_sha)
+            if args.tag:
+                refuse_existing_tag(tag)
+        prepare(args.directory, tag, source_sha, os.environ["GITHUB_RUN_ID"])
+    print(f"Validated {tag} @ {source_sha}; no release or tag written by this command.")
 
 
 if __name__ == "__main__":
