@@ -945,7 +945,7 @@ export const VaultApprovalCard: React.FC<{
             memberNames.map((name) => {
               const origin = onePasswordMemberOrigin(option ? [option] : card?.grant_options, name);
               return origin ? (
-                <span key={name} className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                <span key={name} className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                   <Badge variant="outline" className={WRITTEN_CHIP}>
                     {name}
                   </Badge>
