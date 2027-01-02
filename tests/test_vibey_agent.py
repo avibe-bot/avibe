@@ -1724,6 +1724,91 @@ async def test_a_steer_enters_after_the_tool_batch_even_when_its_row_arrives_lat
     assert late.outcome is SteerOutcome.NOT_ACTIVE
 
 
+@pytest.mark.usefixtures('the_old_way')
+@pytest.mark.parametrize('stop', [False, True])
+async def test_an_initial_receipt_may_outlive_the_row_wait_but_not_stop(engine, session, tmp_path, published, stop):
+    """The initial input cannot use the steer's skip path: no model call until it is durable."""
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('ready'))]])
+    h.agent.store._input_row_timeout_s = 0
+    request = h.request('first question')
+    started = asyncio.Event()
+    h.controller.agent_service.mark_runtime_turn_started = lambda *args, **kw: started.set()
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.sleep(0.1)
+    assert not h.provider.requests
+    if stop:
+        assert await h.agent.handle_stop(request)
+    else:
+        h.controller._native_start(request.context)
+    await asyncio.wait_for(running, 2)
+    assert not any(h.controller.terminal_errors)
+    assert len(h.provider.requests) == (0 if stop else 1)
+    if not stop:
+        assert str(h.provider.requests[0].messages).count('first question') == 1
+
+
+@pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize('late', [False, True])
+async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp_path, published, late):
+    started, release, working, finish = (asyncio.Event() for _ in range(4))
+
+    async def tool(arguments, ctx):
+        started.set()
+        await release.wait()
+        return ToolResult((text("a.py"),))
+
+    async def answer(request, cancel):
+        working.set()
+        await finish.wait()
+        yield Done(assistant("files listed"))
+
+    scripts = [_tool_turn()[0], answer, [Done(assistant("tests checked"))]]
+    h = _Harness(engine, tmp_path, "avibe", scripts, tools=[FakeTool("echo", execute=tool)])
+    h.agent.store._input_row_timeout_s = 0
+    request = h.request("list files")
+    tid = _turn(request.context)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await started.wait()
+    native = h.controller.started[0]
+    mid, attempt = h.open_steer("include tests", tid, native)
+    owner = SessionTurnManager(h.controller)
+    owner._engine = engine
+    try:
+        receipt = await h.agent.steer_active_turn(
+            SteerRequest(SESSION, tid, native, "include tests", attempt_id=attempt),
+            ActiveSteerTarget("runtime", tid, request.context, request, h.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        release.set()
+        await asyncio.wait_for(working.wait(), 2)
+        assert "include tests" not in str(h.provider.requests[-1].messages)
+        if late:
+            finish.set()
+            await asyncio.wait_for(running, 3)
+            with engine.begin() as conn:
+                message_deliveries.terminalize_turn(conn, tid, outcome='completed', settled_by='terminal_result',
+                                                    evidence_kind='terminal_result', evidence=h.controller.terminal_evidence[0])
+            h.controller.shutdown_requested = True  # The receipt lands at shutdown; a fresh adapter owns the next request.
+        await asyncio.gather(owner._recover_steer_attempts(SESSION), owner._finish_steer(
+            mid, receipt, context=None, expected_attempt_id=attempt,
+        ))
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.wait_for(running, 3)
+    assert not any(h.controller.terminal_errors)
+    if late:
+        h.controller.shutdown_requested = False
+        h.new_agent()
+        assert h.agent._sessions_with_unconsumed_inputs() == []
+        mid += '~carry'
+        await h.agent.handle_message(h.request('include tests', queued_id=mid))
+    assert len(h.provider.requests) == 3
+    assert str(h.provider.requests[-1].messages).count("include tests") == 1
+    assert [row.row_id for row in await h.context_rows()].count(mid) == 1
+
+
 @pytest.mark.parametrize("negative_first", [True, False])
 async def test_steer_admission_and_a_stale_negative_cannot_both_win(
     engine, session, tmp_path, published, negative_first,

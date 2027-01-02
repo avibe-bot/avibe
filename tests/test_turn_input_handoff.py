@@ -443,6 +443,48 @@ def test_late_acceptance_of_report_after_stop_starts_it_once(managers):
     assert [text for _, text in starts].count("late report") == 1
 
 
+@pytest.mark.parametrize('outcome', ['failed', 'completed', 'canceled'])
+async def test_late_unread_letter_joins_the_running_successor_once(managers, outcome):
+    """A late receipt used to leave the unread report behind every new steer, or lose it on success."""
+    manager, other, engine, _, starts = managers
+    origin, _ = await _activate(manager)
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def accept(backend, request):
+        if request.expected_logical_turn_id == origin:
+            entered.set()
+            await release.wait()
+        else:
+            seen.append((request.expected_logical_turn_id, request.text))
+        return steer_result(SteerOutcome.ACCEPTED)
+
+    manager._steer = other._steer = accept
+    letter = asyncio.create_task(manager.deliver(DeliveryRequest(
+        session_id='ses_fsm', priority='p1', content='late report', source='harness', author='harness', message_type='harness',
+    ), context=_context()))
+    await asyncio.wait_for(entered.wait(), 2)
+    try:
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == origin).values(backend='vibey'))
+            store.terminalize_turn(conn, origin, outcome=outcome, evidence_kind='terminal_result',
+                                   settled_by='stopped' if outcome == 'canceled' else 'terminal_result')
+        successor, _ = await _activate(other, text='already working', priority='p1')
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == successor).values(backend='vibey'))
+    finally:
+        release.set()
+        result = await letter
+    assert result.state == 'accepted'
+    await asyncio.gather(manager._resume_post_terminal('ses_fsm'), other._resume_post_terminal('ses_fsm'))
+    with engine.connect() as conn:
+        copy = store.get_delivery(conn, result.delivery_id + '~carry')
+        assert copy and copy['priority'] == 'p1' and copy['submitted_at'] == store.get_delivery(conn, result.delivery_id)['submitted_at']
+        assert copy['turn_id'] == successor and copy['state'] == 'accepted'
+    assert seen == [(successor, 'late report')]
+    assert len(starts) == 2
+
+
 def _complete(conn, turn_id):
     turn = store.get_turn(conn, turn_id)
     store.bind_native_start(conn, turn_id, expected_version=turn["version"], runtime_key=turn_id,
