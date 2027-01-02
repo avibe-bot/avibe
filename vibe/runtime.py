@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import calendar
 import errno
 import getpass
@@ -20,7 +19,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -1179,6 +1177,8 @@ def current_process_owns_service_instance(*, cached: bool = False) -> bool:
 
 async def check_service_lease(live: Callable[[], bool]) -> bool:
     """Abandon only the admission read on stop, never an admitted operation."""
+    import asyncio
+
     handle = _SERVICE_INSTANCE_LOCK_HANDLE
     if handle is not None and _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
         return False  # An inherited pool has no live workers.
@@ -3909,6 +3909,9 @@ def _is_timeout_error(exc: BaseException) -> bool:
 
 
 def _ui_server_probe_status(host: str, port: int, timeout: float = 0.5) -> str:
+    # The device staging child uses only the synchronous service lock helpers.
+    import urllib.request
+
     for health_url in _ui_health_urls(host, port):
         try:
             with urllib.request.urlopen(health_url, timeout=timeout) as response:

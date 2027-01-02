@@ -194,7 +194,7 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
 
 
 def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic(tmp_path):
-    """The short-lived device cutover child stays free of ORM, Alembic, and V2Config imports."""
+    """The synchronous staging child needs neither the service's network stack nor its ORM."""
     from storage.device_cutover import MAIN_TABLES, _SEALED_MAIN_COLUMNS
     from storage.models import metadata
 
@@ -221,7 +221,7 @@ def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic(tmp_path):
         "from storage.installed_head import unpatched_sealing_epochs\n"
         "assert unpatched_sealing_epochs() == (3, 4)\n"
         "forbidden = ('sqlalchemy', 'alembic', 'pydantic', 'config.v2_config', "
-        "'storage.models', 'storage.db', 'storage.migrations')\n"
+        "'storage.models', 'storage.db', 'storage.migrations', 'asyncio', 'urllib.request')\n"
         "print(json.dumps([m for m in forbidden if m in sys.modules]))\n"
     )
     proc = subprocess.run(
