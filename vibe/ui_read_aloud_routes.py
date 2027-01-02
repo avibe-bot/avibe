@@ -10,6 +10,7 @@ import logging
 from starlette.responses import StreamingResponse
 
 from core import speech_stream
+from core.async_timeouts import timeout
 from core.cloud_line import CloudLine
 from vibe.i18n import t
 from vibe.ui_compat import Response, g, jsonify, request
@@ -169,13 +170,13 @@ async def _message_aloud(session_id: str, message_id: str):
     work = asyncio.create_task(speak())
     work.add_done_callback(lambda _: sounds.put_nowait(None))
     try:
-        async with asyncio.timeout(_FIRST_SOUND_SECONDS if number == 0 else None):
+        async with timeout(_FIRST_SOUND_SECONDS if number == 0 else None):
             first = await sounds.get()
         if first is not None:
             answer, work = _Sounding(first, sounds, work, headers), None
             return answer
         spoken = work.result()
-    except TimeoutError:
+    except asyncio.TimeoutError:
         await _end(work)
         work = None
         line.distrust()
