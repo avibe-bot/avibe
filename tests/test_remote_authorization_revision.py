@@ -352,6 +352,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
         assert body.pop("revise_latest") is True
         assert body.pop("event_stream_transport") == "websocket-sse-v1"
         assert body.pop("instance_id") == "inst_123"
+        assert body.pop("home_mark").startswith("hm1.")
         assert body.pop("session_expires_at") == _cookie_payload(cookie)["exp"]
         assert body.pop("capabilities")["is_instance_owner"] is True
         assert body.pop("owns_instance") is True
@@ -368,6 +369,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
     assert local.pop("revise_latest") is True
     assert local.pop("event_stream_transport") == "websocket-sse-v1"
     assert local.pop("owns_instance") is True
+    assert local.pop("home_mark") == "local"
     assert set(local) == {"remote", "instance_kind", "instance_role", "capabilities", "author_id"}
 
 
