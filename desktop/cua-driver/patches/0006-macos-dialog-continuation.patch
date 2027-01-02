@@ -87,7 +87,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  pub(super) async fn diagnose(pid: i32, window_id: Option<u32>, degraded: bool) -> Option<Blocker> {
-@@ -290,6 +315,187 @@
+@@ -290,6 +315,193 @@
      .ok()
      .and_then(Result::ok)
      .flatten()
@@ -163,19 +163,22 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    target_id: u32,
 +    probe: DialogProbe,
 +    unlocked: bool,
-+    space: Option<u64>,
++    space_of: impl Fn(u32) -> Option<u64>,
 +    mut read: impl FnMut(&WindowInfo) -> Option<Facts>,
 +) -> Clearance {
-+    // Use more than on-screen membership. A hidden or covered old window
-+    // still exists in the all-layer inventory and cannot count as dismissed.
-+    if scene
-+        .iter()
-+        .any(|window| window.window_id == probe.window_id)
-+    {
++    // Use more than on-screen membership. A covered old window stays on screen,
++    // and one on another Space still exists: neither counts as dismissed. Chrome
++    // keeps a closed panel, off screen on the Space where its parent is visible.
++    if scene.iter().any(|window| {
++        window.window_id == probe.window_id
++            && (window.is_on_screen
++                || window.pid != pid
++                || space_of(window.window_id) != Some(probe.space_id))
++    }) {
 +        return Clearance::Blocked;
 +    }
 +    if !unlocked
-+        || space != Some(probe.space_id)
++        || space_of(target_id) != Some(probe.space_id)
 +        || scene.iter().any(|window| {
 +            window.window_id == 0 || (window.is_on_screen && window.app_name == "loginwindow")
 +        })
@@ -191,9 +194,12 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    if !read(target).is_some_and(|facts| !facts.dialog) {
 +        return Clearance::Inconclusive;
 +    }
++    // The driver's own cursor lies over every window, and macOS sometimes
++    // describes it as a dialog.
++    let own_pid = std::process::id() as i32;
 +    for (index, window) in scene
 +        .iter()
-+        .filter(|window| candidate_for(window, pid, Some(target), false))
++        .filter(|window| window.pid != own_pid && candidate_for(window, pid, Some(target), false))
 +        .enumerate()
 +    {
 +        if index >= MAX_CANDIDATES {
@@ -238,7 +244,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +                target_id,
 +                probe,
 +                on_unlocked_console(),
-+                active_window_space(target_id),
++                active_window_space,
 +                |window| read_facts(window, deadline, true),
 +            );
 +            if evidence == Clearance::Clear
@@ -275,7 +281,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  #[cfg(test)]
-@@ -326,6 +532,59 @@
+@@ -326,6 +538,101 @@
              parent_pid: None,
              parent_window: None,
          }
@@ -299,6 +305,49 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +    }
 +
 +    #[test]
++    fn the_drivers_own_cursor_is_no_replacement_dialog() {
++        let probe = DialogProbe {
++            pid: 7,
++            window_id: 2,
++            space_id: 10,
++        };
++        for (pid, expected) in [
++            (std::process::id() as i32, Clearance::Clear),
++            (8, Clearance::Inconclusive),
++        ] {
++            let scene = [window(7, 1, "Fixture", 1), window(pid, 9, "Overlay", 2)];
++            let read = |row: &WindowInfo| Some(facts(row.window_id == 9, false));
++            let answer = evaluate_clearance(&scene, 7, 1, probe, true, |_| Some(10), read);
++            assert_eq!(answer, expected);
++        }
++    }
++
++    #[test]
++    fn a_panel_its_own_app_took_off_the_screen_is_dismissed() {
++        for (owner, on_screen, space, expected) in [
++            (7, false, Some(10), Clearance::Clear),
++            (7, true, Some(10), Clearance::Blocked),
++            (7, false, Some(11), Clearance::Blocked),
++            (7, false, None, Clearance::Blocked),
++            (8, false, Some(10), Clearance::Blocked),
++        ] {
++            let probe = DialogProbe {
++                pid: owner,
++                window_id: 2,
++                space_id: 10,
++            };
++            let mut old = window(owner, 2, "Fixture", 2);
++            old.is_on_screen = on_screen;
++            let scene = [window(7, 1, "Fixture", 1), old];
++            let space_of = |id| if id == 2 { space } else { Some(10) };
++            let answer = evaluate_clearance(&scene, 7, 1, probe, true, space_of, |_| {
++                Some(facts(false, false))
++            });
++            assert_eq!(answer, expected, "{owner} {on_screen} {space:?}");
++        }
++    }
++
++    #[test]
 +    fn a_probe_needs_an_absent_blocker_and_the_original_unlocked_space() {
 +        let target = window(7, 1, "Fixture", 1);
 +        let replacement = window(7, 3, "Fixture", 2);
@@ -310,9 +359,8 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +            space_id: 10,
 +        };
 +        let check = |scene: &[WindowInfo], unlocked, space| {
-+            evaluate_clearance(scene, 7, 1, probe, unlocked, space, |row| {
-+                Some(facts(row.window_id == 3, row.window_id == 3))
-+            })
++            let read = |row: &WindowInfo| Some(facts(row.window_id == 3, row.window_id == 3));
++            evaluate_clearance(scene, 7, 1, probe, unlocked, |_| space, read)
 +        };
 +        assert_eq!(
 +            check(&[target.clone(), hidden], true, Some(10)),
