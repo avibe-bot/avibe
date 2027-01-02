@@ -56,15 +56,25 @@ it('says nothing while Avibe answers and only the stream is cut, and looks again
   answers('ready');
   await pass(10_100);
   expect(shown()).toBe(false);
+  // Its page server alone is still there.
+  answers('stopped');
+  await pass(10_100);
+  expect(shown()).toBe(true);
 });
 
 it('takes a question that hangs for an answer', async () => {
-  probe.mockReturnValue(new Promise(() => undefined));
+  const signals: AbortSignal[] = [];
+  probe.mockImplementation(({ signal }: { signal: AbortSignal }) => new Promise((resolve) => {
+    signals.push(signal);
+    signal.addEventListener('abort', () => resolve({ state: 'unreachable' }));
+  }));
   render(<ChatAwayNotice connected={false} />);
   await pass(10_100);
   expect(shown()).toBe(false);
   await pass(5_000);
   expect(shown()).toBe(true);
+  // Given up, so that hanging ones do not pile up.
+  expect(signals.map(({ aborted }) => aborted)).toEqual([true]);
 });
 
 it('stays silent when a page wakes up, and asks nothing in the background', async () => {

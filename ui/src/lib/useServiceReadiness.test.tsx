@@ -399,6 +399,8 @@ describe('useServiceReadiness through StatusProvider polling', () => {
     });
     expect(result.current.state).toBe('unreachable');
     expect(result.current.migrating).toBe(false);
+    // Its page server still answers: not offline.
+    expect(resolveServiceDisplayState({ state: 'restarting' }, result.current).isOffline).toBe(false);
 
     const pollsAtCap = statusPolls;
     await act(async () => {
