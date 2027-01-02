@@ -12,20 +12,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 11a2142b60a5ac152bfa185c9de9160827cfbc67
-          path: candidate-source
-          sparse-checkout: core/agent_core/agent/loop.py
-          sparse-checkout-cone-mode: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 753146219e3fad63cd7d4da0407f843eb357a57c
-          path: native-source
-          sparse-checkout: core/agent_core/ai/openai_responses.py
-          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -33,25 +19,21 @@ jobs:
         with:
           version: '0.13.7'
           enable-cache: false
-      - name: Count retained objects at a blocked synthetic response
+      - name: Compare synthetic ordinary streams against both merged views and render lifetimes
         run: |
           set -euo pipefail
           uv sync --frozen --no-install-project --python "$(command -v python3.12)" -q
-          f=core/agent_core/agent/loop.py
-          test "$(git hash-object "$f")" = 7aedaec232979aa16d833836c66a05df9a4d3b5c
-          test "$(git hash-object "candidate-source/$f")" = 98a3cd769d3d081ac09982cb968c182d7bbfe1a4
-          cp "candidate-source/$f" "$f"
-          g=core/agent_core/ai/openai_responses.py
-          test "$(git hash-object "$g")" = fb171909872d3de1e86cb52386818f8db1ae7d7b
-          test "$(git hash-object "native-source/$g")" = 316071a0607b9803b38077bdd5398a5598cbdabb
-          for side in views both; do
-            if [[ $side == both ]]; then cp "native-source/$g" "$g"; fi
+          test "$(git hash-object core/agent_core/agent/loop.py)" = 98a3cd769d3d081ac09982cb968c182d7bbfe1a4
+          test "$(git hash-object core/agent_core/ai/openai_responses.py)" = 316071a0607b9803b38077bdd5398a5598cbdabb
+          test "$(git hash-object core/agent_core/harness/cache_metrics.py)" = 225453d04129680b7a6ed797c1f6828ad2a5ee5b
+          for side in both short park; do
+            if [[ $side == short ]]; then git apply --unidiff-zero scripts/parked.patch; fi
             echo "ARM $side"
             for width in 1 36; do
               for route in http native; do
-                .venv/bin/python -IB scripts/stream_heap.py "$route" "$width" | tee -a "$RUNNER_TEMP/$side.log"
+                .venv/bin/python -IB scripts/stream_heap.py "$route" "$width" "$side" | tee -a "$RUNNER_TEMP/$side.log"
               done
             done
             grep '^PARITY ' "$RUNNER_TEMP/$side.log" > "$RUNNER_TEMP/$side.results"
+            diff -u "$RUNNER_TEMP/both.results" "$RUNNER_TEMP/$side.results"
           done
-          diff -u "$RUNNER_TEMP/views.results" "$RUNNER_TEMP/both.results"

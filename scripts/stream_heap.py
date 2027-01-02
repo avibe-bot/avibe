@@ -54,6 +54,14 @@ async def observe(native, width):
     # Transfer the synthetic rows to the Agent, without keeping a second history in the fake store.
     pairs = 1080
 
+    if width == 1:
+        from scripts.parked import pack, restore
+        sample = batch(0, pairs)[0]
+        encoded = pack(sample, tuple(row.message for row in sample))
+        rebuilt, messages = restore(encoded)
+        assert rebuilt == sample and pack(rebuilt, messages) == encoded
+        del sample, encoded, rebuilt, messages
+
     class Store(InMemoryTranscriptStore):
         async def load_for_run(self, sid):
             return RunTranscript(tuple(await asyncio.to_thread(lambda: batch(int(sid), pairs)[0])))
@@ -146,6 +154,7 @@ async def observe(native, width):
             assert answer.content[0].text == "done"
             return answer.content[0].text
 
+        start = time.perf_counter()
         tasks = [asyncio.create_task(one(i)) for i in range(width)]
         barrier = asyncio.create_task(ready.wait())
         try:
@@ -156,10 +165,13 @@ async def observe(native, width):
                         task.result()
                 raise RuntimeError("not all streams ready")
             await asyncio.sleep(0)
+            print('READY_S', round(time.perf_counter() - start, 3), flush=True)
             measure("after upload, awaiting first byte")
         finally:
+            start = time.perf_counter()
             release.set()
         answers = await asyncio.gather(*tasks)
+        print('REPLY_S', round(time.perf_counter() - start, 3), flush=True)
         assert len(sent) == len(answers) == width
         print(
             "PARITY",
