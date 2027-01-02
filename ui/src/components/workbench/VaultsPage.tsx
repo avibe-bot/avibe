@@ -1546,6 +1546,8 @@ export const VaultsPage: React.FC = () => {
       authorizationWindow = openVaultAuthorizationWindow('standard_upgrade');
       const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
         popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
+        app_unavailable: t('errors.sandbox_app_unavailable'),
+        passkey_refused: t('errors.passkey_refused_in_app'),
         browser_fallback: t('vaults.reveal.browserFallback'),
         passkey_wrong_credential: t('errors.passkey_wrong_credential'),
         passkey_uv_missing: t('errors.passkey_uv_missing'),
@@ -1737,6 +1739,8 @@ export const VaultsPage: React.FC = () => {
         }
         const messageByReason: Partial<Record<StandardRevealFailure, string>> = {
           popup_blocked: t('vaults.standardReveal.errors.popupBlocked'),
+          app_unavailable: t('errors.sandbox_app_unavailable'),
+          passkey_refused: t('errors.passkey_refused_in_app'),
           browser_fallback: t('vaults.reveal.browserFallback'),
           passkey_wrong_credential: t('errors.passkey_wrong_credential'),
           passkey_uv_missing: t('errors.passkey_uv_missing'),

@@ -2798,6 +2798,7 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert staged.resolve().is_relative_to(staged_root.resolve())
     assert not (staged / "target").exists() and not (staged / "node_modules").exists()
     assert (staged_root / "ui/src/i18n/en.json").is_file()
+    assert (staged_root / "vibe/data/vault_sandbox_release.json").is_file()
     assert (staged_root / "ui/src/i18n/zh.json").is_file()
     assert (staged / "src-tauri/examples/dsmoke_runner.rs").is_file()
     assert not (ROOT / "desktop/src-tauri/examples/dsmoke_runner.rs").exists()
@@ -3567,7 +3568,9 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
         win_update = find_indices(records, lambda r: r["tool"] == "test-windows-update.ps1")
 
         if runner_os == "macOS":
-            assert len(vault_probes) == 3, matrix_os
+            assert len(vault_probes) == 6, matrix_os
+            pages = [a.partition("=")[2] for i in vault_probes for a in records[i]["argv"] if a.startswith("AVIBE_VAULT_WINDOW_PROBE_PAGE=")]
+            assert sorted(pages) == ["carried", "none", "used"], matrix_os
             assert sdk_check and retired_probe and show_probe, matrix_os
             assert (bool(composer_probe)) == (matrix_os == "macos-26"), matrix_os
             composer_prebuild = find_indices(

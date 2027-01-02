@@ -64,6 +64,8 @@ export function ProtectedHdLaunchNotice({ phase, name }: { phase: ProtectedHdPha
 
 const LAUNCH_FAILURE_KEYS = {
   blocked: 'vaults.hd.protected.notice.blocked',
+  app_unavailable: 'errors.sandbox_app_unavailable',
+  passkey_refused: 'errors.passkey_refused_in_app',
   cancelled: 'vaults.hd.protected.notice.cancelled',
   closed: 'vaults.hd.protected.notice.closed',
   timeout: 'vaults.hd.protected.notice.timeout',

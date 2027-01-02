@@ -544,7 +544,7 @@ export const VaultSettingsDialog: React.FC<{
   const needsBrowserForAdd = passkeyHandoff !== null || vaultPasskeyNeedsBrowser();
   const rawEntryIssue = vaultEntryIssue();
   const nonDesktopEntryIssue =
-    rawEntryIssue === 'address' || rawEntryIssue === 'browser' ? rawEntryIssue : null;
+    rawEntryIssue === 'desktop' ? null : rawEntryIssue;
 
   const ownerKeys = passkey?.is_owner && Array.isArray(passkey.keys) ? passkey.keys : [];
 

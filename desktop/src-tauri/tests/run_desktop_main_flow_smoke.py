@@ -658,9 +658,10 @@ class IsolatedDesktopRuntime:
 
 
 def stage_smoke_workspace(repo_root: Path, build_dir: Path) -> Path:
-    """Copy `desktop/` (minus `target/` and `node_modules/`) plus the two i18n
-    JSON files into an ephemeral directory and mount `tests/dsmoke/` as a
-    main-thread example (`dsmoke_runner`) without modifying the repository.
+    """Copy `desktop/` (minus `target/` and `node_modules/`) plus the files the
+    app compiles in from outside it into an ephemeral directory and mount
+    `tests/dsmoke/` as a main-thread example (`dsmoke_runner`) without modifying
+    the repository.
     """
     repo_root = repo_root.resolve()
     staged_desktop = build_dir / "desktop"
@@ -672,7 +673,7 @@ def stage_smoke_workspace(repo_root: Path, build_dir: Path) -> Path:
         staged_desktop,
         ignore=shutil.ignore_patterns("target", "node_modules"),
     )
-    for rel in ("ui/src/i18n/en.json", "ui/src/i18n/zh.json"):
+    for rel in ("ui/src/i18n/en.json", "ui/src/i18n/zh.json", "vibe/data/vault_sandbox_release.json"):
         dst = build_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo_root / rel, dst)

@@ -1,6 +1,18 @@
+import { desktopVaultPages } from './desktopShell';
 import { vaultPasskeyNeedsBrowser } from './vaultBrowserHandoff';
+import { VAULT_SANDBOX_EXPECTED_BUILD_HASH } from './vaultSandboxManifest';
 
-export type VaultEntryIssue = 'address' | 'browser' | 'desktop';
+/** `app` and `app_outdated`: an app that serves the sandbox itself cannot serve any, or not the
+ *  release this Avibe pins. That is the app's to mend: no browser is offered for it. */
+export type VaultEntryIssue = 'address' | 'browser' | 'desktop' | 'app' | 'app_outdated';
+
+const ISSUE_CODE: Record<VaultEntryIssue, string> = {
+  address: 'sandbox_entry_unavailable',
+  browser: 'sandbox_browser_unavailable',
+  desktop: 'sandbox_browser_required',
+  app: 'sandbox_app_unavailable',
+  app_outdated: 'sandbox_app_outdated',
+};
 
 /**
  * Parent WebCrypto precondition for sandbox integrity checks, not an origin
@@ -20,6 +32,8 @@ function webauthnAvailable(): boolean {
 export function vaultEntryIssue(): VaultEntryIssue | null {
   if (vaultPasskeyNeedsBrowser()) return 'desktop';
   if (typeof window === 'undefined') return 'browser';
+  const carried = desktopVaultPages();
+  if (carried && !carried.includes(VAULT_SANDBOX_EXPECTED_BUILD_HASH)) return carried.length ? 'app_outdated' : 'app';
   const { protocol, hostname, port } = window.location;
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(hostname)
     && (protocol === 'http:' || protocol === 'https:');
@@ -37,6 +51,6 @@ export function vaultEntryIssue(): VaultEntryIssue | null {
 export function assertVaultEntryAvailable(): void {
   const issue = vaultEntryIssue();
   if (issue) throw Object.assign(new Error('Protected Vault is unavailable in this entry context'), {
-    code: issue === 'desktop' ? 'sandbox_browser_required' : issue === 'browser' ? 'sandbox_browser_unavailable' : 'sandbox_entry_unavailable',
+    code: ISSUE_CODE[issue],
   });
 }

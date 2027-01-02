@@ -2154,6 +2154,7 @@ const SANDBOX_ORIGIN: &str = "https://sandbox.avibe.bot/";
 #[cfg(target_os = "macos")]
 async fn install_vault_support(view: &Webview) -> Result<(), String> {
     crate::macos_new_context::install(view);
+    crate::vault_page::install(view);
     crate::macos_vault_window::install_with(
         view,
         crate::macos_vault_window::Policy {
@@ -2224,10 +2225,11 @@ async fn probe_pinned_release(local_url: &Url) -> Value {
 ///
 /// The Workbench loads the pinned sandbox release in a hidden frame and waits
 /// for it to announce itself before the protected panel leaves "Checking". The
-/// frame comes from the real pinned origin over the network: the shell decides
-/// on that exact URL, and the Workbench's own integrity check proves that the
-/// release it fetched is the pinned one. Nothing is set up, unlocked or
-/// signed, and no passkey is asked for: the panel stops at its setup offer.
+/// frame has the real pinned address and comes out of the shell
+/// (`vault_page`): the shell decides on that exact URL, and the Workbench's own
+/// integrity check proves that the release it was given is the pinned one.
+/// Nothing is set up, unlocked or signed, and no passkey is asked for: the
+/// panel stops at its setup offer.
 #[cfg(target_os = "macos")]
 async fn vault_sandbox_cases(
     app: &AppHandle,
@@ -2280,6 +2282,7 @@ async fn vault_sandbox_cases(
                href: location.href, \
                shell_marker: window.__AVIBE_DESKTOP_SHELL__ === true, \
                passkey_marker: window.__AVIBE_DESKTOP_VAULT_PASSKEY__ === true, \
+               pages: window.__AVIBE_DESKTOP_VAULT_PAGES__ || null, \
                checking: text.includes('Checking your protected vault'), \
                ready: text.includes('Set up protected secrets') || text.includes('Unlock to continue'), \
                error: failed >= 0 ? text.slice(failed, failed + 240) : null, \
@@ -2309,6 +2312,17 @@ async fn vault_sandbox_cases(
             return Err(format!(
                 "the Vault support marker is missing, so this is not the in-app path: {dom}"
             ));
+        }
+        let carried = dom["frame"].as_str().is_some_and(|frame| {
+            dom["pages"].as_array().is_some_and(|pages| {
+                pages
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|build| frame.starts_with(&format!("{SANDBOX_ORIGIN}v/{build}/")))
+            })
+        });
+        if answered(&dom) && !carried {
+            return Err(format!("the shell does not carry the release the Workbench asks for: {dom}"));
         }
         if !answered(&dom) || !refused.is_empty() {
             return Err(format!(

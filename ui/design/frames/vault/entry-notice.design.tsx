@@ -33,6 +33,18 @@ const designFrames = frames([
     fixtures: { bots: [], capabilities: owner },
     render: () => <div className="p-6"><VaultEntryNotice issue="browser" /></div>,
   },
+  {
+    name: 'app', title: 'Protected Vault · Mac app · its own secure window did not start',
+    width: 560, height: 120, status: 'shipped',
+    fixtures: { bots: [], capabilities: owner },
+    render: () => <div className="p-6"><VaultEntryNotice issue="app" /></div>,
+  },
+  {
+    name: 'app-outdated', title: 'Protected Vault · Mac app · older than this Avibe',
+    width: 560, height: 120, status: 'shipped',
+    fixtures: { bots: [], capabilities: owner },
+    render: () => <div className="p-6"><VaultEntryNotice issue="app_outdated" /></div>,
+  },
 ]);
 
 export default designFrames;
