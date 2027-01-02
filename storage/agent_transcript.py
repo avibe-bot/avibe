@@ -537,7 +537,7 @@ class SQLiteTranscriptStore:
         return await asyncio.to_thread(work)
 
     async def release_unstored_steer(
-        self, session_id: str, turn_id: str, message_id: str, accepted: set[str],
+        self, session_id: str, turn_id: str, message_id: str, expected_attempt_id: str,
     ) -> bool:
         """At a successful close, consume a racing receipt or release the exact untouched reservation.
 
@@ -555,7 +555,7 @@ class SQLiteTranscriptStore:
             if row['state'] == 'accepted':
                 return row['turn_id'] == turn_id and row['message_id'] == message_id
             attempt = row['current_attempt_id']
-            if (attempt not in accepted or row['current_target_turn_id'] != turn_id
+            if (attempt != expected_attempt_id or row['current_target_turn_id'] != turn_id
                     or row['current_receipt_outcome'] != 'accepted' or row['state'] != 'reconciling_steer'):
                 return False
             active = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)) == 'active'

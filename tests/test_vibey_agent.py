@@ -1750,7 +1750,7 @@ async def test_an_initial_receipt_may_outlive_the_row_wait_but_not_stop(engine, 
 
 
 @pytest.mark.usefixtures("the_old_way")
-@pytest.mark.parametrize('case', ['during', 'late', 'annotation', 'archived'])
+@pytest.mark.parametrize('case', ['during', 'late', 'annotation', 'archived', 'ordered'])
 async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp_path, published, case):
     started, release, working, finish = (asyncio.Event() for _ in range(4))
 
@@ -1776,6 +1776,7 @@ async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp
     mid, attempt = h.open_steer('include tests', tid, native, **(annotation if case == 'annotation' else {}))
     owner = SessionTurnManager(h.controller)
     owner._engine = engine
+    h.controller.session_turns._finish_steer = owner._finish_steer
     try:
         receipt = await h.agent.steer_active_turn(
             SteerRequest(SESSION, tid, native, "include tests", attempt_id=attempt),
@@ -1785,6 +1786,16 @@ async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp
         release.set()
         await asyncio.wait_for(working.wait(), 2)
         assert "include tests" not in str(h.provider.requests[-1].messages)
+        if case == 'ordered':
+            # The second receipt wins before the first. A closing run must
+            # not answer the correction before the request it corrects.
+            later, second = h.open_steer('instead check docs', tid, native)
+            result = await h.agent.steer_active_turn(
+                SteerRequest(SESSION, tid, native, 'instead check docs', attempt_id=second),
+                ActiveSteerTarget('runtime', tid, request.context, request, h.agent),
+            )
+            assert result.outcome is SteerOutcome.ACCEPTED
+            h.accept_steer(later, second, tid)
         if case == 'archived':
             with engine.begin() as conn:
                 conn.execute(agent_sessions.update().where(agent_sessions.c.id == SESSION).values(status='archived'))
@@ -1803,7 +1814,13 @@ async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp
         finish.set()
         await asyncio.wait_for(running, 3)
     assert not any(h.controller.terminal_errors)
-    if case != 'during':
+    if case == 'ordered':
+        wire = str(h.provider.requests[-1].messages)
+        assert wire.count('include tests') == wire.count('instead check docs') == 1
+        assert wire.index('include tests') < wire.index('instead check docs')
+        with engine.connect() as conn:
+            assert not message_deliveries.list_queued(conn, SESSION)
+    elif case != 'during':
         h.controller.shutdown_requested = False
         h.new_agent()
         assert h.agent._sessions_with_unconsumed_inputs() == []

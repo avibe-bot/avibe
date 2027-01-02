@@ -295,7 +295,7 @@ class _Run:
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
     accepted_steers: set[str] = field(default_factory=set)
-    accepted_input_ids: set[str] = field(default_factory=set)
+    attempt_by_input: dict[str, str] = field(default_factory=dict)
     deferred_steers: tuple[AgentInput, ...] = ()
     #: The inputs the last request took out (``InputsSent``): a retry sends the same ones again.
     sent_inputs: tuple[str, ...] = ()
@@ -1343,10 +1343,10 @@ class VibeyAgent(BaseAgent):
             return step.result()
 
         async with run.steer_admission:
-            if message_id in run.accepted_input_ids or (
+            if message_id in run.attempt_by_input or (
                 run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit, person=person)
             ):
-                run.accepted_input_ids.add(message_id)
+                run.attempt_by_input[message_id] = request.attempt_id
                 run.accepted_steers.add(request.attempt_id)
                 return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
         return steer_result(SteerOutcome.REFUSED, reason="run_closed")
@@ -2289,17 +2289,35 @@ class VibeyAgent(BaseAgent):
         if run.reason not in _COMPLETED:
             return None
         pending = await run.agent.take_pending_inputs()
-        ready = []
-        for item in pending:
-            if await self.store.input_ready(run.session_id, item.message_id) or await self._transcript.release_unstored_steer(
-                run.session_id, run.turn_id, item.message_id, run.accepted_steers,
+        # Release only a trailing run of reservations. Once any receipt wins,
+        # its predecessors must come with it, in admission order. Reconcile
+        # those exact accepted attempts, never dispatch another steer.
+        for index in reversed(range(len(pending))):
+            mid = pending[index].message_id
+            if await self.store.input_ready(run.session_id, mid) or await self._transcript.release_unstored_steer(
+                run.session_id, run.turn_id, mid, run.attempt_by_input[mid],
             ):
-                ready.append(item)
-        pending = ready
-        if not pending:
+                pending = pending[:index + 1]
+                break
+        else:
             return None
         for item in pending[:-1]:
-            await self.store.consume_input(run.session_id, item.message_id, item.message)
+            mid = item.message_id
+            while not await self.store.input_ready(run.session_id, mid):
+                owner = await asyncio.to_thread(self._active_turn, run.session_id)
+                if not owner or owner['id'] != run.turn_id or run.stop_requested or self._service_stopping(run):
+                    raise RunAborted()
+                receipt = await self.controller.session_turns._finish_steer(
+                    mid, steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id),
+                    context=run.request.context, expected_attempt_id=run.attempt_by_input[mid],
+                )
+                if receipt.state == 'accepted':
+                    break
+                if receipt.state != 'reconciling_steer' or receipt.reason != 'receipt_persistence_lost':
+                    raise RunAborted()
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(run.stop_event.wait(), 0.1)
+            await self.store.consume_input(run.session_id, mid, item.message)
         run.reason = None
         run.overflow_relieved = False
         return pending[-1]
