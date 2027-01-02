@@ -5410,6 +5410,8 @@ class SessionTurnManager:
     ) -> DeliveryResult:
         deadline = time.monotonic() + self.INPUT_ORDER_SECONDS
         try:
+            if backend == 'vibey' and request.content is not None:
+                await self._resume_unread_steers(request.session_id, incoming=request, deadline=deadline)
             while True:
                 result = await self._claim_p1(request, backend, context, deadline)
                 if isinstance(result, DeliveryResult):
@@ -5892,6 +5894,7 @@ class SessionTurnManager:
         context: "MessageContext",
         *,
         expected_delivery_id: str | None = None,
+        unread_turn: str | None = None,
     ) -> DeliveryResult:
         from core.runtime_work import answer_caught_cancellation, land_step, rearm_caught_cancellation
 
@@ -5919,9 +5922,9 @@ class SessionTurnManager:
             try:
                 def _read_observed_head() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
                     with self._sqlite_engine().connect() as conn:
-                        head = delivery_store.ordering_head(conn, session_id)
+                        head = delivery_store.ordering_head(conn, session_id, automatic=bool(unread_turn))
                         segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=bool(unread_turn))
                         )
                     return head, segment_payloads
 
@@ -6008,7 +6011,7 @@ class SessionTurnManager:
                                 False,
                                 _NO_START_COMPENSATION,
                             )
-                        current_head = delivery_store.ordering_head(conn, session_id)
+                        current_head = delivery_store.ordering_head(conn, session_id, automatic=bool(unread_turn))
                         if (
                             current_head is None
                             or str(current_head["id"]) != observed_owner_id
@@ -6044,7 +6047,7 @@ class SessionTurnManager:
                                 _NO_START_COMPENSATION,
                             )
                         current_segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=bool(unread_turn))
                         )
                         if [str(row["id"]) for row in current_segment_payloads[: len(observed_segment_ids)]] != observed_segment_ids:
                             return (
@@ -6074,6 +6077,13 @@ class SessionTurnManager:
                             )
                         delivery_rows = [row for row in segment if row is not None]
                         current_turn = delivery_store.active_turn(conn, session_id)
+                        if unread_turn and (
+                            not current_turn or current_turn['id'] != unread_turn or current_turn['state'] != 'active'
+                            or current_head['priority'] != 'p1' or not (delivery_store.turn_carry(current_head) or {}).get('unread')
+                            or delivery_store.pending_control_for_turn(conn, unread_turn) or session_id in self._end_queue_holders
+                        ):
+                            return (DeliveryResult(delivery_id, None, 'refused', reason='stale_turn'), [], None, None, None,
+                                    backend, False, _NO_START_COMPENSATION)
                         if current_turn is None:
                             tx_turn_id = delivery_store.new_turn_id()
                             claimed = self._claim_start_batch(
@@ -12001,6 +12011,15 @@ class SessionTurnManager:
             )
         return materialized, has_pending_interrupt, has_pending_steer
 
+    def retry_vibey_start_receipt(self, context: 'MessageContext') -> None:
+        """The waiting adapter still owns this native start. Re-record it, never dispatch it again."""
+        from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN
+
+        payload = context.platform_specific or {}
+        if payload.get('turn_token') in self._handed_unrecorded and not self._shutting_down:
+            self.schedule_native_start(context, backend='vibey', runtime_key=payload[AGENT_RUNTIME_TURN_KEY],
+                                       runtime_turn_id=payload[AGENT_RUNTIME_TURN_TOKEN])
+
     def schedule_native_start(
         self,
         context: "MessageContext",
@@ -12046,6 +12065,7 @@ class SessionTurnManager:
             identity = self._active_identity(backend, session_id, logical_turn_id)
             native_turn_id = identity[1] if identity and identity[0] == logical_turn_id else None
         except Exception:
+            self._handed_unrecorded[logical_turn_id] = handed_at
             logger.exception(
                 "durable native start identity lookup deferred to reconciliation for Turn=%s",
                 logical_turn_id,
@@ -15342,6 +15362,40 @@ class SessionTurnManager:
             await self.drain_delivery_queue(session_id)
         elif owner["state"] == "starting":
             await self._start_persisted_turn(str(owner["id"]))
+        elif owner['backend'] == 'vibey' and owner['state'] == 'active':
+            await self._resume_unread_steers(session_id)
+
+    async def _resume_unread_steers(
+        self, session_id: str, *, incoming: DeliveryRequest | None = None, deadline: float | None = None,
+    ) -> None:
+        # A receipt can land after the next Turn has already started. Use the
+        # same guarded head promotion as Send now, never a direct native write.
+        def waiting() -> tuple[str, str] | None:
+            with self._sqlite_engine().connect() as conn:
+                # A person never waits for the backlog. A named reservation's
+                # stored provenance takes precedence over a wake-up request.
+                if incoming is not None:
+                    row = delivery_store.get_delivery(conn, incoming.delivery_id) if incoming.delivery_id else None
+                    if delivery_store.sent_by_person(conn, row or {}, payload=None if row else vars(incoming)):
+                        return None
+                head = delivery_store.claimable_fifo_head(conn, session_id)
+                if head and head['priority'] == 'p1' and (delivery_store.turn_carry(head) or {}).get('unread'):
+                    owner = delivery_store.active_turn(conn, session_id)
+                    if owner and owner['state'] == 'active' and owner['backend'] == 'vibey':
+                        return str(head['id']), str(owner['id'])
+            return None
+
+        while deadline is None or time.monotonic() < deadline:
+            candidate = await self._run_off_loop(waiting)
+            if not candidate or (deadline is not None and time.monotonic() >= deadline):
+                break
+            incoming = None  # Only the first candidate needs the sender check.
+            mid, turn_id = candidate
+            result = await self._promote_fifo_head(
+                session_id, 'vibey', self._delivery_context(session_id), expected_delivery_id=mid, unread_turn=turn_id,
+            )
+            if result.state != 'accepted':
+                break
 
     @staticmethod
     def _activate_linked_waiting_successor(
