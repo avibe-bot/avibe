@@ -1539,7 +1539,7 @@ scenarios:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_a_sign_in_that_ends_while_its_page_is_just_shown_is_not_missed
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_a_press_that_finds_the_account_signed_out_ends_at_the_sign_in
-      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_a_show_entry_clicked_after_a_sign_out_elsewhere_goes_on_by_the_sign_in
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_show_entry_actual_account_login_returns_to_its_native_destination
   - id: AUTH-SETUP-177
     name: Remote and embedded documents gain no Desktop local capability or account credentials
     status: gap

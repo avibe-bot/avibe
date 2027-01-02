@@ -2708,28 +2708,6 @@ def show_entry_click(f, session="fixture-session", instance=None):
     return f["wait"]("show_entry_received")
 
 
-@pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
-def test_a_show_entry_clicked_after_a_sign_out_elsewhere_goes_on_by_the_sign_in(account_native):
-    """AUTH-SETUP-176: the click is kept, and its sign-in comes up instead of an error."""
-    f = account_native
-    f["identity"]["instances"] = [catalog_entry()]
-    assert password(f)["ok"]
-    f["send"](action="escape")
-    assert f["wait"]("escaped")["ok"]
-    f["policy"]["account_ended"] = True
-    show_entry_click(f, instance={"kind": "remote", "instance_id": "studio",
-                                 "canonical_origin": "https://studio.avibe.bot"})
-    eventually(f, lambda state: state["state"]["account"]["status"] == "signed_out")
-    eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
-    assert w1_dom(f, "[...document.querySelectorAll('button')].some(each=>each.textContent.trim()==='Continue with email')")
-    # Signed in there, the click ends where it was meant to.
-    f["policy"]["account_ended"] = False
-    assert password(f)["ok"]
-    f["request"]({"type": "return_home"})
-    eventually(f, lambda state: state["state"]["connection"]["committed"]["kind"] == "remote")
-    f["wait"]("show_entry_opened")
-
-
 @pytest.mark.parametrize("account_native", [
     {"shell": True, "actual_ui": True, "install_entry": True, "show_visibility": visibility, "show_manage": False}
     for visibility in ("public", "limited")
@@ -3100,12 +3078,14 @@ def test_show_entry_new_click_before_effect_prevents_old_show_activation(account
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
-@pytest.mark.parametrize("mode", ["ordinary", "bound", "recovery", "recovery_replacement", "recovery_latest", "recovery_ordinary_then_entry", "cancel", "replacement", "consent", "consent_deny"])
+@pytest.mark.parametrize("mode", ["ordinary", "bound", "recovery", "recovery_replacement", "recovery_latest", "recovery_ordinary_then_entry", "cancel", "replacement", "consent", "consent_deny", "signed_out_elsewhere"])
 def test_show_entry_actual_account_login_returns_to_its_native_destination(account_native, mode):
     """AccountApp's real automatic return differs only for its native association.
 
     Mocked bridge tests cannot establish that the native document is the one
     associated with this entry, nor that selection resumes after the real IPC.
+    An account that was signed out elsewhere (AUTH-SETUP-176) is found out by the
+    click itself, which goes on like the click of anybody who is signed out.
     """
     f = account_native
     bound = mode != "ordinary"
@@ -3114,13 +3094,17 @@ def test_show_entry_actual_account_login_returns_to_its_native_destination(accou
         f["policy"].update(factor=True, gate="enroll")
     if mode in ("consent", "consent_deny"):
         f["policy"]["consent"] = True
+    if mode == "signed_out_elsewhere":
+        assert password(f)["ok"]
     if bound:
         f["send"](action="escape")
         assert f["wait"]("escaped")["ok"]
+        f["policy"]["account_ended"] = mode == "signed_out_elsewhere"
         entry_start = len(f["history"])
         show_entry_click(f, instance={"kind": "remote", "instance_id": "studio",
                                      "canonical_origin": "https://studio.avibe.bot"})
         f["wait"]("loaded", lambda e: "view=account" in e["url"])
+        f["policy"]["account_ended"] = False
     w1_dom(f, "[...document.querySelectorAll('button')].some(b=>b.textContent==='Continue with email')")
     f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent==='Continue with email').click();return true;")
     w1_dom(f, "document.querySelector('#mobile-login-email')!==null")
