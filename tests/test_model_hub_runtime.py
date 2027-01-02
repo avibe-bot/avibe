@@ -6248,6 +6248,7 @@ def test_adapter_uses_origin_protocol_for_engine_translation(
             on_request_sent=None,
             prepare_startup_retry=None,
             silence_bound_s=None,
+            on_encoded=None,
         ):
             self.request_protocol = request_protocol
             self.request_headers = request_headers
@@ -6562,6 +6563,7 @@ def test_adapter_serializes_source_sync_with_new_invocations(tmp_path: Path) -> 
             on_request_sent=None,
             prepare_startup_retry=None,
             silence_bound_s=None,
+            on_encoded=None,
         ):
             invoked_refs.append(source.credential_ref)
             on_transport_done()
