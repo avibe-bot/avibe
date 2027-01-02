@@ -73,17 +73,44 @@ async def _jobs(count: int) -> None:
     await asyncio.gather(*(one() for _ in range(count)))
 
 
-def _piped_input(service) -> None:
-    # The target checks the document itself. Neither stream carries a field back.
-    document = bytes.fromhex("000a0d0a1a7f80feff")
+def _command_input(check: str, **streams) -> None:
+    # The delivered command checks both the actual stdin handle and its content.
+    # It never echoes input or a field to the driver.
     target = ("import os,sys; assert os.environ.pop('LOGIN',None); "
-              "assert sys.stdin.buffer.read()==bytes.fromhex('000a0d0a1a7f80feff'); print('matched')")
+              "import ctypes as c,msvcrt; k=c.windll.kernel32; "
+              "h=c.c_void_p(msvcrt.get_osfhandle(0)); " + check + "; print('matched')")
     command = [sys.executable, "-IB", "-m", "vibe", "vault", "run", "--env", "LOGIN=EXAMPLE_LOGIN", "--",
                sys.executable, "-IBS", "-c", target]
-    result = subprocess.run(command, input=document, capture_output=True, cwd=service.home,
-                            env=service.env, timeout=90)
-    assert result.returncode == 0 and result.stdout.strip() == b"matched", "piped command failed"
-    print("Source run: binary command input matched, field present, exit 0.")
+    result = subprocess.run(command, capture_output=True, timeout=90, **streams)
+    assert result.returncode == 0 and result.stdout.strip() == b"matched", "command input failed"
+
+
+def _console_input() -> None:
+    import ctypes as c
+    import msvcrt
+    import struct
+
+    # Only this disposable driver detaches. Never write to a runner's console.
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.FreeConsole()
+    if not kernel.AllocConsole():
+        raise c.WinError(c.get_last_error())
+    fd = os.open("CONIN$", os.O_RDWR | os.O_BINARY)
+    try:
+        # INPUT_RECORD: KEY_EVENT (1), alignment, down, repeat, virtual key,
+        # scan code, UTF-16 character, control state. Digits and VK_RETURN.
+        keys = "314159\r"
+        records = b"".join(struct.pack("<H2xiHHHHI", 1, down, 1, ord(ch), 0, ord(ch), 0)
+                           for ch in keys for down in (1, 0))
+        written = c.c_ulong()
+        handle = c.c_void_p(msvcrt.get_osfhandle(fd))
+        assert kernel.WriteConsoleInputW(handle, records, 2 * len(keys), c.byref(written))
+        assert written.value == 2 * len(keys)
+        _command_input("mode=c.c_ulong(); assert k.GetConsoleMode(h,c.byref(mode)) and mode.value & 2; "
+                       "assert sys.stdin.isatty() and sys.stdin.readline()=='314159\\n'", stdin=fd)
+    finally:
+        os.close(fd)
+        kernel.FreeConsole()
 
 
 def _installed(action: str) -> None:
@@ -111,6 +138,12 @@ def _installed(action: str) -> None:
         api._activate_avault(root / "avault.exe", had_prior_binary=True)
     elif action in ("race", "job"):
         asyncio.run(_jobs(2 if action == "race" else 1))
+    elif action == "pipe":
+        _command_input("assert k.GetFileType(h)==3; "
+                       "assert sys.stdin.buffer.read()==bytes.fromhex('000a0d0a1a7f80feff')",
+                       input=bytes.fromhex("000a0d0a1a7f80feff"))
+    elif action == "console":
+        _console_input()
     elif action == "spent":
         from sqlalchemy import func, select
         from storage.models import vault_source_requests as costs
@@ -176,8 +209,12 @@ def _exercise(root: Path) -> None:
             warm = int(step("spent")) - before - cold
             assert warm == 20, warm
             print("Two cold jobs: one open and one list, seven requests. Ten further jobs: same process, twenty requests.")
-            _piped_input(service)
+            step("pipe")
             assert _helpers(image) == {winner} and int(step("spent")) - before == 29
+            print("Source run: pipe, nine binary bytes matched, field present, exit 0, two requests.")
+            step("console")
+            assert _helpers(image) == {winner} and int(step("spent")) - before == 31
+            print("Source run: console, six digits and newline matched, field present, exit 0, two requests.")
             step("activate")
             assert not winner.is_running() and not _helpers(image)
             step("job")
