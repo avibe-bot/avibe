@@ -33,7 +33,7 @@ import { settingName, settingValueText } from './rules';
 import { renameRefusalText } from './texts';
 import type {
   AddressState, ConnectionSetting, ConnectionState, DamagedSignInView, DeviceUsing, DirectPreference, DirectState, OptimizeState, RebindDialog, RebindState,
-  RelayState, RenameDevice, RenameStep, RetiredName, SwitchRefusal, TunnelChange, TunnelSetting, TunnelStatus, UnbindConfirmState, UnbindState,
+  RelayState, RenameStep, SwitchRefusal, TunnelChange, TunnelSetting, TunnelStatus, UnbindConfirmState, UnbindState,
 } from './types';
 
 export type ConnectionPageActions = RenameActions & RebindActions & {
@@ -53,7 +53,6 @@ export type ConnectionPageActions = RenameActions & RebindActions & {
   onUnbind?: () => void;
   onUnbindConfirm?: () => void;
   onUnbindCancel?: () => void;
-  onShowCleanup?: (retired: RetiredName) => void;
 };
 
 export type ConnectionPageViewProps = ConnectionPageActions & {
@@ -94,8 +93,6 @@ export type ConnectionPageViewProps = ConnectionPageActions & {
   /** This Avibe's domain, for the owner: the last panel of the page. */
   host?: string;
   address?: AddressState | null;
-  /** The viewer's own devices, listed in the rename form. */
-  renameDevices?: RenameDevice[];
   rename?: RenameStep;
   rebind?: RebindState;
   rebindDialog?: RebindDialog;
@@ -337,7 +334,7 @@ function RelayRow({ relay, direct, inUse, refused, busy, onChange }: {
 }
 
 export function ConnectionPageView({
-  load, connection, tunnel, remote, onHostComputer = false, now, via, path, preference, unbind, unbindConfirm, choiceShell, directOnly, refused, sending, optimize, diagnostics, host, address, renameDevices = [],
+  load, connection, tunnel, remote, onHostComputer = false, now, via, path, preference, unbind, unbindConfirm, choiceShell, directOnly, refused, sending, optimize, diagnostics, host, address,
   rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, damagedSignIn, rebindBusy, ...actions
 }: ConnectionPageViewProps) {
   const { t, i18n } = useTranslation();
@@ -419,7 +416,6 @@ export function ConnectionPageView({
               <div className="break-all font-mono text-[11px] text-foreground">{each.hostname}</div>
               <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={rowText} /></div>
             </div>
-            <Button variant="ghost" size="compact" className="shrink-0" onClick={() => actions.onShowCleanup?.(each)}>{t('devices.rename.showCleanup')}</Button>
           </div>
         );
       })}
@@ -430,7 +426,7 @@ export function ConnectionPageView({
   const dialogs = (
     <>
       {unbindConfirm && host && <UnbindConfirm host={host} confirm={unbindConfirm} onConfirm={actions.onUnbindConfirm} onCancel={actions.onUnbindCancel} />}
-      {rename && host && address && <RenameDialogs host={host} rename={rename} address={address} devices={renameDevices} onHostComputer={onHostComputer} now={clockMs} rebindOffered={Boolean(rebind)} actions={actions} />}
+      {rename && host && address && <RenameDialogs host={host} rename={rename} address={address} onHostComputer={onHostComputer} now={clockMs} rebindOffered={Boolean(rebind)} actions={actions} />}
       {rebindDialog && rebind && <RebindDialogs dialog={rebindDialog} state={rebind} host={host} busy={rebindBusy} actions={actions} />}
     </>
   );

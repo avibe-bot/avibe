@@ -464,11 +464,10 @@ describe('addressFromWire', () => {
     expect(state?.releaseAtIfChangedNow).toBe('2026-12-23T00:00:00.000Z');
     expect(state?.operation).toEqual({ state: 'failed', hostname: 'maxim-app.avibe.bot', error: { code: 'name_holding_limit_reached', limit: 5, held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } });
     expect(state?.unrecognizedChange).toEqual({ previousHostname: 'max-app.avibe.bot', hostname: 'sam-app.avibe.bot' });
-    expect(state?.retired[0]).toMatchObject({ hostname: 'studio-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z' });
-    expect(state?.retired[0].devices.map((each) => [each.kind, each.cleanup])).toEqual([['homeScreen', 'cleared'], ['browser', 'unconfirmed']]);
-    // Whose a listed device was is the instance's to say.
-    expect(addressFromWire({ hostname: 'a-app.avibe.bot', cleanup: [{ hostname: 'b-app.avibe.bot', devices: [{ id: 'd3', kind: 'browser', account: { email: 'sara@example.test' }, state: 'cleared' }, { id: 'd4', kind: 'watch', account: null }] }] })?.retired[0].devices)
-      .toMatchObject([{ id: 'd3', account: 'sara@example.test' }, { id: 'd4', kind: 'other', account: undefined }]);
+    expect(state?.retired).toEqual([{ hostname: 'studio-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z' }]);
+    // Wire `cleanup[].devices` stays on the payload without breaking parsing.
+    expect(addressFromWire({ hostname: 'a-app.avibe.bot', cleanup: [{ hostname: 'b-app.avibe.bot', devices: [{ id: 'd3', kind: 'browser', account: { email: 'sara@example.test' }, state: 'cleared' }, { id: 'd4', kind: 'watch', account: null }] }] })?.retired)
+      .toEqual([{ hostname: 'b-app.avibe.bot', releaseAt: undefined }]);
     expect(state?.healthConnected).toBe(true);
   });
 

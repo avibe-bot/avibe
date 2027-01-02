@@ -5,7 +5,7 @@ import type { TFunction } from 'i18next';
 import type { TranslationKey } from '@/i18n/types';
 import { dayText, healthText, recordFrom, timeParts } from './format';
 import { instanceUrl } from './paths';
-import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, RenameDevice, TunnelSetting } from './types';
+import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, TunnelSetting } from './types';
 
 /** The Avibe App's TestFlight invitation; TestFlight lists the App as 「Avibe OS」. */
 export const TESTFLIGHT_INVITE_URL = 'https://testflight.apple.com/join/HXqwMqeX';
@@ -145,17 +145,6 @@ const settingNameKeys = {
   outbound: 'remoteAccess.outboundInterface',
 } as const satisfies Record<TunnelSetting, TranslationKey>;
 export const settingName = (t: TFunction, setting: TunnelSetting) => t(settingNameKeys[setting]);
-
-/** The devices a rename lists before it happens: the viewer's own, each with how to sign out there. */
-export const renameDevices = (devices: Device[]): RenameDevice[] => devices
-  .filter((each) => each.group === 'mine')
-  .map((each) => ({
-    id: each.id,
-    name: each.name,
-    kind: each.client.kind === 'homeScreen' ? 'homeScreen' : each.kind,
-    self: each.self,
-    pushOnly: each.pushOnly,
-  }));
 
 export { instanceUrl };
 
