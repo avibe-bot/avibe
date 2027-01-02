@@ -226,23 +226,26 @@ def test_the_check_tells_what_a_database_gained_from_what_it_lost(tmp_path, stat
 
 
 @pytest.mark.parametrize("released, permitted", [("breaking", False), ("additive", True)])
-def test_a_layer_is_judged_by_the_released_policy_and_not_by_its_own(tmp_path, released, permitted):
+def test_a_layer_is_judged_by_the_released_policy_and_not_by_its_own(tmp_path, capsys, released, permitted):
     from scripts.program_layer_check import App
 
-    def policy(says):
-        return f"from types import SimpleNamespace\ndef classify_migration(path): return SimpleNamespace(permitted={says!r}, reason='')\n"
+    def policy(says, whose):
+        return f"from types import SimpleNamespace\ndef classify_migration(path): return SimpleNamespace(permitted={says!r}, reason={whose!r})\n"
 
     site = tmp_path / "site"
     (site / "storage/alembic/versions").mkdir(parents=True)
-    (site / "storage/migration_policy.py").write_text(policy(released))
+    (site / "storage/migration_policy.py").write_text(policy(released, "the app's"))
+    (site / "storage/__init__.py").write_text("")  # As released; else an Avibe installed beside it would judge.
     (site / "storage/alembic/versions/0001.py").write_text("")
     with zipfile.ZipFile(tmp_path / "layer.zip", "w") as layer:
-        layer.writestr("storage/migration_policy.py", policy("breaking" if permitted else "additive"))
+        layer.writestr("storage/migration_policy.py", policy("breaking" if permitted else "additive", "the layer's"))
+        layer.writestr("storage/__init__.py", "")
         layer.writestr("storage/alembic/versions/0001.py", "")
         layer.writestr("storage/alembic/versions/0002.py", "")
     app = SimpleNamespace(site=site, python=sys.executable)
     with nullcontext() if permitted else pytest.raises(SystemExit, match="not proven"):
         App.proves_additive(app, tmp_path / "layer.zip", tmp_path / "work")
+    assert capsys.readouterr().out == f"{released} 0002.py the app's\n"
 
 
 @pytest.mark.parametrize("path", ["storage/alembic/env.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py"])
