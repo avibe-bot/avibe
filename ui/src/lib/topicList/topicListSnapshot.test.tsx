@@ -395,6 +395,26 @@ it('falls back to localStore offline for root and uncached expanded projects, wi
   expect(rootOnly.list.group(null).error).toBe(false);
   cleanup();
 
+  // The same while the list's read only waits for its answer; its answer then replaces them.
+  const waits: { unanswered?: () => void; answer?: (value: unknown) => void } = {};
+  const slow = fullServer();
+  const answers = slow.api.readTopicList;
+  slow.api.readTopicList = vi.fn((places: Parameters<typeof answers>[0], options?: { onUnanswered?: () => void }) => {
+    waits.unanswered = options?.onUnanswered;
+    return new Promise((resolve) => { waits.answer = () => resolve(answers(places)); });
+  }) as unknown as typeof answers;
+  const waiting = open(slow);
+  await settle();
+  act(() => waits.unanswered!());
+  await settle();
+  expect(waiting.list.group(null).rows?.map((row) => row.id)).toEqual(['sesrootoffline1']);
+  expect(waiting.list.group(null).error).toBe(false);
+  await act(async () => { waits.answer!(null); });
+  await settle();
+  expect(waiting.list.group(null).rows?.map((row) => row.id)).not.toContain('sesrootoffline1');
+  expect(waiting.list.group(null).rows?.length).toBeGreaterThan(0);
+  cleanup();
+
   // After a 403 refusal, painted rows are cleared and a subsequent offline error must NOT refill from localStore.
   const refusedServer = await visit();
   setLocalSnapshotPrincipal('local');

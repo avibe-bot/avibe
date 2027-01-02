@@ -92,7 +92,7 @@ export function maxPrefetchCandidatesForOrigin(hostname?: string): number {
  *  read cache. It rejects with the response status on a failure. */
 async function fetchBootstrapForPrefetch(sessionId: string): Promise<WorkbenchSessionBootstrap> {
   const path = `/api/sessions/${encodeURIComponent(sessionId)}/bootstrap`;
-  const response = await apiFetch(path, { headers: { 'X-Avibe-Prefetch': '1' } });
+  const response = await apiFetch(path, { headers: { 'X-Avibe-Prefetch': '1' }, unanswered: 'fail' });
   if (!response.ok) {
     throw Object.assign(new Error(`Prefetch failed: ${path} (${response.status})`), { status: response.status });
   }

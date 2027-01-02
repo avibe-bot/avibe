@@ -84,6 +84,8 @@ async function saveViaShareSheet(url: string, filename?: string): Promise<void> 
       credentials: 'same-origin',
       headers: { Accept: '*/*' },
       redirect: 'manual',
+      // The share sheet opens only inside the tap.
+      unanswered: 'fail',
     });
     // Session expired (302 → opaqueredirect, or a defensive 401): send the user
     // through the full login flow the old top-level navigation would have,

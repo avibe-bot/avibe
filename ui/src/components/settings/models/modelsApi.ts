@@ -4,7 +4,7 @@
 // Methods unwrap the frozen envelope ({ok:true, …} | {ok:false, error}) and
 // throw an Error carrying the machine code on failure, so callers work with
 // plain domain objects.
-import { apiFetch, isApiFetchDeadlineAbort, withApiDeadline } from '@/lib/apiFetch';
+import { apiFetch, isApiFetchDeadlineAbort, withApiDeadline, type ApiFetchInit } from '@/lib/apiFetch';
 import type {
   AdoptedBy,
   AddedTo,
@@ -532,7 +532,7 @@ const TRANSPORT_MARGIN_MS = 30_000;
 export const MODEL_HUB_REQUEST_DEADLINE_MS =
   MODEL_HUB_RPC_CEILING_MS + TRANSPORT_MARGIN_MS;
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
+async function call<T>(path: string, init?: ApiFetchInit): Promise<T> {
   try {
     return await withApiDeadline(
       MODEL_HUB_REQUEST_DEADLINE_MS,
@@ -594,6 +594,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiCallError('bad_response', `Request deadline exceeded for ${path}`, false);
   }
 }
+
+/** Their callers ask again by themselves, or unlock a button with it: no answer is heard at once. */
+const POLLED: ApiFetchInit = { unanswered: 'fail' };
 
 const jsonInit = (method: string, body?: unknown): RequestInit => ({
   method,
@@ -811,7 +814,7 @@ export const modelsApi: ModelsApi = {
     `/api/models/sources/${encodeURIComponent(sourceId)}/evidence/clear`,
     jsonInit('POST', { model_id: modelId, feature: { kind: 'effort', name: effort } }),
   ).then((r) => r.source),
-  getRuntimeStatus: () => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/status').then((r) => (r.runtime ?? r) as RuntimeDependency),
+  getRuntimeStatus: () => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/status', POLLED).then((r) => (r.runtime ?? r) as RuntimeDependency),
   installRuntime: () => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/install', jsonInit('POST')).then((r) => (r.runtime ?? r) as RuntimeDependency),
   startRuntime: (options) => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/start', jsonInit('POST', options)).then((r) => (r.runtime ?? r) as RuntimeDependency),
   startOAuth: (vendor, channel, clientNonce) =>
@@ -819,7 +822,7 @@ export const modelsApi: ModelsApi = {
       '/api/models/oauth/start',
       jsonInit('POST', { vendor, channel, ...(clientNonce ? { client_nonce: clientNonce } : {}) }),
     ).then((r) => (r.flow ?? r) as OAuthFlow),
-  getOAuthStatus: (flowId) => call<OAuthResultResponse>(`/api/models/oauth/status/${encodeURIComponent(flowId)}`).then(oauthResult),
+  getOAuthStatus: (flowId) => call<OAuthResultResponse>(`/api/models/oauth/status/${encodeURIComponent(flowId)}`, POLLED).then(oauthResult),
   submitOAuth: (flowId, value) => call<OAuthResultResponse>('/api/models/oauth/submit', jsonInit('POST', { flow_id: flowId, value })).then(oauthResult),
   cancelOAuth: (flowId) => call('/api/models/oauth/cancel', jsonInit('POST', { flow_id: flowId })).then(() => undefined),
 };
