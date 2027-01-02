@@ -1,15 +1,9 @@
 import Foundation
+import HealthKit
 import SwiftUI
 import UIKit
 import Security
 import OSLog
-
-struct HealthConnectionTarget: Equatable {
-    let accountID: String
-    let instanceID: String
-    let name: String
-    let origin: String
-}
 
 struct HealthConnectionOptions {
     var supportedMetrics = HealthQueryWindow.legacyMetrics
@@ -199,6 +193,65 @@ final class HealthSyncCoordinator: ObservableObject {
     private var authorizationResumeID: UUID?
     private var epoch = UUID()
     private var consentContinuation: CheckedContinuation<Bool, Never>?
+    /// A `health.connect` request ID whose consent the user just accepted on
+    /// the Account page's `HealthConsentView` sheet. Consumed once inside
+    /// `connectOnLink` when the claim has no `replacesName` warning to add.
+    private var accountPreApprovedRequestID: String?
+
+    func setAccountPreApprovedRequestID(_ requestID: String?) {
+        accountPreApprovedRequestID = requestID
+    }
+
+    /// Resolves the Account page's Apple Health row status and sheet form from
+    /// this phone's live Health pairing and the account's instance list.
+    ///
+    /// A link-only device (`channelLink != nil`) counts as connected ONLY once a
+    /// committed grant (`channelGrant`) exists in its store; an unconfirmed journal
+    /// entry left after an ambiguous network answer stays "not connected" so the
+    /// owner can retry via Account. Old-style devices (`channelLink == nil`) stay
+    /// connected as before.
+    func accountStatus(
+        accountID: String?,
+        instances: [MobileInstance],
+        selectedInstanceID: String?,
+        healthDataAvailable: Bool = HKHealthStore.isHealthDataAvailable()
+    ) -> (status: HealthAccountStatus, form: HealthAccountSheetForm?) {
+        let pairing: HealthAccountSnapshot.ConnectedPairing?
+        if let snapshot = try? deviceSnapshot(), let saved = snapshot.saved {
+            let state = snapshot.store.state
+            let isCommitted: Bool
+            if saved.isLinkOnly {
+                isCommitted = (state.channelGrant?.isEmpty == false)
+            } else {
+                isCommitted = state.committedDeviceID == nil || state.committedDeviceID == saved.deviceID
+            }
+            if isCommitted {
+                let confirmed = saved.isLinkOnly
+                    ? (state.confirmedMetrics ?? [])
+                    : (state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics)
+                pairing = HealthAccountSnapshot.ConnectedPairing(
+                    accountID: saved.accountID,
+                    instanceID: saved.instanceID,
+                    origin: saved.origin,
+                    confirmedMetrics: confirmed
+                )
+            } else {
+                pairing = nil
+            }
+        } else {
+            pairing = nil
+        }
+        return HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: healthDataAvailable,
+                accountID: accountID,
+                instances: instances,
+                selectedInstanceID: selectedInstanceID,
+                connectedPairing: pairing,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+    }
     private var approvedConsentID: UUID?
     private var connectionAttempt: HealthConnectionAttempt?
     // Only a new local commitment may offer this help. Restoration does not
@@ -430,6 +483,9 @@ final class HealthSyncCoordinator: ObservableObject {
     var backgroundUploader: HealthBackgroundUploader? { uploader as? HealthBackgroundUploader }
 
     func dismissNotice() { notice = nil }
+
+    /// A connection the account page asked for could not be made.
+    func connectionFailed() { notice = "health.connection_failed" }
 
     /// A consent sheet is up or a connection is being made: no other decision
     /// is put in front of the person meanwhile.
@@ -2617,45 +2673,57 @@ final class HealthSyncCoordinator: ObservableObject {
         // 1. The sheet. The decision it shows is the one the approval is for.
         // It withdraws itself when the request ends (its deadline), or at
         // the person's answer or an overtaken decision.
+        // When the user just accepted this exact request from the Account
+        // page's `HealthConsentView` and there is no replaced-phone warning to
+        // disclose, that sheet's own yes stands as the yes.
+        let safeReplaces = HealthConsentRequest.safeReplacesName(request.replacesName)
+        let preApproved = accountPreApprovedRequestID == request.id && safeReplaces == nil
+        if accountPreApprovedRequestID == request.id {
+            accountPreApprovedRequestID = nil
+        }
         let sheet = HealthConsentRequest(
             target: target, metrics: request.metrics, displayID: displayID,
-            replacesName: HealthConsentRequest.safeReplacesName(request.replacesName),
+            replacesName: safeReplaces,
             offersHistory: historyEnabled
         )
-        var withdrawn = false
-        let timer = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
-            // Still waiting for the answer: the sheet is up, or allowed and not
-            // yet dismissed.
-            guard !Task.isCancelled, let self,
-                  self.consent?.id == sheet.id || self.approvedConsentID == sheet.id else { return }
-            withdrawn = true
-            self.answerConsent(false)
-        }
-        // A sheet that was set but never put on screen (something else is
-        // presented over the root) is withdrawn after a short while, so it
-        // cannot hold every decision until the request's deadline.
-        var shown = false
-        let appearance = Task { @MainActor [weak self] in
-            guard let timeout = self?.sheetAppearanceTimeout else { return }
-            try? await Task.sleep(for: timeout)
-            guard !Task.isCancelled, let self, !shown, self.consent?.id == sheet.id else { return }
-            withdrawn = true
-            self.answerConsent(false)
-        }
-        let approved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            consentContinuation = continuation
-            consentShown = {
-                shown = true
-                hooks.presented()
+        if preApproved {
+            hooks.presented()
+        } else {
+            var withdrawn = false
+            let timer = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
+                // Still waiting for the answer: the sheet is up, or allowed and not
+                // yet dismissed.
+                guard !Task.isCancelled, let self,
+                      self.consent?.id == sheet.id || self.approvedConsentID == sheet.id else { return }
+                withdrawn = true
+                self.answerConsent(false)
             }
-            consent = sheet
-        }
-        appearance.cancel()
-        timer.cancel()
-        guard current(), !withdrawn else { return .leave }
-        guard approved else {
-            return .receipt(Self.failedReceipt(request.metrics, code: "user_declined"))
+            // A sheet that was set but never put on screen (something else is
+            // presented over the root) is withdrawn after a short while, so it
+            // cannot hold every decision until the request's deadline.
+            var shown = false
+            let appearance = Task { @MainActor [weak self] in
+                guard let timeout = self?.sheetAppearanceTimeout else { return }
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled, let self, !shown, self.consent?.id == sheet.id else { return }
+                withdrawn = true
+                self.answerConsent(false)
+            }
+            let approved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                consentContinuation = continuation
+                consentShown = {
+                    shown = true
+                    hooks.presented()
+                }
+                consent = sheet
+            }
+            appearance.cancel()
+            timer.cancel()
+            guard current(), !withdrawn else { return .leave }
+            guard approved else {
+                return .receipt(Self.failedReceipt(request.metrics, code: "user_declined"))
+            }
         }
         let frozen = sheet.displayID ?? displayID
         // 2. The system's authorization (not evidence that reads were granted),

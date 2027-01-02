@@ -233,6 +233,22 @@ export type MobilePage = 'accountDeletion' | 'privacyPolicy' | 'termsOfUse';
 export const openMobilePage = (page: MobilePage): Promise<{ completed: boolean }> =>
   call('app.openPage', { page });
 
+export type MobileHealthStatus = {
+  available: boolean;
+  connected: boolean;
+  synced_instance_id: string | null;
+  synced_instance_name: string | null;
+  can_connect: boolean;
+};
+
+/** Read-only Apple Health status for this phone's current account (`health.status`). */
+export const readMobileHealthStatus = (): Promise<MobileHealthStatus> =>
+  call('health.status');
+
+/** Presents the native Apple Health sheet from Account and returns the refreshed status once it closes. */
+export const openMobileHealth = (): Promise<MobileHealthStatus> =>
+  call('health.open');
+
 /**
  * Closes an account page that native opened over a live instance
  * (`#runtime-account`) and shows that instance again, unchanged. Rejects with

@@ -534,7 +534,10 @@
       "switch": "Switch instance",
       "choose": "Choose an instance",
       "privacy": "Privacy policy",
-      "delete": "Delete account"
+      "delete": "Delete account",
+      "health": "Apple Health",
+      "healthOff": "Not connected",
+      "healthOn": "Synced to {{name}}"
     },
     "accountData": {
       "title": "Account and data"

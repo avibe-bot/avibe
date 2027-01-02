@@ -3516,7 +3516,9 @@ final class SystemScheduleTests: XCTestCase {
             deviceLinkStore: linkStore,
             deviceChannelClient: channel,
             deviceResultStore: DeviceResultMemoryStore(),
-            deviceChannelEnabled: true
+            deviceChannelEnabled: true,
+            aiConsentStore: PreConsentedAIConsentStore(),
+            aiServiceDiscovery: SilentAIServiceDiscovery()
         )
 
         try await WebKitReadiness.waitForSignedInFixture(

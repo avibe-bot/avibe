@@ -166,6 +166,8 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
     private let approval: @MainActor (_ claim: DeviceRequestClaim, _ displayID: String) async -> HealthPageAnswer?
     private let canPresent: @MainActor (_ instanceID: String) -> Bool
     private let isInFront: @MainActor () -> Bool
+    private let onFinished: (@MainActor (_ requestID: String) -> Void)?
+    private let onClaimAgain: (@MainActor (_ requestID: String, _ deadlineAt: Date) -> Void)?
 
     /// `approval` asks the claim's instance page for the signed approval of
     /// exactly the decision (`display_id`) the sheet showed.
@@ -173,23 +175,35 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
         health: @escaping @MainActor () -> HealthSyncCoordinator?,
         canPresent: @escaping @MainActor (String) -> Bool,
         isInFront: @escaping @MainActor () -> Bool,
-        approval: @escaping @MainActor (DeviceRequestClaim, String) async -> HealthPageAnswer?
+        approval: @escaping @MainActor (DeviceRequestClaim, String) async -> HealthPageAnswer?,
+        onFinished: (@MainActor (_ requestID: String) -> Void)? = nil,
+        onClaimAgain: (@MainActor (_ requestID: String, _ deadlineAt: Date) -> Void)? = nil
     ) {
         self.health = health
         self.canPresent = canPresent
         self.isInFront = isInFront
         self.approval = approval
+        self.onFinished = onFinished
+        self.onClaimAgain = onClaimAgain
     }
 
     func handle(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
         // Not a claim Health can read, or no Health here: left to its lease.
-        guard let health = health(), let request = HealthRequestClaim.request(from: claim) else { return }
+        guard let health = health(), let request = HealthRequestClaim.request(from: claim) else {
+            if claim.operation == .healthConnect {
+                onFinished?(claim.id)
+            }
+            return
+        }
         let outcome: HealthLinkOutcome
         switch claim.operation {
         case .healthConnect:
             // The claim may have waited (a held poll): a decision is put in
             // front of the person only if it can be now.
-            guard canPresent(claim.link.instanceID) else { return }
+            guard canPresent(claim.link.instanceID) else {
+                onFinished?(claim.id)
+                return
+            }
             outcome = await health.connectOnLink(request, hooks: HealthLinkHooks(
                 presented: { Task { await reporter.presented(claim) } },
                 approval: { [approval] displayID in await approval(claim, displayID) },
@@ -213,9 +227,22 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
         switch outcome {
         case .receipt(let receipt):
             if await reporter.settle(claim, receipt: receipt) { health.receiptKept(requestID: claim.id) }
+            if claim.operation == .healthConnect {
+                onFinished?(claim.id)
+            }
         case .leave:
+            if claim.operation == .healthConnect {
+                onFinished?(claim.id)
+            }
             return
         case .claimAgain:
+            // The decision changed (`source_changed`): drop Account pre-approval so the
+            // refreshed claim presents the updated sheet, keep the Account connection
+            // context alive until the second claim settles or the request's deadline elapses.
+            health.setAccountPreApprovedRequestID(nil)
+            if claim.operation == .healthConnect {
+                onClaimAgain?(claim.id, claim.deadlineAt)
+            }
             reporter.claimAgain(claim)
         }
     }

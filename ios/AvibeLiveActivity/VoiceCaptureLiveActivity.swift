@@ -173,6 +173,7 @@ enum VoiceCaptureCopy {
         case .sendFailed: return text("voiceCapture.reason.sendFailed")
         case .sendUnknown: return text("voiceCapture.reason.sendUnknown")
         case .signIn: return text("voiceCapture.reason.signIn")
+        case .aiConsent: return text("voiceCapture.reason.aiConsent")
         // Never shown as a line of its own (`showsReasonLine`); the phase
         // line already says it.
         case .confirmPending: return text("voiceCapture.phase.needsApp")
