@@ -828,13 +828,14 @@ class VibeyAgent(BaseAgent):
         return tuple(sorted(pins))
 
     async def _claim_local_resume(self, run: _Run) -> bool:
-        # Named outcomes have their own policies. Unreadable history, an
-        # unsupported resume and failed job cleanup are not safe to replay.
+        # Named outcomes have their own policies. Don't continue through a
+        # broken invariant, malformed checkpoint or unreleased foreground job.
         cause = run.cause
         if (run.stop_requested or self._service_stopping(run) or run.came_back or run.final_row
                 or run.reason != 'error' or cause is None or cause.origin != 'local'
                 or cause.kind in NAMED_ERROR_KINDS
-                or cause.kind in {'TranscriptError', 'UnsupportedResume', 'ForegroundCleanupError'}
+                or cause.kind in {'TranscriptError', 'UnsupportedResume', 'ForegroundCleanupError',
+                                  'AssertionError', 'UnicodeEncodeError', 'UnicodeDecodeError'}
                 # If another error came first, the failed sweep is only a diagnostic.
                 or any(error.kind == 'ForegroundCleanupError' for error in run.errors)):
             return False

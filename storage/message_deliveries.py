@@ -4138,15 +4138,12 @@ def carry_accepted_inputs(
         # terminal result must not dispatch its other members a second time.
         if row["turn_role"] == "initial" and turn.get("terminal_evidence_kind") == "agent_run_terminal_after_native_dispatch":
             eligible = False
-        if (stopped or personal_steer) and envelope is not None:
+        if stopped and envelope is not None:
             eligible = (row["id"] != turn["initial_delivery_id"] and not continues_context(row)
                         and _unread(conn, turn, row, provenance))
-            if eligible and own_words:  # An archive stops the Turn too, and nothing said before it starts again.
-                eligible = conn.scalar(select(agent_sessions.c.status).where(
-                    agent_sessions.c.id == turn["session_id"])) != "archived"
-        unread = (stopped or personal_steer) and eligible
-        if (envelope is not None and not own_words and turn['backend'] == 'vibey' and ordinary and not continues_context(row)
-                and (eligible or prior.get('unread') and row['turn_role'] == 'steer')):
+        unread = stopped and eligible
+        if (envelope is not None and turn['backend'] == 'vibey' and ordinary and not continues_context(row)
+                and (personal_steer or eligible or prior.get('unread') and row['turn_role'] == 'steer')):
             if last_response is None:
                 last_response = _last_carry_response(conn, turn)
             seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row['message_id']))
@@ -4155,6 +4152,11 @@ def carry_accepted_inputs(
             unread = seq is None or ((READ_THROUGH_KEY in provenance or last_response)
                                      and seq > max(last_response, provenance.get(READ_THROUGH_KEY) or 0))
             eligible = eligible or unread
+        if own_words and envelope is not None:
+            # A read letter can continue as a group; a person's read words
+            # belong to the original work, including on a manual Retry.
+            eligible = unread and conn.scalar(select(agent_sessions.c.status).where(
+                agent_sessions.c.id == turn['session_id'])) != 'archived'
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
