@@ -51,12 +51,13 @@ export function UnbindConsequences({
   nameLine?: string;
   lostHealthText?: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const healthLine = lostHealthText
     ?? (computer ? withComputer(t, 'devices.unbind.lostHealthNamed', { computer }) : t('devices.unbind.lostHealth'));
+  const accessJoin = i18n.language.toLowerCase().startsWith('zh') ? '' : ' ';
   const lost = [
     t('devices.unbind.lostRemote'),
-    t('devices.unbind.lostAccess'),
+    `${t('devices.unbind.lostAccess')}${accessJoin}${t('devices.unbind.chatAppsUnaffected')}`,
     ...(healthConnected ? [healthLine] : []),
     ...(hasOpenMailbox ? [computer ? withComputer(t, 'devices.unbind.lostLettersNamed', { computer }) : t('devices.unbind.lostLetters')] : []),
   ];

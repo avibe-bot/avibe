@@ -10781,6 +10781,7 @@
       "confirmLead": "This takes effect at once. What is lost below cannot be restored.",
       "lostRemote": "Remote access ends at once on every device, and signed-in devices are signed out.",
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
+      "chatAppsUnaffected": "People who write to it from a chat app still can.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
       "lostLetters": "Every mailbox closes, and contacts have to be added again. Letters still on their way may be lost; those already on this computer stay.",
       "lostHealthDamaged": "Health data synced from your phone to this computer will be cleared.",
