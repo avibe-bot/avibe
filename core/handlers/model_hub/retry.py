@@ -149,7 +149,7 @@ def attempt_quota_cut(
         return None
     return QuotaCutEvidence(
         requested_model=requested_model, source_id=source_id, source_label=source_label,
-        reset_at=reset_at, stream_started=outcome.stream_started,
+        reset_at=reset_at, stream_started=outcome.stream_started, paced=declared is not None,
     )
 
 
@@ -209,6 +209,7 @@ def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPol
         source_id=first.source.id, source_label=first.source.display_name,
         reset_at=recovery.quota_reset(first.source, first.model_id)
         or getattr(recovery.waiting_quota(first.source, first.model_id), "reset_at", None),
+        paced=supply_blocker_reason(first) != "quota_exhausted",
     )
 
 

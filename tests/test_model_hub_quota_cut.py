@@ -175,6 +175,7 @@ async def test_a_quota_cut_names_the_hop_whose_own_verdict_ended_the_turn(tmp_pa
         assert (facts.cause, facts.backend, facts.requested_model) == ("quota_exhausted", "codex", models["codex"])
         assert (facts.source_id, facts.source_label) == (source_id, "Team" if source_id == TEAM else "Backup")
         assert facts.away is (reset_seconds is AWAY)
+        assert facts.paced is (reset_seconds == 215200)
         if reset_seconds is AWAY:
             assert facts.reset_at is None
         elif reset_seconds is LEAST:
@@ -260,6 +261,7 @@ async def test_a_route_blocked_by_quota_names_its_first_hop_and_only_a_live_trus
     assert (facts.source_label, facts.away, facts.stream_started, facts.model_output_possible) == (
         first, away, False, False,
     )
+    assert facts.paced is (case == "live_rate_limit_that_declares_a_quota")
     assert facts.reset_at == (RESET_RECEIVED + timedelta(seconds=expected_reset) if expected_reset and not away else None)
 
 

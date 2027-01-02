@@ -204,20 +204,25 @@ def rests_alone(row: Row) -> bool:
     return timedelta(0) <= store._utc_instant(store.turn_now_iso()) - store._utc_instant(history[-1]["at"]) < rest
 
 
-def waits_behind(conn: Connection, session_id: str, turn_id: str) -> str | None:
-    """The wait that stands now for the work cut in this Turn, however many tries lie between."""
-    seen = set()
-    while turn_id and turn_id not in seen:
-        seen.add(turn_id)
-        turn = store.get_turn(conn, turn_id)
-        ending = store._json_object(turn["terminal_evidence_json"]).get("ending") if turn else None
-        row = store.get_delivery(conn, ending["quota_delivery_id"]) if ending and ending.get("quota_delivery_id") else None
-        if row is None or row["session_id"] != session_id:
-            return None
-        if row["state"] in ("queued", "claimed"):
-            return row["id"]
-        turn_id = row["turn_id"]
-    return None
+def turns_behind(conn: Connection, owner: Row) -> set[str]:
+    """Every Turn whose work this wait goes on with: the cut ones, the tries between them, and those whose work was
+    carried into one of them (an answer that broke off as the outage began)."""
+    turns, seen, rows = set(), set(), [owner]
+    while rows:
+        row = rows.pop()
+        if row is None or row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        for event in store._history(row["delivery_history_json"])["events"]:
+            if not isinstance(event, dict):
+                continue
+            if event.get("kind") == KIND:
+                turns.add(event["cut_turn_id"])
+                rows += [store.get_delivery(conn, each) for each in event["input_ids"]]
+            elif event.get("kind") == store.TURN_CARRY_HISTORY_KIND and (source := event.get("source_turn_id")):
+                turns.add(source)
+                rows += store.deliveries_for_turn(conn, source)
+    return turns
 
 
 def latest_cut_turn_id(row: Row) -> str | None:

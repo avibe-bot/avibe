@@ -11,13 +11,15 @@ from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy import select
 
 from core import message_mirror
-from core.backend_failure_retry import RetryUnavailable, reserve_retry
+from core.backend_failure_retry import RetryUnavailable, existing_retry, reserve_retry
 from core.input_admission import InputEnvelope, InputProvenance, InputSender
 from storage import (
     agent_events_service, message_deliveries as store, messages_service, quota_continuations as quota, quota_notices,
 )
+from storage.models import messages, session_turns
 from tests import test_quota_episode as episodes
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_quota_continuation import ROUTE, _cut, _evidence
@@ -67,6 +69,24 @@ def test_a_used_up_quota_keeps_its_own_distances_after_an_outage(managers, polic
     assert not _try(gate, engine)
     policy_clock[0] = 8
     assert _try(gate, engine)
+
+
+def test_a_quota_named_only_in_words_is_asked_ever_more_rarely(managers, policy_clock):
+    """Its Source rests no longer than after a rate limit. Without distances it would be knocked at all day."""
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, SID)
+    named = {"reset_at": "2999-01-01T00:00:00+00:00", "paced": True}
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence(**named))
+    tries = []
+    for minute in range(100):
+        policy_clock[0] = minute
+        with engine.connect() as conn:
+            spaced = store.quota_trial_deferred(conn, ROUTE)
+        if not spaced and gate._outage_candidates(ROUTE)[1]:
+            tries.append(minute)
+            _cut(gate, _try(gate, engine), **named)
+    assert tries == [5, 15, 35, 65, 95]
 
 
 @pytest.mark.parametrize("silent", [False, True])  # In a chat app every failed try leaves the mark of a silent ending.
@@ -154,6 +174,36 @@ def test_the_chat_where_he_pressed_is_the_next_to_try(managers, policy_clock):
             order.append(store.get_turn(conn, turn)["session_id"])
         _cut(gate, turn, away=True)
     assert order == ["his", "second", "first", "his"]  # Once. Then it is one of them again.
+
+
+def test_the_wait_knows_the_answer_that_broke_off_before_it(managers, policy_clock):
+    """As the outage began an answer broke off, and its work was carried on by itself. That line has a Retry too."""
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, SID)
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID)
+        broken, = conn.execute(select(session_turns.c.id)).scalars()
+        rows = store.deliveries_for_turn(conn, broken)
+        carried = store.insert_delivery(
+            conn, delivery_id=rows[0]["id"] + "~carry", session_id=SID, priority="p3", state="queued",
+            snapshot=store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author="harness", source="harness",
+                                            text="the work", message_kind="original"), dispatch_text="the work",
+            history_event={"kind": store.TURN_CARRY_HISTORY_KIND, "source_turn_id": broken, "wait_for_input": False})
+        second = store.new_turn_id()
+        store.claim_start_batch(conn, turn_id=second, session_id=SID, backend=ROUTE[0], deliveries=[carried], dispatch_text="the work")
+        store.bind_native_start(conn, second, expected_version=store.get_turn(conn, second)["version"], runtime_key="runtime",
+                                runtime_turn_id=second, native_turn_id=second)
+        store.materialize_start_acceptance(conn, turn_id=second, evidence={})
+    _cut(gate, second, away=True)
+    policy_clock[0] = 1
+    third = _try(gate, engine)
+    _cut(gate, third, away=True)
+    with engine.connect() as conn:
+        waits = quota.pending(conn, SID)
+        assert quota.turns_behind(conn, waits) == {broken, second, third}
+        line, = conn.execute(select(messages.c.id).where(messages.c.type == "notify", messages.c.session_id == SID,
+                                                         messages.c.metadata_json.like(f"%{broken}%"))).scalars()
+        assert existing_retry(conn, SID, line)["id"] == waits["id"]
 
 
 def test_only_his_press_lifts_the_rest_and_no_other_change_of_the_session(managers, policy_clock):
@@ -260,7 +310,7 @@ async def test_a_press_on_an_older_line_finds_the_wait_too_and_an_error_adds_no_
                                                       authorization_context=instance_owner_context())["messages"]
     lines = [row["id"] for row in rows if row["type"] == "notify"]
     assert len(lines) == 2 and [_press(queue, line) for line in lines] == [waits, waits]
-    monkeypatch.setattr(quota, "waits_behind", Mock(side_effect=RuntimeError("busy")))
+    monkeypatch.setattr(quota, "turns_behind", Mock(side_effect=RuntimeError("busy")))
     with pytest.raises(RuntimeError):
         _press(queue, lines[0])
     assert _waits(queue.engine, queue.sid)

@@ -3682,7 +3682,7 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
             state = outage_route_state(conn, route)
             now = _utc_instant(cut["at"])
             prior, _ = _quota_distance(state, now)
-            if cut.get("reset_at"):
+            if cut.get("reset_at") and not cut.get("paced"):
                 state.pop("quota_pace", None)
             elif trial or person or not prior:
                 steps = AWAY_MINUTES if cut.get("away") else _QUOTA_MINUTES
