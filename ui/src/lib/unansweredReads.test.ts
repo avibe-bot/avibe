@@ -122,6 +122,16 @@ describe('a read nobody answers', () => {
     expect(read.value).toBe(200);
   });
 
+  it.each([504, 524])('takes the second %s for the answer: the instance may still be at work on the first', async (status) => {
+    script = Array.from({ length: 200 }, () => () => page(status));
+    const seen = follow(apiFetch('/api/models').then((answer) => answer.status));
+    await wait(0);
+    expect(seen.value).toBeUndefined();
+    await wait(60_000);
+    expect(seen.value).toBe(status);
+    expect(reads('/api/models')).toBe(2);
+  });
+
   it('takes Cloudflare\'s own JSON for no answer, and Avibe that starts for one that follows', async () => {
     script = [json({ error_code: 1033, error_name: 'argo_tunnel_error' }, 530), json({ error: { code: 'database_migrating' }, code: 'database_migrating' }, 503), json({ ok: 1 })];
     const read = follow(apiFetch('/api/todos').then((answer) => answer.status));
@@ -180,10 +190,10 @@ describe('a read nobody answers', () => {
   });
 
   it('asks soon for who comes late to a long pause', async () => {
-    script = Array.from({ length: 200 }, () => () => page(504));
+    script = Array.from({ length: 200 }, () => () => page(502));
     follow(apiFetch('/api/todos'));
     await wait(40_000);
-    script = [page(504), json({ late: 1 })];
+    script = [page(502), json({ late: 1 })];
     const late = follow(apiFetch('/api/todos').then((answer) => answer.json()));
     await wait(400);
     expect(late.value).toEqual({ late: 1 });
@@ -288,7 +298,7 @@ describe('a read nobody answers', () => {
   });
 
   it('keeps its pauses for one read nobody answers while the line stands', async () => {
-    script = Array.from({ length: 200 }, () => () => page(504));
+    script = Array.from({ length: 200 }, () => () => page(502));
     follow(apiFetch('/api/slow'));
     await wait(60_000);
     expect(reads('/api/slow')).toBeLessThanOrEqual(9);

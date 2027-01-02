@@ -606,8 +606,17 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     }
   }, [pendingReadOwns]);
 
+  /** The silent catch-up got no answer yet and waits for one: "Load more" does not wait with it. */
+  const reconcileUnansweredRef = useRef(false);
   const flushFeedReadIntent = useCallback(() => {
-    if (broadReadInFlightRef.current || cursorReadsInFlightRef.current > 0) return;
+    if (cursorReadsInFlightRef.current > 0) return;
+    if (broadReadInFlightRef.current) {
+      if (reconcileUnansweredRef.current && loadMorePendingRef.current && isFeedActive()) {
+        loadMorePendingRef.current = false;
+        loadMoreRunnerRef.current();
+      }
+      return;
+    }
     // Every intent queued here reads the FEED, so the demand gate applies to it
     // exactly as it applies to a first read: with no feed consumer left, a
     // 30-row page would be fetched for a document that renders a badge. Dropping
@@ -1058,7 +1067,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     if (!pursuit) return;
     if (
       // What the device has is paged while the first read still waits for its answer.
-      cursorRef.current !== OFFLINE_LOCAL_STORE_CURSOR && (
+      cursorRef.current !== OFFLINE_LOCAL_STORE_CURSOR && !reconcileUnansweredRef.current && (
         broadReadInFlightRef.current ||
         refreshPendingRef.current ||
         reconcilePendingRef.current
@@ -1643,6 +1652,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         limit,
         cache: false,
         quiet: true,
+        onUnanswered: () => {
+          reconcileUnansweredRef.current = true;
+          flushFeedReadIntent();
+        },
       });
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox reconcile response');
@@ -1722,6 +1735,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     } finally {
       wholeUnreadReadsInFlightRef.current.delete(read);
       broadReadInFlightRef.current = false;
+      reconcileUnansweredRef.current = false;
       flushFeedReadIntent();
     }
   }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, hydrateOfflineFromLocalStore, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueReconcileIntent]);

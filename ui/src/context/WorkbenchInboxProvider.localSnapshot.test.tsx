@@ -336,6 +336,61 @@ describe('the Inbox local snapshot', () => {
     consoleError.mockRestore();
   });
 
+  it('pages what the device has while the silent catch-up waits for its answer, also for a press that came before', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const at = '2026-12-31T08:00:00.000Z';
+    setLocalSnapshotPrincipal('remote:alice');
+    await recordLocalStorePage(
+      beginLocalStoreRead('sesstored1'),
+      { kind: 'tail' },
+      {
+        messages: [{ id: 'msg_1', session_id: 'sesstored1', type: 'result', author: 'agent', text: 'Saved', content: {}, metadata: {}, created_at: at, updated_at: at, delivered_at: null } as WorkbenchMessage],
+        next_before_id: null,
+      },
+      { id: 'sesstored1', title: 'Saved', visibility: 'foreground', last_active_at: at, updated_at: at, created_at: at } as WorkbenchSession,
+      { agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null },
+    );
+    setLocalSnapshotPrincipal(null);
+    const live = { sessions: [row('ses_live_1', 0, 0)], next_cursor: 'c1', unread_by_session: {} };
+    let tellUnanswered: (() => void) | undefined;
+    let answer: (value: typeof live) => void = () => {};
+    const listInbox = vi.fn().mockResolvedValueOnce(live);
+    let connected: (() => void) | undefined;
+    apiRef.current = {
+      listInbox,
+      markSessionRead: vi.fn(async () => ({ updated: 0 })),
+      connectWorkbenchEvents: (handlers: { onConnected?: () => void }) => { connected = handlers.onConnected; return () => undefined; },
+    };
+    const state = mount('remote:alice');
+    await settle();
+    expect(state.current!.nextCursor).toBe('c1');
+
+    listInbox.mockImplementation((params: { before?: string; onUnanswered?: () => void }) => {
+      if (params.before) return Promise.reject(new TypeError('Load failed'));
+      tellUnanswered = params.onUnanswered;
+      return new Promise((resolve) => { answer = resolve; });
+    });
+    await act(async () => { connected?.(); });
+    await settle();
+    await act(async () => { await state.current!.loadMore('all'); });
+    await settle();
+    expect(state.current!.inboxSessions.some((s) => s.session_id === 'sesstored1')).toBe(false);
+
+    await act(async () => { tellUnanswered?.(); });
+    await settle();
+    expect(state.current!.inboxSessions.some((s) => s.session_id === 'sesstored1')).toBe(true);
+    expect(state.current!.loadingMore).toBe(false);
+    expect(state.current!.nextCursor).toBe('c1');
+
+    // The line is back: the catch-up is answered, and the feed is the server's again.
+    listInbox.mockResolvedValue({ ...live, next_cursor: null });
+    await act(async () => { answer({ ...live, next_cursor: null as never }); });
+    await settle();
+    await settle();
+    expect(state.current!.inboxSessions.map((s) => s.session_id)).toEqual(['ses_live_1']);
+    consoleError.mockRestore();
+  });
+
   it('guards refusal persistence, preserves live server cursor across Load-more errors, drops offline-appended rows on reader switch, and sets summary/preview contracts', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     const ts1 = '2026-12-31T08:00:00.000Z';

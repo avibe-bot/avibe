@@ -522,14 +522,15 @@ export const VaultSecretForm: React.FC<{
   // a provide request, for which an existing secret of that name is the answer.
   const checksName = !fixedName && !editSecret && !treatExistingAsFulfilled;
   const currentNameIssue = nameIssue && nameIssue.name === secretName ? nameIssue : null;
-  /** Read the existing names and record whether this one is free; `fresh` skips the short list cache.
+  /** Read the existing names and record whether this one is free; `fresh` skips the short list cache
+   *  and does not wait for a lost line: a press is held until it is answered.
    *  A failed read blocks nothing: the server refuses a taken name at save. */
   const checkName = async (candidate: string, fresh: boolean): Promise<NameIssue | null> => {
     if (!checksName || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(candidate)) return null;
     // Only the latest check speaks: a slower, older answer must not clear or replace a newer one.
     const seq = ++nameCheckSeq.current;
     try {
-      const listed = await api.listVaultSecrets(fresh ? { cache: false } : undefined);
+      const listed = await api.listVaultSecrets(fresh ? { cache: false, unanswered: 'fail' } : undefined);
       const issue = nameIssueAmong(candidate, (listed?.secrets ?? []).map((secret) => secret.name));
       if (seq === nameCheckSeq.current) {
         setNameIssue((prev) => issue ? { name: candidate, issue } : prev?.refused && prev.name === candidate ? prev : null);

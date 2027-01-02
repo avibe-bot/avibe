@@ -689,6 +689,18 @@ it.each(['response', 'exception'])('refreshes a conflicting version without retr
   expect(batch(1)[1].expected_updated_at).toBe('version-9');
 });
 
+it('without a line a conflict refresh does not hold the save', async () => {
+  api.updateVaultSecretFields.mockResolvedValueOnce({ ok: false, code: 'secret_conflict' });
+  renderEditor();
+  change('Value for username', 'replacement');
+  api.listVaultSecrets.mockImplementation((opts?: { unanswered?: 'fail' }) => (
+    opts?.unanswered === 'fail' ? Promise.reject(new TypeError('Load failed')) : new Promise(() => {})
+  ));
+  expect(await save()).toBe(false);
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect((screen.getByLabelText('Value for username') as HTMLInputElement).value).toBe('replacement');
+});
+
 it('shows a missing-secret error when a conflict refresh finds no secret', async () => {
   api.updateVaultSecretFields.mockResolvedValueOnce({ ok: false, code: 'secret_conflict' });
   api.listVaultSecrets.mockResolvedValueOnce({ ok: true, secrets: [] });

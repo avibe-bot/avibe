@@ -82,7 +82,8 @@ export function createVaultApi(transport: ApiTransport) {
     getVaultVmk: (opts?: { cache?: boolean }): Promise<VaultVmkResult> =>
       getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts, ...CEREMONY_READ }),
     listVaultSecrets: (
-      opts?: { cache?: boolean; quiet?: boolean },
+      /** `unanswered: 'fail'`: for a press that is held until this list is here. */
+      opts?: { cache?: boolean; quiet?: boolean; unanswered?: 'fail' },
     ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities; sources?: VaultSourceSummary[] }> =>
       getCachedJson('/api/vault/secrets', 1500, opts),
     createVaultSourceChallenge: (

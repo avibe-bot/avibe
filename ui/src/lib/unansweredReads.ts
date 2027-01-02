@@ -20,6 +20,10 @@ const LINE_PROBE_DEADLINE_MS = 4_000;
 const STALE_QUESTION_MS = 3_000;
 
 const GATEWAY_STATUS = (status: number) => (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+/** The gateway has waited, and the instance may still be at work on the question. */
+const TOOK_TOO_LONG = (status: number) => status === 504 || status === 524;
+/** So often a read is given up by the gateway before that is its answer: asked without end, equal work would pile up. */
+const TOO_LONG_TIMES = 2;
 /** Avibe is there and comes up: the answer follows. */
 const NOT_YET = new Set(['database_migrating', 'service_starting']);
 
@@ -58,6 +62,8 @@ type WaitingRead = {
   waiters: Set<Waiter>;
   /** How many questions got no answer. */
   tries: number;
+  /** How many of them the gateway gave up waiting for. */
+  tooLong: number;
   timer: ReturnType<typeof setTimeout> | null;
   question: { controller: AbortController; askedAt: number } | null;
   /** Asked for while a question was out: the next one goes at once. */
@@ -87,6 +93,7 @@ function askAgain(key: string, read: WaitingRead): void {
   read.question = question;
   void (async () => {
     const response = await read.send(question.controller.signal);
+    if (TOOK_TOO_LONG(response.status) && (read.tooLong += 1) >= TOO_LONG_TIMES) return response;
     return await isAnswer(response, read.startingUpIsAnswer) ? readWhole(response) : null;
   })().catch((error: unknown) => {
     if (isLost(error)) return null;
@@ -224,8 +231,10 @@ export async function untilAnswered(
   send: Send,
   { key, signal, onUnanswered, startingUpIsAnswer = false }: UntilAnsweredOptions,
 ): Promise<Response> {
+  let tooLong = 0;
   try {
     const response = await first();
+    if (TOOK_TOO_LONG(response.status)) tooLong = 1;
     if (await isAnswer(response, startingUpIsAnswer)) return await readWhole(response);
   } catch (error) {
     if (signal?.aborted || !isLost(error)) throw error;
@@ -238,7 +247,7 @@ export async function untilAnswered(
     let read = waiting.get(key);
     const fresh = !read;
     if (!read) {
-      read = { send, startingUpIsAnswer, waiters: new Set(), tries: 1, timer: null, question: null, again: false };
+      read = { send, startingUpIsAnswer, waiters: new Set(), tries: 1, tooLong, timer: null, question: null, again: false };
       waiting.set(key, read);
       listenForTheLine();
     }

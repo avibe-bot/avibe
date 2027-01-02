@@ -29,7 +29,7 @@ const wallet = JSON.parse(readFileSync(resolve(__dirname, '../../lib/__fixtures_
 
 const api = vi.hoisted(() => ({
   listDependencies: vi.fn(async () => ({ ok: true, deps: [{ id: 'avault', status: 'ready', version: '0.1.12' }] })),
-  listVaultSecrets: vi.fn(async (_opts?: { cache?: boolean }) => ({ ok: true, secrets: [] as Array<{ name: string }> })),
+  listVaultSecrets: vi.fn(async (_opts?: { cache?: boolean; unanswered?: 'fail' }) => ({ ok: true, secrets: [] as Array<{ name: string }> })),
   listSkills: vi.fn(async () => ({ skills: [] })),
   createVaultSecret: vi.fn(),
   getVaultHdReconciliation: vi.fn(),
@@ -127,7 +127,7 @@ it('checks again, uncached, before the words are made: a name taken since leavin
   taken(NAME);
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: hd.generateCta })); });
   expect(await screen.findByText(d.nameTaken)).toBeTruthy();
-  expect(api.listVaultSecrets).toHaveBeenLastCalledWith({ cache: false });
+  expect(api.listVaultSecrets).toHaveBeenLastCalledWith({ cache: false, unanswered: 'fail' });
   expect(screen.queryByRole('list', { name: hd.steps.backup })).toBeNull();
   expect(screen.queryByRole('button', { name: hd.backup.show.replace('{{count}}', '12') })).toBeNull();
 });
@@ -137,6 +137,33 @@ it('a failed name read blocks nothing: the server refuses a taken name at save',
   await openWallet('generate', 'standard');
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: hd.generateCta })); });
   expect(await screen.findByRole('button', { name: hd.backup.show.replace('{{count}}', '12') })).toBeTruthy();
+});
+
+/** The line is cut: who does not say that a lost answer is a failure waits for it. */
+const lineIsCut = () => api.listVaultSecrets.mockImplementation((opts) => (
+  opts?.unanswered === 'fail' ? Promise.reject(new TypeError('Load failed')) : new Promise(() => {})
+));
+
+it('without a line Create does not hold the form: it is free again and says what went wrong', async () => {
+  mount();
+  await waitFor(() => expect(api.listDependencies).toHaveBeenCalled());
+  fireEvent.change(nameBox(), { target: { value: 'API_TOKEN' } });
+  fireEvent.change(screen.getByLabelText(d.value), { target: { value: 'a-value' } });
+  lineIsCut();
+  api.getVaultPubkey.mockRejectedValue(new TypeError('Load failed'));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: d.createSecret })); });
+  expect(await screen.findByText(/Load failed|failed|Couldn't/i)).toBeTruthy();
+  expect((screen.getByRole('button', { name: d.createSecret }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: d.cancel }) as HTMLButtonElement).disabled).toBe(false);
+  expect(api.createVaultSecret).not.toHaveBeenCalled();
+});
+
+it('protected: without a line the window the click opened is not left waiting for the name', async () => {
+  await openWallet('generate');
+  lineIsCut();
+  vault.sealHdWallet.mockReturnValue(new Promise(() => {}));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: p.launchCreate })); });
+  await waitFor(() => expect(vault.sealHdWallet).toHaveBeenCalled());
 });
 
 it('protected: a name taken just before launch opens nothing in the window and makes no wallet', async () => {

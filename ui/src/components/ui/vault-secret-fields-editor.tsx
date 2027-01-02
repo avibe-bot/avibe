@@ -256,10 +256,11 @@ export function VaultSecretFieldsEditor({
     status: 'applied' | 'superseded' | 'missing';
     entry: VaultSecret | null;
   };
-  const refetch = useCallback(async (): Promise<RefetchResult> => {
+  /** `pressed`: a save is held until this is answered, so it does not wait for a lost line. */
+  const refetch = useCallback(async (pressed = false): Promise<RefetchResult> => {
     const sequence = ++refetchSequenceRef.current;
     try {
-      const result = await api.listVaultSecrets({ cache: false });
+      const result = await api.listVaultSecrets({ cache: false, ...(pressed ? { unanswered: 'fail' as const } : {}) });
       const next = result.secrets.find((entry) => entry.name === currentRef.current.name) ?? null;
       if (sequence !== refetchSequenceRef.current) return { status: 'superseded', entry: next };
       if (!next) return { status: 'missing', entry: null };
@@ -337,7 +338,7 @@ export function VaultSecretFieldsEditor({
       accepted = true;
       if (needsCatchup) {
         try {
-          const refreshed = await refetch();
+          const refreshed = await refetch(true);
           if (refreshed.status === 'missing') {
             setError(t('errors.secret_not_found'));
           }
@@ -348,7 +349,7 @@ export function VaultSecretFieldsEditor({
     } catch (err) {
       if (hasErrorCode(err, 'secret_conflict')) {
         try {
-          const refreshed = await refetch();
+          const refreshed = await refetch(true);
           if (refreshed.status === 'missing') {
             setError(t('errors.secret_not_found'));
           } else {
@@ -456,7 +457,7 @@ export function VaultSecretFieldsEditor({
         let result = await write(currentRef.current);
         if (hasErrorCode(result, 'record_mismatch')) {
           refetchedForRetry = true;
-          const refreshed = await refetch();
+          const refreshed = await refetch(true);
           if (!refreshed.entry) {
             setError(t('errors.secret_not_found'));
             return { ok: false, code: 'secret_not_found' };
