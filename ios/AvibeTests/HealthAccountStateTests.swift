@@ -176,7 +176,8 @@ final class HealthAccountStateTests: XCTestCase {
             XCTFail("Expected online owned Avibe, got \(String(describing: f1))")
         }
 
-        // When every owned Avibe is offline, do not offer a dead connect button.
+        // When every owned Avibe is offline, the Apple Health row MUST remain visible on Account
+        // with the owner sheet so Health functionality stays clearly indicated in the UI.
         let (s2, f2) = HealthAccountResolver.resolve(
             HealthAccountSnapshot(
                 healthDataAvailable: true,
@@ -187,9 +188,14 @@ final class HealthAccountStateTests: XCTestCase {
                 supportedMetrics: HealthQueryWindow.metrics
             )
         )
-        XCTAssertFalse(s2.available)
-        XCTAssertFalse(s2.canConnect)
-        XCTAssertNil(f2)
+        XCTAssertTrue(s2.available)
+        XCTAssertFalse(s2.connected)
+        XCTAssertTrue(s2.canConnect)
+        if case .ownerNotConnected(let target, _) = f2 {
+            XCTAssertEqual(target.instanceID, "inst-off")
+        } else {
+            XCTFail("Expected ownerNotConnected for offline owned Avibe, got \(String(describing: f2))")
+        }
     }
 
     func testConnectedPairingFromAnotherAccountDoesNotLeak() {

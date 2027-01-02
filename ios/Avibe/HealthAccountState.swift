@@ -132,8 +132,8 @@ enum HealthAccountResolver {
         }
 
         // 2. Not connected: prefer an ONLINE Avibe the signed-in account owns (selected if owned
-        //    and online, else first owned and online); if all owned Avibes are offline, fall back
-        //    to an owned one only as unavailable for connect (canConnect: false) or member sheet.
+        //    and online, else first owned and online), then any owned Avibe (even if currently
+        //    offline so the Apple Health row never vanishes from Account), then the member sheet.
         let selected = snapshot.selectedInstanceID.flatMap { id in
             snapshot.instances.first { $0.id == id }
         }
@@ -143,12 +143,14 @@ enum HealthAccountResolver {
             ?? snapshot.instances.first { $0.relationship == "owner" }
         let targetInstance: MobileInstance? =
             onlineOwned
-            ?? (anyOwned == nil ? (selected ?? snapshot.instances.first) : nil)
+            ?? anyOwned
+            ?? selected
+            ?? snapshot.instances.first
 
         guard let instance = targetInstance,
               let origin = WebOrigin(url: instance.url)?.serialized
         else {
-            // Signed in with no connectable Avibe yet (no instances, or every owned Avibe is offline).
+            // Absent only when this phone has no HealthKit or this account has no Avibe.
             return (
                 HealthAccountStatus(
                     available: false,

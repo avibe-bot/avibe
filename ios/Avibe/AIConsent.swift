@@ -707,6 +707,7 @@ protocol AIConsentStoring: AnyObject {
     func lastKnownServices(accountID: String, instanceID: String) -> [AIServiceEntry]?
     func needsConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) -> Bool
     func hasCachedConsent(accountID: String, instanceID: String) -> Bool
+    func hasCachedSpeechConsent(accountID: String, instanceID: String) -> Bool
     func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult)
     func updateLastKnownServices(accountID: String, instanceID: String, result: AIServiceDiscoveryResult)
     func noteAlreadyConsented(accountID: String, instanceID: String, result: AIServiceDiscoveryResult)
@@ -789,6 +790,19 @@ final class AIConsentStore: AIConsentStoring {
             return false
         }
         return !needsConsent(accountID: accountID, services: known)
+    }
+
+    /// True only when `hasCachedConsent` holds AND this account has explicitly accepted a
+    /// speech-service entry for `(accountID, instanceID)` on this phone. Prevents a model-only
+    /// sheet (e.g. when `/api/asr/status` failed) from releasing side-button voice uploads.
+    func hasCachedSpeechConsent(accountID: String, instanceID: String) -> Bool {
+        guard hasCachedConsent(accountID: accountID, instanceID: instanceID),
+              let known = lastKnownServices(accountID: accountID, instanceID: instanceID)
+        else {
+            return false
+        }
+        let accepted = acceptedKeys(forAccount: accountID)
+        return known.contains { $0.role == .speech && accepted.contains($0.key) }
     }
 
     func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {

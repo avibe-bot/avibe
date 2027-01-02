@@ -935,6 +935,7 @@ final class PreConsentedAIConsentStore: AIConsentStoring {
     func lastKnownServices(accountID: String, instanceID: String) -> [AIServiceEntry]? { nil }
     func needsConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) -> Bool { false }
     func hasCachedConsent(accountID: String, instanceID: String) -> Bool { true }
+    func hasCachedSpeechConsent(accountID: String, instanceID: String) -> Bool { true }
     func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}
     func updateLastKnownServices(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}
     func noteAlreadyConsented(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}

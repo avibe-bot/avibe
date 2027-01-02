@@ -386,7 +386,7 @@ final class AppModel: ObservableObject {
     )?
     /// Active Account-initiated Health connect context; kept alive until
     /// `HealthRequestClaimHandler.handle` completes (not merely until claim handoff).
-    private var activeAccountHealthConnect: (instanceID: String, requestID: String)?
+    private var activeAccountHealthConnect: (target: HealthConnectionTarget, requestID: String)?
     /// In-memory wanted Health connection when the owner tapped Allow on Account
     /// before this phone had a usable device link to that Avibe. Carried on once
     /// automatically as soon as the Avibe opens and its device link becomes usable;
@@ -1088,8 +1088,13 @@ final class AppModel: ObservableObject {
             self?.sessionCoordinator.healthAccountID
         }
         healthSync?.targetProvider = { [weak self] in
-            guard let self, let accountID = self.sessionCoordinator.healthAccountID,
-                  let instance = self.sessionCoordinator.selectedInstance,
+            guard let self, let accountID = self.sessionCoordinator.healthAccountID else { return nil }
+            // When connecting an owned Avibe from Account while a shared Avibe is selected,
+            // bind Health's target to that resolved owned Avibe for the operation's lifetime.
+            if let active = self.activeAccountHealthConnect, active.target.accountID == accountID {
+                return active.target
+            }
+            guard let instance = self.sessionCoordinator.selectedInstance,
                   let origin = WebOrigin(url: instance.url) else { return nil }
             return HealthConnectionTarget(accountID: accountID, instanceID: instance.id, name: instance.name, origin: origin.serialized)
         }
@@ -1343,7 +1348,7 @@ final class AppModel: ObservableObject {
     /// Health alert is up.
     func canPresentHealthDecision(instanceID: String) -> Bool {
         let onTargetSurface = openDeviceInstanceID == instanceID
-            || activeAccountHealthConnect?.instanceID == instanceID
+            || activeAccountHealthConnect?.target.instanceID == instanceID
         return UIApplication.shared.applicationState == .active && onTargetSurface
             && pendingSystemSchedule == nil && healthSync?.consentInProgress != true
             && healthSync?.notice == nil
@@ -1464,7 +1469,7 @@ final class AppModel: ObservableObject {
         // primary Workbench WebView mounted for this instance), call the same
         // signed `/api/devices/self/health-approval` endpoint through the
         // signed session client.
-        if activeAccountHealthConnect?.instanceID == claim.link.instanceID,
+        if activeAccountHealthConnect?.target.instanceID == claim.link.instanceID,
            let accountID = sessionCoordinator.settledAccountID,
            accountID == claim.link.accountID
         {
@@ -1482,7 +1487,7 @@ final class AppModel: ObservableObject {
                 displayID: displayID,
                 timeout: budget
             )
-            guard activeAccountHealthConnect?.instanceID == claim.link.instanceID,
+            guard activeAccountHealthConnect?.target.instanceID == claim.link.instanceID,
                   deviceLink.isCurrent(claim.link)
             else {
                 return nil
@@ -1862,7 +1867,7 @@ final class AppModel: ObservableObject {
             }
             // Keep `activeAccountHealthConnect` alive until `HealthRequestClaimHandler.handle`
             // finishes (`finishAccountHealthClaim`), not merely until `claimExact` hands off.
-            activeAccountHealthConnect = (instanceID: target.instanceID, requestID: requestID)
+            activeAccountHealthConnect = (target: target, requestID: requestID)
             healthSync?.setAccountPreApprovedRequestID(requestID)
             let opened = await deviceRequests.claimExact(
                 requestID: requestID,
@@ -1906,7 +1911,28 @@ final class AppModel: ObservableObject {
                 instanceOrigin: target.origin,
                 path: OpenMainBotIntent.path
             )
-        case .signInRequired, .forbidden, .unavailable:
+        case .signInRequired:
+            if fromAccountSheet {
+                // The phone's session at the home has lapsed while its link still exists:
+                // remember the wish once, open that Avibe to refresh its session, and carry
+                // on automatically once it finishes loading.
+                pendingAccountHealthConnect = target
+                isAccountHealthConnecting = false
+                accountHealthSheet = nil
+                finishAccountHealthSheet()
+                let opened = openInstance(
+                    accountID: target.accountID,
+                    instanceOrigin: target.origin,
+                    path: "/"
+                )
+                if !opened {
+                    pendingAccountHealthConnect = nil
+                    healthSync?.notice = "health.connection_failed"
+                }
+            } else {
+                healthSync?.notice = "health.connection_failed"
+            }
+        case .forbidden, .unavailable:
             if fromAccountSheet {
                 isAccountHealthConnecting = false
                 accountHealthSheet = nil
@@ -4129,6 +4155,9 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
             didFinishRuntimeLoading()
+            Task { @MainActor [weak self] in
+                await self?.continuePendingAccountHealthConnectIfReady(instanceID: runtime.instance.id)
+            }
         case .handedOff:
             guard attempt.phase != .documentLoaded,
                   attempt.phase != .failed,

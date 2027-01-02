@@ -501,6 +501,26 @@ final class AIConsentTests: XCTestCase {
 
         // Another account must still consent independently.
         XCTAssertFalse(store.hasCachedConsent(accountID: "acct-b", instanceID: "inst-1"))
+
+        // Model-only consent (no speech row) must NOT satisfy `hasCachedSpeechConsent`.
+        let modelOnly = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        store.recordConsent(accountID: "acct-b", instanceID: "inst-2", result: modelOnly)
+        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-b", instanceID: "inst-2"))
+        XCTAssertFalse(store.hasCachedSpeechConsent(accountID: "acct-b", instanceID: "inst-2"))
+
+        // Once the speech service is accepted, `hasCachedSpeechConsent` becomes true.
+        let withSpeech = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI"), .personalSpeech()],
+            usedFallback: false,
+            isComplete: true,
+            voice: voiceNotAsked
+        )
+        store.recordConsent(accountID: "acct-b", instanceID: "inst-2", result: withSpeech)
+        XCTAssertTrue(store.hasCachedSpeechConsent(accountID: "acct-b", instanceID: "inst-2"))
     }
 
     func testFallbackConsentIsPerAvibeAndBackgroundRefreshUpdatesForNextOpen() {
