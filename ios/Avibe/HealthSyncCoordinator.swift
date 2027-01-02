@@ -484,6 +484,9 @@ final class HealthSyncCoordinator: ObservableObject {
 
     func dismissNotice() { notice = nil }
 
+    /// A connection the account page asked for could not be made.
+    func connectionFailed() { notice = "health.connection_failed" }
+
     /// A consent sheet is up or a connection is being made: no other decision
     /// is put in front of the person meanwhile.
     var consentInProgress: Bool { consent != nil || connecting != nil }
