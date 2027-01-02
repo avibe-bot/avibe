@@ -23,7 +23,7 @@ describe('UnbindConfirm', () => {
     expect(text).toContain('别人对这个 Avibe 的访问权限、已配对的手机连接和推送都会删掉，不能复原。从聊天软件里找它的人不受影响。');
     expect(text).toContain('以后要再用，按「开启远程访问」。');
     expect(text).not.toContain('Max 的 MacBook Pro');
-    expect(screen.getByText(said('max-app.avibe.bot 给你留到 12月25日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
+    expect(screen.getByText(said('max-app.avibe.bot 给你留到 12月25日，这期间只有你能拿回来。之后，它可能会通到别人那里。'))).toBeTruthy();
     expect(text).toContain('看过的对话还留在其他设备的浏览器里。担心的话，先在那些设备上退出登录。');
   });
 
@@ -33,7 +33,7 @@ describe('UnbindConfirm', () => {
     expect(text).toContain('Max 的 MacBook Pro 上已同步的健康数据会清掉');
     expect(text).toContain('Max 的 MacBook Pro 上的工作区和对话都留着。');
     expect(text).toContain('你现在用的这台设备会马上断开。要再开启，得在 Max 的 MacBook Pro 上按「开启远程访问」。');
-    expect(text).toContain('max-app.avibe.bot 给你留到 12月25日。这期间只有你能拿回来，之后别人也能用。');
+    expect(text).toContain('max-app.avibe.bot 给你留到 12月25日，这期间只有你能拿回来。之后，它可能会通到别人那里。');
     expect(text).toContain('看过的对话还留在其他设备的浏览器里。担心的话，先在那些设备上退出登录。');
     expect(text).not.toContain('这台电脑');
     expect(text).not.toContain('这台或');
@@ -53,7 +53,7 @@ describe('UnbindConfirm', () => {
     expect(text).toContain('运行 Avibe 的那台电脑上已同步的健康数据会清掉');
     expect(text).toContain('运行 Avibe 的那台电脑上的工作区和对话都留着。');
     expect(text).toContain('要再开启，得在运行 Avibe 的那台电脑上按「开启远程访问」。');
-    expect(text).toContain('max-app.avibe.bot 给你留到 12月25日。这期间只有你能拿回来，之后别人也能用。');
+    expect(text).toContain('max-app.avibe.bot 给你留到 12月25日，这期间只有你能拿回来。之后，它可能会通到别人那里。');
     expect(text).not.toContain('这台电脑');
   });
 

@@ -405,7 +405,7 @@ describe('ConnectionPage · the domain', () => {
     const input = await screen.findByRole('textbox', { name: '新名称' });
     // What renaming does is said before anything is asked: the old address stops at once, and
     // the day it is kept until is the real one.
-    expect(screen.getByText(said(`${host} 给你留到 12月23日。这期间只有你能拿回来，之后别人也能用。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 给你留到 12月23日，这期间只有你能拿回来。之后，它可能会通到别人那里。`))).toBeTruthy();
     expect(document.body.textContent).not.toContain('48');
     expect(document.body.textContent).not.toContain('不会还给你');
     fireEvent.change(input, { target: { value: 'Maxwell' } });
@@ -488,7 +488,7 @@ describe('ConnectionPage · the domain', () => {
     expect(await screen.findByText(`域名已改为 ${newHost}`)).toBeTruthy();
     expect(screen.getAllByText(newHost).length).toBeGreaterThan(0);
     // The name given up is kept for this account, until the day the instance reports.
-    expect(screen.getByRole('dialog').textContent).toContain(`${host} 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。`);
+    expect(screen.getByRole('dialog').textContent).toContain(`${host} 给你留到 2月1日，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
   });
 
   it('says first, under the title, that the old name is kept, with its day or without one', () => {
@@ -496,7 +496,7 @@ describe('ConnectionPage · the domain', () => {
     const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
     const { unmount } = view({ host: newHost, address: address({ hostname: newHost, retired: [retired] }), rename: { step: 'done', hostname: newHost, previous: host, retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
     const dated = screen.getByRole('dialog').textContent ?? '';
-    const kept = dated.indexOf(`${host} 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。`);
+    const kept = dated.indexOf(`${host} 给你留到 2月1日，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
     expect(kept).toBeGreaterThan(dated.indexOf(`域名已改为 ${newHost}`));
     expect(kept).toBeLessThan(dated.indexOf('设备再打开旧地址时会自己清理'));
     unmount();
@@ -504,7 +504,7 @@ describe('ConnectionPage · the domain', () => {
     // The instance reports no day (the list could not be read): kept, without a day, in the same place.
     view({ host: newHost, address: address({ hostname: newHost }), rename: { step: 'done', hostname: newHost, previous: host, retired: null } });
     const plain = screen.getByRole('dialog').textContent ?? '';
-    const keptPlain = plain.indexOf('放弃的名字会先为你的账号保留一段时间；之后这个名字不再为你保留。');
+    const keptPlain = plain.indexOf(`${host} 先给你留一段时间，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
     expect(keptPlain).toBeGreaterThan(-1);
     expect(keptPlain).toBeLessThan(plain.indexOf('设备再打开旧地址时会自己清理'));
   });
@@ -1263,14 +1263,14 @@ describe('ConnectionPageView', () => {
   it('shows names still kept for the account with their real days, and never calls the list clean', () => {
     const retired = { hostname: 'studio-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z', devices: [{ id: 'd1', name: 'Chrome', kind: 'browser' as const, cleanup: 'cleared' as const }] };
     view({ address: address({ retired: [retired] }), rename: { step: 'cleanup', retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
-    expect(screen.getByText(said('给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
+    expect(screen.getByText(said('给你留到 2月1日'))).toBeTruthy();
     const dialog = screen.getByRole('dialog');
     expect(dialog.textContent).toContain('前提是运行 Avibe 的这台电脑开着');
     expect(dialog.textContent).toContain('清单全部打勾也不代表没有残留');
     expect(dialog.textContent).not.toContain('都已清理');
   });
 
-  it('splits sign-out copy by readerPrincipal === local, drops cannot-be-undone, and renders new browser residue lines (EN and ZH)', async () => {
+  it('splits sign-out copy by readerPrincipal === local, drops cannot-be-undone, and omits rename browser residue notes (EN and ZH)', async () => {
     const futureIso = '2028-02-01T12:00:00.000Z';
     const addr = address({ releaseAtIfChangedNow: futureIso });
     vi.spyOn(devicesApi, 'address').mockResolvedValue(addr);
@@ -1283,8 +1283,8 @@ describe('ConnectionPageView', () => {
     const input = await screen.findByRole('textbox', { name: '新名称' });
     let text = screen.getByRole('dialog').textContent ?? '';
     expect(text).toContain('其他设备都会退出，要用新地址重新登录。这台电脑不受影响。');
-    expect(text).toContain(`${host} 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。`);
-    expect(text).toContain(`2月1日以前没再打开过 ${host} 的浏览器，里面的对话清不掉。名字给了别人以后，他可能读得到。担心的话，改名前先在那台设备上退出登录。`);
+    expect(text).toContain(`${host} 给你留到 2月1日，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
+    expect(screen.queryByRole('note')).toBeNull();
     fireEvent.change(input, { target: { value: 'maxwell' } });
     fireEvent.click(screen.getByRole('button', { name: '继续' }));
     await screen.findByText('改成 maxwell-app.avibe.bot？');
@@ -1300,8 +1300,8 @@ describe('ConnectionPageView', () => {
     text = screen.getByRole('dialog').textContent ?? '';
     expect(text).toContain('Every device is signed out and signs in again at the new address.');
     expect(text).not.toContain('This computer is not affected.');
-    expect(text).toContain(`${host} is kept for you until February 1. Until then only you can take it back; after that anybody can use it.`);
-    expect(text).toContain(`A browser that hasn't opened ${host} again by February 1 keeps its old conversations. Once someone else has the name, they may be able to read them. If that worries you, sign out on that device before you rename.`);
+    expect(text).toContain(`${host} is kept for you until February 1, and only you can take it back. After that, it may lead to someone else.`);
+    expect(screen.queryByRole('note')).toBeNull();
     fireEvent.change(enInput, { target: { value: 'maxwell' } });
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await screen.findByText('Change to maxwell-app.avibe.bot?');
@@ -1336,9 +1336,9 @@ describe('ConnectionPageView', () => {
     const undated = { hostname: 'nodate-app.avibe.bot', devices: [] };
 
     const settingsRun = view({ address: address({ retired: [past, future, undated] }), now: nowMs });
-    expect(screen.getByText(said(/^30 天已经过了，随时可能给别人用。现在还能拿回来。$/))).toBeTruthy();
-    expect(screen.getByText(said(/^给你留到 3月1日。这期间只有你能拿回来，之后别人也能用。$/))).toBeTruthy();
-    expect(screen.getByText(said('为你的账号保留着'))).toBeTruthy();
+    expect(screen.getByText(said(/^30 天已经过了，随时可能通到别人那里。现在还能拿回来。$/))).toBeTruthy();
+    expect(screen.getByText(said(/^给你留到 3月1日$/))).toBeTruthy();
+    expect(screen.getByText(said(/^给你留着$/))).toBeTruthy();
     settingsRun.unmount();
 
     // Box (`done` dialog) still includes the hostname when past due.
@@ -1348,7 +1348,8 @@ describe('ConnectionPageView', () => {
       rename: { step: 'done', hostname: 'maxwell-app.avibe.bot', previous: past.hostname, retired: past },
       now: nowMs,
     });
-    expect(screen.getByRole('dialog').textContent).toContain('old-app.avibe.bot 的 30 天已经过了，随时可能给别人用。现在还能拿回来。');
+    expect(screen.getByRole('dialog').textContent).toContain('old-app.avibe.bot 的 30 天已经过了，随时可能通到别人那里。现在还能拿回来。');
+    expect(screen.queryByRole('note')).toBeNull();
     pastDone.unmount();
 
     // Limit refusal uses `limit` (10), not `held` (11), and omits earliest date when already past.

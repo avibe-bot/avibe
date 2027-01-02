@@ -1,9 +1,9 @@
 // Changing this Avibe's domain (ui/design: settings/devices-rename/*), opened from 「连接方式」.
 // The old name stops working at once and is kept for this account until the day avibe.bot gives;
-// afterwards anyone may claim it. Renaming clears what it can by itself and says plainly what it
-// cannot reach: the list never claims that everything is clean. A view: props only.
+// afterwards it may lead to someone else. Renaming clears what it can by itself and says plainly
+// what it cannot reach: the list never claims that everything is clean. A view: props only.
 import { useState } from 'react';
-import { Check, Globe, Laptop, LoaderCircle, Monitor, MonitorSmartphone, RotateCcw, Smartphone, TriangleAlert } from 'lucide-react';
+import { Check, Globe, Laptop, LoaderCircle, Monitor, MonitorSmartphone, RotateCcw, Smartphone } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { TranslationKey } from '@/i18n/types';
@@ -44,21 +44,6 @@ const signOutKeys = {
   browser: 'devices.rename.howBrowser',
   other: 'devices.rename.howOther',
 } as const satisfies Record<RenameDeviceKind, TranslationKey>;
-
-/** The one thing renaming cannot reach. Never small print. */
-function Residue({ host, releaseAt, after }: { host: string; releaseAt?: string; after: boolean }) {
-  const { t, i18n } = useTranslation();
-  const date = releaseAt ? longDay(releaseAt, i18n.language) : null;
-  const text = date
-    ? t(after ? 'devices.rename.residueAfter' : 'devices.rename.residueBefore', { host, date })
-    : t(after ? 'devices.rename.residueAfterUndated' : 'devices.rename.residueBeforeUndated', { host });
-  return (
-    <div role="note" className="flex gap-3 rounded-lg border border-gold/40 bg-gold/10 px-4 py-3">
-      <TriangleAlert className="mt-0.5 size-4 shrink-0 text-gold-ink" />
-      <p className="text-[13px] leading-relaxed text-foreground"><KeptTail text={text} /></p>
-    </div>
-  );
-}
 
 /** The devices, one row each: before the rename how to sign out there, after it whether it was cleared. */
 function DeviceChecklist({ devices, host, after }: { devices: RenameDevice[]; host: string; after: boolean }) {
@@ -108,7 +93,7 @@ function Consequences({ host, address, onHostComputer }: { host: string; address
     ? t('devices.rename.keptUntil', { host, date })
     : typeof address.holdDays === 'number'
       ? t('devices.rename.keptDays', { count: address.holdDays })
-      : t('devices.rename.keptPlain');
+      : t('devices.rename.keptPlain', { host });
   const items = [
     t(onHostComputer ? 'devices.rename.signedOutLocal' : 'devices.rename.signedOut'),
     t('devices.rename.links'),
@@ -138,7 +123,7 @@ function CleanupDialog({ title, oldHost, retired, kept, now, onClose }: {
     ? releaseMs <= now
       ? t('devices.rename.pastDue', { host: oldHost })
       : t('devices.rename.keptUntil', { host: oldHost, date: longDay(retired!.releaseAt!, i18n.language) })
-    : t('devices.rename.keptPlain');
+    : t('devices.rename.keptPlain', { host: oldHost });
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose?.(); }}>
       <DialogContent className="max-w-lg content-start" mobileSheetHeight="tall" closeLabel={t('common.close')}>
@@ -150,7 +135,6 @@ function CleanupDialog({ title, oldHost, retired, kept, now, onClose }: {
         {retired
           ? <DeviceChecklist devices={retired.devices} host={oldHost} after />
           : <p className="text-[12px] leading-relaxed text-muted"><KeptTail text={t('devices.rename.listUnread')} /></p>}
-        <Residue host={oldHost} releaseAt={Number.isFinite(releaseMs) && releaseMs > now ? retired!.releaseAt : undefined} after />
         <DialogFooter>
           <Button variant="default" onClick={onClose}>{t('common.done')}</Button>
         </DialogFooter>
@@ -309,7 +293,6 @@ export function RenameDialogs({ host, rename, address, devices, onHostComputer =
         {!blocking && (
           <>
             <Consequences host={host} address={address} onHostComputer={onHostComputer} />
-            <Residue host={host} releaseAt={address.releaseAtIfChangedNow} after={false} />
             <DeviceChecklist devices={devices} host={host} after={false} />
           </>
         )}

@@ -84,7 +84,7 @@ const rebind = (
 
 const designFrames = frames([
   // 更改域名: the form.
-  frame('form', '更改域名 · 表单：后果、清不到的那一处、每台设备怎么先退出（远程/其他设备）', WIDE, { rename: { step: 'form', name: 'maxwell' } }, { themes: ['light', 'dark'] }),
+  frame('form', '更改域名 · 表单：后果与每台设备怎么先退出（远程/其他设备）', WIDE, { rename: { step: 'form', name: 'maxwell' } }, { themes: ['light', 'dark'] }),
   frame('form-local', '更改域名 · 表单（在运行 Avibe 的电脑上打开：这台电脑不受影响）', WIDE, { onHostComputer: true, rename: { step: 'form', name: 'maxwell' } }),
   frame('form-phone', '更改域名 · 表单 · 375 宽', { width: 375, height: 1500 }, { rename: { step: 'form', name: 'maxwell' } }),
   frame('form-empty', '更改域名 · 还没填名字', WIDE, { rename: { step: 'form', name: '' } }),
