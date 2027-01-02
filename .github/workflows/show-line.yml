@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         engine: [chromium, webkit]
-        source: [pr]
+        source: [package]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -25,14 +25,14 @@ jobs:
           node-version: "26.13.1"
           cache: "npm"
           cache-dependency-path: ui/package-lock.json
-      - name: The early wheel of rc10
+      - name: The early wheel of rc11, as it is
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"
-          gh run download 53293707126 -R avibe-bot/avibe -n trial-3.3.1rc10-primary -D /tmp/early
-          W="$(find /tmp/early -name 'avibe_os-3.3.1rc10-py3-none-any.whl' | head -1)"; sha256sum "$W" | grep 2f35fbdea1ccde57
+          gh run download 53311262299 -R avibe-bot/avibe -n trial-3.3.1rc11-primary -D /tmp/early
+          W="$(find /tmp/early -name 'avibe_os-3.3.1rc11-py3-none-any.whl' | head -1)"; sha256sum "$W" | grep bbcf0155085c839a4e67cefac8caf200edac6f931c8899206e34d159eaaac7e1
           uv venv --python 3.12 /tmp/venv; uv pip install --python /tmp/venv/bin/python "$W"
       - if: matrix.source == 'pr'
         run: |
