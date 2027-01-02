@@ -210,5 +210,5 @@ async def observe(work, event_id, ready: Ready, parent, emit, recheck, first_wai
                     raise ValueError
             visible = True
             await emit(data)
-    except (KeyError, TypeError, ValueError, RecursionError, WebSocketException, OSError):
-        raise AmbiguousWrite from None
+    except (KeyError, TypeError, ValueError, RecursionError, WebSocketException, OSError) as error:
+        raise AmbiguousWrite("closed" if isinstance(error, (WebSocketException, OSError)) else "unreadable") from None
