@@ -58,6 +58,7 @@ from core.agent_core.agent.events import (
     ToolStarted,
 )
 from core.agent_core.agent.hooks import AgentInput
+from core.agent_core.agent.lifecycle import RunAborted
 from core.agent_core.agent.loop import Agent
 from core.agent_core.agent.preview import RequestPreview
 from core.agent_core.agent.models import ModelSelection, RetryPolicy
@@ -446,12 +447,37 @@ class VibeyAgent(BaseAgent):
             await self._fail(request, None, f"{display_name_for_backend(BACKEND)} turn has no Session, Turn, or input identity.")
             return
         turn = _Run(request, session_id, turn_id, self._instance)
-        async with self._held(session_id, run=turn) as runtime:
+
+        owner = asyncio.current_task()
+
+        async def wait_for_writer(delay: float) -> None:
+            # Stop has an event; service shutdown has a flag. Check the latter
+            # without making another SQLite attempt on each check.
+            until = time.monotonic() + delay
+            while not turn.stop_event.is_set() and not self._service_stopping(turn):
+                if getattr(owner, "cancelling", lambda: 0)():
+                    raise asyncio.CancelledError
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    await asyncio.wait_for(turn.stop_event.wait(), min(remaining, 0.05))
+                except asyncio.TimeoutError:
+                    pass
+            raise RunAborted()
+
+        async with self._held(session_id, run=turn) as runtime, self._transcript.turn_writes(session_id, wait_for_writer):
             try:
                 with capture_model_requests(
                     self.request_artifacts, session_id=session_id, turn_id=turn_id, version=self._version
                 ):
                     await self._run_turn(runtime, turn, input_id)
+            except RunAborted:
+                # Resume can write before Agent.run owns the abort. Shutdown
+                # leaves this Turn open for the restart, like a cut model call.
+                if self._service_stopping(turn):
+                    await asyncio.Event().wait()
+                await self._settle_stopped(turn)
             except Exception as error:
                 if turn.settled:
                     # Raised during or after settlement (its emits, or a failure notice): the

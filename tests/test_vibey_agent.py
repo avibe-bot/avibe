@@ -1387,6 +1387,76 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
         assert (tmp_path / 'note').read_text() == 'saved'
 
 
+@pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize("outcome", ["answer", "stop", "shutdown"])
+async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
+    engine, session, tmp_path, published, monkeypatch, outcome,
+) -> None:
+    import sqlite3
+    from sqlalchemy import event
+    from storage import agent_transcript
+
+    # The provider has already done its work when the response meets another writer.
+    holder = sqlite3.connect(engine.url.database, isolation_level=None)
+    busy = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    elapsed = 0
+    monkeypatch.setattr(agent_transcript, "monotonic", lambda: elapsed, raising=False)
+
+    def on_busy(context):
+        nonlocal elapsed
+        if str(context.original_exception) == "database is locked":
+            elapsed += 5
+            if elapsed >= 20 or outcome != "answer":
+                loop.call_soon_threadsafe(busy.set)
+
+    harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("the only answer"))]])
+    request = harness.request("question")
+    append = harness.agent.store.append_response
+
+    async def contend(*args, **kwargs):
+        holder.execute("BEGIN IMMEDIATE")
+        return await append(*args, **kwargs)
+
+    monkeypatch.setattr(harness.agent.store, "append_response", contend)
+
+    def no_wait(dbapi, *_):
+        dbapi.execute("PRAGMA busy_timeout = 0")
+
+    event.listen(engine, "checkout", no_wait)
+    event.listen(engine, "handle_error", on_busy)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(busy.wait(), 5)
+        assert not running.done()
+        if outcome == "answer":
+            holder.rollback()
+            await asyncio.wait_for(running, 3)
+            assert elapsed >= 20
+            assert [entry.kind for entry in await harness.context_rows()] == ["input", "response"]
+            assert [row["content_text"] for row in harness.rows("result")] == ["the only answer"]
+            assert harness.controller.terminals == [
+                {"turn": _turn(request.context), "is_error": False, "settled_by": "terminal_result"}
+            ]
+        elif outcome == "stop":
+            assert await harness.agent.handle_stop(request)
+            await asyncio.wait_for(running, 1)
+            assert harness.controller.terminals == [{"turn": _turn(request.context), "is_error": False, "settled_by": "stopped"}]
+            assert not harness.rows("result")
+        else:
+            harness.controller.shutdown_requested = True
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(running, 1)
+            assert not harness.controller.terminals and not harness.rows("result")
+        assert len(harness.provider.requests) == 1
+    finally:
+        holder.close()
+        event.remove(engine, "handle_error", on_busy)
+        event.remove(engine, "checkout", no_wait)
+        await asyncio.gather(running, return_exceptions=True)
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()
