@@ -126,7 +126,8 @@ avibe.bot has no part in it.
   is there as long as the switch is on. His other confirmed devices are told of a new one. No Agent makes, touches or removes it.
 - **At the computer itself** the pages stand at 127.0.0.1, where no browser makes a passkey for a name. The browser beside it opens
   `/new-device/passkey#…` at this Avibe's own address, one button, without a sign-in. It can answer only what was asked at the
-  computer a moment ago; the question stands behind the `#`, which no server and no log sees.
+  computer a moment ago; the question stands behind the `#`, which no server and no log sees. The page takes it out of the address bar before
+  anything is drawn; a browser that syncs its open tabs may show it on his other devices until then.
 - **The question** is 32 bytes made here, for one purpose (making, touching again, or this one waiting device), one browser, five minutes, good
   once. The page has it before the press, for Safari asks only straight from one.
 - **Home judges** (`storage/device_passkeys.py`): its own question; its own public address as the page, not framed, and as the key's name; the
@@ -135,7 +136,8 @@ avibe.bot has no part in it.
 - **What stops it**: the end from elsewhere of one of his own devices that was let in, by a sign-out, the mail's link, or a late no
   (`device_passkeys.stop`, wherever a device leaves). Passkeys are synced: this one may lie on the phone he lost. It counts again once he touches
   it where he is in, and a question asked before is too late. The row names the device. An entry that is gone already, his own sign-out on the
-  device itself, and other people's devices take nothing.
+  device itself, and other people's devices take nothing. Nor does a sign-out at avibe.bot itself: it ends
+  the sign-in, and the device stays confirmed here too. A lost phone is signed out in this Avibe's own list.
 - **What ends it**: he deletes it; another owner or pairing; a changed address. Turning the switch off keeps it, and the row shows it again with
   the switch.
 - **For whom**: the owner's own account only. The waiting page tells the browser which key to ask for, by its identifier, and nothing else of it. Five wrong answers end this way for that request; the
