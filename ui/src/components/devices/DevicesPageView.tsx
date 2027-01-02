@@ -20,6 +20,8 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 import { KeptTail } from '../ui/kept-tail';
+import { DEVICE_STORAGE_WAITING_KEY } from '@/lib/restartAvibeSentence';
+import { RestartAvibeSentence } from '../RestartAvibeSentence';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
@@ -856,8 +858,8 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, storageWaiting = false, proposed, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
+function AddDevice({ kind, host, account, inline = false, restart = false, owner = true, computerOnly = false, storageWaiting = false, proposed, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; owner?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
   proposed?: DevicesProposal['addOption']; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
@@ -893,7 +895,11 @@ function AddDevice({ kind, host, account, inline = false, restart = false, compu
       {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
           unmoved at its start. */}
       {proposed ? <div className="mt-4">{proposed.body}</div> : <>
-      {restart && effectiveKind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
+      {restart && effectiveKind === 'iphone' && (
+        <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">
+          <RestartAvibeSentence fallback={t('errors.restart_to_link_phone')} linkable={owner} />
+        </p>
+      )}
       <div className={`${computerOnly ? 'mt-2' : 'mt-4'} flex flex-col gap-5 md:flex-row md:items-start`}>
         {effectiveKind === 'computer' ? (
           <div className="flex shrink-0 flex-col gap-2 md:w-[132px]">
@@ -1213,7 +1219,11 @@ export function DevicesPageView({
       {deviceStorage?.state === 'waiting' && deviceStorage.next && (
         /* ui/design: settings/devices/storage-waiting-phone */
         <Notice tone="plain">
-          <KeptTail text={deviceStorage.next} />
+          <RestartAvibeSentence
+            fallback={deviceStorage.next}
+            linkable={owner && deviceStorage.key === DEVICE_STORAGE_WAITING_KEY}
+            keepTail
+          />
         </Notice>
       )}
       {deviceStorage?.state === 'unusable' && deviceStorage.next && (
@@ -1288,7 +1298,7 @@ export function DevicesPageView({
           {on && onlyHost && (
             <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
               <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-              <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
+              <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />
             </div>
           )}
           {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -1361,7 +1371,7 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
+      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />}
       {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />

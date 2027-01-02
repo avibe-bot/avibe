@@ -32,14 +32,17 @@ from vibe.device_quiet_home import link_refusal_hint, restart_hint
 from vibe.device_storage_state import RESTAGE_KEY, UNUSABLE_KEY
 
 RESTART_SENTENCES = {
+    'key': 'device.storageWaiting',
     'en': 'Restart Avibe once to use phone features.',
     'zh': '重启一次 Avibe，手机功能就能用了。',
 }
 LOW_SPACE_SENTENCES = {
+    'key': 'device.storageLowSpace',
     'en': 'Not enough disk space for phone features. Free up space, then restart Avibe once.',
     'zh': '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。',
 }
 WINDOWS_UNAVAILABLE_SENTENCES = {
+    'key': 'device.storageWindowsUnavailable',
     'en': (
         "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. "
         "We're fixing it. Opening Avibe and chatting work as usual."
@@ -567,6 +570,8 @@ def test_cause_table_contract_across_banner_settings_and_cli(
                 expected_storage = {'state': expected_state}
                 if expected_devices_next is not None:
                     expected_storage['next'] = expected_devices_next[lang]
+                    if 'key' in expected_devices_next:
+                        expected_storage['key'] = expected_devices_next['key']
                 assert catalog['device_storage'] == expected_storage, (case_id, lang)
                 assert 'device_channel_restart' not in catalog, case_id
                 if expected_state != 'unusable' or expected_devices_next is None:
@@ -680,7 +685,9 @@ def test_real_waiting_home_carries_restart_sentence_for_both_quiet_and_populated
 
             for lang in ('en', 'zh'):
                 catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
-                assert catalog['device_storage'] == {'state': 'waiting', 'next': RESTART_SENTENCES[lang]}
+                assert catalog['device_storage'] == {
+                    'state': 'waiting', 'next': RESTART_SENTENCES[lang], 'key': RESTART_SENTENCES['key'],
+                }
                 assert 'device_channel_restart' not in catalog
 
             link = browser.post(routes.REDEEM_PATH, json={}, headers={'Authorization': 'Bearer ' + 'x' * 43})
@@ -748,7 +755,9 @@ def test_real_low_space_home_carries_low_space_reason_and_sentence(
 
             for lang in ('en', 'zh'):
                 catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
-                assert catalog['device_storage'] == {'state': 'waiting', 'next': LOW_SPACE_SENTENCES[lang]}
+                assert catalog['device_storage'] == {
+                    'state': 'waiting', 'next': LOW_SPACE_SENTENCES[lang], 'key': LOW_SPACE_SENTENCES['key'],
+                }
 
             link = browser.post(routes.REDEEM_PATH, json={}, headers={'Authorization': 'Bearer ' + 'x' * 43})
             assert link.status_code == 503 and link.json() == {
@@ -811,7 +820,9 @@ def test_a_moved_home_does_not_say_it_and_ready_started_runtime_markers_keep_cha
                 assert version['device_channel'] == 1 and 'hint' not in version
                 for lang in ('en', 'zh'):
                     catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
-                    assert catalog['device_storage'] == {'state': 'waiting', 'next': RESTART_SENTENCES[lang]}
+                    assert catalog['device_storage'] == {
+                        'state': 'waiting', 'next': RESTART_SENTENCES[lang], 'key': RESTART_SENTENCES['key'],
+                    }
             listed = vibe_device('vibe device list')
             assert listed['next'] == RESTART_CLI_NEXT
             status = status_json(monkeypatch, capsys)
@@ -982,7 +993,9 @@ def test_argv_and_handoff_unavailable_split_windows_vs_non_windows_across_all_su
             assert link_refusal_hint() == expected_sentences
             for lang in ('en', 'zh'):
                 catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
-                assert catalog['device_storage'] == {'state': 'waiting', 'next': expected_sentences[lang]}
+                assert catalog['device_storage'] == {
+                    'state': 'waiting', 'next': expected_sentences[lang], 'key': expected_sentences['key'],
+                }
                 assert 'device_channel_restart' not in catalog
 
             link = browser.post(routes.REDEEM_PATH, json={}, headers={'Authorization': 'Bearer ' + 'x' * 43})
@@ -1098,6 +1111,7 @@ def test_no_restart_health_payload_suppresses_bar_and_never_leaks_windows_copy_o
         expected_storage = {'state': 'waiting'}
         if on_windows:
             expected_storage['next'] = WINDOWS_UNAVAILABLE_SENTENCES[lang]
+            expected_storage['key'] = WINDOWS_UNAVAILABLE_SENTENCES['key']
         assert catalog['device_storage'] == expected_storage
         assert 'device_channel_restart' not in catalog
         assert catalog.get('device_clear_action') is None
