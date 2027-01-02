@@ -3271,8 +3271,8 @@ def _carry_envelope(delivery: dict[str, Any], *, steered: Mapping[str, Any] | No
 
     Acceptance merges an input into one Message and drops its own snapshot. A person's
     own words keep theirs only when they joined a Turn (``steered``) that can say what it
-    had read: a Stop that came before puts them back in the queue. Otherwise they stay
-    in the context and are answered with the next thing they send.
+    had read: a Stop or failure before that point puts them back in the queue.
+    A Turn's own opening words are never replayed by this path.
     """
     snapshot = _json_object(delivery.get("snapshot_json"))
     # A transcript resume carries no input of its own.
@@ -4121,7 +4121,8 @@ def carry_accepted_inputs(
         )
         snapshot = _json_object(envelope[0]) if envelope is not None else {}
         own_words = _own_words(snapshot)
-        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not stopped):
+        personal_steer = own_words and ordinary and turn['backend'] == 'vibey' and row['turn_role'] == 'steer'
+        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not (stopped or personal_steer)):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.
             conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
@@ -4137,14 +4138,14 @@ def carry_accepted_inputs(
         # terminal result must not dispatch its other members a second time.
         if row["turn_role"] == "initial" and turn.get("terminal_evidence_kind") == "agent_run_terminal_after_native_dispatch":
             eligible = False
-        if stopped and envelope is not None:
+        if (stopped or personal_steer) and envelope is not None:
             eligible = (row["id"] != turn["initial_delivery_id"] and not continues_context(row)
                         and _unread(conn, turn, row, provenance))
             if eligible and own_words:  # An archive stops the Turn too, and nothing said before it starts again.
                 eligible = conn.scalar(select(agent_sessions.c.status).where(
                     agent_sessions.c.id == turn["session_id"])) != "archived"
-        unread = stopped and eligible
-        if (envelope is not None and turn['backend'] == 'vibey' and ordinary and not continues_context(row)
+        unread = (stopped or personal_steer) and eligible
+        if (envelope is not None and not own_words and turn['backend'] == 'vibey' and ordinary and not continues_context(row)
                 and (eligible or prior.get('unread') and row['turn_role'] == 'steer')):
             if last_response is None:
                 last_response = _last_carry_response(conn, turn)
@@ -4162,7 +4163,7 @@ def carry_accepted_inputs(
                 for run_id in agent_run_ids_for_delivery(conn, row)
             })
         elif (
-            envelope is not None and prior and not eligible
+            envelope is not None and prior and not eligible and not own_words
             and reason in {"failed", "failed_user"}
         ):
             # Its one carry is spent and the next Turn failed too.
