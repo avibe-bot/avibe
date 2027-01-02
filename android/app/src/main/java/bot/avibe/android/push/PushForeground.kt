@@ -33,7 +33,8 @@ internal class PushForeground(file: File) {
     fun active(): Boolean = synchronized(leases) {
         // Closing a second descriptor for the same file can release this process's OS lock.
         if (path in leases) return@synchronized true
-        quietIo { channel().use { it.tryLock() == null } } ?: true
+        // A failed probe is not evidence that the user has seen the message.
+        quietIo { channel().use { it.tryLock() == null } } ?: false
     }
 
     private fun acquire(): FileChannel? = quietIo {

@@ -3,6 +3,8 @@ package bot.avibe.android.push
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -12,6 +14,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class PushDeliveryTest {
+    @get:Rule val folder = TemporaryFolder()
     private data class Posted(val tag: String, val title: String, val body: String, val id: String, val quiet: Boolean)
     private class TestTray : PushTray {
         val active = mutableMapOf<String, Posted>()
@@ -251,6 +254,16 @@ class PushDeliveryTest {
         clock += 86_400_000L
         delivery.receive(envelope(message("next delivery", id = "other")))
         assertNull(delivery.take(dismissed.id))
+    }
+
+    @Test fun anUnreadableForegroundProbeDoesNotSilenceAnAuthenticatedDelivery() {
+        // A directory at the lock path makes opening its channel fail, even when running as root.
+        val probe = PushForeground(folder.newFolder())
+        val receiver = PushDelivery(store, tray, now = { clock }, isForeground = { probe.active() })
+        val envelope = envelope(message("Still deliver this"))
+        receiver.receive(envelope)
+        receiver.receive(envelope)
+        assertEquals("Still deliver this", tray.history.single().body)
     }
 
     @Test fun foregroundDeliveryProvesAcceptanceAndOnlyShowsTheTestAlert() {
