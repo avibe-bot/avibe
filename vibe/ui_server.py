@@ -49,6 +49,7 @@ from vibe.ui_compat import (
     CompatApp,
     Response,
     TEST_REMOTE_ADDR_HEADER,
+    bounded_body,
     g,
     is_json_content_type,
     jsonify,
@@ -2122,6 +2123,16 @@ _PWA_PUBLIC_ASSETS = frozenset(
 _NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave"})
 
 
+# What anybody may send without a sign-in: a link's secret, a passkey's answer, a form of a few fields.
+_UNSIGNED_BODY_BYTES = 64 * 1024
+
+
+def _bound_unsigned_body() -> None:
+    from core.show_api import MAX_BODY_BYTES
+
+    request._request.state.body_limit = MAX_BODY_BYTES if request.path.startswith("/p/") else _UNSIGNED_BODY_BYTES
+
+
 def _remote_auth_exempt_path() -> bool:
     path = request.path
     return (
@@ -3066,6 +3077,7 @@ def enforce_remote_access_cookie():
             return jsonify({"state": "error", "code": "invalid_return"}), 403
     markdown_show_request = _is_private_show_page_markdown_request()
     if _remote_auth_exempt_before_host_validation():
+        _bound_unsigned_body()
         return None
     from vibe.authorization import context_from_session_payload, instance_owner_context
 
@@ -3136,6 +3148,7 @@ def enforce_remote_access_cookie():
         g.authorization_context = instance_owner_context()
         return None
     if _remote_auth_exempt_path():
+        _bound_unsigned_body()
         return None
 
     if not config.remote_access.vibe_cloud.enabled:
@@ -22904,7 +22917,7 @@ async def public_show_post(starlette_request: FastAPIRequest, share_id: str, ass
         browser_admitted.set()
         # Preserve legacy JSON validation for non-opted-in browser POSTs, after
         # the normal request protection hooks have made their decisions.
-        request._body_present = bool(await starlette_request.body())
+        request._body_present = bool(await bounded_body(starlette_request))
         await request.load_json()
         return await serve_public_show_page(share_id, asset_path)
 
