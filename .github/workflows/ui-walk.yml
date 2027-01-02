@@ -1,4 +1,4 @@
-name: "UI walk, case p with the pages of master"
+name: 3.3.1rc11 UI walk
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -6,21 +6,31 @@ permissions:
   contents: read
   actions: read
 env:
-  TARGET_VERSION: "3.3.1rc10"
-  WHL: /tmp/wheel/avibe_os-3.3.1rc10-py3-none-any.whl
+  TARGET_VERSION: "3.3.1rc11"
+  WHL: /tmp/wheel/avibe_os-3.3.1rc11-py3-none-any.whl
 jobs:
   walk:
-    name: "3.3.1rc10 ${{ matrix.label }}"
+    name: "3.3.1rc11 ${{ matrix.label }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'p', hold_engine: '0' }
-          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'p', hold_engine: '0' }
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'p', hold_engine: '0' }
-          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'p', hold_engine: '0' }
+          - { label: FTM-Cr-Desktop, kind: ftm, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: FTM-WK-Desktop, kind: ftm, browser: webkit, device: desktop, only: '', hold_engine: '1' }
+          - { label: FTM-Cr-Phone, kind: ftm, browser: chromium, device: phone, only: '', hold_engine: '0' }
+          - { label: FTM-WK-Phone, kind: ftm, browser: webkit, device: phone, only: '', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a,b,b4,c,d,e,f,h,i,p', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a,b,b4,c,d,e,f,h,i,p', hold_engine: '0' }
+          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a,b,b4,d,e,f,h,i,p', hold_engine: '0' }
+          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a,b,b4,d,e,f,h,i,p', hold_engine: '0' }
+          - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
+          - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: Todo-WK, kind: todo, browser: webkit, device: desktop, only: '', hold_engine: '0' }
+          - { label: FirstHold-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'g', hold_engine: '0' }
+          - { label: FirstHold-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'g', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -34,22 +44,12 @@ jobs:
         run: |
           set -euo pipefail
           curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          mkdir -p /tmp/wheel; gh run download 53293707126 -R avibe-bot/avibe -n trial-3.3.1rc10-primary -D /tmp/early && F="$(find /tmp/early -name avibe_os-3.3.1rc10-py3-none-any.whl | head -1)" && mv "$F" "$WHL"
-          test "$(stat -c%s "$WHL")" = 26064923
-          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = 2f35fbdea1ccde57144c94a8922542ff5e0a915a3e729f516250d0fa94b1754b
+          mkdir -p /tmp/wheel; gh run download 53311262299 -R avibe-bot/avibe -n trial-3.3.1rc11-primary -D /tmp/early && F="$(find /tmp/early -name avibe_os-3.3.1rc11-py3-none-any.whl | head -1)" && mv "$F" "$WHL"
+          test "$(stat -c%s "$WHL")" = 26096637
+          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = bbcf0155085c839a4e67cefac8caf200edac6f931c8899206e34d159eaaac7e1
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: c04d08ce03d35b97518c1017502c7b9b1ff947a7
-          path: master-pages
-      - name: The pages of master over the wheel's
-        run: |
-          set -euo pipefail
-          cd master-pages/ui && npm ci --no-audit --no-fund && npm run build
-          D="$(cd /tmp && "$AVIBE_RC9_PYTHON" -c 'import vibe,os;print(os.path.dirname(vibe.__file__))')/ui/dist"
-          test -f "$D/index.html"; rm -rf "$D"; cp -R dist "$D"
       - name: Playwright
         working-directory: ui
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}
