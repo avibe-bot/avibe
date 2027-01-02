@@ -9182,11 +9182,14 @@ def get_secret_meta(conn: Connection, name: str, *, user_context: Any = None) ->
 
 
 def get_secret_resource_metadata(conn: Connection, resource_id: str) -> dict[str, str] | None:
-    """Return value-free Vault metadata allowed in the hosted resource index."""
+    """Vault resources visible to the hosted index and its access intents.
 
+    A connected entry's policy governs local use only. Exclude the whole
+    resource, including its ID, even while its name is reserved after removal.
+    """
     row = conn.execute(
         select(vault_secrets.c.name, vault_secrets.c.updated_at)
-        .where(vault_secrets.c.id == resource_id)
+        .where(vault_secrets.c.id == resource_id, vault_secrets.c.source != vault_sources.REFERENCE)
         .limit(1)
     ).mappings().first()
     if row is None:
