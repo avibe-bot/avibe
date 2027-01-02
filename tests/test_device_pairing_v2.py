@@ -52,11 +52,58 @@ def _report_pairing_leftovers(root: Path) -> None:
     print(f"matching processes (pid, name): {matches!r}")
 
 
+def _force_last_exit(root, monkeypatch):
+    import threading
+    from avibe_device import listener_log, v2_service
+
+    launch, event, rmdir = v2_service.launch, listener_log.event, os.rmdir
+    waiting, release, written = (threading.Event() for _ in range(3))
+    children, writers = [], []
+
+    def observe(*args, **kwargs):
+        child = launch(*args, **kwargs)
+        children.append(child)
+        return child
+
+    def gate(path, action, origin, **fields):
+        if path != root or action != "exit":
+            return event(path, action, origin, **fields)
+        writers.append((os.getpid(), threading.current_thread().name))
+        waiting.set()  # The original reap has already called child.wait().
+        assert release.wait(15)
+        event(path, action, origin, **fields)
+        written.set()
+
+    def at_rmdir(path, *args, **kwargs):
+        if os.fspath(path) == str(root):
+            assert waiting.wait(5)
+            child, = children
+            assert child.returncode == 0 and not list(root.iterdir())
+            assert writers == [(os.getpid(), "avibe-device-reaper")]
+            release.set()
+            assert written.wait(5)
+            entry, = root.iterdir()
+            assert entry.name == "plugin.log"
+            row = json.loads(entry.read_text())
+            assert (row["action"], row["pid"], row["exit_code"]) == ("exit", child.pid, 0)
+            print(f"EXIT-PROOF: child={child.pid} reaped=0 empty -> {writers} -> plugin.log exit -> rmdir")
+        return rmdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(v2_service, "launch", observe)
+    monkeypatch.setattr(listener_log, "event", gate)
+    monkeypatch.setattr(os, "rmdir", at_rmdir)
+    return release
+
+
 @pytest.fixture
-def short_root():
+def short_root(request, monkeypatch):
     # AF_UNIX paths on macOS have a 104-byte limit.
     directory = tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp")
     root = Path(directory.name)
+    release = None
+    if request.node.name in {"test_service_starts_and_stops_a_detached_listener",
+                              "test_cross_process_listener_claims_while_the_host_redeems_and_unpairs"}:
+        release = _force_last_exit(root, monkeypatch)
     try:
         with directory:
             yield root
@@ -66,6 +113,9 @@ def short_root():
             with suppress(Exception):
                 _report_pairing_leftovers(root)
         raise
+    finally:
+        if release is not None:
+            release.set()
 
 
 class Device:

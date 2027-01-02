@@ -93,7 +93,7 @@ async def _until(predicate, description, *, timeout=8):
 
 
 @pytest.fixture
-async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, published):  # noqa: F811
+async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, published, request):  # noqa: F811
     """Surface's actual Unix listener and dispatch owner, with the real Vibey adapter."""
     engine = get_cached_sqlite_engine()
     with BotService() as bots:
@@ -221,6 +221,28 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", audio_provider)
     monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "127.0.0.1")
     monkeypatch.setattr(voicebox_settings, "LISTENER_PORT", _port())
+    experiment = "test_only_measured_stream_overage_retires_its_rendering"
+    blocked = request.node.name == experiment + "[overage]"
+    control = request.node.name == experiment + "[overage_contended]"
+    if blocked:
+        import socket
+        import threading
+        from avibe_device import listener_log
+
+        # Another loopback socket acquires the port that _port() just released.
+        blocker = socket.socket()
+        request.addfinalizer(blocker.close)
+        blocker.bind(("127.0.0.1", voicebox_settings.LISTENER_PORT))
+        blocker.listen()
+        exited = threading.Event()
+        reap = listener_log.reap
+
+        def observe_exit(root, child, origin):
+            reap(root, child, origin)
+            if root == voicebox_settings.state_dir():
+                exited.set()
+
+        monkeypatch.setattr(listener_log, "reap", observe_exit)
     with engine.begin() as conn:
         voice_hardware_setting.set_enabled(conn, True)
         voice_hardware_setting.set_desired_running(conn, voicebox_settings.DEFAULT_MODEL, True)
@@ -234,6 +256,26 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
         # IPC readiness intentionally precedes optional hardware restoration.
         # This fixture's tests need the managed child, so await that distinct task.
         await asyncio.wait_for(asyncio.shield(controller._device_listener_restore_task), 12)
+        if blocked or control:
+            from avibe_device import v2_service
+
+            root = voicebox_settings.state_dir()
+            launch = controller.device_listeners._launches.get(voicebox_settings.DEFAULT_MODEL)
+            address = (await asyncio.to_thread(v2_service.status, root))["listener"]
+            if blocked:
+                assert launch is None and address is None
+                assert await asyncio.to_thread(exited.wait, 5)
+                rows = [json.loads(line) for line in (root / "plugin.log").read_text().splitlines()]
+                spawn, = [row for row in rows if row["action"] == "spawn"]
+                exit_row, = [row for row in rows if row["action"] == "exit"]
+                assert spawn["pid"] == exit_row["pid"] and exit_row["exit_code"] != 0
+                assert exit_row["stderr"] == ["address_in_use"]
+                assert not any(row["action"] == "ready" for row in rows)
+                print("RESTORE-PROOF: address_in_use, child exited, restore returned, no launch, no listener")
+            else:
+                assert launch is not None and launch[0].pid == launch[1].pid and launch[1].poll() is None
+                assert address == {"host": "127.0.0.1", "port": voicebox_settings.LISTENER_PORT}
+                print("RESTORE-CONTROL: owned live child, restore returned, listener present")
         yield SimpleNamespace(controller=controller, harness=harness, engine=engine, entered=entered,
                               release=release, finished=finished, effect=effect, tool=tool, calls=calls, speech_texts=speech_texts,
                               published=published, home=device_home, session_id=bot.session_id, speech_receipts=speech_receipts)
