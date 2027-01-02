@@ -1,4 +1,4 @@
-"""Tests for offline Owner CLI commands `vibe archive restore` and `vibe archive rehydrate-all`."""
+"""Tests for offline local CLI commands `vibe data archive restore` and `vibe data archive rehydrate-all`."""
 
 from __future__ import annotations
 
@@ -27,31 +27,37 @@ def _bind_home(tmp_path: Path, db_path: Path, monkeypatch: pytest.MonkeyPatch) -
     return home
 
 
-def test_archive_cli_parser_and_local_owner_admission() -> None:
+def test_archive_cli_parser_and_local_admission() -> None:
     parser = cli.build_parser()
-    a1 = parser.parse_args(["archive", "restore", "/tmp/bak.archive.sqlite", "--json"])
-    assert (a1.command, a1.archive_command, a1.source, a1.json) == ("archive", "restore", "/tmp/bak.archive.sqlite", True)
-    a2 = parser.parse_args(["archive", "rehydrate-all"])
-    assert (a2.command, a2.archive_command, a2.json) == ("archive", "rehydrate-all", False)
+    a1 = parser.parse_args(["data", "archive", "restore", "/tmp/bak.archive.sqlite", "--json"])
+    assert (a1.command, a1.data_command, a1.archive_command, a1.source, a1.json) == (
+        "data",
+        "archive",
+        "restore",
+        "/tmp/bak.archive.sqlite",
+        True,
+    )
+    a2 = parser.parse_args(["data", "archive", "rehydrate-all"])
+    assert (a2.command, a2.data_command, a2.archive_command, a2.json) == ("data", "archive", "rehydrate-all", False)
 
-    assert cli._CLI_COMMAND_FLOORS[("archive", "restore")] == "owner"
-    assert cli._CLI_COMMAND_FLOORS[("archive", "rehydrate-all")] == "owner"
+    assert cli._CLI_COMMAND_FLOORS[("data", "archive", "restore")] == "member"
+    assert cli._CLI_COMMAND_FLOORS[("data", "archive", "rehydrate-all")] == "member"
 
-    # Represented remote Owner invocations must still be refused (local Owner terminal only),
-    # and non-owner callers must be refused by the owner floor.
+    # Represented remote invocations (even Owner) must still be refused (local terminal only),
+    # and Viewers must be refused by the member floor.
     remote_owner = authorization.instance_owner_context()
     with authorization.invocation_authority(remote_owner):
         with pytest.raises(cli.TaskCliError) as exc_info:
-            cli._require_command_path_admission(("archive", "restore"))
+            cli._require_command_path_admission(("data", "archive", "restore"))
         assert exc_info.value.code == "forbidden"
         with pytest.raises(cli.TaskCliError) as exc_info2:
-            cli._require_command_path_admission(("archive", "rehydrate-all"))
+            cli._require_command_path_admission(("data", "archive", "rehydrate-all"))
         assert exc_info2.value.code == "forbidden"
 
-    member_ctx = authorization.context_from_session_payload({"role": "member"})
-    with authorization.invocation_authority(member_ctx):
+    viewer_ctx = authorization.context_from_session_payload({"role": "viewer"})
+    with authorization.invocation_authority(viewer_ctx):
         with pytest.raises(cli.TaskCliError) as exc_info3:
-            cli._require_command_path_admission(("archive", "restore"))
+            cli._require_command_path_admission(("data", "archive", "restore"))
         assert exc_info3.value.code == "instance_access_forbidden"
 
 
@@ -102,6 +108,7 @@ def test_archive_cli_restore_and_rehydrate_all_end_to_end(
 
     _bind_home(tmp_path, db_path, monkeypatch)
     monkeypatch.setattr(runtime, "offline_maintenance", lambda: closing(SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(archive_restore.shutil, "disk_usage", lambda _p: SimpleNamespace(free=100 << 30))
 
     # Break archive.sqlite and verify vibe.sqlite bytes stay identical across CLI restore.
     hot_before = db_path.read_bytes()
@@ -116,7 +123,7 @@ def test_archive_cli_restore_and_rehydrate_all_end_to_end(
     assert payload["uncleaned_purges"] == []
     assert db_path.read_bytes() == hot_before
 
-    # Now run `vibe archive rehydrate-all` in human text mode and verify conversation returns to vibe.sqlite.
+    # Now run `vibe data archive rehydrate-all` in human text mode and verify conversation returns to vibe.sqlite.
     assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=False)) == 0
     text_out = capsys.readouterr().out
     assert "Returned 1 archived conversation" in text_out
@@ -196,11 +203,11 @@ def test_archive_cli_surfaces_uncleaned_purges_and_error_codes(
         if code == "archive_schema_mismatch":
             assert "start it once" in err_h["hint"] and "newer Avibe" in err_h["hint"]
         if code == "archive_unavailable":
-            assert "vibe archive restore <backup>" in err_h["hint"]
+            assert "vibe data archive restore <backup>" in err_h["hint"]
             assert "conversations already returned stay" in err_h["error"]
         if code == "insufficient_space":
             assert "conversations already returned stay" in err_h["error"]
-            assert "vibe archive rehydrate-all" in err_h["hint"]
+            assert "vibe data archive rehydrate-all" in err_h["hint"]
 
 
 def test_archive_cli_rehydrate_all_partial_failure_does_not_claim_nothing_changed(
@@ -216,21 +223,20 @@ def test_archive_cli_rehydrate_all_partial_failure_does_not_claim_nothing_change
     freeze(db_path)
     _bind_home(tmp_path, db_path, monkeypatch)
     monkeypatch.setattr(runtime, "offline_maintenance", lambda: closing(SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(archive_restore.shutil, "disk_usage", lambda _p: SimpleNamespace(free=100 << 30))
 
-    # Inject insufficient_space AFTER the first conversation has already committed to vibe.sqlite.
-    real_check = archive_maintenance.check_space
-    calls = 0
+    # Wrap _replay so conversation 1 commits to vibe.sqlite, then insufficient_space fires right after.
+    real_replay = archive_maintenance._replay
 
-    def fail_on_second(directory, size):
-        nonlocal calls
-        calls += 1
-        if calls >= 2:
-            raise archive_restore.ArchiveMaintenanceError("insufficient_space")
-        return real_check(directory, size)
+    def replay_then_fail(*args, **kwargs):
+        real_replay(*args, **kwargs)
+        raise archive_restore.ArchiveMaintenanceError("insufficient_space")
 
-    monkeypatch.setattr(archive_maintenance, "check_space", fail_on_second)
+    monkeypatch.setattr(archive_maintenance, "_replay", replay_then_fail)
     assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=True)) == 1
     err = json.loads(capsys.readouterr().err)
     assert err["code"] == "insufficient_space"
     assert "Nothing was changed" not in err["error"]
     assert "already returned stay" in err["error"]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT count(*) FROM state_meta WHERE key GLOB 'archive.live:*'").fetchone() == (0,)

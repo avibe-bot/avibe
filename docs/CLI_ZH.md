@@ -469,27 +469,27 @@ vibe start
 checkpoint 安全检查仍然有效，因此压缩可能被跳过或推迟。不加 `--compact` 时，
 手动和自动保留清理都可以在线执行，不会运行 `VACUUM`。
 
-### `vibe archive restore` / `vibe archive rehydrate-all`
+### `vibe data archive restore` / `vibe data archive rehydrate-all`
 
-仅限本机实例所有者在离线状态下执行的归档历史恢复命令（操作 `archive.sqlite`）。
+仅限本机终端在离线状态下执行的归档历史恢复命令（操作 `archive.sqlite`）。
 两条命令都要求先停止 Avibe，且不会在缺失目录时新建主目录或执行数据库迁移。
 
 ```bash
 vibe stop
-vibe archive restore ~/.avibe/state/backups/daily/2027-01-03.archive.sqlite
+vibe data archive restore ~/.avibe/state/backups/daily/2027-01-03.archive.sqlite
 # 或者把全部已归档旧对话迁回 vibe.sqlite：
-vibe archive rehydrate-all
+vibe data archive rehydrate-all
 vibe start
 ```
 
-- `vibe archive restore <source>` 接受备份中的 `archive.sqlite`、每日备份的
+- `vibe data archive restore <source>` 接受备份中的 `archive.sqlite`、每日备份的
   `<日期>.archive.sqlite` 或包含 `archive.sqlite` 的备份目录。命令会对
   `vibe.sqlite` 中的全部有效指针做深度校验，先把原有的 `archive.sqlite` 移入
   `state/replaced-archive-<id>/` 完整留存，再仅替换 `archive.sqlite`——**不会改动
   `vibe.sqlite` 或设备状态**。加 `--json` 返回结构化结果（若旧备份中没有某些已永久
   删除的对话，会在 `uncleaned_purges` 中列出）。
-- `vibe archive rehydrate-all` 按各会话原有顺序把全部已归档旧对话迁回 `vibe.sqlite`，
-  保留之后新增的较新的消息，并将 `archive.sqlite` 原位留存。加 `--json` 查看按表统计行数。
+- `vibe data archive rehydrate-all` 按各会话原有顺序把全部已归档旧对话迁回 `vibe.sqlite`，
+  保留之后新增的消息，并将 `archive.sqlite` 原位留存。加 `--json` 查看按表统计行数。
 
 ### `vibe data skill-usage`
 

@@ -33,7 +33,7 @@ def _error_copy(code: str, command: _Command) -> tuple[str, str | None]:
         return (
             "Not enough free disk space on the state volume to continue returning archived conversations. "
             "Any conversations already returned stay in `vibe.sqlite`.",
-            "Free disk space on the volume that holds `state/vibe.sqlite`, then run `vibe archive rehydrate-all` again to continue with the rest.",
+            "Free disk space on the volume that holds `state/vibe.sqlite`, then run `vibe data archive rehydrate-all` again to continue with the rest.",
         )
     if code == "archive_unavailable":
         if command == "restore":
@@ -44,7 +44,7 @@ def _error_copy(code: str, command: _Command) -> tuple[str, str | None]:
         return (
             "The archive file is missing, unreadable, or damaged. "
             "Any conversations already returned stay in `vibe.sqlite`.",
-            "Restore a matching verified backup first with `vibe archive restore <backup>` (never replace `vibe.sqlite`, and never delete or create an empty `archive.sqlite`), then run `vibe archive rehydrate-all` again to continue with the rest.",
+            "Restore a matching verified backup first with `vibe data archive restore <backup>` (never replace `vibe.sqlite`, and never delete or create an empty `archive.sqlite`), then run `vibe data archive rehydrate-all` again to continue with the rest.",
         )
     if code == "archive_restore_refused":
         if command == "restore":
@@ -67,7 +67,7 @@ def _error_copy(code: str, command: _Command) -> tuple[str, str | None]:
     if code == "archive_cleanup_pending":
         return (
             "Archived conversations were returned to `vibe.sqlite`, but pending cold-archive cleanup could not finish yet.",
-            "Run `vibe archive rehydrate-all` again once no other process holds the lock.",
+            "Run `vibe data archive rehydrate-all` again once no other process holds the lock.",
         )
     if code == "rowid_occupied":
         return (
@@ -85,7 +85,7 @@ def _error_copy(code: str, command: _Command) -> tuple[str, str | None]:
         return (f"Archive restore failed ({code}). Live `vibe.sqlite` was not changed.", None)
     return (
         f"Returning archived conversations stopped ({code}). Any conversations already returned stay in `vibe.sqlite`.",
-        "Run `vibe archive rehydrate-all` again after resolving the error to continue with the rest.",
+        "Run `vibe data archive rehydrate-all` again after resolving the error to continue with the rest.",
     )
 
 
@@ -134,7 +134,7 @@ def cmd_archive_restore(args) -> int:
     from storage.archive_restore import ArchiveMaintenanceError, restore
     from vibe import cli
 
-    help_command = "vibe archive restore --help"
+    help_command = "vibe data archive restore --help"
     try:
         result = restore(Path(args.source))
         if getattr(args, "json", False):
@@ -155,7 +155,7 @@ def cmd_archive_rehydrate_all(args) -> int:
     from storage.archive_restore import ArchiveMaintenanceError
     from vibe import cli
 
-    help_command = "vibe archive rehydrate-all --help"
+    help_command = "vibe data archive rehydrate-all --help"
     try:
         result = rehydrate_all()
         if getattr(args, "json", False):
