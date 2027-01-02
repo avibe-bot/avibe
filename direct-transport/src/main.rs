@@ -476,6 +476,42 @@ async fn handle_connection(
     control.peer_closed(&endpoint_id, reason).await;
 }
 
+/// What the accept loop does with a connection's first packet.
+#[derive(Debug, PartialEq, Eq)]
+enum FirstPacket {
+    /// Stateless: the sender is asked to come again with a token.
+    Retry,
+    /// No answer.
+    Ignore,
+    /// A handshake may start, accounted to this source (`None`: the relay's one budget).
+    Handshake(Option<std::net::IpAddr>),
+}
+
+/// An IP source first shows with a stateless Retry that it can be reached where
+/// its packet claims to come from; only then can it consume a source bucket or
+/// hold a pending-handshake slot. A relay source has no such address to show:
+/// the relay has checked the sender's key, and a packet is taken only from the
+/// relay this sidecar was given and only for a key that is admitted now. So it
+/// is not asked to come again, which would cost one more round trip through
+/// the relay; every other relay source gets no answer at all.
+fn first_packet(
+    validated: bool,
+    source: &IncomingAddr,
+    relay: Option<&RelayMap>,
+    admitted: impl Fn(&str) -> bool,
+) -> FirstPacket {
+    match source {
+        IncomingAddr::Ip(_) if !validated => FirstPacket::Retry,
+        IncomingAddr::Ip(source) => FirstPacket::Handshake(Some(source.ip())),
+        IncomingAddr::Relay { url, endpoint_id }
+            if relay.is_some_and(|map| map.contains(url)) && admitted(&endpoint_id.to_string()) =>
+        {
+            FirstPacket::Handshake(None)
+        }
+        _ => FirstPacket::Ignore,
+    }
+}
+
 fn endpoint_builder(relay: Option<&RelayMap>, admissions: Admissions) -> iroh::endpoint::Builder {
     let transport_config = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
@@ -643,19 +679,17 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
                     control.fail(SidecarError("endpoint_closed")).await;
                     break;
                 };
-                // Stateless Retry verifies the source before it can consume a
-                // source bucket or hold a pending-handshake slot with a spoofed IP.
-                if !incoming.remote_addr_validated() {
-                    let _ = incoming.retry();
-                    continue;
-                }
-                let Ok(permit) = connection_limit.clone().try_acquire_owned() else { incoming.ignore(); continue; };
-                let source = match incoming.remote_addr() {
-                    IncomingAddr::Ip(source) => Some(source.ip()),
-                    IncomingAddr::Relay { url, endpoint_id } if config.relay.as_ref().is_some_and(|map| map.contains(&url))
-                        && control.admissions.contains(&endpoint_id.to_string()) => None,
-                    _ => { incoming.ignore(); continue; }
+                let source = match first_packet(
+                    incoming.remote_addr_validated(),
+                    &incoming.remote_addr(),
+                    config.relay.as_ref(),
+                    |id| control.admissions.contains(id),
+                ) {
+                    FirstPacket::Retry => { let _ = incoming.retry(); continue; }
+                    FirstPacket::Ignore => { incoming.ignore(); continue; }
+                    FirstPacket::Handshake(source) => source,
                 };
+                let Ok(permit) = connection_limit.clone().try_acquire_owned() else { incoming.ignore(); continue; };
                 let Some(handshake_permit) = handshake_limit.acquire_source(source) else { incoming.ignore(); continue; };
                 connection_tasks.spawn(handle_connection(incoming, handshake_permit, control.clone(), report_tx.clone(), permit, Arc::clone(&config)));
             }
@@ -708,6 +742,53 @@ mod relay_tests {
         .await;
         assert_eq!(result.unwrap_err().0, "done");
         assert_eq!(emitted, [Some(a.clone()), None, Some(a)]);
+    }
+
+    #[test]
+    fn a_first_packet_is_retried_only_from_an_ip_source() {
+        let ours: RelayUrl = "https://relay.invalid/".parse().unwrap();
+        let other: RelayUrl = "https://other.invalid/".parse().unwrap();
+        let map = RelayMap::from(ours.clone());
+        let key = iroh::SecretKey::generate().public();
+        let stranger = iroh::SecretKey::generate().public();
+        let admitted = |id: &str| id == key.to_string();
+        let ip: SocketAddr = "192.0.2.7:4433".parse().unwrap();
+        let by_relay = |url: &RelayUrl, endpoint_id| IncomingAddr::Relay {
+            url: url.clone(),
+            endpoint_id,
+        };
+
+        // The local way is as before: a Retry first, then the source's own budget.
+        for relay in [None, Some(&map)] {
+            assert_eq!(
+                first_packet(false, &IncomingAddr::Ip(ip), relay, admitted),
+                FirstPacket::Retry
+            );
+            assert_eq!(
+                first_packet(true, &IncomingAddr::Ip(ip), relay, admitted),
+                FirstPacket::Handshake(Some(ip.ip()))
+            );
+        }
+        // An admitted key by the given relay starts its handshake at once, token or not.
+        for validated in [false, true] {
+            assert_eq!(
+                first_packet(validated, &by_relay(&ours, key), Some(&map), admitted),
+                FirstPacket::Handshake(None)
+            );
+            // Every other relay source gets no answer: not even the Retry it got before.
+            assert_eq!(
+                first_packet(validated, &by_relay(&ours, stranger), Some(&map), admitted),
+                FirstPacket::Ignore
+            );
+            assert_eq!(
+                first_packet(validated, &by_relay(&other, key), Some(&map), admitted),
+                FirstPacket::Ignore
+            );
+            assert_eq!(
+                first_packet(validated, &by_relay(&ours, key), None, admitted),
+                FirstPacket::Ignore
+            );
+        }
     }
 
     #[tokio::test]

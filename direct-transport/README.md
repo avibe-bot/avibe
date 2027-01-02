@@ -33,7 +33,7 @@ The crate is top-level because it is an independently built, managed native runt
 | Unidirectional streams / datagrams | Disabled |
 | Stock remote NAT address cap | 8 per round (not a per-second or per-connection probe cap) |
 
-Over-budget incoming handshakes are silently ignored before application handshake work. Stateless QUIC Retry validates the source before it can consume a bucket or occupy a pending-handshake slot; normal native tests exercise this path. Source addresses are accounting keys only; they are not an identity/admission prefilter. The counter does not claim to bound noq's internal incoming queue or frames processed within a handshake.
+Over-budget incoming handshakes are silently ignored before application handshake work. Stateless QUIC Retry validates an IP source before it can consume a bucket or occupy a pending-handshake slot; normal native tests exercise this path. A relay source is not asked to retry: the relay has checked the sender's key, a packet is taken only from the configured relay and only for a key that is admitted at that moment, and every other relay source gets no answer. All relay arrivals share one source budget. Source addresses are accounting keys only; they are not an identity/admission prefilter. The counter does not claim to bound noq's internal incoming queue or frames processed within a handshake.
 
 ## Transport liveness and interruption tolerance
 
@@ -91,7 +91,7 @@ The probe is a transport-generated encrypted QUIC packet, not arbitrary UDP appl
 
 That unadmitted device gets no application stream credit, no forwarded connection to the TCP ingress and no remote-session authorization. It does not receive the endpoint private key or ingress token. Admission protects application access, **not** pre-refusal candidate confidentiality or peer-directed UDP probing.
 
-Stateless QUIC Retry first checks return reachability at the handshake's source address; then the global/per-source budgets and five-second handshake deadline above limit attempts. This check does not validate a different destination named by REACH_OUT and is not an identity allowlist. Immediate application refusal was observed at roughly 30 ms in the initial isolated run, but scheduling can change the window: it is not a 30 ms guarantee. Five initial immediate-refusal stock trials each received two ADD_ADDRESS frames and caused 1–2 35-byte UDP probes at the owned loopback receiver; a deliberately one-second delayed refusal produced seven probes/trial. These are observed counts with the original client CID, not amplification/rate bounds. Handshake limits and prompt refusal reduce exposure; neither removes it.
+For an IP source, stateless QUIC Retry first checks return reachability at the handshake's source address; then the global/per-source budgets and five-second handshake deadline above limit attempts. This check does not validate a different destination named by REACH_OUT and is not an identity allowlist. Immediate application refusal was observed at roughly 30 ms in the initial isolated run, but scheduling can change the window: it is not a 30 ms guarantee. Five initial immediate-refusal stock trials each received two ADD_ADDRESS frames and caused 1–2 35-byte UDP probes at the owned loopback receiver; a deliberately one-second delayed refusal produced seven probes/trial. These are observed counts with the original client CID, not amplification/rate bounds. Handshake limits and prompt refusal reduce exposure; neither removes it.
 
 ## Qualification and artifacts
 
