@@ -1306,6 +1306,8 @@ class Agent:
                     cache = await self._scope.call(lambda: asyncio.to_thread(
                         self._cache_tracker.begin, request, self._rows, now=self.context.clock(),
                         causes=self.cache_causes, fork=self._cache_fork,
+                        # Failed provisional publication audits the full, unfinished attempt.
+                        defer_prefix_lists=provisional is None,
                     ))
                     cache.update(prompt_pending=self.prompt_pending, prompt_notice=self.prompt_notice, successful_wires=[])
                     request = replace(request, successful_wires=cache['successful_wires'], stream_requests=[])
