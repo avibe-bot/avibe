@@ -140,7 +140,10 @@ _NO_LINKED_DEVICE_NEXT = (
     "No iPhone is linked to this Avibe yet, so there is no Health status to check. Tell the user to install "
     "the Avibe App, sign in, and open this instance in it; run this command again only after they say they have."
 )
-_NOT_CONNECTED_NEXT = "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone."
+_NOT_CONNECTED_NEXT = (
+    "The user has not connected Health. Run `vibe device health connect`; they approve on the iPhone. "
+    "`vibe device health people` names who else here has."
+)
 _NOTHING_TO_DISCONNECT_NEXT = "Health was not syncing from a phone, so nothing changed."
 _UNAVAILABLE_NEXT = (
     "Avibe could not check its devices just now, so this command did nothing: nothing new was sent and "
