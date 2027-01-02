@@ -6,8 +6,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { Link, MemoryRouter, Route, useLocation } from 'react-router-dom';
-import { useEffect, useRef } from 'react';
-import { SettingsOverlayDialog } from './SettingsOverlayDialog';
+import { settingsOverlayOpenState } from '@/lib/settingsOverlay';
+import { SettingsOverlayRouteSurface } from './SettingsOverlayRouteSurface';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
@@ -592,7 +592,7 @@ describe('database migrating state in Settings > Service', () => {
     }
   });
 
-  it('returns focus to the initiating restart link when closing SettingsOverlayDialog with Escape', async () => {
+  it('returns focus to the initiating restart link when closing SettingsOverlayRouteSurface with Escape', async () => {
     api.getConfig.mockResolvedValue({ ui: {} });
     const scrollIntoView = vi.fn();
     const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -605,41 +605,15 @@ describe('database migrating state in Settings > Service', () => {
       initImmediate: false,
     });
 
-    function Harness() {
+    function TriggerPage() {
       const location = useLocation();
-      const lastFocusRef = useRef<HTMLElement | null>(null);
-      const settingsSurfaceOpenRef = useRef(false);
-      const locationRef = useRef(location);
-      const settingsVisitRef = useRef(0);
-      const focusFrameRef = useRef<number | null>(null);
-      const open = location.pathname.startsWith('/settings');
-      useEffect(() => {
-        settingsSurfaceOpenRef.current = open;
-        locationRef.current = location;
-      }, [open, location]);
       return (
-        <div>
-          <button type="button" data-settings-toggle="true">Settings</button>
-          <Link
-            to="/settings/service#service-runtime"
-            onFocus={(event) => { lastFocusRef.current = event.currentTarget; }}
-          >
-            Restart Avibe once
-          </Link>
-          {open && (
-            <SettingsOverlayDialog
-              origin={{ location: { pathname: '/', search: '', hash: '' } }}
-              lastFocusRef={lastFocusRef}
-              settingsSurfaceOpenRef={settingsSurfaceOpenRef}
-              locationRef={locationRef}
-              settingsVisitRef={settingsVisitRef}
-              focusFrameRef={focusFrameRef}
-              fallbackElement={<div />}
-            >
-              <Route path="/settings/service" element={<SettingsServicePage />} />
-            </SettingsOverlayDialog>
-          )}
-        </div>
+        <Link
+          to="/settings/service#service-runtime"
+          state={settingsOverlayOpenState(location)}
+        >
+          Restart Avibe once
+        </Link>
       );
     }
 
@@ -648,7 +622,11 @@ describe('database migrating state in Settings > Service', () => {
       render(
         <I18nextProvider i18n={i18n}>
           <MemoryRouter initialEntries={['/']}>
-            <Harness />
+            <button type="button" data-settings-toggle="true">Settings</button>
+            <SettingsOverlayRouteSurface fallbackElement={<div />}>
+              <Route path="/" element={<TriggerPage />} />
+              <Route path="/settings/service" element={<SettingsServicePage />} />
+            </SettingsOverlayRouteSurface>
           </MemoryRouter>
         </I18nextProvider>,
       );
