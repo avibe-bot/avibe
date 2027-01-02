@@ -320,6 +320,9 @@ def one_phone(home: str, what: str) -> None:
 def whole() -> None:
     address = account()
     ready("address", "the sealed address was opened")
+    start()
+    first_page()  # Before a key is asked for: a key works once, and a phone that reaches nobody would waste both.
+    check(True, "the phone reaches avibe.bot")
     newest = bound("walnut", "key1", "the newest Avibe")
     older = bound("hazel", "key2", "the Avibe on 3.3.0")
     start()
@@ -378,6 +381,9 @@ def dry() -> None:
     """Sends no mail: the phone, the first page, the field, the button, the box."""
     address = account()
     ready("address", "the sealed address was opened")
+    start()
+    first_page()
+    check(True, "the phone reaches avibe.bot")
     question = Pairing("walnut")
     ready("key1", "for a made-up key, and nothing is bound with it")
     check(bool(pairing(question)), "a sealed key that came after the question was opened")

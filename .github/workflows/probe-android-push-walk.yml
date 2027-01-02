@@ -10,7 +10,7 @@ permissions:
 
 env:
   APP_SHA: '055254cd0c03645c97f9ea392401d41f99fb778a'         # The commit the App is built from.
-  WALK_MODE: dry  # rehearsal | whole
+  WALK_MODE: first  # rehearsal | whole
   WALK_API: '35'
   WALK_CURRENT: none    # The name an Avibe of the account must have in a rehearsal. In the walk the names come sealed.
   WALK_CODES: '1'
@@ -19,7 +19,11 @@ env:
 jobs:
   walk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        phone: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Only once, never again with the same key
         run: '[ "$GITHUB_RUN_ATTEMPT" = 1 ]'
@@ -70,6 +74,17 @@ jobs:
           python3 walk/probe-android-push/partner.py install
           python3 walk/probe-android-push/partner.py start
           python3 walk/probe-android-push/partner.py try
+      - name: The phone reaches avibe.bot, before any key is there
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          open() { [ "$(timeout 20 adb shell "nc -w 6 $1 $2 < /dev/null > /dev/null 2>&1 && echo yes" | tr -d '\r')" = yes ] && echo yes || echo no; }
+          for try in 1 2 3 4 5; do
+            name=$(open avibe.bot 443); echo "phone, try $try: avibe.bot by name $name, 1.1.1.1 by number $(open 1.1.1.1 443), the phone calls its network good: $(adb shell dumpsys connectivity | grep -c 'IS_VALIDATED\|&VALIDATED')"
+            [ "$name" = yes ] && exit 0
+            [ $try = 1 ] && { echo "phone, this machine asks: $(grep ^nameserver /etc/resolv.conf | tr '\n' ' ')"; grep -i 'dns\|network' "$RUNNER_TEMP/emulator.log" | tail -5 | sed 's/^/phone, emulator: /'; }
+            adb shell cmd connectivity airplane-mode enable; sleep 5; adb shell cmd connectivity airplane-mode disable; sleep 25
+          done
+          echo "phone: it reaches nobody"; exit 1
       - name: How the two look on a small screen, in a dry run only
         if: env.WALK_MODE == 'dry'
         run: |
@@ -90,7 +105,7 @@ jobs:
           [ "$(grep -c . "$RUNNER_TEMP/public/pubkey.pem")" = 11 ] && openssl pkey -pubin -in "$RUNNER_TEMP/public/pubkey.pem" -noout
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-push-pubkey-${{ github.run_id }}
+          name: android-push-pubkey-${{ github.run_id }}-${{ matrix.phone }}
           path: ${{ runner.temp }}/public/pubkey.pem
           if-no-files-found: error
       # The walk runs beside the steps. A log can be read only after its run, a step's state at once:
@@ -128,6 +143,6 @@ jobs:
         if: always() && (env.WALK_MODE == 'dry' || env.WALK_MODE == 'first')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dry-pictures
+          name: dry-pictures-${{ matrix.phone }}
           path: ${{ runner.temp }}/pictures
           if-no-files-found: ignore
