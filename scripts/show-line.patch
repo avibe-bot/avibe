@@ -1,5 +1,5 @@
 diff --git a/vibe/ui_server.py b/vibe/ui_server.py
-index cae21f9773..ddb96908a5 100644
+index cae21f9773..f0bb570e89 100644
 --- a/vibe/ui_server.py
 +++ b/vibe/ui_server.py
 @@ -22270,16 +22270,20 @@ def _show_page_content_stamp(session_id: str) -> str | None:
@@ -33,7 +33,7 @@ index cae21f9773..ddb96908a5 100644
  _SHOW_HMR_RESUME_SCRIPT = """
  (function(){
    var Native=globalThis.WebSocket;
-@@ -22323,15 +22327,60 @@ _SHOW_HMR_RESUME_SCRIPT = """
+@@ -22323,15 +22327,62 @@ _SHOW_HMR_RESUME_SCRIPT = """
      self.close=function(code,reason){closedByPage=true;if(current)current.close(code,reason);};
      var show=globalThis.__AVIBE_SHOW__||{};
      var baselineTimer=null;
@@ -53,6 +53,8 @@ index cae21f9773..ddb96908a5 100644
 +      return fetch(path,{cache:'no-store',credentials:'same-origin',redirect:'manual',signal:stop?stop.signal:undefined})
 +        .then(function(response){
 +          if(!response.ok)return {status:response.type==='opaqueredirect'?302:response.status,text:''};
++          // The page that stands in while the runtime starts again: not yet.
++          if(response.headers&&response.headers.get('X-Avibe-Show-Recovery'))return {status:503,text:''};
 +          return response.text().then(function(text){return {status:200,text:text};});
          })
 -        .catch(function(){});
@@ -102,7 +104,7 @@ index cae21f9773..ddb96908a5 100644
      }
      function reloadIfSourceChanged(){
        withSourceStamp(function(stamp){if(stamp!==show.contentStamp)location.reload();});
-@@ -22346,13 +22395,15 @@ _SHOW_HMR_RESUME_SCRIPT = """
+@@ -22346,13 +22397,15 @@ _SHOW_HMR_RESUME_SCRIPT = """
          });
        },300);
      }
@@ -119,7 +121,7 @@ index cae21f9773..ddb96908a5 100644
          hidesAtOpen=hides;
          var queued=pending;pending=[];
          queued.forEach(function(data){socket.send(data);});
-@@ -22372,9 +22423,12 @@ _SHOW_HMR_RESUME_SCRIPT = """
+@@ -22372,9 +22425,12 @@ _SHOW_HMR_RESUME_SCRIPT = """
          clearTimeout(baselineTimer);
          // A background drop arrives while hidden or right after the return.
          // A reconnect that a second trip away dropped before it opened gets
