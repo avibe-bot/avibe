@@ -234,8 +234,18 @@ def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] 
     over = {"name": end.name, "line": end.words, "ended": end.how, "set_at": stamp, "authority_json": whose_words}
     for wait in waiting:
         _it_ended(conn, wait, over, stamp, letter=began["letter"] if wait["session_id"] == asked_by else None)
-    if not waiting and end.how == "done" and asked_by and not _has_heard(conn, session_id, asked_by, old["begun_at"] if old else None, stamp):
+    # For whoever waits for the answer to the letter it began with, this is that answer: no other one need come.
+    by_letter = [] if any(wait["session_id"] == began["begun_by"] for wait in waiting) else _waits_on(conn, began, session_id)
+    for wait in by_letter:
+        _it_ended(conn, wait, over, stamp, letter=began["letter"])
+    if not waiting and not by_letter and end.how == "done" and asked_by and not _has_heard(conn, session_id, asked_by, old["begun_at"] if old else None, stamp):
         _tell(conn, asked_by, {"kind": "nobody_waits", "of": session_id, "matter": end.name, "words": end.words, "authority_json": whose_words, "letter": began["letter"]}, stamp)
+
+
+def _waits_on(conn: Connection, began: Mapping[str, Any], session_id: str) -> list[dict[str, Any]]:
+    """The waits that the answer to the letter with which a matter of this Session began would bring back."""
+    number = conn.execute(sql("SELECT number FROM agent_messages WHERE run_id = :letter"), {"letter": began["letter"]}).scalar() if began["letter"] else None
+    return _written_for(conn, waits(conn, began["begun_by"]), [(session_id, number)]) if number else []
 
 
 def _it_ended(conn: Connection, wait: Mapping[str, Any], over: Mapping[str, Any], stamp: str, *, letter: str | None = None) -> None:
@@ -658,7 +668,7 @@ def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> No
                 cancel_bound_run(conn, run, session_id, delivery, withdraw=True)
         conn.execute(sql("DELETE FROM session_who_lines WHERE session_id = :sid"), {"sid": session_id})
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
-        if row["session_id"] != session_id and row["heard"] is None:
+        if row["session_id"] != session_id and row["heard"] is None and row["came_with"] is None:
             matter = row["address"].partition("/")[2] if _for_a_matter(conn, row) else ""
             _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": matter, "next": _own(row)},
                   datetime.now(timezone.utc).isoformat(timespec="milliseconds"))

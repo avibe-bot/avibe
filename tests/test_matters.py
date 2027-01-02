@@ -939,6 +939,56 @@ async def test_who_waits_for_a_letter_of_one_who_is_put_away_is_told(h, after, h
     assert [(sid, above) for sid, above, _ in await told(h)] == [(DESIGN, line)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', ['gone', 'reset'])
+@pytest.mark.parametrize('after', ['sesA', 'sesA/332'])
+async def test_a_worker_who_is_put_away_after_his_letter_brings_the_note_no_second_time(h, after, how):
+    """The ordinary case. A "push it" would be done twice."""
+    with h.engine.begin() as conn:
+        _letter(conn, 332, DESIGN, LEAD)
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+        _letter(conn, 333, LEAD, DESIGN, answers=332, tid='t_letter')
+        matters.take_over(conn, DESIGN, ['d_t_letter'], 'msg_letter')
+        matters.session_ended(conn, LEAD, how=how)
+    assert await told(h) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', ['done', 'dropped'])
+@pytest.mark.parametrize('asks', [1, 0])
+@pytest.mark.parametrize('after,brings', [('sesA/332', True), ('sesA', True), ('sesA/331', False), ('sesC', False)])
+async def test_the_end_of_the_matter_a_letter_began_is_the_answer_to_it(h, after, brings, asks, how):
+    """He took the work in hand under a name of his own and ended it there, without a letter."""
+    asked = '{}' if asks else '{"no_reply": true}'
+    with h.engine.begin() as conn:
+        _letter(conn, 331, DESIGN, LEAD)
+        turn(conn, LEAD, 't_work', began=DESIGN, letter=asked)
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work', asks=asks)
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    hold(h, LEAD, {'rc36': {how: 'signed'}}, tid='t_work')
+    end = f'"rc36" of sesA {"is done" if how == "done" else "was dropped"}: "signed"'
+    news = [(sid, above, below.endswith('push it')) for sid, above, below in await told(h)]
+    assert news == ([(DESIGN, end, True)] if brings else [(DESIGN, f'{end}; nobody waits for it', False)] if asks and how == 'done' else [])
+    with h.engine.begin() as conn:
+        assert len(matters.waits(conn, DESIGN)) == (not brings)
+        _letter(conn, 340, LEAD, DESIGN, tid='t_later')
+        assert bool(matters.before(conn, DESIGN, ['d_t_later'])) == (after == 'sesA/331')  # Used up, and not once more above a later letter.
+
+
+@pytest.mark.asyncio
+async def test_who_waits_for_the_matter_and_for_the_letter_is_told_once(h):
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 't_work', began=DESIGN)
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work')
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    wait(h, WRITER, 'text', 'sesA/rc36')
+    wait(h, DESIGN, 'the same', 'sesA/332')
+    hold(h, LEAD, {'rc36': {'done': 'signed'}}, tid='t_work')
+    assert sorted(sid for sid, _, _ in await told(h)) == [DESIGN, WRITER]
+
+
 @pytest.mark.parametrize('at_work', [True, False])
 def test_who_waits_for_a_letter_of_one_who_rests_rests_too(h, at_work):
     """Nobody is asked because of it, so whoever gave it work has to hear that nothing moves it."""
