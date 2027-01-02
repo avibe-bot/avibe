@@ -622,7 +622,7 @@ export function DevicesPage() {
     // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
     // from here or from the App: the page says so and offers nothing.
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
-    if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
+    if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested, refused: claimRequest.refused };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     if (refused) return { state: 'refused', host, account: owner ? selfAccount : undefined };
     const organization = instanceKind === 'organization';
@@ -660,6 +660,7 @@ export function DevicesPage() {
     return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...damagedFlags };
   }, [
     claimIssue,
+    claimRequest.refused,
     claimRequest.requested,
     connectorUnconfirmed,
     damaged,

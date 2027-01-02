@@ -1,0 +1,61 @@
+// @vitest-environment jsdom
+// The App's shell may turn the request for its claim dialog down. It says so, and the page that asked says so too.
+import { act, cleanup, render, screen, fireEvent } from '@testing-library/react';
+import { createInstance } from 'i18next';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+
+import { DESKTOP_CLAIM_REFUSED_EVENT, useDesktopClaimRequest } from './useDesktopClaimRequest';
+import { DevicesPageView } from '../components/devices/DevicesPageView';
+import { SetupRemoteAccessView } from '../components/onboarding/SetupRemoteAccessView';
+import en from '../i18n/en.json';
+
+const asked = vi.hoisted(() => vi.fn(() => true));
+vi.mock('./bridge', async (original) => ({ ...(await original<typeof import('./bridge')>()), presentDesktopClaim: asked }));
+vi.mock('../components/Wizard', () => ({ SetupHeader: () => null }));
+
+const SENTENCE = en.devices.reach.dialogNotOpened;
+const i18n = createInstance();
+function Setup() {
+  const claim = useDesktopClaimRequest();
+  return <SetupRemoteAccessView surface="desktop" busy={claim.requested} refused={claim.refused} onTurnOn={claim.request} />;
+}
+function Devices() {
+  const claim = useDesktopClaimRequest();
+  return <DevicesPageView reach={{ state: 'off', surface: 'desktop', busy: claim.requested, refused: claim.refused }} devices={[]} onTurnOn={claim.request} />;
+}
+const open = (page: React.ReactNode) => render(<I18nextProvider i18n={i18n}><MemoryRouter>{page}</MemoryRouter></I18nextProvider>);
+const turnOn = () => screen.getByRole('button', { name: en.devices.reach.turnOn }) as HTMLButtonElement;
+const refuse = () => act(() => { window.dispatchEvent(new Event(DESKTOP_CLAIM_REFUSED_EVENT)); });
+
+beforeAll(async () => { await i18n.use(initReactI18next).init({ lng: 'en', resources: { en: { translation: en } }, interpolation: { escapeValue: false } }); });
+beforeEach(() => { vi.useFakeTimers(); vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); asked.mockClear(); });
+
+it.each([['the last step of setup', <Setup />], ['Settings · Devices', <Devices />]])('%s says at once that the dialog did not open, and the next press starts clean', (_page, page) => {
+  open(page);
+  fireEvent.click(turnOn());
+  expect(turnOn().disabled).toBe(true);
+  refuse();
+  expect(screen.getByRole('alert').textContent).toBe(SENTENCE);
+  expect(turnOn().disabled).toBe(false);
+  fireEvent.click(turnOn());
+  expect(asked).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('claims nothing when the shell says nothing: an older one, or the dialog is open', () => {
+  open(<Setup />);
+  fireEvent.click(turnOn());
+  act(() => { vi.advanceTimersByTime(10_000); });
+  expect(turnOn().disabled).toBe(false);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('the shell and the page mean the same event', () => {
+  const shell = readFileSync(join(__dirname, '../../../desktop/src-tauri/src/instance_client.rs'), 'utf8');
+  expect(shell).toContain(`const CLAIM_REFUSED_EVENT: &str = "${DESKTOP_CLAIM_REFUSED_EVENT}";`);
+});

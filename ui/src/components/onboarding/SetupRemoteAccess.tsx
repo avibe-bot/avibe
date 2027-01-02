@@ -57,7 +57,7 @@ export function SetupRemoteAccess() {
   }, [navigate, open]);
 
   if (desktop) {
-    return <SetupRemoteAccessView surface="desktop" busy={claimRequest.requested} onTurnOn={claimRequest.request}
+    return <SetupRemoteAccessView surface="desktop" busy={claimRequest.requested} refused={claimRequest.refused} onTurnOn={claimRequest.request}
       onSkip={() => navigate('/', { replace: true })} />;
   }
   return (

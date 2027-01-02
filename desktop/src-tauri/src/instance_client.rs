@@ -2217,6 +2217,21 @@ fn claim_source_allowed(state: &Presentation, local: Option<&LoopbackOrigin>, so
         && CLAIM_ROUTES.contains(&source.path())
 }
 
+/// The page whose request for the claim dialog is turned down is told, so its button does not seem dead.
+/// The event carries nothing, and grants nothing. The Workbench listens for it in `useDesktopClaimRequest.ts`.
+const CLAIM_REFUSED_EVENT: &str = "avibe:desktop-claim-refused";
+fn claim_refused(app: &AppHandle, label: &str) {
+    let (app, label) = (app.clone(), label.to_owned());
+    // Never from inside the navigation callback, nor under a lock of this module.
+    tauri::async_runtime::spawn(async move {
+        if let Some(view) = app.get_webview(&label) {
+            let _ = view.eval(format!(
+                "if (window.self === window.top) window.dispatchEvent(new Event('{CLAIM_REFUSED_EVENT}'))"
+            ));
+        }
+    });
+}
+
 fn presentation_source_allowed(
     view: &Presentation,
     bundle: &Url,
@@ -2467,6 +2482,7 @@ pub fn presentation_request(
         let queue = client.presentations.lock().expect("presentation intent");
         let views = client.view.views.lock().expect("views");
         let Some(origin) = views.workbench(label, queue.window) else {
+            claim_refused(app, label);
             return true;
         };
         Some((queue.window, queue.document, queue.sequence, origin))
@@ -2588,6 +2604,8 @@ pub fn presentation_request(
             Some((label, &receiver)),
             approval.as_ref().and_then(|a| a.intent.show_entry),
         );
+    } else if view == "claim" {
+        claim_refused(app, label);
     }
     true
 }
@@ -2906,6 +2924,7 @@ fn apply_presentation(app: &AppHandle) {
                 let state = native.presentation.lock().expect("presentation");
                 let local = native.local_origin.lock().expect("local origin");
                 if !claim_source_allowed(&state, local.as_ref(), &current) {
+                    claim_refused(&app, receiver.label());
                     return Err(ClientError::new("stale_generation"));
                 }
             }

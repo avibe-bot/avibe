@@ -5,17 +5,26 @@ import { desktopLocale, hasDesktopClient, presentDesktopClaim } from './bridge';
 
 /** How long a request the shell did not act on keeps the button from asking again. */
 const REQUEST_HOLD_MS = 3000;
+/** The shell turned the page's request for the claim dialog down. An older shell says nothing. */
+export const DESKTOP_CLAIM_REFUSED_EVENT = 'avibe:desktop-claim-refused';
 
 /**
  * 「开启远程访问」 in the Desktop's Workbench (Settings › Devices, Setup's optional step): asks the
  * shell to show its claim dialog (avibe://desktop/claim), which signs in if needed, binds, and
  * returns to this same page. After a press the button is off until the page is shown again or a
  * moment passes, so requests never stack (native reviewer, 2026-11-23). The page learns the
- * result as it learns any binding: by reading the status again when it is shown.
+ * result as it learns any binding: by reading the status again when it is shown. `refused`: the
+ * shell said that it does not open the dialog for this press; the next press clears it.
  */
 export function useDesktopClaimRequest() {
   const { i18n } = useTranslation();
   const [requested, setRequested] = useState(false);
+  const [refused, setRefused] = useState(false);
+  useEffect(() => {
+    const turnedDown = () => { setRequested(false); setRefused(true); };
+    window.addEventListener(DESKTOP_CLAIM_REFUSED_EVENT, turnedDown);
+    return () => window.removeEventListener(DESKTOP_CLAIM_REFUSED_EVENT, turnedDown);
+  }, []);
   useEffect(() => {
     if (!requested) return;
     const timer = window.setTimeout(() => setRequested(false), REQUEST_HOLD_MS);
@@ -25,7 +34,8 @@ export function useDesktopClaimRequest() {
   }, [requested]);
   const request = useCallback(() => {
     if (requested || !hasDesktopClient()) return;
+    setRefused(false);
     if (presentDesktopClaim(desktopLocale(i18n.resolvedLanguage ?? i18n.language))) setRequested(true);
   }, [requested, i18n]);
-  return { requested, request };
+  return { requested, refused, request };
 }

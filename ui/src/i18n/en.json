@@ -10173,6 +10173,7 @@
       "firstTime": "Only the first time: name it and get its domain on avibe.bot, then come back here by itself. After that, turning it on or off never leaves this page.",
       "unreachable": "avibe.bot cannot be reached right now. Check this computer’s network and try again.",
       "desktopHint": "Claim your own domain, and your phone and other computers can open the Avibe on this computer.",
+      "dialogNotOpened": "The App did not open the sign-in window. Try again in a moment.",
       "starting": "Turning on…",
       "paused": "Off. The domain is kept for you",
       "down": "Cloudflare cannot be reached; other devices cannot open it for now",
