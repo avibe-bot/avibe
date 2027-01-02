@@ -1672,4 +1672,88 @@ describe('a Protected key signs content or a bare digest (vault/sign-any/*)', ()
       cleanup();
     }
   });
+
+  it('shows quoted 1Password title and vault group beside single and multi-secret names', () => {
+    const singleReq: VaultRequest = {
+      id: 'vrq_op_single',
+      request_type: 'access',
+      secret_name: 'TAOBAO_COM',
+      requester: {},
+      delivery: {},
+      status: 'pending',
+      message_id: null,
+      created_at: '2026-11-01T00:00:00Z',
+      decided_at: null,
+      expires_at: '2099-01-01T00:00:00Z',
+      card: {
+        request_type: 'access',
+        secret_name: 'TAOBAO_COM',
+        kind: 'static',
+        protection: 'standard',
+        grant_options: [
+          {
+            grant_id: 'grt_op_single',
+            default_ttl_seconds: 300,
+            session_binding_default: true,
+            member_count: 1,
+            member_snapshot: ['TAOBAO_COM'],
+            member_fields: [
+              {
+                name: 'TAOBAO_COM',
+                default_field: null,
+                fields: [],
+                onepassword: { title: '淘宝', vault_title: 'Avibe' },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={singleReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('TAOBAO_COM')).toBeTruthy();
+    expect(screen.getByText('“淘宝” · 1Password · Avibe')).toBeTruthy();
+    cleanup();
+
+    const multiReq: VaultRequest = {
+      ...singleReq,
+      id: 'vrq_op_multi',
+      secret_name: null,
+      card: {
+        request_type: 'access',
+        secret_names: ['OPENAI_API_KEY', 'TAOBAO_COM'],
+        kind: 'static',
+        protection: 'standard',
+        grant_options: [
+          {
+            grant_id: 'grt_op_multi',
+            default_ttl_seconds: 300,
+            session_binding_default: true,
+            member_count: 2,
+            member_snapshot: ['OPENAI_API_KEY', 'TAOBAO_COM'],
+            member_fields: [
+              { name: 'OPENAI_API_KEY', default_field: 'value', fields: ['value'] },
+              {
+                name: 'TAOBAO_COM',
+                default_field: 'password',
+                fields: ['username', 'password'],
+                onepassword: { title: '淘宝', vault_title: 'Avibe' },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={multiReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('OPENAI_API_KEY')).toBeTruthy();
+    expect(screen.getAllByText('TAOBAO_COM').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('“淘宝” · 1Password · Avibe')).toHaveLength(1);
+  });
 });
