@@ -9,6 +9,12 @@ A growing history makes even copying the local registry expensive. Keep session 
 3. Protect retained history in session teardown, scope dismissal and empty-topic checks. Only a real hard delete retires the pointer, recording generation-specific cleanup in that transaction. Drain after durable commit, including after restart. Ship the reader bridge and confirmed-start wait before activation.
 4. A separate representation change requires predecessor and rollback proof. Before activating the mover, rehearse move, complete rehydration and move again on an isolated copy. Compare counts and exact bytes. Test concurrent inserts/edits and backup across real mover commits. Never use a registry swap to undo a device cut.
 
+## Reader integration checks
+
+Test against independently encoded synthetic sessions. A kept message must still open by ID and a quote must still resolve its original words. Compare hot and cold history, activity, tool results, search and fork anchors. Exercise a missing file, bad generation, damaged later chunk and rolled-back append. An affected lookup fails with `archive_unavailable`, `session_id`, `affected_session_ids` and `recovery_action=restore_matching_archive` (HTTP 503 or query exception). No startup repair or global read requirement. Rendering and translation are separate.
+
+Use transaction-local projections below existing visibility checks. Guarded SQL admits only public projections; neither attachment, underlying rows nor private functions are query surfaces. Verify words-first and authenticated time pruning by counting decoded frames and comparing results with the full path. A writer must reserve before reading continuity, restore all tables in original order, and retire and queue the exact generation together. Collection must establish hot durability first, even for a WAL writer using NORMAL. No automatic movement or registry migration here.
+
 ## Ownership and format
 
 Only `state_meta['archive.live:' + session_id]` authorizes a generation and its bundle digest. Hot rows win by primary key. No pointer means no cold history, even if an aborted write left a complete bundle. Never reuse a generation or replace a referenced one. Stage and durably commit cold first, reopen and verify. Under the hot writer lock recheck the entire snapshot and eligibility before deleting only verified keys, retaining search words and publishing the pointer atomically. An unread badge, open work, an unresolved foreign key, or a mismatch prevents movement.

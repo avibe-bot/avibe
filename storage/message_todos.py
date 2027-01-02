@@ -303,6 +303,14 @@ def listed(conn, context) -> dict:
 
 
 def keeps(conn, context) -> dict:
+    from storage.archive_reads import projection
+
+    ids = [mid for mid, in conn.exec_driver_sql('SELECT message_id FROM message_keeps WHERE person=?', (reactions.person(context),))]
+    with projection(conn, ids=ids, kinds={'messages', 'agent_events'}):
+        return _keeps(conn, context)
+
+
+def _keeps(conn, context):
     result = []
     rows = conn.exec_driver_sql('''SELECT k.*,m.session_id FROM message_keeps k CROSS JOIN messages m
         ON m.id=k.message_id WHERE k.person=? ORDER BY k.kept_at DESC''', (reactions.person(context),))

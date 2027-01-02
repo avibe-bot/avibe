@@ -6,7 +6,7 @@ import re
 
 from sqlalchemy import func, select, true
 
-from storage import context_visibility, message_revisions, room_numbers
+from storage import archive_reads, context_visibility, message_revisions, room_numbers, session_archive
 from storage.models import messages
 from storage.sender_identity import attach_sender_labels
 from storage.shown_words import shown_words
@@ -29,7 +29,7 @@ def _optional(conn):
     try:
         yield
     except Exception as exc:
-        if lost():
+        if lost() or isinstance(exc, session_archive.ArchiveUnavailable):
             raise
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
@@ -37,6 +37,11 @@ def _optional(conn):
 def _sources(conn, targets, *, apps=False, gone=False):
     """``apps``: also what stands in a chat app. Only a button pressed there quotes it. ``gone``: also what was taken out of the
     chat since: what somebody has marked or kept he still finds on his list."""
+    with archive_reads.projection(conn, {sid for sid, _ in targets}, ids={mid for _, mid in targets}):
+        return _projected_sources(conn, targets, apps, gone)
+
+
+def _projected_sources(conn, targets, apps, gone):
     from storage.messages_service import _history_by_id, _in_chat
 
     page = _history_by_id().columns(*messages.c).subquery()
@@ -670,7 +675,7 @@ def saved(conn, pairs, context=None):
 
     hits = {(sid, r.get('id')): r for sid, r in pairs}
     if hits:
-        with _optional(conn):
+        with _optional(conn), archive_reads.projection(conn, {sid for sid, _ in hits}, ids={mid for _, mid in hits}):
             m = _history_by_id().columns(*messages.c).subquery().c
             sources = conn.execute(select(m.session_id, m.id, m.author, m.created_at, m.content_text, m.content_json, m.metadata_json),
                                    {'ids': [mid for _, mid in hits]})

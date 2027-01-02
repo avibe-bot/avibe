@@ -380,6 +380,16 @@ def test_busy_archive_does_not_invalidate_a_healthy_rollback_point(pair, monkeyp
     backups.restore_sqlite_backup(point, hot)
 
 
+def test_empty_journal_left_before_first_header_is_retired_by_sqlite(pair):
+    hot, pointer = pair
+    publish(hot, pointer)
+    journal = hot.with_name('archive.sqlite-journal')
+    journal.touch()
+    point = backups.create_sqlite_migration_backup(hot)
+    assert not journal.exists()
+    assert session_archive.verify_pair(point / hot.name, point / 'archive.sqlite', deep=True)
+
+
 @pytest.mark.parametrize(('daily', 'spill'), [(False, True), (True, True), (False, False)])
 def test_capture_recovers_a_hot_cold_journal_without_publishing_uncommitted_changes(pair, daily, spill, monkeypatch):
     hot, pointer = pair

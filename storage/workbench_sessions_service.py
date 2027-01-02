@@ -29,6 +29,7 @@ from sqlalchemy.engine import Connection
 from config import paths
 from config.json_time import utc_now_iso_z
 from config.workdirs import ensure_workdir
+from storage import archive_reads
 from storage import assistant_history, message_revisions, project_access_service
 from vibe.authorization import (
     AuthorizationContext,
@@ -817,7 +818,9 @@ def list_sessions_page(
     )
     rows = [dict(row) for row in conn.execute(query).mappings().all()]
     payloads = _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
-    statuses = _session_statuses(conn, [str(row["id"]) for row in rows])
+    ids = [str(row["id"]) for row in rows]
+    with archive_reads.projection(conn, ids, kinds={"messages"}):
+        statuses = _session_statuses(conn, ids)
     for payload in payloads:
         status = statuses.get(str(payload["id"]))
         payload["status_line"] = status
@@ -2296,6 +2299,7 @@ def _latest_turn_for_session(session_id: str):
     )
 
 
+@archive_reads.session
 def latest_session_turn_id(conn: Connection, session_id: str) -> str:
     """The session's newest durable Turn id, or ``""``: the watermark a bound backend
     switch is verified against (``update_session(runtime_idle_through_turn=...)``).
@@ -2602,6 +2606,7 @@ def _dispatched_by_or_returning_to(session_id: str):
     )
 
 
+@archive_reads.session
 def derive_session_harness_activities(conn: Connection, session_id: str) -> list[dict[str, Any]]:
     """Live-derive the harness items the background-work banner unions in.
 

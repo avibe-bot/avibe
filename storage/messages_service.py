@@ -25,6 +25,8 @@ from sqlalchemy.exc import DatabaseError
 
 from config.json_time import utc_now_iso_z
 from core.read_attribution import outside_read_family
+from storage import archive_reads
+from storage.archive_writes import rehydrate
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
     INBOX_SESSION_VISIBILITIES,
@@ -984,6 +986,9 @@ def search_messages(
             # High-frequency FTS queries, short (< 3 char) queries, or unindexed
             # databases stream newest-first per eligible session before falling back.
             index_attempt = False
+            if 'archive_projection' in conn.info:
+                having = message_search_words.messages_with(conn, like_pattern) if '\x00' not in like_pattern else None
+                return run_sql_query(having) if having is not None else exhaustive_search('')
             kway_rows = _search_messages_kway(
                 conn,
                 eligible=eligible,
@@ -1011,7 +1016,18 @@ def search_messages(
     allow_fts_index = set(type_list).issubset(types_with("searchable"))
 
     try:
-        rows = load_rows(allow_fts_index)
+        from storage.session_archive import pointers
+        db = conn.connection.driver_connection
+        if live := pointers(db):
+            # Apply access before opening a generation or reporting its ID.
+            owners = set(conn.execute(select(eligible.c.id)).scalars()).intersection(live)
+            with archive_reads.projection(conn, owners, pattern=None if _mask else like_pattern,
+                                          kinds={'messages', 'agent_events'}):
+                with context_visibility.scope(conn) as projected_mask:
+                    _mask = projected_mask
+                    rows = load_rows(False)
+        else:
+            rows = load_rows(allow_fts_index)
     except DatabaseError as exc:
         if not index_attempt:
             raise
@@ -1260,6 +1276,7 @@ def _is_searchable_transcript_row(
     return metadata.get("event") not in TOPIC_LIFECYCLE_EVENTS
 
 
+@archive_reads.session
 @context_visibility.masked
 def find_in_session(
     conn: Connection,
@@ -1445,6 +1462,7 @@ def append(
     uses the creation timestamp when no explicit read time was supplied.
     """
 
+    rehydrate(conn, session_id)
     plain = text if text is not None else (content or {}).get("text") or None
     body = stored_content(content, plain)
 
@@ -1520,6 +1538,7 @@ def append(
     return message_quotes.project(conn, [row], authorization_context)[0]
 
 
+@archive_reads.by_id
 @outside_read_family("message_get")
 def get_message(
     conn: Connection,
@@ -1568,6 +1587,7 @@ def native_message_exists(
     )
 
 
+@archive_reads.by_scope
 def get_native_message(
     conn: Connection,
     *,
@@ -1638,6 +1658,7 @@ def promote_suppressed_native_message(
     accepted body, and returns the now-valid receipt.
     """
 
+    rehydrate(conn, session_id)
     platform = str(platform or "").strip()
     native_message_id = str(native_message_id or "").strip()
     if not platform or not native_message_id:
@@ -1696,6 +1717,7 @@ def promote_suppressed_native_message(
     )
 
 
+@archive_reads.session
 def get_quick_reply_chosen(conn: Connection, session_id: str, message_id: str) -> Optional[str]:
     """The label already chosen for *message_id*'s quick-reply group, or None.
 
@@ -1728,6 +1750,7 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     is immune to how the user reply is queued / merged / removed. Scoped to
     *session_id* so a request for one session can't mutate another's message.
     """
+    rehydrate(conn, session_id)
     row = conn.execute(
         select(messages.c.content_json).where(
             messages.c.id == message_id, messages.c.session_id == session_id
@@ -1929,6 +1952,7 @@ def _history_membership(mask, *, context=False):
     return (_in_chat(messages), *context_visibility.visible(mask, messages, context=context))
 
 
+@archive_reads.session
 @context_visibility.masked
 def message_versions(conn: Connection, session_id: str, message_id: str, *, authorization_context, _mask=None) -> dict | None:
     """Read only the history behind a visible rewrite, never the partner's edit authority."""
@@ -1975,6 +1999,7 @@ def message_versions(conn: Connection, session_id: str, message_id: str, *, auth
     return dict(message_id=message_id, versions=versions, total=total)
 
 
+@archive_reads.session
 @context_visibility.masked
 @outside_read_family("message_list")
 def list_session_messages(
@@ -2182,6 +2207,7 @@ def list_session_messages(
     return {"messages": rows, "next_after_id": next_after, "next_before_id": None}
 
 
+@archive_reads.session
 def first_user_text(conn: Connection, session_id: str) -> str:
     """Return the first visible user text for a session, if any."""
 
@@ -2685,6 +2711,7 @@ def unread_summary(
     return by_scope, by_session
 
 
+@archive_reads.session
 @context_visibility.masked
 def session_unread_summary(
     conn: Connection,
@@ -3071,6 +3098,7 @@ def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True, rev
     return sentences
 
 
+@archive_reads.inbox
 def list_inbox_sessions(
     conn: Connection,
     *,
@@ -3495,6 +3523,7 @@ def _mark_session_read_filters(
     return tuple(filters)
 
 
+@archive_reads.session
 def has_unread_for_mark_read(
     conn: Connection,
     session_id: str,
@@ -3536,6 +3565,7 @@ def mark_session_read(
     to a different Session or transcript position).
     """
 
+    rehydrate(conn, session_id)
     now = _utc_now_iso()
     filters = _mark_session_read_filters(
         conn,
@@ -3566,6 +3596,7 @@ def mark_session_read(
     return total
 
 
+@archive_reads.by_scope
 def list_messages_for_inbox_scope(
     conn: Connection,
     scope_id: str,

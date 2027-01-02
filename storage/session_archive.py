@@ -49,6 +49,14 @@ _TIMES = {
 class ArchiveUnavailable(sqlite3.DatabaseError):
     """Never turn a failed lookup of an authoritative generation into an empty chat."""
 
+    code = 'archive_unavailable'
+    recovery_action = 'restore_matching_archive'
+
+    def __init__(self, message: str = 'archive_unavailable', *, sessions=()):
+        super().__init__(message)
+        self.affected_session_ids = list(sessions)
+        self.session_id = next(iter(self.affected_session_ids), None)
+
     @property
     def damaged(self) -> bool:
         # A busy file or failed read/write is not evidence against the snapshot.
@@ -91,10 +99,11 @@ def present(path: Path) -> bool:
     return True
 
 
-def check_schema(db: sqlite3.Connection) -> None:
-    _require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
-    _require(db.execute("""SELECT count(*) FROM sqlite_schema WHERE type='table'
-        AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone() == (3,))
+def check_schema(db: sqlite3.Connection, *, attached=False) -> None:
+    schema = 'archive' if attached else 'main'
+    _require(db.execute(f'PRAGMA {schema}.journal_mode').fetchone()[0] == 'delete')
+    _require(db.execute(f"""SELECT count(*) FROM {schema}.sqlite_schema WHERE type='table'
+        AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone()[0] == 3)
 
 
 @contextmanager
@@ -177,17 +186,22 @@ def time_bounds(kind: str, rows: list[dict]) -> tuple[str, str]:
     return min(times), max(times)
 
 
-def chunks(db: sqlite3.Connection, sid: str, pointer: str) -> Iterator[tuple[str, list[dict], dict]]:
-    """Stream one complete verified bundle. Caller owns the reader snapshot."""
+def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False) -> Iterator[tuple[str, list[dict], dict]]:
+    """Authenticate the entire manifest before trusting any pruning bounds.
+
+    A projection may omit frames. Publication, restore and rehydration never
+    supply a selector and check row order across every frame.
+    """
     live = json.loads(pointer)
     generation, digest = live['generation'], live['bundle_sha256']
     _require(isinstance(generation, str) and generation and isinstance(digest, str))
-    actual = db.execute('SELECT schema_version,generation,bundle_sha256 FROM archived_sessions WHERE session_id=?',
+    schema = 'archive' if attached else 'main'
+    actual = db.execute(f'SELECT schema_version,generation,bundle_sha256 FROM {schema}.archived_sessions WHERE session_id=?',
                         (sid,)).fetchone()
-    _require(actual == (1, generation, digest))
-    manifest = db.execute('''SELECT kind,chunk_idx,min_at,max_at,row_count,raw_bytes,codec,sha256
-        FROM archived_chunks WHERE session_id=? ORDER BY kind,chunk_idx''', (sid,)).fetchall()
-    encoded = json.dumps([1, sid, generation, manifest], separators=(',', ':')).encode()
+    _require(actual is not None and tuple(actual) == (1, generation, digest))
+    manifest = db.execute(f'''SELECT kind,chunk_idx,min_at,max_at,row_count,raw_bytes,codec,sha256
+        FROM {schema}.archived_chunks WHERE session_id=? ORDER BY kind,chunk_idx''', (sid,)).fetchall()
+    encoded = json.dumps([1, sid, generation, list(map(tuple, manifest))], separators=(',', ':')).encode()
     _require(manifest and hashlib.sha256(encoded).hexdigest() == digest)
     indices, last = {}, {}
     messages = 0
@@ -195,25 +209,43 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str) -> Iterator[tuple[str
         _require(kind in _TIMES and idx == indices.get(kind, 0) and codec == 'zlib')
         _require(type(count) is int and 1 <= count <= 100)
         indices[kind] = idx + 1
-        data, = db.execute('''SELECT CASE WHEN length(data) <= ? THEN data END FROM archived_chunks
+        _require(isinstance(low, str) and isinstance(high, str) and low <= high)
+        if kind == 'messages':
+            messages += count
+        if select_chunk is not None and not select_chunk(kind, idx, low, high):
+            continue
+        data, = db.execute(f'''SELECT CASE WHEN length(data) <= ? THEN data END FROM {schema}.archived_chunks
             WHERE session_id=? AND kind=? AND chunk_idx=?''', (_MAX_BYTES + 1024 * 1024, sid, kind, idx)).fetchone()
         rows, refs, last[kind] = _unpack(data, size, sha, sid, generation, kind, idx, count, last.get(kind))
         _require(time_bounds(kind, rows) == (low, high))
         if kind == 'messages':
-            located = db.execute('SELECT message_id FROM archived_message_loc WHERE session_id=? AND chunk_idx=?',
+            located = db.execute(f'SELECT message_id FROM {schema}.archived_message_loc WHERE session_id=? AND chunk_idx=?',
                                  (sid, idx)).fetchall()
             _require(len(located) == count and {mid for mid, in located} == {r['id'] for r in rows})
-            messages += count
         yield kind, rows, refs
-    _require(db.execute('SELECT count(*) FROM archived_message_loc WHERE session_id=?', (sid,)).fetchone() == (messages,))
+    _require(db.execute(f'SELECT count(*) FROM {schema}.archived_message_loc WHERE session_id=?', (sid,)).fetchone()[0] == messages)
 
 
-def live_pointers(hot: Path) -> list[tuple[str, str]]:
+def pointers(db: sqlite3.Connection, sessions=None) -> dict[str, str]:
+    """Use the caller's pinned registry snapshot. Old schemas need no sibling."""
+    if sessions is not None and not sessions:
+        return {}
+    try:
+        if sessions is not None:
+            return {sid: row[0] for sid in sessions if sid and (row := db.execute(
+                'SELECT value_json FROM main.state_meta WHERE key=?', (_PREFIX + sid,)).fetchone())}
+        return {key[len(_PREFIX):]: pointer for key, pointer in db.execute(
+            "SELECT key,value_json FROM main.state_meta WHERE key GLOB 'archive.live:*'")}
+    except sqlite3.OperationalError as exc:
+        if str(exc) == 'no such table: main.state_meta':
+            return {}
+        raise
+
+
+def live_pointers(hot: Path) -> dict[str, str]:
     """Read authority from the frozen registry image, never the newer live file."""
     with closing(sqlite3.connect(hot.as_uri() + '?mode=ro', uri=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").fetchone():
-            return []
-        return db.execute("SELECT key,value_json FROM state_meta WHERE key GLOB 'archive.live:*'").fetchall()
+        return pointers(db)
 
 
 def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
@@ -238,8 +270,7 @@ def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
                 FROM archived_sessions ORDER BY session_id'''):
             receipt.update(json.dumps([sid, version, generation, digest], separators=(',', ':')).encode())
             sessions[sid] = (version, generation, digest)
-        for key, pointer in pointers:
-            sid = key[len(_PREFIX):]
+        for sid, pointer in pointers.items():
             live = json.loads(pointer)
             _require(sessions.get(sid) == (1, live['generation'], live['bundle_sha256']))
             if deep:

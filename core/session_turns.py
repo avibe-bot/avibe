@@ -90,6 +90,7 @@ from storage.agent_session_rows import (
     require_runnable_session, reserve_write_lock,
 )
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
+from storage.archive_writes import rehydrate
 from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
@@ -5003,6 +5004,7 @@ class SessionTurnManager:
                     tx_comp = _NO_START_COMPENSATION
                     with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
+                        rehydrate(conn, request.session_id, ancestry=True, reserved=True)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
                         ).scalar_one_or_none()
@@ -5512,6 +5514,7 @@ class SessionTurnManager:
                     tx_comp = _NO_START_COMPENSATION
                     with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
+                        rehydrate(conn, request.session_id, ancestry=True, reserved=True)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
                         ).scalar_one_or_none()
@@ -6939,6 +6942,7 @@ class SessionTurnManager:
                     return DeliveryResult(None, None, "reconciling", request.stop_target.turn_id, "stop_error")
             else:
                 reserve_write_lock(conn)
+            rehydrate(conn, request.session_id, ancestry=True, reserved=True)
             session_status = conn.execute(
                 select(agent_sessions.c.status).where(
                     agent_sessions.c.id == request.session_id

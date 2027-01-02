@@ -108,6 +108,8 @@ from core.agent_core.messages import (
 )
 from storage import agent_events_service, media_service, message_deliveries as delivery_store, messages_service, session_cache
 from storage.agent_session_rows import reserve_write_lock
+from storage.archive_reads import projection
+from storage.archive_writes import rehydrate
 from storage.context_boundary import latest as latest_return
 from storage.db import retry_sqlite_write, try_read_index
 from storage.delivery_states import CLAIMABLE_QUEUE_STATES, FENCE_STATES
@@ -409,7 +411,7 @@ class SQLiteTranscriptStore:
         Publication compares the metadata read in that snapshot, so a concurrent
         repair or unrelated metadata writer cannot be overwritten.
         """
-        snapshot, publications = await asyncio.to_thread(self._load_runtime, session_id)
+        snapshot, publications = await asyncio.to_thread(self._load_runtime, session_id, resume=True)
         if publications:
             def publish(conn: Connection) -> None:
                 for row_id, expected, updated in publications:
@@ -439,7 +441,7 @@ class SQLiteTranscriptStore:
         self,
         session_id: str,
     ) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
-        with self._engine.connect() as conn:
+        with self._engine.connect() as conn, _history(conn, session_id):
             return load_tail_open_tool_calls(conn, session_id)
 
     async def load_for_preview(self, session_id: str, *, context_seq: int | None = None) -> RunTranscript:
@@ -453,9 +455,7 @@ class SQLiteTranscriptStore:
         from core.agent_core.harness.runtime import compact_runtime
         from storage.carry_projection import read_projection
 
-        with self._engine.begin() as conn:
-            if not conn.connection.dbapi_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN")
+        with self._engine.begin() as conn, _history(conn, session_id):
             rows = _context_entries(conn, session_id)
             if seq > (rows[-1].context_seq if rows else 0):
                 raise ValueError("context_seq is beyond the committed context")
@@ -464,12 +464,10 @@ class SQLiteTranscriptStore:
                 raise ValueError("context_seq precedes the active version")
             return compact_runtime(list(mask.apply(row for row in rows if row.context_seq <= seq)))
 
-    def _load_runtime(self, session_id: str):
+    def _load_runtime(self, session_id: str, *, resume=False):
         from storage.agent_runtime_transcript import read_runtime
 
-        with self._engine.begin() as conn:
-            if not conn.connection.dbapi_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN")
+        with self._engine.begin() as conn, _history(conn, session_id, resume=resume):
             try:
                 runtime, publications = read_runtime(conn, session_id)
             except TranscriptError as exc:
@@ -510,7 +508,7 @@ class SQLiteTranscriptStore:
                 "AND context_seq IS NOT NULL AND type IN :response_types ORDER BY context_seq"
             ).bindparams(bindparam("response_types", expanding=True))
             result = []
-            with self._engine.connect() as conn:
+            with self._engine.connect() as conn, projection(conn, [session_id]):
                 rows = conn.execute(query, {
                     "session_id": session_id, "turn_id": turn_id, "response_types": RESPONSE_TYPES,
                 }).mappings()
@@ -671,8 +669,7 @@ class SQLiteTranscriptStore:
 
         def read():
             tracker = CacheTracker()
-            with self._engine.connect() as conn:
-                conn.exec_driver_sql("BEGIN")
+            with self._engine.connect() as conn, projection(conn, [session_id]):
                 boundary = latest_return(conn, [(session_id, None)])
                 for event_type in ("model_attempt", "fork_turn"):
                     row = conn.execute(text(CACHE_ATTEMPTS_SQL), {
@@ -1207,7 +1204,10 @@ class SQLiteTranscriptStore:
         async def land():
             if images is not None:
                 await _prepare_images(*images)
-            return await asyncio.to_thread(self._commit, work)
+            def commit(conn):
+                rehydrate(conn, session_id, ancestry=True, reserved=True)
+                return work(conn)
+            return await asyncio.to_thread(self._commit, commit)
 
         return await self._serialized(session_id, land)
 
@@ -1271,10 +1271,7 @@ class SQLiteTranscriptStore:
         )
 
     def _load(self, session_id: str, *, turn_id: Optional[str] = None) -> list[ContextEntry]:
-        with self._engine.begin() as conn:
-            # One read snapshot across both tables and every ancestor (or just the requested Turn).
-            if not conn.connection.dbapi_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN")
+        with self._engine.begin() as conn, _history(conn, session_id, local=turn_id is not None):
             if turn_id is not None:
                 return _turn_context_entries(conn, session_id, turn_id)
             return _context_entries(conn, session_id)
@@ -2123,6 +2120,17 @@ def load_tail_open_tool_calls(
         if call.id not in settled_ids
     )
     return unmatched if unmatched else None
+
+
+def _history(conn, session_id, *, resume=False, local=False):
+    # A preview has no right to bring anything back. Pin the parent links
+    # before selecting the generations; a resume owns the writer instead.
+    if resume:
+        rehydrate(conn, session_id, ancestry=True)
+    elif not conn.connection.dbapi_connection.in_transaction:
+        conn.exec_driver_sql('BEGIN')
+    sessions = [session_id] if local or resume else [sid for sid, _ in _ancestry(conn, session_id)]
+    return projection(conn, sessions)
 
 
 def _ancestry(conn: Connection, session_id: str) -> list[tuple[str, Optional[int]]]:

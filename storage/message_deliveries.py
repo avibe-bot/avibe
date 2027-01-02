@@ -36,6 +36,7 @@ from core.read_attribution import outside_read_family, track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
+from storage.archive_writes import rehydrate
 from storage import message_quotes, revision_replies, turn_speech
 from storage.message_reactions import TICKED
 from storage.optional_step import StepFailed, optional_step
@@ -446,6 +447,28 @@ def get_delivery_by_native_identity(
     )
     if canonical_key is None:
         return None
+    from storage.archive_reads import projection
+    from storage.session_archive import pointers
+
+    delivery = get_delivery_by_dedupe(conn, canonical_key)
+    if delivery is not None:
+        return delivery
+    if normalize_legacy and session_id:
+        rehydrate(conn, session_id)
+    db = conn.connection.driver_connection
+    if live := pointers(db):
+        owners = {sid for sid, in db.execute('SELECT id FROM agent_sessions WHERE scope_id IS ?', (scope_id,)) if sid in live}
+        if session_id in live:
+            owners.add(session_id)
+        with projection(conn, owners, kinds={'messages', 'message_deliveries'}):
+            found = _native_delivery(conn, canonical_key, scope_id, session_id, platform, native_message_id, False)
+        if not found or not normalize_legacy:
+            return found
+        rehydrate(conn, found['session_id'])
+    return _native_delivery(conn, canonical_key, scope_id, session_id, platform, native_message_id, normalize_legacy)
+
+
+def _native_delivery(conn, canonical_key, scope_id, session_id, platform, native_message_id, normalize_legacy):
     delivery = get_delivery_by_dedupe(conn, canonical_key)
     if delivery is not None or scope_id is None:
         return delivery
@@ -1389,6 +1412,7 @@ def insert_turn(
     delivery_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """``delivery_ids``: all that begin the Turn together, where they are more than the initial one."""
+    rehydrate(conn, session_id)
     from storage.agent_session_rows import require_runnable_session
 
     require_runnable_session(session_id)
@@ -1481,6 +1505,7 @@ def insert_delivery(
     history_event: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    rehydrate(conn, session_id)
     from core import device_channel_release
 
     from storage.agent_session_rows import require_runnable_session
@@ -1561,6 +1586,7 @@ def enqueue_queued(
 ) -> dict[str, Any]:
     """Persist one P3 submission without creating a transcript Message."""
 
+    rehydrate(conn, session_id)
     delivery_id = new_delivery_id()
     row = insert_delivery(
         conn,
