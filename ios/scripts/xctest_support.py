@@ -20,6 +20,7 @@ import threading
 import time
 
 from ios.scripts.show_home_fixture import show_home_env
+from ios.scripts.voice_route_probe_fixture import voice_route_probe_env
 
 SCHEMES = {"AvibeTests": "Avibe", "AvibeSheetFixtureTests": "AvibeSheetFixture"}
 MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
@@ -28,8 +29,9 @@ MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
 @contextmanager
 def fixture_env(required, env, temp):
     with show_home_env(required, env, temp) as home_env:
-        with sharing_fixture_env(required, home_env, temp) as child_env:
-            yield child_env
+        with voice_route_probe_env(required, home_env, temp) as probe_env:
+            with sharing_fixture_env(required, probe_env, temp) as child_env:
+                yield child_env
 
 
 @contextmanager

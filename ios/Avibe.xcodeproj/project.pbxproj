@@ -51,6 +51,7 @@
 		1000000000000000000001F5 /* DirectHomeMemoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000001F5 /* DirectHomeMemoryTests.swift */; };
 		1000000000000000000001F7 /* NetworkStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000001F7 /* NetworkStatusTests.swift */; };
 		10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016B /* InstanceSessionCopyTests.swift */; };
+		1000000000000000000001F9 /* VoiceOwnRouteProbeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000001F9 /* VoiceOwnRouteProbeTests.swift */; };
 		100000000000000000000169 /* direct_probation_cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000169 /* direct_probation_cases.json */; };
 		1000000000000000000000F5 /* DirectPathAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F5 /* DirectPathAppTests.swift */; };
 		1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F6 /* DirectPublicBackend.swift */; };
@@ -322,6 +323,7 @@
 		2000000000000000000001F5 /* DirectHomeMemoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectHomeMemoryTests.swift; sourceTree = "<group>"; };
 		2000000000000000000001F7 /* NetworkStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkStatusTests.swift; sourceTree = "<group>"; };
 		20000000000000000000016B /* InstanceSessionCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopyTests.swift; sourceTree = "<group>"; };
+		2000000000000000000001F9 /* VoiceOwnRouteProbeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceOwnRouteProbeTests.swift; sourceTree = "<group>"; };
 		200000000000000000000169 /* direct_probation_cases.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/direct_probation_cases.json"; sourceTree = "<group>"; };
 		2000000000000000000000F5 /* DirectPathAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathAppTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000F6 /* DirectPublicBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPublicBackend.swift; sourceTree = "<group>"; };
@@ -705,6 +707,7 @@
 				2000000000000000000001F5 /* DirectHomeMemoryTests.swift */,
 				2000000000000000000001F7 /* NetworkStatusTests.swift */,
 				20000000000000000000016B /* InstanceSessionCopyTests.swift */,
+				2000000000000000000001F9 /* VoiceOwnRouteProbeTests.swift */,
 				2000000000000000000000F7 /* DirectPublicBackendTests.swift */,
 				2000000000000000000000FA /* DeviceDescriptionTests.swift */,
 				2000000000000000000001F1 /* NativeScreenCaptureTests.swift */,
@@ -1410,6 +1413,7 @@
 				1000000000000000000001F5 /* DirectHomeMemoryTests.swift in Sources */,
 				1000000000000000000001F7 /* NetworkStatusTests.swift in Sources */,
 				10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */,
+				1000000000000000000001F9 /* VoiceOwnRouteProbeTests.swift in Sources */,
 				1000000000000000000000F7 /* DirectPublicBackendTests.swift in Sources */,
 				1000000000000000000000FA /* DeviceDescriptionTests.swift in Sources */,
 				1000000000000000000001F1 /* NativeScreenCaptureTests.swift in Sources */,
