@@ -11,6 +11,7 @@ from sqlalchemy import select
 from config.json_time import parse_iso_datetime
 from core import device_channel_release
 from storage import browser_handover_grants as grants, device_channel_registry as registry, message_deliveries as deliveries
+from storage.db import sqlite_has_table
 from storage.models import agent_sessions, browser_account_links, message_deliveries
 
 
@@ -66,16 +67,7 @@ def _owner_subject(db, grant):
 
 
 def has_grant_storage(db) -> bool:
-    if not device_channel_release.SHIPS_V1:
-        return False
-    # Match SQLite reflection's main-then-temp lookup, never an attached DB.
-    # Under the writer we need only the first column, not one Python row for
-    # every column. Check this transaction's schema, without a process cache.
-    for schema in ("main", "temp"):
-        with db.exec_driver_sql(f'PRAGMA {schema}.table_info("{grants.grants.name}")') as columns:
-            if columns.returns_rows and columns.first() is not None:
-                return True
-    return False
+    return device_channel_release.SHIPS_V1 and sqlite_has_table(db, grants.grants.name)
 
 
 def parked_wait_exists(db, session_id):

@@ -11,7 +11,7 @@ from typing import Callable, Iterator, TypeVar
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import url2pathname
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Connection, Engine, create_engine, event
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError, OperationalError
@@ -342,6 +342,20 @@ def _create_sqlite_engine(
 
     loop_writers.watch_engine(engine)
     return engine
+
+
+def sqlite_has_table(conn: Connection, name: str) -> bool:
+    """Match the SQLite dialect's has_table without fetching every column.
+
+    Check main then temp in this transaction, never an attached database.
+    Like table_info, this includes views. Do not cache across schema changes.
+    """
+    quoted = conn.dialect.identifier_preparer.quote_identifier(name)
+    for schema in ("main", "temp"):
+        with conn.exec_driver_sql(f"PRAGMA {schema}.table_info({quoted})") as columns:
+            if columns.returns_rows and columns.first() is not None:
+                return True
+    return False
 
 
 def _is_sqlite_busy(error: BaseException) -> bool:

@@ -91,7 +91,7 @@ from storage.agent_session_rows import (
 )
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
 from storage.archive_writes import live_for_writer, rehydrate
-from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
+from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write, sqlite_has_table
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
     SQLiteBackgroundTaskStore,
@@ -1225,7 +1225,7 @@ class SessionTurnManager:
     @staticmethod
     def _has_durable_schema(conn: Connection) -> bool:
         return all(
-            conn.dialect.has_table(conn, table)
+            sqlite_has_table(conn, table)
             for table in ("session_turns", "message_deliveries", "agent_sessions")
         )
 

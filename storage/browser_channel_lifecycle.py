@@ -6,11 +6,11 @@ import re
 import secrets
 import time
 
-from sqlalchemy import inspect, select
+from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import browser_handover, browser_handover_grants, device_channel_registry
-from storage.db import get_cached_sqlite_engine
+from storage.db import get_cached_sqlite_engine, sqlite_has_table
 from storage.models import browser_account_links, state_meta
 
 _KEY = "browser_account_channel.transition.v1"
@@ -214,7 +214,7 @@ def is_retired(db, scope):
 
 def retire_binding_grants(db, binding: str, epoch: str | None, now: int):
     """Take the preference down only when this retirement owns its scope."""
-    if not inspect(db).has_table(browser_account_links.name):
+    if not sqlite_has_table(db, browser_account_links.name):
         return
     links = device_channel_registry.links.c
     sweep_links(db, links.binding == binding, now, reason="device_removed")
