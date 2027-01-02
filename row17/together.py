@@ -1,0 +1,152 @@
+"""Row for 3.3.1rc9: Claude Code, Codex, OpenCode and Vibey, five chats each, and a provider that refuses all twenty in the same moment.
+together.py WORK VENV named|plain. named: it says when its quota returns (150 s); plain: it says nothing. Real clock, real engine, real programs."""
+import collections
+import gzip
+import io
+import json
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path[:0] = ["halfb", "row17"]
+WORK, VENV, HOW = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
+sys.argv[3] = "1"
+exec(Path("row17/long_wait.py").read_text().split("\nserver = ")[0].replace('"input_tokens": 9', '"input_tokens": 9000'))  # the provider that says a word back, must(), kit
+CHATS, BACK = 5, 150
+gate = threading.Condition()
+refusing, began, held, refused, packed = False, None, {"claude": set(), "gpt": set()}, [], collections.Counter()
+
+
+class Refuses(Provider):  # noqa: F821
+    def do_POST(self):
+        global began
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        packed[self.headers.get("Content-Encoding") or "plain"] += 1
+        if self.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+            self.headers.replace_header("Content-Length", str(len(raw)))
+        text = raw.decode(errors="replace")
+        side = "claude" if self.path.split("?")[0].endswith("/messages") else "gpt"
+        if not refusing or "count_tokens" in self.path:
+            line, self.rfile = self.rfile, io.BytesIO(raw)
+            try:
+                return super().do_POST()
+            finally:
+                self.rfile = line
+        asked = re.findall(r"WORD-([A-Z]+[0-9])", text)
+        with gate:
+            if began is None:  # Everybody's request stands here until all have come: then they are refused together.
+                held[side] |= {name for name in asked[-1:] if name.endswith("2")}
+                gate.notify_all()
+                gate.wait_for(lambda: began is not None, 45)
+                if began is None:
+                    began = time.time()
+                    gate.notify_all()
+            refused.append((time.time() - began, side, asked[-1] if asked else "-"))
+        left = max(1, round(BACK - (time.time() - began)))
+        if side == "claude":
+            error = {"type": "error", "error": {"type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}}
+        else:
+            error = {"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", **({"resets_in_seconds": left} if HOW == "named" else {})}}
+        data = json.dumps(error).encode()
+        self.send_response(429)
+        if HOW == "named":
+            self.send_header("Retry-After", str(left))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", PORT), Refuses)  # noqa: F821
+threading.Thread(target=server.serve_forever, daemon=True).start()
+s = kit.Service(VENV, WORK)  # noqa: F821
+for folder in (WORK / "home", s.home, kit.PROBE):  # noqa: F821
+    folder.mkdir(parents=True, exist_ok=True)
+s.python(kit.SEED.replace("c.save(", "c.agents.claude.enabled = c.agents.codex.enabled = c.agents.opencode.enabled = True\nc.save(", 1))  # noqa: F821
+s.vibe("start")
+print("==", s.until(lambda: s.api("version")["current"], 120, "the service answers"), HOW, flush=True)
+s.until(lambda: {"vibey", "claude", "codex", "opencode"} <= {each["backend"] for each in s.api("agents")["agents"]}, 90, "the four programs are there")
+sources = {}
+for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_responses", f"http://127.0.0.1:{PORT}/v1")):  # noqa: F821
+    sources[protocol] = s.until(lambda: s.api("models/sources", dict(kind="api_key", vendor="custom", protocol=protocol, display_name=protocol, base_url=url, key=f"inert-6972-{protocol}"))["source"]["id"], 240, f"the {protocol} provider is taken")
+chats = {}
+for backend, model in MODELS.items():  # noqa: F821
+    agent = next(each["name"] for each in s.api("agents")["agents"] if each["backend"] == backend)
+    if backend != "vibey":
+        s.api(f"models/agents/{backend}/mode", {"mode": "hub"}, "PATCH")
+    have = s.api(f"models/agents/{backend}/models")["agent"].get("catalog_models") or []
+    if model not in {each.get("id") for each in have}:
+        s.api(f"models/agents/{backend}/models", {"baseline": have, "models": [*have, {"id": model, "origin": "manual", **({"native_protocol": "openai_responses"} if backend == "opencode" else {})}]}, "PUT")
+    s.api(f"models/agents/{backend}/chain?model={model}", {"hops": [{"source_id": sources["anthropic" if backend == "claude" else "openai_responses"], "model_id": model}]}, "PUT")
+    for n in range(CHATS):
+        chats[f"{backend.upper()}{chr(65 + n)}"] = s.api("sessions", {"project_id": None, "agent_name": agent, "model": model, "title": f"{backend} {n}"})["id"]
+
+
+def rows(name):
+    try:
+        return [(r["author"], r.get("type"), (r.get("text") or "")[:400]) for r in s.page(chats[name])]
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return []
+
+
+def answers(name, word):
+    return sum(author != "user" and word in text for author, _kind, text in rows(name))
+
+
+def everybody(number, seconds):
+    until = time.time() + seconds
+    while time.time() < until:
+        left = [name for name in chats if not answers(name, f"{name}{number}-OK")]
+        if not left:
+            return []
+        time.sleep(2)
+    return left
+
+
+for name in chats:
+    s.say(chats[name], f"Answer with the word I send, nothing else: WORD-{name}1")
+must(not (left := everybody(1, 240)), f"all twenty are answered before anything is refused: {left}")  # noqa: F821
+for name in left:
+    print("   ", name, json.dumps(rows(name))[:500], flush=True)
+time.sleep(10)
+refusing = True
+for name in chats:
+    threading.Thread(target=s.say, args=(chats[name], f"Answer with the word I send, nothing else: WORD-{name}2"), daemon=True).start()
+with gate:
+    gate.wait_for(lambda: len(held["claude"]) >= CHATS and len(held["gpt"]) >= 3 * CHATS, 40)
+    print("    at the provider together:", {side: sorted(names) for side, names in held.items()}, flush=True)
+    must(len(held["claude"]) >= CHATS and len(held["gpt"]) >= 3 * CHATS, "all twenty requests were there when it refused")  # noqa: F821
+    began = began or time.time()
+    gate.notify_all()
+time.sleep(25)
+for name in ("CLAUDEA", "CODEXA", "OPENCODEA", "VIBEYA"):
+    state = s.api(f"sessions/{chats[name]}/turn-state")
+    print(f"    after 25 s {name}: {json.dumps([state.get('foreground'), state.get('model_recovery'), rows(name)[-1]], ensure_ascii=False)[:700]}", flush=True)
+time.sleep(max(0, BACK - (time.time() - began)))
+refusing = False
+print(f"    it answers again after {time.time() - began:.0f} s", flush=True)
+left = everybody(2, 420)
+print(f"RESULT everybody had his answer {time.time() - began - BACK:.0f} s after the quota was back", flush=True)
+must(not left, f"all twenty were answered by themselves: {left}")  # noqa: F821
+time.sleep(15)
+for name in chats:
+    if answers(name, f"{name}2-OK") != 1:
+        must(False, f"{name}: one answer, not {answers(name, f'{name}2-OK')}")  # noqa: F821
+        print("       its chat:", json.dumps(rows(name), ensure_ascii=False)[:1200], flush=True)
+each = collections.Counter(name for _at, _side, name in refused)
+after = collections.Counter(side for at, side, _name in refused if at > 5)
+print("RESULT refused in all:", len(refused), "; per chat:", dict(each), flush=True)
+print("RESULT refused again later than five seconds after the first:", dict(after), "at", [round(at) for at, _s, _n in refused if at > 5][:60], flush=True)
+twice = {name: n for name, n in each.items() if name != "-" and n > 2}
+must(not twice, f"nobody asked again and again: {twice}")  # noqa: F821
+must(sum(after.values()) <= 6, f"while it refused, hardly anybody asked: {sum(after.values())} times")  # noqa: F821
+words = collections.Counter(word for _at, _path, word in SEEN if word.endswith("2-OK"))  # noqa: F821
+print("    at the provider once it answered again:", dict(words), "; requests in all:", dict(packed), flush=True)
+if bad:  # noqa: F821
+    print(s.tail(80), flush=True)
+s.stop()
+print("RED: " + "; ".join(bad) if bad else "ALL GREEN", flush=True)  # noqa: F821
+sys.exit(bool(bad))  # noqa: F821

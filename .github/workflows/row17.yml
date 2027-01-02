@@ -346,6 +346,36 @@ jobs:
           else
             python3 row17/two_engines.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$HOW" "$REST"
           fi
+  together:
+    if: contains(github.event.head_commit.message, '[together]')
+    name: Refused together, ${{ matrix.version }}, ${{ matrix.how }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {version: 3.3.1rc9, how: named}
+          - {version: 3.3.1rc9, how: plain}
+          - {version: 3.3.0, how: named}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.version }}" in *rc*) TAG=gh-v${{ matrix.version }} ;; *) TAG=v${{ matrix.version }} ;; esac
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
+          PYTHONDONTWRITEBYTECODE=1 python3 row17/together.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" ${{ matrix.how }}
   silent-import:
     if: contains(github.event.head_commit.message, '[import]')
     name: An import and a disk that is away, ${{ matrix.must }}
