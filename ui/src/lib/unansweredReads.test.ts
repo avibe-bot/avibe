@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { apiFetch } from './apiFetch';
 import { invalidateInFlightGets } from './inFlightGets';
-import { forgetUnansweredReads } from './unansweredReads';
+import { setLocalSnapshotPrincipal } from './localSnapshots';
+import { abandonUnansweredReads } from './unansweredReads';
 
 type Said = 'cut' | 'half' | Response | (() => Response);
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -14,7 +15,7 @@ const line = { away: false };
 const asked: string[] = [];
 let script: Said[] = [];
 
-const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+const answerLine = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const path = new URL(String(input), window.location.href).pathname;
   asked.push(`${init?.method ?? 'GET'} ${path}`);
   if (init?.signal?.aborted) throw init.signal.reason;
@@ -29,7 +30,8 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Pr
     return new Response(body, { headers: { 'Content-Type': 'application/json' } });
   }
   return typeof said === 'function' ? said() : said;
-});
+};
+const fetchMock = vi.fn(answerLine);
 const reads = (path = '/api/todos') => asked.filter((each) => each === `GET ${path}`).length;
 const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 /** Follows a promise without leaving a rejection unhandled. */
@@ -48,7 +50,8 @@ describe('a read nobody answers', () => {
     asked.length = 0;
   });
   afterEach(() => {
-    forgetUnansweredReads();
+    abandonUnansweredReads();
+    setLocalSnapshotPrincipal(null);
     invalidateInFlightGets();
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -143,6 +146,64 @@ describe('a read nobody answers', () => {
     const read = follow(apiFetch('/api/config').then((answer) => answer.status));
     await wait(0);
     expect(read.value).toBe(503);
+  });
+
+  it('does not ask without a pause when the line is said to be back and is not', async () => {
+    line.away = true;
+    follow(apiFetch('/api/todos'));
+    const slow: { fail?: () => void } = {};
+    await wait(299);
+    fetchMock.mockImplementationOnce(() => new Promise((_, reject) => { slow.fail = () => reject(new TypeError('Load failed')); }));
+    await wait(1);
+    window.dispatchEvent(new Event('online')); // while its question is out
+    const before = asked.length;
+    slow.fail!();
+    await wait(2_000);
+    expect(asked.length - before).toBeLessThanOrEqual(6);
+  });
+
+  it('ends with its reader: nobody else gets what he asked for', async () => {
+    setLocalSnapshotPrincipal('remote:alice');
+    line.away = true;
+    const read = follow(apiFetch('/api/todos'));
+    await wait(1_000);
+    setLocalSnapshotPrincipal('remote:bob');
+    await wait(0);
+    expect((read.error as DOMException).name).toBe('AbortError');
+    line.away = false;
+    const before = reads();
+    await wait(60_000);
+    expect(reads()).toBe(before);
+  });
+
+  it('asks soon for who comes late to a long pause', async () => {
+    script = Array.from({ length: 200 }, () => () => page(504));
+    follow(apiFetch('/api/todos'));
+    await wait(40_000);
+    script = [page(504), json({ late: 1 })];
+    const late = follow(apiFetch('/api/todos').then((answer) => answer.json()));
+    await wait(400);
+    expect(late.value).toEqual({ late: 1 });
+  });
+
+  it('waits until the database has been updated', async () => {
+    line.away = true;
+    const read = follow(apiFetch('/api/todos').then((answer) => answer.status));
+    await wait(3_000);
+    let updating = true;
+    fetchMock.mockImplementation(async (input) => {
+      const path = new URL(String(input), window.location.href).pathname;
+      asked.push(`GET ${path}`);
+      if (path === '/health') return json({ status: 'ok', ...(updating ? { phase: 'database_migrating' } : {}) });
+      return updating ? json({ code: 'database_migrating' }, 503) : json({ ok: 1 });
+    });
+    const before = reads();
+    await wait(10_000);
+    expect(reads() - before).toBeLessThanOrEqual(2);
+    updating = false;
+    await wait(1_100);
+    expect(read.value).toBe(200);
+    fetchMock.mockImplementation(answerLine);
   });
 
   it('never sends a write twice', async () => {

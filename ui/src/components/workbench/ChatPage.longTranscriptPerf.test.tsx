@@ -1279,10 +1279,10 @@ describe('Session-switch & older-paging parallelization', () => {
     // Even while local IndexedDB older read is still pending, server listSessionMessages already started!
     await waitFor(() => {
       expect(localStore.readLocalStoreOlder).toHaveBeenCalledTimes(1);
-      expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-page', {
+      expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-page', expect.objectContaining({
         limit: 50,
         beforeId: 'm10',
-      });
+      }));
     });
 
     await act(async () => {

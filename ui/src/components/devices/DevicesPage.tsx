@@ -340,8 +340,8 @@ export function DevicesPage() {
     // Every signed-in caller may read their own devices' activity (`GET /api/devices/activity`);
     // the instance address check stays Owner-only.
     const [events, address] = await Promise.allSettled([
-      api.activity(nameOf),
-      owner ? api.address() : Promise.resolve(null),
+      once ? api.activity(nameOf, undefined, undefined, true) : api.activity(nameOf),
+      owner ? (once ? api.address(true) : api.address()) : Promise.resolve(null),
     ]);
     if (!current()) return result;
     if (events.status === 'fulfilled') {

@@ -161,7 +161,8 @@ export function createInitialSystemApi({
           if (typeof payload?.current !== 'string') throw new Error('Invalid version response');
           return payload as VersionInfo;
         })
-        : getCachedJson<VersionInfo>('/api/version', 10_000, options);
+        // Asked for anew, it is a press or a check with its own next tries.
+        : getCachedJson<VersionInfo>('/api/version', 10_000, uncached ? { ...options, unanswered: 'fail' } : options);
       return request.then((payload) => {
         observeBrowserVersionRestartHint(payload, seq, { dropCache: uncached });
         return payload;

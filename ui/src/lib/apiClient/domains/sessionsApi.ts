@@ -221,7 +221,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         capabilities: sessionCanChatFromPayload(payload),
       };
     },
-    getSessionBootstrap: async (sessionId: string, options?: { onUnanswered?: () => void }): Promise<WorkbenchSessionBootstrap> => {
+    getSessionBootstrap: async (sessionId: string, options?: { onUnanswered?: () => void; signal?: AbortSignal }): Promise<WorkbenchSessionBootstrap> => {
       const read = drafts.persistence.beginRead(sessionId);
       const reader = sessionDraftQuotes.reader();
       const stored = beginLocalStoreRead(sessionId);
@@ -229,7 +229,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const payload = await getJson<WorkbenchSessionBootstrap>(
           `/api/sessions/${encodeURIComponent(sessionId)}/bootstrap`,
           // A chat that is gone is said by the page itself.
-          { expectedCodes: ['not_found'], onUnanswered: options?.onUnanswered },
+          { expectedCodes: ['not_found'], onUnanswered: options?.onUnanswered, signal: options?.signal },
         ).catch((error) => {
           forgetRefusedSession(sessionId, error);
           throw error;
@@ -398,6 +398,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         /** With `cache: false`: a failure is the caller's alone, without a toast. */
         quiet?: boolean;
         onUnanswered?: () => void;
+        /** With `cache: false`: nobody wants the answer any more. */
+        signal?: AbortSignal;
       },
     ): Promise<{
       messages: WorkbenchMessage[];
@@ -427,7 +429,9 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
-        }>(path, params.quiet || params.onUnanswered ? { ...(params.quiet ? { quiet: true } : {}), onUnanswered: params.onUnanswered } : undefined)
+        }>(path, params.quiet || params.onUnanswered || params.signal
+          ? { ...(params.quiet ? { quiet: true } : {}), onUnanswered: params.onUnanswered, signal: params.signal }
+          : undefined)
         : getCachedJson<{
           messages: WorkbenchMessage[];
           next_after_id: string | null;

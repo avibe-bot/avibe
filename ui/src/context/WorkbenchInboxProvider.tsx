@@ -1075,7 +1075,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       endLoadMore();
       return;
     }
-    const read = readOwnershipRef.current.beginRead(['inbox-feed', 'inbox-feed-cursor']);
+    // Rows of the device take nothing from a read of the server that still waits for its answer.
+    const read = cursor === OFFLINE_LOCAL_STORE_CURSOR
+      ? null
+      : readOwnershipRef.current.beginRead(['inbox-feed', 'inbox-feed-cursor']);
+    const isCurrent = () => (read ? readOwnershipRef.current.isCurrent(read, 'inbox-feed') : cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR);
     const principalAtStart = getLocalSnapshotPrincipal();
     const epochAtStart = offlineFallbackEpochRef.current;
     cursorReadsInFlightRef.current += 1;
@@ -1087,7 +1091,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         refusedByServerRef.current
         || getLocalSnapshotPrincipal() !== principalAtStart
         || offlineFallbackEpochRef.current !== epochAtStart
-        || !readOwnershipRef.current.isCurrent(read, 'inbox-feed')
+        || !isCurrent()
       ) {
         return [];
       }
@@ -1126,6 +1130,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         readAgain = !shown && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR && pursuit.pages < LOAD_MORE_MAX_PAGES;
         return;
       }
+      if (!read) return;
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;
       // Unanswered, the next rows come from the device, and the next "more" asks the server again.
       const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE, before: cursor, unanswered: 'fail' });
@@ -1154,7 +1159,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         : added.length > 0;
       readAgain = !shown && result.next_cursor !== null && pursuit.pages < LOAD_MORE_MAX_PAGES;
     } catch (err) {
-      readAgain =
+      readAgain = read !== null &&
         !readOwnershipRef.current.isCurrent(read, 'inbox-feed') &&
         readOwnershipRef.current.isLatestRead(read);
       if (!readAgain) {

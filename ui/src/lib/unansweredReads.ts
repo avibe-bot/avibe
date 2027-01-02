@@ -6,6 +6,7 @@
 // one slow read. That home cannot be reached is said in one place (`useServiceReadiness`), not by each list.
 //
 // Only reads come here. A write is never sent again: whether the first one arrived is not known.
+import { getLocalSnapshotPrincipal, subscribeLocalSnapshotPrincipal } from './localSnapshots';
 import { onPageReactivated } from './pageActivity';
 
 /** Pauses before the 2nd, 3rd, ... question of one read; the last one repeats. */
@@ -79,6 +80,7 @@ function askAgain(key: string, read: WaitingRead): void {
     read.again = true;
     return;
   }
+  read.again = false;
   // Who joins while the question is out waits for the next one: this one may be older than what he asks about.
   const askers = [...read.waiters];
   const question = { controller: new AbortController(), askedAt: Date.now() };
@@ -153,8 +155,12 @@ function listenForTheLine(): void {
   if (stopListening || typeof window === 'undefined') return;
   const stopReactivation = onPageReactivated(askAll);
   window.addEventListener('online', askAll);
+  // What one reader asked for is not answered to the next one.
+  const reader = getLocalSnapshotPrincipal();
+  const stopReader = subscribeLocalSnapshotPrincipal((next) => { if (reader !== null && next !== reader) abandonUnansweredReads(); });
   stopListening = () => {
     stopReactivation();
+    stopReader();
     window.removeEventListener('online', askAll);
   };
 }
@@ -177,7 +183,10 @@ async function probe(): Promise<void> {
   if (!hidden) {
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
-    there = await fetch('/health', { cache: 'no-store', signal: controller.signal }).then((answer) => answer.ok, () => false);
+    // While the database is being updated the page server answers, and nothing else does.
+    there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
+      .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
+      .catch(() => false);
     clearTimeout(deadline);
   }
   probeTimer = null;
@@ -188,8 +197,8 @@ async function probe(): Promise<void> {
     const wasAway = probeTries > 0;
     probeTries = 0;
     if (wasAway) askAll();
-  } else {
-    if (!hidden) probeTries += 1;
+  } else if (!hidden) {
+    probeTries += 1;
     lookForTheLine();
   }
 }
@@ -237,16 +246,28 @@ export async function untilAnswered(
     const waiter: Waiter = { resolve, reject, leave: () => signal?.removeEventListener('abort', onAbort) };
     signal?.addEventListener('abort', onAbort, { once: true });
     joined.waiters.add(waiter);
-    if (fresh) pause(key, joined);
+    if (fresh) {
+      pause(key, joined);
+    } else if (joined.timer !== null) {
+      // He asks now: not at the end of the long pause others have come to.
+      clearTimeout(joined.timer);
+      joined.tries = 1;
+      pause(key, joined);
+    }
   });
 }
 
-/** Tests only: forgets every waiting read. */
-export function forgetUnansweredReads(): void {
+/** Ends every waiting read, as if its caller had left. */
+export function abandonUnansweredReads(): void {
+  const reason = new DOMException('The reader has changed', 'AbortError');
   for (const [key, read] of [...waiting]) {
-    for (const waiter of read.waiters) waiter.leave();
+    const waiters = [...read.waiters];
     read.waiters.clear();
     drop(key, read);
+    for (const waiter of waiters) {
+      waiter.leave();
+      waiter.reject(reason);
+    }
   }
   stopProbe();
 }
