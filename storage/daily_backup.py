@@ -26,7 +26,8 @@ from pathlib import Path
 from config import paths
 from storage import archive_backup, session_archive
 from storage.backups import (
-    BackupCopySpaceUnavailableError, _clone_file, _fsync_directory, _fsync_file, _read_manifest, _write_backup_metadata,
+    BackupCopySpaceUnavailableError, _clone_file, _fsync_directory, _fsync_file, _read_manifest,
+    _reserve_archive_pair, _write_backup_metadata,
 )
 from storage.lock import MigrationFileLock
 from storage.migration_space import MigrationSpaceCheckError
@@ -243,6 +244,21 @@ def keep_room() -> None:
 
 def prune(*, protect: Path | None = None) -> None:
     copies = _copies(daily_backup_dir())
+    # Daily and pre-change copies share a single history. Set aside its last
+    # complete pair before either quota and before the low-space loop.
+    if copies:
+        latest = protect or copies[-1][2]
+        degraded = _receipt(latest).get('archive_unavailable') is True
+        for item in reversed(copies):
+            path = item[2]
+            if 'archive_generations' in _receipt(path) and _complete(path):
+                try:
+                    if _reserve_archive_pair(path.with_suffix('.archive'), degraded=degraded):
+                        copies.remove(item)
+                except OSError:
+                    logger.warning('Deferring daily pruning: cannot confirm archive retention', exc_info=True)
+                    return
+                break
     daily = [path for _, is_daily, path in copies if is_daily]
     changes = [path for _, is_daily, path in copies if not is_daily]
     drop = [*daily[:-KEEP_DAYS], *changes[:-KEEP_CHANGES]]

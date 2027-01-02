@@ -91,6 +91,12 @@ def present(path: Path) -> bool:
     return True
 
 
+def check_schema(db: sqlite3.Connection) -> None:
+    _require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
+    _require(db.execute("""SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone() == (3,))
+
+
 @contextmanager
 def reader(path: Path) -> Iterator[sqlite3.Connection]:
     """Fresh connection, including for verification immediately after a cold commit."""
@@ -99,9 +105,7 @@ def reader(path: Path) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('PRAGMA trusted_schema = OFF')
             db.execute('BEGIN')
-            _require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
-            _require(db.execute("""SELECT count(*) FROM sqlite_schema WHERE type='table'
-                AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone() == (3,))
+            check_schema(db)
             yield db
     except ArchiveUnavailable:
         raise
@@ -204,16 +208,21 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str) -> Iterator[tuple[str
     _require(db.execute('SELECT count(*) FROM archived_message_loc WHERE session_id=?', (sid,)).fetchone() == (messages,))
 
 
+def live_pointers(hot: Path) -> list[tuple[str, str]]:
+    """Read authority from the frozen registry image, never the newer live file."""
+    with closing(sqlite3.connect(hot.as_uri() + '?mode=ro', uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").fetchone():
+            return []
+        return db.execute("SELECT key,value_json FROM state_meta WHERE key GLOB 'archive.live:*'").fetchall()
+
+
 def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
     """Check all authoritative pointers. An extra *unpublished* bundle is allowed.
 
     Like the registry clone, defer the payload scan to restore. Bind the set of
     immutable generations to the backup receipt even when none are published yet.
     """
-    with closing(sqlite3.connect(hot.as_uri() + '?mode=ro', uri=True)) as db:
-        pointers = []
-        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").fetchone():
-            pointers = db.execute("SELECT key,value_json FROM state_meta WHERE key GLOB 'archive.live:*'").fetchall()
+    pointers = live_pointers(hot)
     try:
         if not present(cold):
             _require(not pointers)

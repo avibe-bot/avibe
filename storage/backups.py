@@ -93,6 +93,7 @@ class _BackupCandidate:
     sequence: int | None = None
     directory_identity: tuple[int, int] | None = None
     archive_unavailable: bool = False
+    archive_paired: bool = False
 
     @property
     def position_key(self) -> tuple[str, str]:
@@ -253,6 +254,7 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
         sequence=_manifest_sequence(manifest),
         directory_identity=identity,
         archive_unavailable=manifest.get('archive_unavailable') is True,
+        archive_paired=kind == 'sqlite' and 'archive_generations' in manifest,
     )
 
 
@@ -537,11 +539,46 @@ def _remove_candidate(candidate: _BackupCandidate) -> bool:
     return True
 
 
+def _reserve_archive_pair(receipt: Path, *, degraded: bool) -> bool:
+    """Remember the hold on the pair itself, not on a disposable hot-only copy.
+
+    An age, zero-count or low-space sweep can remove even the last degraded
+    receipt. The next sweep must still protect the pair. A new complete pair
+    has its own fresh receipt, without this hold. Called under the window lock.
+    """
+    note = _read_manifest(receipt, limit=_SQLITE_MANIFEST_LIMIT)
+    if not note or 'archive_generations' not in note:
+        raise OSError('Archive receipt changed during retention')
+    if note.get('archive_retained') is True:
+        return True
+    if not degraded:
+        return False
+    _write_backup_metadata(receipt, {**note, 'archive_retained': True})
+    return True
+
+
+def _retention_window(candidates: Iterable[_BackupCandidate]) -> list[_BackupCandidate]:
+    """Set aside the newest complete pair before grouping positions or expiring copies."""
+    window = list(candidates)
+    pair = max((c for c in window if c.archive_paired), key=lambda c: c.written_order, default=None)
+    if pair is not None:
+        latest = max(window, key=lambda c: c.written_order)
+        try:
+            if _reserve_archive_pair(pair.root / 'manifest.json', degraded=latest.archive_unavailable):
+                window.remove(pair)
+        except OSError:
+            # Do not discard either the pair or the evidence that it is needed.
+            # Failure of optional pruning must not fail an upgrade.
+            logger.warning('Deferring SQLite pruning: cannot confirm archive retention', exc_info=True)
+            return []
+    return window
+
+
 def _count_evictions(
     candidates: Iterable[_BackupCandidate], *, limit: int, protect: Path | None = None
 ) -> list[_BackupCandidate]:
     positions: dict[tuple[str, str], list[_BackupCandidate]] = {}
-    for candidate in candidates:
+    for candidate in _retention_window(candidates):
         positions.setdefault(candidate.position_key, []).append(candidate)
     ordered = sorted(positions.values(), key=lambda group: max(item.written_order for item in group), reverse=True)
     if protect is not None:
@@ -1494,7 +1531,7 @@ def expire_sqlite_migration_backups(
                     if not additive:
                         return {"status": "unconfirmed", "removed": []}
             budget = _SQLITE_PRUNE_BATCH
-            candidates = _managed_candidates(root, sqlite_only=True)
+            candidates = _retention_window(_managed_candidates(root, sqlite_only=True))
             # A direct start's own manifest is required again on every sweep.
             # Keep it through cancellation, batch exhaustion and a failed removal.
             proof_name = record['backup_name'] if 'service_final_revision' in record else None

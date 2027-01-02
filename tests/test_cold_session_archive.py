@@ -147,6 +147,60 @@ def test_daily_pair_is_published_last_and_pruned_together(pair, monkeypatch):
     assert not hot.with_name('archive.sqlite').exists()
 
 
+def test_degraded_daily_window_reserves_last_pair_even_under_disk_pressure(pair, monkeypatch):
+    hot, pointer = pair
+    publish(hot, pointer)
+    monkeypatch.setattr(daily_backup, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(daily_backup, '_clone_file', shutil.copyfile)
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 << 30))
+    older = daily_backup.make_copy(source=hot, now=DAY - timedelta(days=1))
+    good = daily_backup.make_copy(source=hot, now=DAY)
+    cold = hot.with_name('archive.sqlite')
+    cold.unlink()
+    degraded = [daily_backup.make_copy(source=hot, now=DAY + timedelta(days=n)) for n in (1, 2, 3)]
+    assert [path.exists() for path in degraded] == [False, True, True]
+    assert not older.exists() and not older.with_suffix('.archive.sqlite').exists()
+    companion = good.with_suffix('.archive.sqlite')
+    assert session_archive.verify_pair(good, companion, deep=True)
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: SimpleNamespace(free=0))
+    daily_backup.keep_room()
+    daily_backup.keep_room()  # The degraded copies themselves can already be gone.
+    assert not any(path.exists() for path in degraded)
+    assert session_archive.verify_pair(good, companion, deep=True)
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 << 30))
+    shutil.copyfile(companion, cold)
+    for n in (4, 5):
+        daily_backup.make_copy(source=hot, now=DAY + timedelta(days=n))
+    assert not good.exists() and not companion.exists()
+
+
+def test_degraded_migrations_reserve_last_pair_across_count_age_and_zero_limit(pair, monkeypatch):
+    from tests.test_sqlite_backup_expiry import EXPIRES, START, _attempt
+
+    hot, pointer = pair
+    publish(hot, pointer)
+    older = _attempt(hot, now=START - timedelta(hours=1), revision='earlier')
+    good = _attempt(hot)
+    cold = hot.with_name('archive.sqlite')
+    cold.unlink()
+    degraded = [_attempt(hot, now=START + timedelta(hours=n), revision=f'new-{n}') for n in (1, 2, 3)]
+    assert [path.exists() for path in degraded] == [False, True, True]
+    assert not older.exists()
+    assert session_archive.verify_pair(good / hot.name, good / cold.name, deep=True)
+    expired = backups.expire_sqlite_migration_backups(hot, now=EXPIRES + timedelta(hours=2))
+    assert expired['removed'] == [degraded[1].name]
+    monkeypatch.setattr(backups, '_startup_sqlite_limit', lambda target: 0)
+    for _ in range(2):
+        assert backups.prune_sqlite_startup_backups(hot) == 'ok'
+    assert not degraded[2].exists()
+    assert backups.expire_sqlite_migration_backups(hot, now=EXPIRES + timedelta(days=1))['removed'] == []
+    assert session_archive.verify_pair(good / hot.name, good / cold.name, deep=True)
+    shutil.copyfile(good / cold.name, cold)
+    fresh = backups.create_sqlite_migration_backup(hot)
+    assert backups.prune_sqlite_startup_backups(hot) == 'ok'
+    assert not good.exists() and not fresh.exists()
+
+
 @pytest.mark.parametrize('damage', ['missing', 'generation', 'payload', 'locator', 'range', 'codec', 'trailing'])
 def test_mismatched_or_damaged_copy_cannot_replace_live_pair(pair, damage, monkeypatch):
     hot, pointer = pair
@@ -287,6 +341,26 @@ def test_hot_upgrade_copy_survives_unavailable_archive_but_cannot_restore_it_alo
     assert session_archive.verify_pair(hot, cold, deep=True)
 
 
+def test_interrupted_first_archive_creation_does_not_poison_a_hot_only_restore(pair):
+    hot, _ = pair  # No pointer was published: the registry still owns the entire chat.
+    cold = hot.with_name('archive.sqlite')
+    cold.write_bytes(b'')
+    journal = cold.with_name('archive.sqlite-journal')
+    journal.write_bytes(bytes(512))
+    point = backups.create_sqlite_migration_backup(hot)
+    manifest = json.loads((point / 'manifest.json').read_text())
+    assert 'archive_unavailable' not in manifest and 'archive_generations' not in manifest
+    assert not (point / cold.name).exists()
+    assert cold.read_bytes() == b'' and journal.read_bytes() == bytes(512)
+    with closing(sqlite3.connect(hot)) as db, db:
+        db.execute('DELETE FROM messages')
+    displaced = backups.restore_sqlite_backup(point, hot)
+    assert displaced.with_name(journal.name).read_bytes() == bytes(512)
+    assert not cold.exists() and not journal.exists()
+    with closing(sqlite3.connect(hot)) as db:
+        assert db.execute('SELECT * FROM messages').fetchall() == [('m', 'hot')]
+
+
 def test_busy_archive_does_not_invalidate_a_healthy_rollback_point(pair, monkeypatch):
     hot, pointer = pair
     publish(hot, pointer)
@@ -306,26 +380,31 @@ def test_busy_archive_does_not_invalidate_a_healthy_rollback_point(pair, monkeyp
     backups.restore_sqlite_backup(point, hot)
 
 
-@pytest.mark.parametrize('daily', [False, True])
-def test_capture_recovers_a_hot_cold_journal_without_publishing_uncommitted_changes(pair, daily, monkeypatch):
+@pytest.mark.parametrize(('daily', 'spill'), [(False, True), (True, True), (False, False)])
+def test_capture_recovers_a_hot_cold_journal_without_publishing_uncommitted_changes(pair, daily, spill, monkeypatch):
     hot, pointer = pair
     publish(hot, pointer)
     cold = hot.with_name('archive.sqlite')
-    # Dirty enough pages to spill the uncommitted change to the database, then die without SQLite close.
+    # A kill before the first cache spill leaves a journal that SQLite ignores on reads.
     program = '''import os, signal, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
-conn.execute('PRAGMA cache_size=2')
+conn.execute('PRAGMA user_version=37')
+spill = sys.argv[2] == 'True'
+conn.execute('PRAGMA cache_size=2' if spill else 'PRAGMA cache_spill=OFF')
 conn.execute('BEGIN IMMEDIATE')
 conn.execute("UPDATE archived_sessions SET generation='uncommitted'")
-conn.execute('UPDATE archived_chunks SET data=zeroblob(1048576)')
+if spill:
+    conn.execute('UPDATE archived_chunks SET data=zeroblob(1048576)')
 if hasattr(signal, 'SIGKILL'):
     os.kill(os.getpid(), signal.SIGKILL)
 os._exit(19)
 '''
-    result = subprocess.run([sys.executable, '-I', '-c', program, str(cold)], timeout=15)
+    result = subprocess.run([sys.executable, '-I', '-c', program, str(cold), str(spill)], timeout=15)
     assert result.returncode == (-signal.SIGKILL if hasattr(signal, 'SIGKILL') else 19)
     journal = cold.with_name(cold.name + '-journal')
     assert journal.stat().st_size > 512
+    if not spill:
+        assert journal.read_bytes()[:8] == bytes(8)
     if daily:
         monkeypatch.setattr(daily_backup, 'sys', SimpleNamespace(platform='linux'))
         monkeypatch.setattr(daily_backup, 'has_room', lambda: True)
@@ -336,6 +415,8 @@ os._exit(19)
         point = backups.create_sqlite_migration_backup(hot)
         copied, companion = point / hot.name, point / cold.name
     assert not journal.exists()
+    with session_archive.reader(cold) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (37,)
     assert session_archive.verify_pair(copied, companion, deep=True)
 
 

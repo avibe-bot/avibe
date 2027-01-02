@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 
 
 def _recover_journal(cold: Path) -> None:
-    # Only SQLite may undo a killed writer. No CREATE, no journal deletion,
-    # no application writes, and never follow a link in this private family.
+    # Only SQLite may undo a killed writer. No CREATE, no manual journal
+    # deletion, and never follow a link in this private family.
     journal = cold.with_name(cold.name + '-journal')
     if not os.path.lexists(journal):
         return
@@ -31,6 +31,24 @@ def _recover_journal(cold: Path) -> None:
     with closing(sqlite3.connect(cold.as_uri() + '?mode=rw', uri=True, timeout=0)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
+        if os.path.lexists(journal):
+            # Before the first spill, the journal header is zero. A read
+            # ignores it. Let a DELETE-mode commit retire it without changing
+            # the version or any rows. Never make this write on a foreign DB.
+            archive.check_schema(db)
+            version, = db.execute('PRAGMA user_version').fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(f'PRAGMA user_version = {version}')
+            db.commit()
+
+
+def _unavailable_receipt(hot_copy: Path) -> dict:
+    # A first cold creation may have died before publishing anything. Only
+    # the frozen registry's pointers can make that file necessary for restore.
+    if not archive.live_pointers(hot_copy):
+        return {}
+    logger.warning('Backing up registry without its required Session archive')
+    return {'archive_unavailable': True}
 
 
 def _try_clone(clone, cold, cold_copy, *, daily):
@@ -68,14 +86,12 @@ def capture(source: Path, hot_copy: Path, cold_copy: Path, *, clone=None, daily=
     cold = archive.archive_path(source)
     try:
         _recover_journal(cold)
-    except (OSError, sqlite3.Error) as exc:
-        logger.warning('Backing up registry without Session archive after recovery failed: %s', type(exc).__name__)
-        return {'archive_unavailable': True}
+    except (OSError, sqlite3.Error):
+        return _unavailable_receipt(hot_copy)
     try:
         generations = archive.verify_pair(hot_copy, cold, deep=False)
     except archive.ArchiveUnavailable:
-        logger.warning('Backing up registry without missing or unreadable Session archive')
-        return {'archive_unavailable': True}
+        return _unavailable_receipt(hot_copy)
     if generations is None:
         return {}
     cloned = clone is not None and _try_clone(clone, cold, cold_copy, daily=daily)
@@ -93,8 +109,7 @@ def capture(source: Path, hot_copy: Path, cold_copy: Path, *, clone=None, daily=
             archive.verify_pair(hot_copy, cold, deep=True)
         except archive.ArchiveUnavailable:
             cold_copy.unlink(missing_ok=True)
-            logger.warning('Backing up registry without a damaged Session archive')
-            return {'archive_unavailable': True}
+            return _unavailable_receipt(hot_copy)
         raise
     return {'archive_generations': generations}
 
