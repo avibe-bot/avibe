@@ -28,7 +28,7 @@ from storage.query_policy import SCHEMA_PRAGMAS
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 
 DEFAULT_QUERY_STEP_LIMIT = 250_000
-DEFAULT_QUERY_TIMEOUT_SECONDS = 10.0
+DEFAULT_QUERY_TIMEOUT_SECONDS = 30.0
 
 # Tables whose rows must never be readable through ``vibe data query``. Vault secret
 # ciphertext is encrypted anyway, but there's no reason to expose it (or let backups
@@ -630,19 +630,21 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
 
 
 def _interrupted_hint(statement: str) -> str:
-    """Tell the caller which leading indexed filter is missing when a query times out or hits the step cap."""
+    """Tell the caller how to narrow a query when it times out or hits the step cap."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
     hints: list[str] = []
+    if "digests" in tables:
+        hints.append("Narrow digests by agent_name = '...' or session_id = '...' (and add LIMIT).")
     if "transcript" in tables:
         hints.append(
-            "transcript scans every conversation unless narrowed. Filter by session_id = '...' "
-            "(a topic's id goes in session_id too), or pair a recent at >= '...' window with ORDER BY at, "
-            "rather than scanning all text with LIKE."
+            "Find the session_id by keyword in digests first, then query transcript with session_id = '...' "
+            "(a topic's id goes in session_id too). If searching by time alone, use a shorter window such as "
+            "at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') with ORDER BY at."
         )
     if "messages" in tables:
         hints.append(
-            "messages has no standalone index on created_at. Filter by a leading indexed column such as "
-            "session_id = '...', author IN ('user','agent','system','harness') AND created_at >= '...' "
+            "messages has no standalone index on created_at. Find the session_id in digests first, then filter by "
+            "session_id = '...', or use author IN ('user','agent','system','harness') AND created_at >= '...' "
             "(or a single author = '...' to narrow further), or scope_id = '...' AND created_at >= '...' (and add LIMIT)."
         )
     if "tool_calls" in tables:
@@ -658,7 +660,10 @@ def _interrupted_hint(statement: str) -> str:
     if "agent_runs" in tables:
         hints.append("Filter agent_runs by session_id = '...', definition_id = '...', or status = '...' and add LIMIT.")
     if not hints:
-        hints.append("Add a leading indexed filter (such as session_id = '...' or id = '...') and narrow the time range or LIMIT.")
+        hints.append(
+            "Start from digests to find a session_id, or add a leading indexed filter (such as session_id = '...' "
+            "or id = '...') and narrow the time range or LIMIT."
+        )
     return " ".join(hints)
 
 

@@ -128,11 +128,11 @@ def test_read_only_query_wall_clock_timeout_and_leading_filter_hints(tmp_path: P
         )
         conn.commit()
 
-    # Deterministic monotonic clock: starts at 100.0, jumps past the 10s deadline on the second read (inside progress()).
-    ticks = iter([100.0, 110.5, 111.0, 112.0])
-    monkeypatch.setattr(read_only_query.time, "monotonic", lambda: next(ticks, 120.0))
+    # Deterministic monotonic clock: starts at 100.0, jumps past the 30s deadline on the second read (inside progress()).
+    ticks = iter([100.0, 130.5, 131.0, 132.0])
+    monkeypatch.setattr(read_only_query.time, "monotonic", lambda: next(ticks, 140.0))
 
-    with pytest.raises(ReadOnlyQueryError, match=r"Query timed out after 10s\.") as exc_info:
+    with pytest.raises(ReadOnlyQueryError, match=r"Query timed out after 30s\.") as exc_info:
         run_read_only_query(
             "SELECT COUNT(*) AS n FROM messages WHERE created_at >= '2027-01-02T00:00:00Z'",
             db_path=db_path,
@@ -141,6 +141,7 @@ def test_read_only_query_wall_clock_timeout_and_leading_filter_hints(tmp_path: P
     assert exc_info.value.code == "query_timeout"
     assert exc_info.value.hint is not None
     assert "messages has no standalone index on created_at" in exc_info.value.hint
+    assert "Find the session_id in digests first" in exc_info.value.hint
     assert "author IN ('user','agent','system','harness') AND created_at" in exc_info.value.hint
     assert "session_id" in exc_info.value.hint
 
@@ -165,11 +166,17 @@ def test_read_only_query_timeout_hint_covers_views_step_limit_and_cache_cli(
     from storage.read_only_query import _interrupted_hint
     from vibe import cli_data_runs
 
+    digests_hint = _interrupted_hint("SELECT * FROM digests WHERE text LIKE '%foo%'")
+    assert "agent_name" in digests_hint
+    assert "session_id" in digests_hint
+    assert "Start from digests" not in digests_hint
+
     transcript_hint = _interrupted_hint("SELECT * FROM transcript WHERE text LIKE '%foo%'")
+    assert "digests" in transcript_hint
     assert "session_id" in transcript_hint
     assert "topic's id goes in session_id" in transcript_hint
+    assert "strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour')" in transcript_hint
     assert "topic = " not in transcript_hint
-    assert "LIKE" in transcript_hint
 
     tool_calls_hint = _interrupted_hint("SELECT * FROM tool_calls WHERE name = 'bash'")
     assert "session_id" in tool_calls_hint
@@ -217,6 +224,58 @@ def test_read_only_query_timeout_hint_covers_views_step_limit_and_cache_cli(
         plan = run_read_only_query("EXPLAIN QUERY PLAN " + sql, db_path=real_db, page_request=None).rows
         details = " ".join(str(r.get("detail", "")) for r in plan)
         assert "SEARCH" in details or "INDEX" in details, f"{label} plan had no index seek: {details}"
+
+    # Verify the ISO-8601 'T' time-window filter excludes an earlier row from the SAME UTC day (>1h ago)
+    # while keeping a row inside the last hour (unlike datetime('now','-1 hour') whose space sorts before 'T').
+    from datetime import datetime, timedelta, timezone
+
+    now_utc = datetime.now(timezone.utc)
+    same_day_recent = "2026-06-15T15:30:00Z"
+    same_day_earlier = "2026-06-15T13:00:00Z"
+    with sqlite3.connect(real_db) as conn:
+        conn.execute(
+            "INSERT INTO agent_sessions (id, agent_backend, agent_variant, session_anchor, native_session_id, status, metadata_json, created_at, updated_at, last_active_at) "
+            "VALUES ('ses_iso', 'vibey', 'default', 'anchor_iso', 'ses_iso', 'active', '{}', '2026-06-15T00:00:00Z', '2026-06-15T00:00:00Z', '2026-06-15T15:30:00Z')"
+        )
+        for mid, ts in (
+            ("m_recent", (now_utc - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ("m_old_live", (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ("m_fixed_recent", same_day_recent),
+            ("m_fixed_earlier", same_day_earlier),
+        ):
+            conn.execute(
+                "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, created_at, updated_at, metadata_json, content_json) "
+                "VALUES (?, 'ses_iso', 'avibe', 'user', 'user', 'user', 'watch list test', ?, ?, '{}', '{}')",
+                (mid, ts, ts),
+            )
+        conn.commit()
+    fixed_rows = run_read_only_query(
+        "SELECT message_id FROM transcript "
+        "WHERE at >= strftime('%Y-%m-%dT%H:%M:%S', '2026-06-15T15:40:00Z', '-1 hour') "
+        "AND at <= '2026-06-15T15:40:00Z' AND text LIKE '%watch list%' ORDER BY at DESC",
+        db_path=real_db,
+        page_request=None,
+    ).rows
+    assert [r["message_id"] for r in fixed_rows] == ["m_fixed_recent"]
+    # Contrast: datetime(...) with a space would have wrongly returned m_fixed_earlier from the same day.
+    broken_space_rows = run_read_only_query(
+        "SELECT message_id FROM transcript "
+        "WHERE at >= datetime('2026-06-15T15:40:00Z', '-1 hour') "
+        "AND at <= '2026-06-15T15:40:00Z' AND text LIKE '%watch list%' ORDER BY at DESC",
+        db_path=real_db,
+        page_request=None,
+    ).rows
+    assert [r["message_id"] for r in broken_space_rows] == ["m_fixed_recent", "m_fixed_earlier"]
+    live_rows = run_read_only_query(
+        "SELECT message_id FROM transcript "
+        "WHERE at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') "
+        "AND text LIKE '%watch list%' ORDER BY at DESC",
+        db_path=real_db,
+        page_request=None,
+    ).rows
+    live_ids = {r["message_id"] for r in live_rows}
+    assert "m_recent" in live_ids
+    assert "m_old_live" not in live_ids
 
     # Verify step-limit interruption and invalid timeout validation before monkeypatching _query.
     db_path = tmp_path / "state.sqlite"
