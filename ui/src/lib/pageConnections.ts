@@ -13,7 +13,7 @@ let inFlight = 0;
 /** Non-read requests that have left the wrapper and have no answer yet. */
 let writesUnderWay = 0;
 const sockets = new Set<WebSocket>();
-let installed = false;
+let fetchMode: 'count' | 'observe' | null = null;
 /**
  * The holds that are open: while a hand-over closes quiet connections, and
  * while a return waits for the App's port. New requests wait for all of them.
@@ -46,7 +46,7 @@ let awaitedReturn: { started: number; held: number } | null = null;
  * from now on is that return's first answer (lib/pageReport).
  */
 export function expectReturnAnswer(started: number, held: number): void {
-  awaitedReturn = installed ? { started, held } : null;
+  awaitedReturn = fetchMode === 'count' ? { started, held } : null;
 }
 
 /** A body that has not moved for this long no longer keeps the page busy. */
@@ -70,7 +70,7 @@ export function beginPageRequest(): () => void {
  * happen (`installPageFetchCounting` ran); elsewhere nothing is kept.
  */
 export function trackPageSocket(socket: WebSocket): void {
-  if (!installed) return;
+  if (fetchMode !== 'count') return;
   sockets.add(socket);
   if (typeof socket.addEventListener === 'function') {
     socket.addEventListener('close', () => sockets.delete(socket), { once: true });
@@ -156,11 +156,26 @@ function countedUntilBodyEnds(response: Response, done: () => void): Response {
  * once, only where a hand-over can happen (the App with `direct` version 2).
  */
 export function installPageFetchCounting(): void {
-  if (installed || typeof window === 'undefined' || typeof window.fetch !== 'function') return;
-  installed = true;
+  installPageFetch('count');
+}
+
+/** Android needs the request's route without holding requests or taking ownership of bodies. */
+export function installPageViaObservation(): void {
+  installPageFetch('observe');
+}
+
+function installPageFetch(mode: 'count' | 'observe'): void {
+  if (fetchMode || typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  fetchMode = mode;
   const original = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (!sameOrigin(input)) return original(input, init);
+    if (mode === 'observe') {
+      const order = beginRequestVia();
+      const response = await original(input, init);
+      noteRequestVia(order, response.headers.get('X-Avibe-Via'));
+      return response;
+    }
     const readOnly = isReadRequest(input, init);
     // Sent only once every hold that applies to this request has ended:
     // all-request holds (hand-over, return) hold reads and writes alike, while
@@ -314,14 +329,14 @@ function serviceWorkerControlled(): boolean {
 
 /**
  * Whether this document can guarantee that no same-origin non-read leaves
- * while a write hold is active: the `window.fetch` wrapper is installed, no
+ * while a write hold is active: the counting `window.fetch` wrapper is installed, no
  * same-origin iframe is mounted, no tracked write-capable socket is open, no
  * service worker controls the document, and no write has already left and waits
  * for its answer (a timer that ran on the return before the page knew of it:
  * its connection may reach the App only once the path carries).
  */
 export function pageCanHoldWrites(): boolean {
-  if (!installed) return false;
+  if (fetchMode !== 'count') return false;
   pruneClosedSockets();
   if (writesUnderWay > 0) return false;
   if (sockets.size > 0) return false;

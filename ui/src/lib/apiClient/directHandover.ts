@@ -1,5 +1,6 @@
 import { latestRequestVia, liveStreamVia, pageVia, setLiveStreamVia, subscribePageVia } from '../liveStreamVia';
 import {
+  isAndroidNativeShell,
   nativeDirectBaselineState,
   nativeDirectHandover,
   nativeDirectHandoverAvailable,
@@ -13,17 +14,18 @@ import {
 import {
   holdPageRequests,
   installPageFetchCounting,
+  installPageViaObservation,
   pageConnectionsHeldBy,
   pageConnectionsQuiet,
 } from '../pageConnections';
 import { setPageWhyReader, type PageWhy } from '../pageReport';
 
-// Every same-origin request is counted where a hand-over can happen, so it
-// never closes a connection one of them is waiting on. Installed when this
-// module loads, before anything renders: a request a descendant starts on
-// its first mount is counted too. The shell defines its bridge at document
-// start, so the capability is known here.
-if (typeof window !== 'undefined' && nativeDirectHandoverAvailable()) installPageFetchCounting();
+// Install before the first session check. Android compatibility identifies itself
+// in the user agent even when its bridge arrives after the document commits.
+if (typeof window !== 'undefined') {
+  if (isAndroidNativeShell()) installPageViaObservation();
+  else if (nativeDirectHandoverAvailable()) installPageFetchCounting();
+}
 
 /**
  * The page came in through the direct ingress, as far as the hand-over needs
