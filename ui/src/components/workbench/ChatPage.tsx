@@ -152,7 +152,7 @@ import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
-import { claimUnacknowledgedSends, forgetUnacknowledgedSend, rememberSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
+import { claimUnacknowledgedSends, forgetUnacknowledgedSend, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
 import { useKeptVoiceTakes } from '../voice/useKeptVoiceTakes';
@@ -680,7 +680,7 @@ export const ChatPage: React.FC = () => {
     references?: MentionReference[];
     metadata?: Record<string, unknown>;
     startReaderEpoch: number;
-    resolve: (ok: boolean) => void;
+    resolve: (outcome: boolean | 'kept') => void;
   } | null>(null);
   const sessionRowRefreshGateRef = useRef(createSessionRowRefreshGate());
   // Archive is terminal: an archived transcript stays fully readable (search's
@@ -4037,6 +4037,29 @@ export const ChatPage: React.FC = () => {
       markWorking();
       const turnEpochAtSend = turnEpochRef.current;
       setError(null);
+      // He has begun another message since: the refused one stays on the device, and the check for unsent ones
+      // puts it under his new words. Asked before the draft is recovered, which writes the same place.
+      let kept = false;
+      const draftAtSend = api.getCachedSessionDraft(sessionId) ?? '';
+      const keepUnderNewWords = () => {
+        const draft = api.getCachedSessionDraft(sessionId) ?? '';
+        if (!keepUntilAnswered || !draft.trim() || draft === draftAtSend) return;
+        const released = releaseSend(sessionId, clientId);
+        if (!released) return;
+        kept = true;
+        const check = () => {
+          const pass = restorePassRef.current;
+          if (pass?.sessionId === sessionId) {
+            if (pass.running) {
+              window.setTimeout(check, RESTORE_RETRY_MS);
+              return;
+            }
+            pass.retry = true;
+          }
+          setRestoreRetry((n) => n + 1);
+        };
+        void released.then(check);
+      };
       try {
         // Plain (non-streaming) POST: the turn runs fire-and-forget on the
         // controller and its reply arrives over the persistent ``message.new``
@@ -4102,6 +4125,7 @@ export const ChatPage: React.FC = () => {
             }
             return;
           }
+          keepUnderNewWords();
           // Taken back for certain, the server would refuse that id for good.
           const certainRefusal = isCertainSendRefusal(response.status, body);
           if (certainRefusal) {
@@ -4139,7 +4163,7 @@ export const ChatPage: React.FC = () => {
               setError(!reason || isBareCode(reason) ? unsent : reason);
             }
           }
-          return false;
+          return kept ? 'kept' : false;
         }
         // Reserving an accepted message advances the server draft to a blank
         // revision. Apply that exact causal revision before handling this chat's
@@ -4237,6 +4261,7 @@ export const ChatPage: React.FC = () => {
           if (!historicalWindowRef.current) void reconcile({ force: true });
         }
       } catch {
+        keepUnderNewWords();
         if (!fixedClientId && !metadataClientId) uncertainSendsRef.current.set(sessionId, { same: sameSend, clientId, at: Date.now(), known });
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
@@ -4251,13 +4276,13 @@ export const ChatPage: React.FC = () => {
         // Recovery belongs to the original session, while UI mutation is gated
         // above. Returning false also lets an unmounted old Composer persist its
         // submitted text after navigation.
-        return false;
+        return kept ? 'kept' : false;
       } finally {
         // Every outcome ends the pending row, in the same render as the row that
         // replaces it (or the error and restored draft that withdraw it).
         if (!settledLater) settlePendingSend(clientId);
         // Answered either way: the instance holds it, or the composer gets it back.
-        if (keepUntilAnswered) settleSend(sessionId, clientId);
+        if (keepUntilAnswered && !kept) settleSend(sessionId, clientId);
       }
     },
     [
@@ -6042,7 +6067,7 @@ export const ChatPage: React.FC = () => {
             startReaderEpoch,
           });
         }
-        const sendOutcome = new Promise<boolean>((resolve) => {
+        const sendOutcome = new Promise<boolean | 'kept'>((resolve) => {
           pendingImmediateSendRef.current = {
             sessionId: created.id,
             text,
@@ -6171,7 +6196,7 @@ export const ChatPage: React.FC = () => {
       (outcome) => {
         const ok = outcome !== false;
         if (!ok) persistFailedDeferredSubmission();
-        queued.resolve(ok);
+        queued.resolve(outcome === 'kept' ? outcome : ok);
       },
       () => {
         persistFailedDeferredSubmission();

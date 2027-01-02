@@ -824,6 +824,44 @@ describe('ChatPage optimistic send', () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(words);
   });
 
+  describe('refused after another message was begun', () => {
+    const begunSince = async (refuse: (post: ReturnType<typeof send>['post']) => void) => {
+      mocks.readerPrincipal = 'local';
+      await openChat();
+      const { post, result } = send('the first one');
+      mocks.api.getCachedSessionDraft.mockReturnValue('the second one');
+      await act(async () => refuse(post));
+      await expect(result).resolves.toBe('kept');
+      return String((post.body as { metadata: { client_message_id: string } }).metadata.client_message_id);
+    };
+
+    it.each([
+      ['by the server', (post: ReturnType<typeof send>['post']) => post.reply.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 }))],
+      ['by the net', (post: ReturnType<typeof send>['post']) => post.reply.reject(new Error('Failed to fetch'))],
+    ])('comes back into the box once the instance says it has it not: %s', async (_name, refuse) => {
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await begunSince(refuse);
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+      expect(mocks.restoreUnsent).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'the first one' }));
+      expect(unsentKept()).toEqual([]);
+    });
+
+    it('does not come back when the instance has it after all', async () => {
+      let clientId = '';
+      mocks.api.listSessionMessages.mockImplementation(async () => ({
+        messages: [message('m9', 'the first one', { type: 'user', author: 'user', metadata: { client_message_id: clientId } })],
+        next_after_id: null,
+        next_before_id: null,
+      }));
+      clientId = await begunSince((post) => {
+        clientId = String((post.body as { metadata: { client_message_id: string } }).metadata.client_message_id);
+        post.reply.reject(new Error('Failed to fetch'));
+      });
+      await waitFor(() => expect(unsentKept()).toEqual([]), { timeout: 3000 });
+      expect(mocks.restoreUnsent).not.toHaveBeenCalled();
+    });
+  });
+
   it('says of a message the server has not answered for a while that it has not arrived, and shows the eyes once it has', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');

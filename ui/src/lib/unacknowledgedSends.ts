@@ -16,8 +16,9 @@ import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 //  * The send writes it, in the same task that empties the composer, and the
 //    send's settlement deletes it, whatever the answer: an accepted or queued
 //    message is the instance's, and a refused one goes back to the composer by the
-//    failed-send path, which needs no record.
-//  * Only a page that never saw the answer leaves one. The next page to open that
+//    failed-send path, which needs no record. Unless the reader has begun another
+//    message there: then the record stays (``releaseSend``) and comes back under it.
+//  * Else only a page that never saw the answer leaves one. The next page to open that
 //    chat compares it with what the instance holds: a row carrying its client id
 //    (``metadata.client_message_id``) in the transcript or the queue means the
 //    instance received it, so the record goes; otherwise its text and attachments
@@ -50,7 +51,7 @@ export type UnacknowledgedSend = {
 
 type SendStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
 
-const inFlight = new Map<string, () => void>();
+const inFlight = new Map<string, () => Promise<unknown>>();
 const LOCK_PREFIX = 'avibe.unacknowledged-send:';
 
 type Locks = Pick<LockManager, 'request' | 'query'>;
@@ -112,8 +113,11 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
   if (!principal) return;
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
-  inFlight.set(send.clientId, release);
-  void locks()?.request(`${LOCK_PREFIX}${send.clientId}`, () => held).catch(() => {});
+  const lock = locks()?.request(`${LOCK_PREFIX}${send.clientId}`, () => held).catch(() => {});
+  inFlight.set(send.clientId, () => {
+    release();
+    return Promise.resolve(lock);
+  });
   try {
     getSafeLocalStorage()?.setItem(keyOf(send.sessionId, send.clientId), JSON.stringify({
       version: 1,
@@ -123,6 +127,7 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
       text: send.text,
       attachments: send.attachments,
       ...(send.quote ? { quote: send.quote } : {}),
+      ...(send.passages?.length ? { passages: send.passages } : {}),
       sentAt: Date.now(),
     } satisfies UnacknowledgedSend));
   } catch {
@@ -133,8 +138,17 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
 /** The send's answer arrived (or this page withdrew it): nothing is left to recover. */
 export function settleSend(sessionId: string, clientId: string): void {
   forgetUnacknowledgedSend(sessionId, clientId);
-  inFlight.get(clientId)?.();
+  void inFlight.get(clientId)?.();
   inFlight.delete(clientId);
+}
+
+/** The send did not go and the composer cannot take it back now: its record stays for the next check.
+ *  Null when there is none; otherwise resolves once the check no longer takes the send for one still out. */
+export function releaseSend(sessionId: string, clientId: string): Promise<unknown> | null {
+  if (!storedSends(sessionId).some((send) => send.clientId === clientId)) return null;
+  const released = inFlight.get(clientId)?.() ?? Promise.resolve();
+  inFlight.delete(clientId);
+  return released;
 }
 
 export function forgetUnacknowledgedSend(sessionId: string, clientId: string): void {
