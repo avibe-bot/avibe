@@ -271,15 +271,20 @@ def reserve_write_lock(conn: Connection) -> None:
     loop_writers.mark_writer_reserved(conn)
 
 
-def try_reserve_write_lock(conn: Connection) -> bool:
-    """Reserve this connection's writer slot without waiting for another writer."""
+def try_reserve_write_lock(conn: Connection, *, busy_only: bool = False) -> bool:
+    """Reserve without waiting. Replayable callers must distinguish BUSY from LOCKED."""
+    from storage.db import _is_sqlite_busy
     loop_writers.mark_never_waits(conn)
     previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
     conn.exec_driver_sql("PRAGMA busy_timeout = 0")
     try:
         reserve_write_lock(conn)
-    except OperationalError as exc:
-        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+    except (OperationalError, sqlite3.OperationalError) as exc:
+        if busy_only:
+            if _is_sqlite_busy(exc):
+                return False
+            raise
+        if not isinstance(exc, OperationalError) or ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()):
             raise
         return False
     finally:
