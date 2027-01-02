@@ -41,6 +41,8 @@ const sentCodes = new Set();
 const notificationListeners = new Set();
 let unreadBySession = {};
 let nextSession = 0;
+let holdDiscovery = false;
+let releaseDiscovery;
 async function readJson(req) {
   let text = '';
   for await (const chunk of req) {
@@ -63,6 +65,13 @@ const server = createServer(async (req, res) => {
   }
   const sessionKey = sessionKeyFor(req);
   const session = sessions.get(sessionKey);
+  if (push && path === '/__fixture/push/discovery') {
+    if (req.method === 'POST') {
+      holdDiscovery = body.hold === true;
+      if (!holdDiscovery) releaseDiscovery?.();
+    }
+    return finish(200, { waiting: Boolean(releaseDiscovery) });
+  }
   if (push && (path.startsWith('/api/push/apns/') || path === '/__fixture/push')) {
     if (req.method === 'PUT' || req.method === 'PATCH') body = await readJson(req);
     const result = push.relay(req, path, body, verified(req, session));
@@ -137,6 +146,13 @@ const server = createServer(async (req, res) => {
   }
   if (path === '/api/mobile/session' && req.method === 'GET') {
     observations.reads++;
+    if (push && holdDiscovery && session) {
+      // Let the signed-in bootstrap finish, then hold the tap's own discovery response.
+      if (holdDiscovery === 'next') {
+        await new Promise(resolve => { releaseDiscovery = resolve; });
+        releaseDiscovery = undefined;
+      } else holdDiscovery = 'next';
+    }
     if (!session) {
       if (compatibilityChat) compatibilityObservations.signedOutReads++;
       return finish(401, {});

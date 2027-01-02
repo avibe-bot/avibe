@@ -43,7 +43,6 @@ import bot.avibe.android.direct.AndroidLanDirect
 import bot.avibe.android.push.AndroidTray
 import bot.avibe.android.push.PushBridge
 import bot.avibe.android.push.PushScope
-import bot.avibe.android.push.PushTap
 import bot.avibe.android.push.push
 import org.json.JSONObject
 
@@ -56,8 +55,9 @@ open class MainActivity : Activity() {
     private var onboarding: MobileOnboardingView? = null
     private var account: MobileAccountSession? = null
     private var selected: InstanceSelection? = null
-    private var pendingTap: PushTap? = null
+    // The claimed ID survives discovery and page loading until the trusted document acknowledges it.
     private var pendingTapId: String? = null
+    private var accountSettled = false
     private var enableForAccount: String? = null
     private fun InstanceSelection.scope() = PushScope(accountId, id, origin.url)
     private var returnRoute: String? = null
@@ -213,7 +213,7 @@ open class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString("pushTap", pendingTapId ?: pendingTap?.id)
+        outState.putString("pushTap", pendingTapId)
         outState.putBoolean(STATE_WAITING_FOR_COMPATIBILITY, waitingForCompatibility)
         activeOrigin?.let { outState.putString(STATE_INSTANCE, it.url) }
         selected?.accountId?.let { outState.putString(STATE_ACCOUNT, it) }
@@ -231,7 +231,7 @@ open class MainActivity : Activity() {
             if (runtime?.directNavigationEligible == true) directRuntime?.foreground()
             runtime?.foreground()
         }
-        if (pendingTapId != null && selected != null) openPushTap()
+        if (pendingTapId != null) openPushTap()
         maybeRequestNotificationPermission()
     }
 
@@ -281,29 +281,28 @@ open class MainActivity : Activity() {
     }
 
     private fun abandonTap(except: String? = null) {
-        val id = pendingTapId ?: pendingTap?.id
+        val id = pendingTapId
         if (id != null && id != except) push.release(id)
         pendingTapId = null
-        pendingTap = null
     }
 
     private fun openPushTap() {
+        // A cold launch must finish the account page bootstrap before discovering a tap target.
+        if (onboarding != null && !accountSettled) return
         val session = account ?: return
         val id = pendingTapId ?: return
         val tap = push.take(id, fresh = false) ?: run { pendingTapId = null; return }
         if (!isForeground || !session.confirmsAccount(tap.scope.account)) return
         val browser = runtime
         if (browser != null && selected?.scope() == tap.scope && onboarding == null) {
-            pendingTapId = null
-            pendingTap = tap
             browser.emit("push.opened", JSONObject().put("id", id).put("url", tap.route))
             return
         }
         session.openPush(tap) { target ->
-            if (pendingTapId != id || target == null || isDestroyed || isFinishing || !session.confirmsAccount(target.accountId) ||
-                push.take(id, fresh = false)?.scope != tap.scope) return@openPush
-            pendingTapId = null
-            pendingTap = tap
+            if (pendingTapId != id || target == null || !isForeground || isDestroyed || isFinishing ||
+                !session.confirmsAccount(target.accountId) || push.take(id, fresh = false)?.scope != tap.scope) return@openPush
+            // A second discovery can finish after the first one has already opened the intended page.
+            if (runtime != null && selected?.scope() == tap.scope && onboarding == null) return@openPush
             selected = target
             openInstance(target.origin)
         }
@@ -441,7 +440,6 @@ open class MainActivity : Activity() {
         preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, false).putBoolean(PUSH_CONSENT, false).apply()
         notificationPermissionNeeded = false
         enableForAccount = null
-        pendingTap = null
         pendingTapId = null
         push.retire()
         unreadNotifications.clearAll()
@@ -633,6 +631,7 @@ open class MainActivity : Activity() {
             return
         }
         val session = account ?: MobileAccountSession.get(this, isolatedProcess).also { account = it }
+        accountSettled = false
         val browser = MobileOnboardingView(this, session, restore && pendingTapId == null, webFeatures.documentStart, { selection ->
             if (session.confirmsAccount(selection.accountId)) {
                 // An explicit selection supersedes discovery started by an earlier notification.
@@ -661,7 +660,8 @@ open class MainActivity : Activity() {
             openPage = ::openAccountPage,
             returnToRuntime = coverRuntime,
             onAccountSettled = { answer ->
-                if (answer.optString("status") == "signedIn") openPushTap()
+                accountSettled = answer.optString("status") == "signedIn"
+                if (accountSettled) openPushTap()
                 val covered = selected
                 val listed = answer.optJSONArray("instances")
                 val stillListed = covered != null && listed != null && (0 until listed.length()).any { i ->
@@ -771,11 +771,11 @@ open class MainActivity : Activity() {
                 PushBridge(push, checkNotNull(account), target.scope(),
                     allowed = { push.supported && localStatus().state == "on" && selected?.scope() == target.scope() },
                     changed = ::notificationStatusChanged,
-                    opened = { pendingTap },
+                    opened = { pendingTapId?.let { push.take(it, fresh = false) } },
                     acknowledge = { id ->
-                        if (pendingTap?.id == id) {
+                        if (pendingTapId == id) {
                             push.delivery.acknowledge(id)
-                            pendingTap = null
+                            pendingTapId = null
                         }
                     })
             },
@@ -923,7 +923,7 @@ open class MainActivity : Activity() {
         closeRuntime()
         activeOrigin = null
         selected = null
-        pendingTap = null
+        pendingTapId = null
         enableForAccount = null
         returnOrigin = null
         returnRoute = null

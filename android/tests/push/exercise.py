@@ -234,12 +234,31 @@ def main():
         adb("shell", "am", "force-stop", PACKAGE)
         inject(fresh["message"])
         wait(lambda: "Hello from the fixture" in tray(), "background delivery after process death")
+        discovery = "http://127.0.0.1:48652/__fixture/push/discovery"
+        client.post(discovery, json={"hold": True}).raise_for_status()
         tap("Hello from the fixture")
-        time.sleep(1)
+        wait(lambda: client.get(discovery).json()["waiting"], "cold tap awaiting discovery")
         forward()
-        wait(lambda: target(ORIGIN + "chat/ses_main"), "cold tap opens the conversation")
+        background()
+        client.post(discovery, json={"hold": False}).raise_for_status()
+        # The tap may not open a Workbench in the background. Keep the original account page
+        # alive while the response crosses the process boundary and the callback runs.
+        time.sleep(1)
+        assert target("https://appassets.androidplatform.net/mobile/mobile.html")
+        assert target(ORIGIN) is None, "discovery opened a Workbench before the app resumed"
+        assert "Hello from the fixture" in tray()
+        # Resume the same task from Recents. Starting MainActivity again would create a second Workbench.
+        pid = process()
+        adb("shell", "input", "keyevent", "KEYCODE_APP_SWITCH")
+        time.sleep(0.7)
+        width, height = map(int, adb("shell", "wm", "size").split()[-1].split("x"))
+        adb("shell", "input", "tap", str(width // 2), str(height // 2))
+        wait(lambda: PACKAGE in adb("shell", "dumpsys", "activity", "activities").split("ResumedActivity:")[-1].splitlines()[0],
+             "the original Workbench returned from Recents")
+        assert process() == pid
+        wait(lambda: target(ORIGIN + "chat/ses_main"), "cold tap opens the conversation after resume")
         wait(lambda: "tag=push:" not in tray(), "the page acknowledged the cold tap")
-        print("Process restart restored encrypted keys and opened the correct conversation")
+        print("Process restart and backgrounded discovery restored the correct conversation after resume")
         background()
         inject(fresh["device"])
         wait(lambda: "A new device signed in" in tray(), "new-device notification")
