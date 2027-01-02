@@ -90,10 +90,16 @@ def explained(*asked):  # Whoever is refused while he sets it up, with the log o
             print("REFUSED", str(error)[:300], flush=True)
             print("\n".join("   L " + line[:420] for line in s.tail(70).splitlines()), flush=True)
             sys.exit(1)
+        if "503" in str(error) and "engine_down" in str(error):  # Not what this row asks. Counted, and pressed again.
+            turned_away.append(asked[0])
+            print("    turned away while it is set up:", str(error)[:200], flush=True)
+            if len(turned_away) < 12:
+                time.sleep(3)
+                return explained(*asked)
         raise
 
 
-plain_api, s.api = s.api, explained
+plain_api, s.api, turned_away = s.api, explained, []
 chats = {}
 if HOW == "codex":  # Only this: several brand-new Codex chats in the same moment.
     MODELS = {"codex": MODELS["codex"]}  # noqa: F821
