@@ -317,7 +317,7 @@ EXPECTED_PLACEHOLDERS: dict[str, tuple[str, ...]] = {
     "desktopBootstrap.notices.device_recovery_failed.why": ("support",),
     "desktopBootstrap.notices.partial_cut_record_conflict.why": ("support",),
     "desktopBootstrap.notices.registry_phase_unknown.why": ("support",),
-    "desktopBootstrap.notices.registry_recovery_files_present.why": ("support",),
+    "desktopBootstrap.notices.registry_recovery_files_present.do": ("support",),
     "desktopBootstrap.tray.serving": ("address",),
     "desktopBootstrap.notifications.answer.alreadyChoice": ("choice",),
 }
@@ -325,7 +325,7 @@ MAIL_SUPPORT_NOTICE_KEYS = frozenset({
     "desktopBootstrap.notices.device_recovery_failed.why",
     "desktopBootstrap.notices.partial_cut_record_conflict.why",
     "desktopBootstrap.notices.registry_phase_unknown.why",
-    "desktopBootstrap.notices.registry_recovery_files_present.why",
+    "desktopBootstrap.notices.registry_recovery_files_present.do",
 })
 
 
