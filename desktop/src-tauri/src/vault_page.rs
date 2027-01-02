@@ -391,8 +391,8 @@ fn asks_for_the_page(head: &[u8]) -> bool {
     line.eq_ignore_ascii_case(format!("CONNECT {HOST}:443 HTTP/1.1").as_bytes())
 }
 
-/// How long clearing a store may take. The Workbench waits 15 seconds for the
-/// frame, so this ends first.
+/// How long the page waits for a store to be cleared. The Workbench waits 15
+/// seconds for the frame, so this ends first.
 const CLEARING_LIMIT: Duration = Duration::from_secs(10);
 
 thread_local! {
@@ -403,12 +403,19 @@ thread_local! {
 #[derive(Default)]
 struct State {
     /// A step of [`install`] failed: the page stays unloaded for this start.
-    shut: bool,
+    broken: bool,
     /// The stores being cleared of what an earlier page left.
-    clearing: Vec<u64>,
+    clearing: Vec<Clearing>,
     started: u64,
     /// Who waits for the page to be loadable, or to be known not to be.
     waiting: Vec<Waiter>,
+}
+
+struct Clearing {
+    id: u64,
+    /// It has taken longer than [`CLEARING_LIMIT`]: nobody waits for it, and
+    /// until it ends the page is not loaded.
+    overdue: bool,
 }
 
 type Waiter = Box<dyn FnOnce(bool)>;
@@ -416,47 +423,64 @@ type Waiter = Box<dyn FnOnce(bool)>;
 impl State {
     fn start_clearing(&mut self) -> u64 {
         self.started += 1;
-        self.clearing.push(self.started);
+        self.clearing.push(Clearing {
+            id: self.started,
+            overdue: false,
+        });
         self.started
     }
 
-    /// The clearing `id` names ended, or ran out of time. One that ran out of
-    /// time shuts the page for good: what it was to take away may be there
-    /// still, whatever WebKit says later. Returns who waits no longer.
-    fn end_clearing(&mut self, id: u64, in_time: bool) -> Vec<Waiter> {
-        let Some(at) = self.clearing.iter().position(|one| *one == id) else {
-            return Vec::new();
-        };
-        self.clearing.remove(at);
-        self.shut |= !in_time;
-        if self.shut || self.clearing.is_empty() {
-            std::mem::take(&mut self.waiting)
+    fn shut(&self) -> bool {
+        self.broken || self.clearing.iter().any(|one| one.overdue)
+    }
+
+    /// Whether the page may be loaded, or `None` while that is being waited for.
+    fn ready(&self) -> Option<bool> {
+        if self.shut() {
+            Some(false)
         } else {
-            Vec::new()
+            self.clearing.is_empty().then_some(true)
+        }
+    }
+
+    /// The clearing `id` names has ended, however late: what an earlier page
+    /// left is gone.
+    fn end_clearing(&mut self, id: u64) {
+        self.clearing.retain(|one| one.id != id);
+    }
+
+    fn time_is_up(&mut self, id: u64) {
+        if let Some(one) = self.clearing.iter_mut().find(|one| one.id == id) {
+            one.overdue = true;
         }
     }
 }
 
-/// Whether this app cannot serve the page, for as long as it runs. Never where
-/// [`install`] was not called, as in the window's own probe. Main thread.
+/// Whether this app cannot serve the page now. Never where [`install`] was not
+/// called, as in the window's own probe. Main thread.
 pub(crate) fn shut() -> bool {
-    STATE.with_borrow(|state| state.shut)
+    STATE.with_borrow(State::shut)
 }
 
 /// Calls `then` with whether the page may be loaded: at once, or when what an
-/// earlier page left is gone. Main thread.
+/// earlier page left is gone or has taken too long. Main thread.
 pub(crate) fn when_ready(then: impl FnOnce(bool) + 'static) {
-    let known = STATE.with_borrow(|state| (state.shut || state.clearing.is_empty()).then_some(!state.shut));
-    match known {
+    match STATE.with_borrow(State::ready) {
         Some(ready) => then(ready),
         None => STATE.with_borrow_mut(|state| state.waiting.push(Box::new(then))),
     }
 }
 
-fn end_clearing(id: u64, in_time: bool) {
-    let (waiting, ready) = STATE.with_borrow_mut(|state| (state.end_clearing(id, in_time), !state.shut));
-    for waiter in waiting {
-        waiter(ready);
+/// Changes the state and tells those who waited, if there is something to tell.
+fn change(what: impl FnOnce(&mut State)) {
+    let told = STATE.with_borrow_mut(|state| {
+        what(state);
+        state.ready().map(|ready| (ready, std::mem::take(&mut state.waiting)))
+    });
+    if let Some((ready, waiting)) = told {
+        for waiter in waiting {
+            waiter(ready);
+        }
     }
 }
 
@@ -486,7 +510,7 @@ pub(crate) fn install(window: &Webview) {
         );
         if answerer.is_none() || !routed || !answers_challenges(&webview) {
             eprintln!("this app cannot serve the Vault's page; it stays shut");
-            STATE.with_borrow_mut(|state| state.shut = true);
+            change(|state| state.broken = true);
         }
         clear_leftovers(&webview, &app);
         let builds = answerer
@@ -529,7 +553,7 @@ fn clear_leftovers(webview: &WKWebView, app: &AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(CLEARING_LIMIT).await;
-            let _ = app.run_on_main_thread(move || end_clearing(id, false));
+            let _ = app.run_on_main_thread(move || change(|state| state.time_is_up(id)));
         });
         let kinds = NSSet::from_slice(&[
             WKWebsiteDataTypeServiceWorkerRegistrations,
@@ -547,7 +571,7 @@ fn clear_leftovers(webview: &WKWebView, app: &AppHandle) {
             held.removeDataOfTypes_forDataRecords_completionHandler(
                 &asked,
                 &NSArray::from_retained_slice(&left),
-                &RcBlock::new(move || end_clearing(id, true)),
+                &RcBlock::new(move || change(|state| state.end_clearing(id))),
             );
         });
         store.fetchDataRecordsOfTypes_completionHandler(&kinds, &found);
@@ -789,35 +813,46 @@ mod tests {
     }
 
     #[test]
-    fn who_waits_for_the_stores_hears_once_and_a_late_end_opens_nothing() {
-        let heard = std::rc::Rc::new(RefCell::new(Vec::new()));
-        let waiter = || -> Waiter {
-            let heard = heard.clone();
-            Box::new(move |ready| heard.borrow_mut().push(ready))
-        };
-        let end = |state: &mut State, id, in_time| {
-            let waiting = state.end_clearing(id, in_time);
-            let ready = !state.shut;
-            waiting.into_iter().for_each(|waiter| waiter(ready));
-        };
+    fn who_waits_for_the_stores_hears_once_and_a_late_end_opens_the_next_try() {
         let mut state = State::default();
+        assert_eq!(state.ready(), Some(true));
         let (first, second) = (state.start_clearing(), state.start_clearing());
-        state.waiting.push(waiter());
-        end(&mut state, first, true);
-        assert!(heard.borrow().is_empty(), "one store is not cleared yet");
-        end(&mut state, second, true);
-        assert_eq!(*heard.borrow(), [true]);
+        assert_eq!(state.ready(), None);
+        state.end_clearing(first);
+        assert_eq!(state.ready(), None, "one store is not cleared yet");
+        state.end_clearing(second);
+        assert_eq!(state.ready(), Some(true));
         // Its time runs out after it has ended: nothing.
-        end(&mut state, second, false);
-        assert!(!state.shut);
+        state.time_is_up(second);
+        assert_eq!(state.ready(), Some(true));
 
         let late = state.start_clearing();
-        state.waiting.push(waiter());
-        end(&mut state, late, false);
-        assert_eq!(*heard.borrow(), [true, false]);
-        end(&mut state, late, true);
-        assert!(state.shut, "what WebKit says later does not open it");
-        assert_eq!(heard.borrow().len(), 2);
+        state.time_is_up(late);
+        assert!(state.shut(), "nobody waits for it, and nothing is loaded");
+        assert_eq!(state.ready(), Some(false));
+        state.end_clearing(late);
+        assert_eq!(state.ready(), Some(true));
+
+        state.broken = true;
+        state.start_clearing();
+        assert_eq!(state.ready(), Some(false), "there is nothing to wait for");
+
+        // The same through the calls the web views make.
+        let heard = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let wait = || {
+            let heard = heard.clone();
+            when_ready(move |ready| heard.borrow_mut().push(ready));
+        };
+        wait();
+        let id = STATE.with_borrow_mut(State::start_clearing);
+        wait();
+        assert_eq!(*heard.borrow(), [true]);
+        change(|state| state.time_is_up(id));
+        wait();
+        assert_eq!(*heard.borrow(), [true, false, false]);
+        change(|state| state.end_clearing(id));
+        wait();
+        assert_eq!(*heard.borrow(), [true, false, false, true]);
     }
 
     #[test]
