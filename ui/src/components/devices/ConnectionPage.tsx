@@ -32,10 +32,9 @@ import { clearClaimMarker, returnRefusal } from './claimFlow';
 import { ConnectionPageView, type ConnectionPageViewProps } from './ConnectionPageView';
 import { computeConnectionTimeDisplayKey, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
-import { renameDevices } from './rules';
 import type {
   AddressState, ConnectionSetting, ConnectionState, Device, DirectPreference, RebindDialog, RebindRefusal, RebindState,
-  RenameDevice, RenameRefusal, RenameStep, RetiredName, SwitchRefusal, SwitchSetting, TunnelChange, TunnelSetting,
+  RenameRefusal, RenameStep, SwitchRefusal, SwitchSetting, TunnelChange, TunnelSetting,
   TunnelStatus, UnbindConfirmState, UnbindState,
 } from './types';
 import { deviceName } from './format';
@@ -560,7 +559,7 @@ export function ConnectionPage() {
   // ── rename ──
   const addressOpen = location.pathname.replace(/\/+$/, '') === CONNECTION_ADDRESS_PATH;
   const rename = useMemo<RenameStep | undefined>(() => {
-    if (step?.step === 'cleanup' || step?.step === 'done') return step;
+    if (step?.step === 'done') return step;
     // A change that is still running is said in the domain's row at all times; its dialog is open
     // only where the person asked for it (the rename's own address, or the change they just
     // confirmed), so closing it gives the page back.
@@ -607,19 +606,19 @@ export function ConnectionPage() {
     setStep({ step: 'form', name, busy: true });
     void (async () => {
       try {
-        const answer = await api.previewRename(name, devicesRef.current.find((each) => each.self)?.id);
+        const answer = await api.previewRename(name);
         // Closed, or another name typed, while this was on its way: it is nobody's answer now.
         if (!current()) return;
         preview.current = { ...answer, name };
         setStep({
           step: 'confirm', name, hostname: answer.hostname, countdown: RENAME_CONFIRM_WAIT, isReturn: answer.isReturn,
-          releaseAt: answer.releaseAt, holdDays: answer.holdDays, healthConnected: answer.healthConnected, devices: answer.devices,
+          releaseAt: answer.releaseAt, holdDays: answer.holdDays, healthConnected: answer.healthConnected,
         });
       } catch (error) {
         if (current()) setStep({ step: 'form', name, refusal: refusalOf(error) });
       }
     })();
-  }, [devicesRef, refusalOf, renameRef]);
+  }, [refusalOf, renameRef]);
 
   const renameConfirm = useCallback(() => {
     const pending = preview.current;
@@ -852,37 +851,11 @@ export function ConnectionPage() {
     if (bindingRejected && !connectorStopped && !status?.running) return { state: 'unknown' };
     return { state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active };
   }, [bindingRejected, connectorStopped, rawTunnel.active, rawTunnel.ms, rawTunnel.state, status?.running]);
-  // Whose a device in a rename's list is, where the page can tell without guessing: against the
-  // owner's own account when this session carries one or the list read before names it; else,
-  // when the list holds more than one account, each row says its own.
-  const ownAccount = useMemo(
-    () => devices.find((each) => each.self)?.account ?? devices.find((each) => each.group === 'mine' && each.account)?.account,
-    [devices],
-  );
-  const renameDevicesList = useMemo(() => renameDevices(devices), [devices]);
   const renameShown = useMemo<RenameStep | undefined>(() => {
-    if (!rename) return undefined;
-    if (rename.step !== 'cleanup' && rename.step !== 'done') return rename;
-    const withPeople = (list: RenameDevice[]): RenameDevice[] => {
-      const accounts = new Set(list.map((each) => each.account).filter(Boolean));
-      return list.map((each) => ({
-        ...each,
-        person: each.account && (ownAccount ? each.account !== ownAccount : accounts.size > 1) ? each.account : undefined,
-      }));
-    };
-    const peopled = (retired: RetiredName): RetiredName => ({ ...retired, devices: withPeople(retired.devices) });
-    // The dialog names an old address; what is shown about it is the latest read, so a device that
-    // reports its clean-up while the dialog is open is seen to. The copy taken when the dialog
-    // opened stands in only while the address state no longer lists the name.
-    const latest = (name: string, taken: RetiredName | null): RetiredName | null => (
-      address?.retired.find((each) => each.hostname === name) ?? taken
-    );
-    if (rename.step === 'cleanup') {
-      return { ...rename, retired: peopled(latest(rename.retired.hostname, rename.retired) ?? rename.retired) };
-    }
-    const doneList = latest(rename.previous, rename.retired);
-    return { ...rename, retired: doneList ? peopled(doneList) : null };
-  }, [address?.retired, ownAccount, rename]);
+    if (!rename || rename.step !== 'done') return rename;
+    const latest = address?.retired.find((each) => each.hostname === rename.previous) ?? rename.retired;
+    return { ...rename, retired: latest };
+  }, [address?.retired, rename]);
   const shown = useMemo(
     () => (connection ? (connection.change === change ? connection : { ...connection, change }) : null),
     [change, connection],
@@ -1041,7 +1014,6 @@ export function ConnectionPage() {
   const handleOpenDiagnostics = useCallback(() => setDiagnosticsOpen(true), []);
   const handleCloseDiagnostics = useCallback(() => setDiagnosticsOpen(false), []);
   const handleChangeDomain = useCallback(() => go(CONNECTION_ADDRESS_PATH), [go]);
-  const handleShowCleanup = useCallback((retired: RetiredName) => setStep({ step: 'cleanup', retired }), []);
   const handleRenameNameChange = useCallback((name: string) => {
     renameRun.current += 1;
     setStep({ step: 'form', name: cleanDomainName(name) });
@@ -1096,7 +1068,6 @@ export function ConnectionPage() {
       // A change still being followed with its dialog closed is said in the domain's row even
       // before the instance reports it.
       address={addressProp}
-      renameDevices={renameDevicesList}
       rename={renameShown}
       rebind={owner ? rebindState : undefined}
       rebindDialog={rebindDialog}
@@ -1119,7 +1090,6 @@ export function ConnectionPage() {
       onRunDiagnostics={runDiagnostics}
       onMeasure={runMeasure}
       onChangeDomain={handleChangeDomain}
-      onShowCleanup={handleShowCleanup}
       onRenameNameChange={handleRenameNameChange}
       onRenameContinue={renameContinue}
       onRenameConfirm={renameConfirm}
