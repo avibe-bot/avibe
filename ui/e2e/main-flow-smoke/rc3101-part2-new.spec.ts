@@ -1818,7 +1818,10 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await shot(page, outDir, 'r2-line-back');
       expect([facts.away2, facts.away5, facts.away10], '[R_NO_RELOAD] nothing asks for a reload').toEqual([false, false, false]);
       expect(RELOAD.test(await text()), '[R_NO_RELOAD] after the return').toBe(false);
-      await page.waitForTimeout(25_000);
+      // One after the other, in WebKit 1.5 s apart: until nothing new has come for a while.
+      for (let last = -1, still = 0; still < 8 && Date.now() - back < 100_000;) {
+        await page.waitForTimeout(1_000); still = got.size === last ? still + 1 : 0; last = got.size;
+      }
       facts.filesAfter = got.size;
       // Everything he may open next has come by itself: no line is needed for it now.
       cut(true);

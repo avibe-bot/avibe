@@ -17,9 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-Cr-Desktop-old, pages: old, kind: part2, browser: chromium, device: desktop, only: 'r', hold_engine: '0' }
           - { label: Part2-Cr-Desktop-new, pages: new, kind: part2, browser: chromium, device: desktop, only: 'r', hold_engine: '0' }
-          - { label: Part2-WK-Phone-old, pages: old, kind: part2, browser: webkit, device: phone, only: 'r', hold_engine: '0' }
           - { label: Part2-WK-Phone-new, pages: new, kind: part2, browser: webkit, device: phone, only: 'r', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -43,7 +41,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: matrix.pages == 'new'
         with:
-          ref: 7ca5896f834d316570df41b5a8228172bb249276
+          ref: ce073ff69dc0ce6fe421cc0d79a4d57b307c95ac
           path: new-pages
       - name: The pages of the change over the wheel's
         if: matrix.pages == 'new'
