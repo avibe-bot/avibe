@@ -115,6 +115,12 @@ def attempt() -> None:
         print(f"{home}: the partner {'says and changes' if changed else 'CANNOT say or change'} a message", flush=True)
         if not changed:
             raise SystemExit(1)
+        # Without a key and without a terminal: the command must ask standard input and end there, before it calls anybody.
+        asked = json.loads(run(home, "vibe", "remote", "pair", "--json", stdin="", timeout=60).stdout)
+        told = json.loads(run(home, "vibe", "remote", "status", "--json").stdout)
+        if asked.get("error") != "missing_pairing_key" or told.get("paired") is not False:
+            raise SystemExit(f"{home} does not take its key from standard input, or is bound already")
+        print(f"{home}: takes its key from standard input, and is bound to nobody", flush=True)
 
 
 # --- what the partner says -----------------------------------------------------------------------------------------
