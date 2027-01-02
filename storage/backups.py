@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from storage.db import RegistryBinding
 
 from storage import session_archive
-from storage.gentle_unlink import gentle_unlink, gentle_unlink_at, sweep_deleting_files
+from storage import gentle_unlink
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 
 
@@ -411,8 +411,16 @@ def find_restorable_backup(backups_dir: Path, *, written_at_or_after: int) -> Pa
 
 def _unlink_regular(path: Path) -> bool:
     if _plain_file(path) is not None:
-        return gentle_unlink(path, rename_first=False)
+        gentle_unlink.retire_for_deletion(path)
+        return True
     return False
+
+
+def sweep_discarded(db_path: Path, cancel_event=None) -> None:
+    """Free what pruning, expiry and restores have set aside. Never under the migration lock, which a start waits for."""
+    for directory in (db_path.parent / "backups", db_path.parent):
+        if _plain_directory(directory):
+            gentle_unlink.sweep_deleting_files(directory, cancel_event=cancel_event)
 
 
 def _rmdir_if_empty(path: Path) -> None:
@@ -447,12 +455,23 @@ def _finish_sqlite_directory(
         return info if stat.S_ISREG(info.st_mode) else None
 
     def unlink_regular(name: str) -> None:
-        if regular_info(name) is None:
+        info = regular_info(name)
+        if info is None:
             return
-        if fd is None:
-            gentle_unlink(path / name, rename_first=False)
+        if info.st_nlink == 1 and info.st_size >= gentle_unlink.GENTLE_UNLINK_THRESHOLD_BYTES:
+            # Only out of this directory. Its blocks are freed later, outside the lock (`sweep_discarded`).
+            discard = path.parent / gentle_unlink.discarded_name(f"{path.name}.{name}")
+            if fd is None:
+                os.rename(path / name, discard)
+            else:
+                os.rename(name, discard, src_dir_fd=fd)
+        elif fd is None:
+            (path / name).unlink(missing_ok=True)
         else:
-            gentle_unlink_at(fd, name)
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
 
     def sync() -> None:
         if fd is None:
@@ -1008,8 +1027,8 @@ def _clone_beside_open_connections(source_path: Path, destination_path: Path) ->
     except (DailyBackupError, OSError, AttributeError, subprocess.SubprocessError) as exc:
         for leftover in (destination_path, Path(f"{destination_path}-wal"), Path(f"{destination_path}-shm"),
                          staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
-            gentle_unlink(leftover, rename_first=False)
-        sweep_deleting_files(destination_path.parent)
+            gentle_unlink.gentle_unlink(leftover, rename_first=False)
+        gentle_unlink.sweep_deleting_files(destination_path.parent)
         logger.warning(
             "SQLite snapshot clone beside open connections unavailable (falling back to full-copy reserve): %s",
             exc,
@@ -2026,7 +2045,7 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
                          for name in ('vibe.sqlite', 'archive.sqlite') for suffix in (*_SQLITE_SIDECARS, ''))
 
     for stale in staged_paths:
-        gentle_unlink(stale, rename_first=False)
+        gentle_unlink.retire_for_deletion(stale)
     check_passed = False
     try:
         with closing(sqlite3.connect(f"{source_db.as_uri()}?mode=ro", uri=True)) as source:
@@ -2044,7 +2063,7 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     except (sqlite3.Error, OSError) as error:
         Path(f"{source_db}-shm").unlink(missing_ok=True)
         for stale in staged_paths:
-            gentle_unlink(stale, rename_first=False)
+            gentle_unlink.retire_for_deletion(stale)
         # SQLITE_CORRUPT/NOTADB and our non-ok check result use DatabaseError;
         # OperationalError (FULL, BUSY, CANTOPEN, IOERR) and target fsync/chmod
         # failures are not evidence against this backup. Do not hide a healthy

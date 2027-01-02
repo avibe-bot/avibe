@@ -96,6 +96,10 @@ def _fsync_dir_best_effort(directory: Path) -> None:
         os.close(fd)
 
 
+def discarded_name(name: str) -> str:
+    return f"{DELETING_PREFIX}{name}.{os.getpid()}.{os.urandom(4).hex()}"
+
+
 def retire_for_deletion(path: Path, *, threshold_bytes: int | None = None) -> Path | None:
     """Unlink small/non-exclusive files immediately; rename large regular files to ``.deleting.*``.
 
@@ -124,7 +128,7 @@ def retire_for_deletion(path: Path, *, threshold_bytes: int | None = None) -> Pa
         return None
     if path.name.startswith(DELETING_PREFIX):
         return path
-    discard = path.with_name(f"{DELETING_PREFIX}{path.name}.{os.getpid()}.{os.urandom(4).hex()}")
+    discard = path.with_name(discarded_name(path.name))
     try:
         os.replace(path, discard)
     except FileNotFoundError:
@@ -132,20 +136,24 @@ def retire_for_deletion(path: Path, *, threshold_bytes: int | None = None) -> Pa
     return discard
 
 
-def _truncate_fd_in_chunks(fd: int, *, chunk_bytes: int, pause_seconds: float) -> None:
+def _truncate_fd_in_chunks(fd: int, *, chunk_bytes: int, pause_seconds: float, cancel_event=None) -> bool:
+    """False: told to stop first. What is left keeps its discarded name for the next sweep."""
     info = os.fstat(fd)
     # Never truncate a multiply-linked inode: doing so would destroy another hard link's data.
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return
+        return True
     remaining = info.st_size
     if remaining <= 0:
-        return
+        return True
     with _background_disk_priority():
         while remaining > 0:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             remaining = max(0, remaining - chunk_bytes)
             os.ftruncate(fd, remaining)
             if remaining > 0 and pause_seconds > 0:
                 time.sleep(pause_seconds)
+    return True
 
 
 def gentle_unlink(
@@ -156,6 +164,7 @@ def gentle_unlink(
     pause_seconds: float | None = None,
     rename_first: bool = True,
     nonblocking: bool = False,
+    cancel_event=None,
 ) -> bool:
     """Remove ``path`` gently if it is a large regular file. Returns True if removed."""
     limit = GENTLE_UNLINK_THRESHOLD_BYTES if threshold_bytes is None else threshold_bytes
@@ -218,52 +227,13 @@ def gentle_unlink(
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
-        _truncate_fd_in_chunks(fd, chunk_bytes=chunk, pause_seconds=pause)
-        try:
-            target.unlink()
-        except FileNotFoundError:
+        if not _truncate_fd_in_chunks(fd, chunk_bytes=chunk, pause_seconds=pause, cancel_event=cancel_event):
             return False
     finally:
         os.close(fd)
-    return True
-
-
-def gentle_unlink_at(
-    dir_fd: int,
-    name: str,
-    *,
-    threshold_bytes: int | None = None,
-    chunk_bytes: int | None = None,
-    pause_seconds: float | None = None,
-) -> bool:
-    """TOCTOU-safe ``dir_fd`` variant for already-retired backup directories."""
-    limit = GENTLE_UNLINK_THRESHOLD_BYTES if threshold_bytes is None else threshold_bytes
-    chunk = GENTLE_UNLINK_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
-    pause = GENTLE_UNLINK_PAUSE_SECONDS if pause_seconds is None else pause_seconds
+    # After the close: Windows deletes no file that somebody, also we, has open.
     try:
-        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-
-    if not stat.S_ISREG(info.st_mode):
-        return False
-
-    if info.st_nlink == 1 and info.st_size >= limit and chunk > 0:
-        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(name, flags, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return False
-        except OSError:
-            fd = None
-        if fd is not None:
-            try:
-                _truncate_fd_in_chunks(fd, chunk_bytes=chunk, pause_seconds=pause)
-            finally:
-                os.close(fd)
-
-    try:
-        os.unlink(name, dir_fd=dir_fd)
+        target.unlink()
     except FileNotFoundError:
         return False
     return True
@@ -275,6 +245,7 @@ def sweep_deleting_files(
     threshold_bytes: int | None = None,
     chunk_bytes: int | None = None,
     pause_seconds: float | None = None,
+    cancel_event=None,
 ) -> int:
     """Finish deleting any ``.deleting.*`` files left behind by an interrupted removal."""
     if not directory.is_dir():
@@ -285,6 +256,8 @@ def sweep_deleting_files(
     except OSError:
         return 0
     for entry in entries:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if not entry.name.startswith(DELETING_PREFIX):
             continue
         try:
@@ -301,6 +274,7 @@ def sweep_deleting_files(
                 pause_seconds=pause_seconds,
                 rename_first=False,
                 nonblocking=True,
+                cancel_event=cancel_event,
             ):
                 removed += 1
         except OSError:

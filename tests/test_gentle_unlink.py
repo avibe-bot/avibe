@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from storage import gentle_unlink as gu
+from storage import backups, gentle_unlink as gu
 
 
 def test_gentle_unlink_small_file_unlinks_directly_without_truncate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,14 +64,17 @@ def test_gentle_unlink_never_truncates_symlink_target(tmp_path: Path) -> None:
     real = tmp_path / "real.sqlite"
     real.write_bytes(b"important" * 1000)
     link = tmp_path / "link.sqlite"
-    link.symlink_to(real)
+    try:
+        link.symlink_to(real)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
 
     assert gu.gentle_unlink(link, threshold_bytes=10, chunk_bytes=10, pause_seconds=0) is True
     assert not link.exists() and not link.is_symlink()
     assert real.read_bytes() == b"important" * 1000
 
 
-def test_gentle_unlink_and_dir_fd_unlink_multiply_hardlinked_files_without_truncating(tmp_path: Path) -> None:
+def test_gentle_unlink_unlinks_multiply_hardlinked_files_without_truncating(tmp_path: Path) -> None:
     payload = b"retained-snapshot-bytes" * 400
     a = tmp_path / "backup_a.sqlite"
     b = tmp_path / "retained_link.sqlite"
@@ -80,18 +86,6 @@ def test_gentle_unlink_and_dir_fd_unlink_multiply_hardlinked_files_without_trunc
     assert not a.exists()
     assert b.read_bytes() == payload
     assert b.stat().st_nlink == 1
-
-    # Also test gentle_unlink_at (dir_fd variant) on a multiply-linked file.
-    c = tmp_path / "backup_c.sqlite"
-    os.link(b, c)
-    assert c.stat().st_nlink == 2
-    dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        assert gu.gentle_unlink_at(dir_fd, "backup_c.sqlite", threshold_bytes=100, chunk_bytes=128, pause_seconds=0) is True
-    finally:
-        os.close(dir_fd)
-    assert not c.exists()
-    assert b.read_bytes() == payload
 
 
 def test_sweep_deleting_files_finishes_interrupted_truncation_and_ignores_other_files(tmp_path: Path) -> None:
@@ -107,3 +101,85 @@ def test_sweep_deleting_files_finishes_interrupted_truncation_and_ignores_other_
     assert not half.exists()
     assert keep.read_bytes() == b"live-copy"
     assert unrelated_dir.is_dir()
+
+
+def test_migration_backup_pruning_truncates_nothing_and_sweep_stops_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "state" / "vibe.sqlite"
+    src.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(src)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        db.execute("INSERT INTO alembic_version(version_num) VALUES ('v0')")
+        db.execute("CREATE TABLE pad (b BLOB)")
+        db.executemany("INSERT INTO pad VALUES (?)", [(b"x" * 65536,) for _ in range(20)])
+        db.commit()
+
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_THRESHOLD_BYTES", 1 << 20)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_CHUNK_BYTES", 1 << 18)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_PAUSE_SECONDS", 0)
+    cuts: list[int] = []
+    real_ftruncate = os.ftruncate
+    cancel = threading.Event()
+
+    def tracked_cut(fd: int, size: int) -> None:
+        cuts.append(size)
+        real_ftruncate(fd, size)
+        if len(cuts) == 3:
+            cancel.set()
+
+    monkeypatch.setattr(gu.os, "ftruncate", tracked_cut)
+
+    backups_dir = src.parent / "backups"
+    for k in range(5):
+        with closing(sqlite3.connect(src)) as db:
+            db.execute("UPDATE alembic_version SET version_num = ?", (f"v{k}",))
+            db.commit()
+        created = backups.create_sqlite_migration_backup(
+            src,
+            backups_dir=backups_dir,
+            to_revisions={f"v{k + 1}"},
+        )
+        assert created.is_dir()
+        backups.prune_state_backups(backups_dir, json_retention=None)
+
+    assert not cuts
+    discarded = [p for p in backups_dir.iterdir() if p.name.startswith(gu.DELETING_PREFIX)]
+    assert len(discarded) == 3
+    assert len([p for p in backups_dir.iterdir() if p.is_dir()]) == 2
+
+    backups.sweep_discarded(src, cancel)
+    assert len(cuts) == 3
+    assert len([p for p in backups_dir.iterdir() if p.name.startswith(gu.DELETING_PREFIX)]) == 3
+
+    backups.sweep_discarded(src)
+    assert not [p for p in backups_dir.iterdir() if p.name.startswith(gu.DELETING_PREFIX)]
+    assert src.exists()
+
+
+def test_nothing_is_unlinked_while_we_hold_it_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "x.sqlite"
+    target.write_bytes(b"a" * 5000)
+    held: set[int] = set()
+    real_open, real_close, real_unlink = os.open, os.close, Path.unlink
+
+    def tracked_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        held.add(fd)
+        return fd
+
+    def tracked_close(fd: int) -> None:
+        held.discard(fd)
+        real_close(fd)
+
+    def tracked_unlink(self: Path, *args, **kwargs):
+        assert not held, "Windows refuses to unlink a file while a handle to it is still open"
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(gu.os, "open", tracked_open)
+    monkeypatch.setattr(gu.os, "close", tracked_close)
+    monkeypatch.setattr(Path, "unlink", tracked_unlink)
+
+    assert gu.gentle_unlink(target, threshold_bytes=100, chunk_bytes=1000, pause_seconds=0) is True
+    assert not target.exists()
