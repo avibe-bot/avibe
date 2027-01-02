@@ -107,14 +107,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
   codex-wheel:
-    if: contains(github.event.head_commit.message, '[codexfirst]')
+    if: contains(github.event.head_commit.message, '[codexfirst]') || contains(github.event.head_commit.message, '[slowlist]')
     # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: f9dc129d7b1b6633352b86c7f3ed29b83b1ecdb1
+          ref: d8b1f7e2f55d60c182e2458932976f23decfa80d
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -453,6 +453,7 @@ jobs:
           if [ $R != 0 ]; then echo "== what was asked and what broke off"; cat "$RUNNER_TEMP"/work/home/.avibe/logs/vibe_remote.log* 2>/dev/null | grep -E 'finish_attempt|opencode|_log_failure|quota|Retry' | grep -v heartbeat | cut -c1-330 | head -400; fi
           exit $R
   slowlist:
+    needs: codex-wheel
     if: contains(github.event.head_commit.message, '[slowlist]')
     name: The engine offers its models late, ${{ matrix.version }}, ${{ matrix.seconds }} s
     runs-on: ubuntu-latest
@@ -460,7 +461,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [head, 3.3.1rc11]
+        version: [head]
         seconds: [95, 300]
     env:
       GH_TOKEN: ${{ github.token }}
@@ -475,7 +476,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.version }}" = head ]; then source row17/slowlist.env; for _ in $(seq 1 60); do gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D raw 2>/dev/null && break; sleep 20; done; diag/first-starts/renumber.sh raw ci
+          if [ "${{ matrix.version }}" = head ]; then gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
           else gh release download "gh-v${{ matrix.version }}" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
           W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
