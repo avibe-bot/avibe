@@ -355,15 +355,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {version: 3.3.1rc9, how: first1}
-          - {version: 3.3.1rc9, how: first2}
-          - {version: 3.3.1rc9, how: first3}
-          - {version: 3.3.1rc8, how: first1}
-          - {version: 3.3.1rc8, how: first2}
-          - {version: 3.3.1rc8, how: first3}
-          - {version: 3.3.0, how: first1}
-          - {version: 3.3.0, how: first2}
-          - {version: 3.3.0, how: first3}
+          - {version: 3.3.1rc9, how: setup}
+          - {version: 3.3.1rc8, how: setup}
+          - {version: 3.3.0, how: setup}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -381,7 +375,12 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
           sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
-          PYTHONDONTWRITEBYTECODE=1 python3 row17/together.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" ${{ matrix.how }}
+          export PYTHONDONTWRITEBYTECODE=1
+          if [ "${{ matrix.how }}" = setup ]; then
+            bad=0; for n in $(seq 1 25); do python3 row17/together.py "$RUNNER_TEMP/work$n" "$RUNNER_TEMP/v" setup > out.txt 2>&1 || { bad=$((bad + 1)); cat out.txt; }; done
+            echo "RESULT refused in $bad of 25"; exit $((bad > 0))
+          fi
+          python3 row17/together.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" ${{ matrix.how }}
   silent-import:
     if: contains(github.event.head_commit.message, '[import]')
     name: An import and a disk that is away, ${{ matrix.must }}

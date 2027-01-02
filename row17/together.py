@@ -72,6 +72,18 @@ s.until(lambda: {"vibey", "claude", "codex", "opencode"} <= {each["backend"] for
 sources = {}
 for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_responses", f"http://127.0.0.1:{PORT}/v1")):  # noqa: F821
     sources[protocol] = s.until(lambda: s.api("models/sources", dict(kind="api_key", vendor="custom", protocol=protocol, display_name=protocol, base_url=url, key=f"inert-6972-{protocol}"))["source"]["id"], 240, f"the {protocol} provider is taken")
+def explained(*asked):  # Whoever is refused while he sets it up, with the log of that moment.
+    try:
+        return plain_api(*asked)
+    except RuntimeError as error:
+        if "503" in str(error) and HOW == "setup":
+            print("REFUSED", str(error)[:300], flush=True)
+            print("\n".join("   L " + line[:420] for line in s.tail(70).splitlines()), flush=True)
+            sys.exit(1)
+        raise
+
+
+plain_api, s.api = s.api, explained
 chats = {}
 if HOW == "codex":  # Only this: several brand-new Codex chats in the same moment.
     MODELS = {"codex": MODELS["codex"]}  # noqa: F821
@@ -85,6 +97,12 @@ for backend, model in MODELS.items():  # noqa: F821
     s.api(f"models/agents/{backend}/chain?model={model}", {"hops": [{"source_id": sources["anthropic" if backend == "claude" else "openai_responses"], "model_id": model}]}, "PUT")
     for n in range(CHATS):
         chats[f"{backend.upper()}{chr(65 + n)}"] = s.api("sessions", {"project_id": None, "agent_name": agent, "model": model, "title": f"{backend} {n}"})["id"]
+
+
+if HOW == "setup":
+    print("RESULT set up without a refusal", flush=True)
+    s.stop()
+    sys.exit(0)
 
 
 def rows(name):
