@@ -310,6 +310,7 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     private let dismissSurface: () -> Bool
     private let healthStatus: () -> HealthAccountStatus
     private let openHealth: () async -> HealthAccountStatus
+    private let waitForOpenSettlement: () async -> Void
     private let sheetMethodsOnly: Bool
     /// Set by the view controller once it exists; it presents the page.
     var presentPage: ((AvibePage) async throws -> Bool)?
@@ -336,6 +337,7 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 canConnect: false
             )
         },
+        waitForOpenSettlement: @escaping () async -> Void = {},
         sheetMethodsOnly: Bool
     ) {
         self.coordinator = coordinator
@@ -343,6 +345,7 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         self.dismissSurface = dismissSurface
         self.healthStatus = healthStatus
         self.openHealth = openHealth
+        self.waitForOpenSettlement = waitForOpenSettlement
         self.sheetMethodsOnly = sheetMethodsOnly
     }
 
@@ -529,6 +532,9 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     }
                     let instance = try await coordinator
                         .selectInstanceAfterSelectionKeepingOperation(id: id)
+                    // Keep the tapped row showing "Opening" while the pre-open AI-service
+                    // discovery runs (up to 6 s on a first open), then settle cleanly.
+                    await waitForOpenSettlement()
                     reply(
                         replyHandler,
                         result: ["instance": instance.jsonObject]
@@ -693,7 +699,8 @@ final class MobileOnboardingViewController: UIViewController, WKNavigationDelega
                 syncedInstanceName: nil,
                 canConnect: false
             )
-        }
+        },
+        waitForOpenSettlement: @escaping () async -> Void = {}
     ) {
         let resourceDirectoryURL = resourceURL?.deletingLastPathComponent()
             ?? Bundle.main.resourceURL!.appendingPathComponent(
@@ -720,6 +727,7 @@ final class MobileOnboardingViewController: UIViewController, WKNavigationDelega
             dismissSurface: dismissSurface,
             healthStatus: healthStatus,
             openHealth: openHealth,
+            waitForOpenSettlement: waitForOpenSettlement,
             sheetMethodsOnly: startScreen.isSheet
         )
         webView = WKWebView(

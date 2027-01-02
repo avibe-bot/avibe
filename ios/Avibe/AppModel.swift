@@ -362,12 +362,17 @@ final class AppModel: ObservableObject {
     /// Native Apple Health sheet opened from the Account page's Apple Health row
     /// (Guideline 2.5.1).
     @Published private(set) var accountHealthSheet: HealthAccountSheetForm?
+    /// True while creating the self-initiated `health.connect` request from Account:
+    /// keeps the sheet visible with a working indicator until the request exists.
+    @Published private(set) var isAccountHealthConnecting = false
 
     let websiteDataStore: AccountWebsiteDataStore
     let aiConsentStore: any AIConsentStoring
     private let aiServiceDiscoveryOverride: (any AIServiceDiscovering)?
     private let healthAccountAPIOverride: (any HealthAccountAPIClient)?
+    private let aiConsentFirstDiscoveryTimeout: Duration
     private let aiConsentDiscoveryTimeout: Duration
+    private let accountSheetDismissDelay: Duration
     private let onAIConsentGranted: @MainActor (_ accountID: String, _ instanceID: String) async -> Void
     private let healthDataAvailableProvider: () -> Bool
     private var aiConsentTask: Task<Void, Never>?
@@ -375,9 +380,16 @@ final class AppModel: ObservableObject {
     private var aiConsentPendingOpen: (
         runtime: MobileRuntimeContext,
         loadReason: DirectPathUse.PageLoadReason?,
-        result: AIServiceDiscoveryResult
+        startURL: URL?,
+        result: AIServiceDiscoveryResult,
+        speechKeyWasAlreadyAccepted: Bool
     )?
-    private var activeAccountHealthConnectInstanceID: String?
+    /// Active Account-initiated Health connect context; kept alive until
+    /// `HealthRequestClaimHandler.handle` completes (not merely until claim handoff).
+    private var activeAccountHealthConnect: (instanceID: String, requestID: String)?
+    /// Deferred Health connect prompt draft when the user tapped Connect on Account
+    /// before that Avibe ever had a signed-in session on this phone.
+    private var pendingHealthDraft: (accountID: String, instanceID: String, origin: String, text: String)?
     private var accountHealthSheetContinuation: CheckedContinuation<HealthAccountStatus, Never>?
     private lazy var liveAIServiceDiscovery = LiveAIServiceDiscoveryClient(
         controlPlaneURL: controlPlane.baseURL,
@@ -1001,7 +1013,9 @@ final class AppModel: ObservableObject {
         deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
         aiConsentStore: (any AIConsentStoring)? = nil,
         aiServiceDiscovery: (any AIServiceDiscovering)? = nil,
+        aiConsentFirstDiscoveryTimeout: Duration = .seconds(6),
         aiConsentDiscoveryTimeout: Duration = .milliseconds(1500),
+        accountSheetDismissDelay: Duration = .milliseconds(350),
         onAIConsentGranted: (@MainActor (_ accountID: String, _ instanceID: String) async -> Void)? = nil,
         healthAccountAPI: (any HealthAccountAPIClient)? = nil,
         healthDataAvailable: (() -> Bool)? = nil,
@@ -1010,7 +1024,9 @@ final class AppModel: ObservableObject {
         self.deviceChannelEnabled = deviceChannelEnabled
         self.aiConsentStore = aiConsentStore ?? AIConsentStore(defaults: defaults)
         self.aiServiceDiscoveryOverride = aiServiceDiscovery
+        self.aiConsentFirstDiscoveryTimeout = aiConsentFirstDiscoveryTimeout
         self.aiConsentDiscoveryTimeout = aiConsentDiscoveryTimeout
+        self.accountSheetDismissDelay = accountSheetDismissDelay
         self.onAIConsentGranted = onAIConsentGranted ?? { accountID, instanceID in
             await VoiceCaptureController.shared.aiConsentGranted(accountID: accountID, instanceID: instanceID)
         }
@@ -1202,7 +1218,8 @@ final class AppModel: ObservableObject {
                 health: { [weak self] in self?.healthSync },
                 canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
                 isInFront: { UIApplication.shared.applicationState == .active },
-                approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) }
+                approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) },
+                onFinished: { [weak self] requestID in self?.finishAccountHealthClaim(requestID: requestID) }
             ))
             // Health's device moves onto the link of its instance (#4510 D7):
             // each accepted manifest there names its grant and history.
@@ -1320,7 +1337,7 @@ final class AppModel: ObservableObject {
     /// Health alert is up.
     func canPresentHealthDecision(instanceID: String) -> Bool {
         let onTargetSurface = openDeviceInstanceID == instanceID
-            || activeAccountHealthConnectInstanceID == instanceID
+            || activeAccountHealthConnect?.instanceID == instanceID
         return UIApplication.shared.applicationState == .active && onTargetSurface
             && pendingSystemSchedule == nil && healthSync?.consentInProgress != true
             && healthSync?.notice == nil
@@ -1441,7 +1458,7 @@ final class AppModel: ObservableObject {
         // primary Workbench WebView mounted for this instance), call the same
         // signed `/api/devices/self/health-approval` endpoint through the
         // signed session client.
-        if activeAccountHealthConnectInstanceID == claim.link.instanceID,
+        if activeAccountHealthConnect?.instanceID == claim.link.instanceID,
            let accountID = sessionCoordinator.settledAccountID,
            accountID == claim.link.accountID
         {
@@ -1459,7 +1476,7 @@ final class AppModel: ObservableObject {
                 displayID: displayID,
                 timeout: budget
             )
-            guard activeAccountHealthConnectInstanceID == claim.link.instanceID,
+            guard activeAccountHealthConnect?.instanceID == claim.link.instanceID,
                   deviceLink.isCurrent(claim.link)
             else {
                 return nil
@@ -1501,6 +1518,13 @@ final class AppModel: ObservableObject {
         healthAccountAPIOverride ?? liveAIServiceDiscovery
     }
 
+    /// Waits for any in-flight AI-service discovery started by `session.selectInstance`
+    /// so the tapped instance row keeps its working indicator until the consent sheet
+    /// appears or the Avibe opens.
+    func waitForAIConsentDiscovery() async {
+        await aiConsentTask?.value
+    }
+
     /// Answers the native "Before you start" consent sheet (`true` = Agree and Continue,
     /// `false` = Not Now).
     func answerAIConsent(_ accepted: Bool) {
@@ -1517,22 +1541,54 @@ final class AppModel: ObservableObject {
                 instanceID: pending.runtime.instance.id,
                 result: pending.result
             )
+            // Reading the consent sheet must not expire a notification, shortcut, or
+            // Live Activity tap that opened this Avibe.
+            if let existingPush = pendingPushOpened,
+               existingPush.accountID == pending.runtime.account.id,
+               existingPush.instanceOrigin == WebOrigin(url: pending.runtime.instance.url)?.serialized
+            {
+                let refreshed = PendingPushOpened(
+                    id: existingPush.id,
+                    accountID: existingPush.accountID,
+                    instanceOrigin: existingPush.instanceOrigin,
+                    url: existingPush.url,
+                    runtimeIdentity: runtimeIdentity + 1,
+                    createdAt: pushOpenedNow()
+                )
+                pendingPushOpened = refreshed
+                pendingPushOpenedExpiryTask?.cancel()
+                let lifetime = pushOpenedLifetime
+                pendingPushOpenedExpiryTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(lifetime))
+                    guard !Task.isCancelled else { return }
+                    self?.expirePendingPushOpened(id: refreshed.id)
+                }
+            }
             let accountID = pending.runtime.account.id
             let instanceID = pending.runtime.instance.id
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.syncVoiceConsentAfterAcceptance(
                     runtime: pending.runtime,
-                    voice: pending.result.voice
+                    voice: pending.result.voice,
+                    speechKeyWasAlreadyAccepted: pending.speechKeyWasAlreadyAccepted
                 )
                 guard self.sessionCoordinator.keepsSelectedRuntime(pending.runtime) else { return }
-                await self.onAIConsentGranted(accountID, instanceID)
-                _ = self.openRuntimeAfterAIConsent(pending.runtime, loadReason: pending.loadReason)
+                // Open the Avibe immediately; never hold the opening behind kept voice takes.
+                _ = self.openRuntimeAfterAIConsent(
+                    pending.runtime,
+                    loadReason: pending.loadReason,
+                    startURL: pending.startURL
+                )
+                Task { @MainActor [weak self] in
+                    await self?.onAIConsentGranted(accountID, instanceID)
+                }
             }
         } else {
             // Not now: nothing of that Avibe is loaded, nothing is written to the home;
             // return to the list and keep any parked voice takes intact for the next opening.
             clearPendingPushOpened()
+            pendingHealthDraft = nil
             runtimeOpenNotice = nil
             runtimeOpenAttempt = nil
             cancelRuntimeOpenTimers()
@@ -1542,38 +1598,39 @@ final class AppModel: ObservableObject {
     }
 
     /// Writes `PUT /api/asr/consent` (`{"choice":"granted"}`) once after the user says yes
-    /// and before the page loads, only while the home reports `consent: null`.
-    /// Never writes over `"declined"`, never writes when already `"granted"`, and never
-    /// writes to an older Avibe without the route.
+    /// and before the page loads:
+    /// - Sets the pending mark BEFORE the PUT so an app kill mid-PUT retries at next open.
+    /// - Writes when `consent: null`, OR when `consent: "declined"` and this sheet's speech
+    ///   row was NEW to the account (not previously accepted on this phone).
+    /// - Never writes over `"declined"` if the user had already accepted that speech key earlier
+    ///   and turned speech off in Settings.
     private func syncVoiceConsentAfterAcceptance(
         runtime: MobileRuntimeContext,
-        voice: AIVoiceObservation
+        voice: AIVoiceObservation,
+        speechKeyWasAlreadyAccepted: Bool
     ) async {
         let accountID = runtime.account.id
         let instanceID = runtime.instance.id
-        switch voice.consent {
-        case .granted:
-            aiConsentStore.markVoiceConsentWritten(accountID: accountID, instanceID: instanceID)
-            return
-        case .declined, .olderAvibe, .unavailable:
-            aiConsentStore.clearVoiceConsentPendingWrite(accountID: accountID, instanceID: instanceID)
-            return
-        case .notAsked:
-            guard voice.available, let origin = WebOrigin(url: runtime.instance.url) else {
-                return
-            }
-            let wrote = await resolvedAIServiceDiscovery().grantVoiceConsent(
-                accountID: accountID,
-                instanceID: instanceID,
-                origin: origin,
-                storeIdentifier: runtime.websiteDataStoreID,
-                timeout: .seconds(2)
-            )
-            if wrote {
+        guard voice.needsServerGrantWrite(speechKeyWasAlreadyAccepted: speechKeyWasAlreadyAccepted) else {
+            if voice.consent == .granted {
                 aiConsentStore.markVoiceConsentWritten(accountID: accountID, instanceID: instanceID)
             } else {
-                aiConsentStore.markVoiceConsentPendingWrite(accountID: accountID, instanceID: instanceID)
+                aiConsentStore.clearVoiceConsentPendingWrite(accountID: accountID, instanceID: instanceID)
             }
+            return
+        }
+        guard let origin = WebOrigin(url: runtime.instance.url) else { return }
+        // Persist the pending mark BEFORE sending the PUT so an abrupt termination cannot lose it.
+        aiConsentStore.markVoiceConsentPendingWrite(accountID: accountID, instanceID: instanceID)
+        let wrote = await resolvedAIServiceDiscovery().grantVoiceConsent(
+            accountID: accountID,
+            instanceID: instanceID,
+            origin: origin,
+            storeIdentifier: runtime.websiteDataStoreID,
+            timeout: .seconds(2)
+        )
+        if wrote {
+            aiConsentStore.markVoiceConsentWritten(accountID: accountID, instanceID: instanceID)
         }
     }
 
@@ -1595,8 +1652,9 @@ final class AppModel: ObservableObject {
                 timeout: .seconds(5)
             )
             guard !Task.isCancelled, let self else { return }
+            var effectiveResult = result
             // Retry a previously failed speech-consent write at most once per opening,
-            // and ONLY while the home still says `consent: null`. Never write over `declined`.
+            // and ONLY while the home still says `consent: null`. Never retry over `declined`.
             if self.aiConsentStore.hasPendingVoiceConsentWrite(accountID: accountID, instanceID: instanceID) {
                 switch result.voice.consent {
                 case .notAsked where result.voice.available:
@@ -1609,6 +1667,9 @@ final class AppModel: ObservableObject {
                     )
                     if wrote {
                         self.aiConsentStore.markVoiceConsentWritten(accountID: accountID, instanceID: instanceID)
+                        // Reflect the successful write so `updateLastKnownServices` does not
+                        // mistake this pre-write `consent: null` snapshot for a raised disclosure.
+                        effectiveResult = result.withVoiceConsent(.granted)
                     }
                 case .granted:
                     self.aiConsentStore.markVoiceConsentWritten(accountID: accountID, instanceID: instanceID)
@@ -1621,7 +1682,7 @@ final class AppModel: ObservableObject {
             self.aiConsentStore.updateLastKnownServices(
                 accountID: accountID,
                 instanceID: instanceID,
-                result: result
+                result: effectiveResult
             )
         }
     }
@@ -1674,6 +1735,7 @@ final class AppModel: ObservableObject {
     }
 
     func dismissAccountHealthSheet() {
+        guard !isAccountHealthConnecting else { return }
         accountHealthSheet = nil
         finishAccountHealthSheet()
     }
@@ -1684,14 +1746,24 @@ final class AppModel: ObservableObject {
         continuation.resume(returning: healthAccountStatus())
     }
 
+    private func finishAccountHealthClaim(requestID: String) {
+        guard activeAccountHealthConnect?.requestID == requestID else { return }
+        activeAccountHealthConnect = nil
+        healthSync?.setAccountPreApprovedRequestID(nil)
+        finishAccountHealthSheet()
+    }
+
     /// Called when the owner taps Allow and Continue on `HealthConsentView`
-    /// opened from the Account page.
+    /// opened from the Account page. Keeps the sheet up with a working button
+    /// until the request exists on the home (or falls back to opening the Avibe).
     func confirmAccountHealthConnect() {
-        guard case .ownerNotConnected(let target, _) = accountHealthSheet else {
+        guard !isAccountHealthConnecting,
+              case .ownerNotConnected(let target, _) = accountHealthSheet
+        else {
             dismissAccountHealthSheet()
             return
         }
-        accountHealthSheet = nil
+        isAccountHealthConnecting = true
         Task { @MainActor [weak self] in
             await self?.runAccountHealthConnect(target: target)
         }
@@ -1699,6 +1771,8 @@ final class AppModel: ObservableObject {
 
     private func runAccountHealthConnect(target: HealthConnectionTarget) async {
         guard let origin = WebOrigin.parseConfigured(target.origin) else {
+            isAccountHealthConnecting = false
+            accountHealthSheet = nil
             healthSync?.notice = "health.connection_failed"
             finishAccountHealthSheet()
             return
@@ -1709,49 +1783,134 @@ final class AppModel: ObservableObject {
             origin: origin,
             storeIdentifier: websiteDataStore.identifier
         )
+        // A phone only acquires its device link after opening an Avibe at least once.
+        // If this phone has no device link yet (e.g. sign-in straight to Account > Apple Health),
+        // open that Avibe with the connect prompt ready in the composer rather than failing.
+        if deviceLink.use(accountID: target.accountID, instanceID: target.instanceID) == nil {
+            await openAvibeForHealthDraft(target: target, voiceTarget: voiceTarget)
+            return
+        }
+
         let outcome = await resolvedHealthAccountAPI().requestSelfHealthConnect(
             target: voiceTarget,
             timeout: 10
         )
         switch outcome {
         case .request(let requestID):
-            activeAccountHealthConnectInstanceID = target.instanceID
-            healthSync?.setAccountPreApprovedRequestID(requestID)
-            defer {
-                activeAccountHealthConnectInstanceID = nil
-                healthSync?.setAccountPreApprovedRequestID(nil)
-                finishAccountHealthSheet()
+            isAccountHealthConnecting = false
+            accountHealthSheet = nil
+            // If Account is presented over a live runtime, dismiss the Account sheet
+            // so HealthConsentHost on RootView is never blocked if a second sheet
+            // (replacing another phone) or Apple's HealthKit sheet needs to present.
+            var dismissedCoveringSheet = false
+            if case .accountOverBrowser = route {
+                _ = returnToRuntime()
+                dismissedCoveringSheet = true
             }
-            _ = await deviceRequests.claimExact(
+            if accountSheetDismissDelay > .zero {
+                try? await Task.sleep(for: dismissedCoveringSheet ? accountSheetDismissDelay : .milliseconds(150))
+            }
+            // Keep `activeAccountHealthConnect` alive until `HealthRequestClaimHandler.handle`
+            // finishes (`finishAccountHealthClaim`), not merely until `claimExact` hands off.
+            activeAccountHealthConnect = (instanceID: target.instanceID, requestID: requestID)
+            healthSync?.setAccountPreApprovedRequestID(requestID)
+            let opened = await deviceRequests.claimExact(
                 requestID: requestID,
                 instanceID: target.instanceID,
                 operation: .healthConnect,
                 target: (target.accountID, target.origin),
                 stillWanted: { [weak self] in
-                    self?.activeAccountHealthConnectInstanceID == target.instanceID
+                    self?.activeAccountHealthConnect?.requestID == requestID
                 },
                 userInitiated: true
             )
+            if !opened, activeAccountHealthConnect?.requestID == requestID {
+                activeAccountHealthConnect = nil
+                healthSync?.setAccountPreApprovedRequestID(nil)
+                finishAccountHealthSheet()
+            }
         case .alreadyConnected:
+            isAccountHealthConnecting = false
+            accountHealthSheet = nil
             finishAccountHealthSheet()
-        case .olderHome:
-            // An older home without `/api/devices/self/health-connect`: stage the
-            // connect sentence in the main Bot's composer draft (never sent) and
-            // open the main Bot's conversation.
-            _ = await resolvedHealthAccountAPI().stageMainBotHealthDraft(
-                target: voiceTarget,
-                text: HealthDraftStaging.localizedConnectPrompt(),
-                timeout: 8
-            )
-            finishAccountHealthSheet()
-            _ = openInstance(
-                accountID: target.accountID,
-                instanceOrigin: target.origin,
-                path: OpenMainBotIntent.path
-            )
-        case .signInRequired, .forbidden, .unavailable:
+        case .olderHome, .signInRequired:
+            await openAvibeForHealthDraft(target: target, voiceTarget: voiceTarget)
+        case .unavailable(let code) where code == "device_unavailable"
+            || code == "instance_not_eligible"
+            || code == "device_not_linked"
+            || code == "device_channel_not_ready":
+            await openAvibeForHealthDraft(target: target, voiceTarget: voiceTarget)
+        case .forbidden, .unavailable:
+            isAccountHealthConnecting = false
+            accountHealthSheet = nil
             healthSync?.notice = "health.connection_failed"
             finishAccountHealthSheet()
+        }
+    }
+
+    private func openAvibeForHealthDraft(
+        target: HealthConnectionTarget,
+        voiceTarget: VoiceCaptureTarget
+    ) async {
+        let promptText = HealthDraftStaging.localizedConnectPrompt()
+        let staged = await resolvedHealthAccountAPI().stageMainBotHealthDraft(
+            target: voiceTarget,
+            text: promptText,
+            timeout: 8
+        )
+        isAccountHealthConnecting = false
+        accountHealthSheet = nil
+        if !staged {
+            // No instance session yet (first open): stage the draft once the Avibe loads.
+            pendingHealthDraft = (
+                accountID: target.accountID,
+                instanceID: target.instanceID,
+                origin: target.origin,
+                text: promptText
+            )
+        }
+        finishAccountHealthSheet()
+        _ = openInstance(
+            accountID: target.accountID,
+            instanceOrigin: target.origin,
+            path: OpenMainBotIntent.path
+        )
+    }
+
+    private func flushPendingHealthDraftIfNeeded(for runtime: MobileRuntimeContext) {
+        guard let draft = pendingHealthDraft,
+              draft.accountID == runtime.account.id,
+              draft.instanceID == runtime.instance.id,
+              let origin = WebOrigin.parseConfigured(draft.origin)
+        else {
+            return
+        }
+        pendingHealthDraft = nil
+        let voiceTarget = VoiceCaptureTarget(
+            accountID: draft.accountID,
+            instanceID: draft.instanceID,
+            origin: origin,
+            storeIdentifier: runtime.websiteDataStoreID
+        )
+        let api = resolvedHealthAccountAPI()
+        Task { @MainActor [weak self] in
+            guard await api.stageMainBotHealthDraft(
+                target: voiceTarget,
+                text: draft.text,
+                timeout: 8
+            ) else {
+                return
+            }
+            guard let self,
+                  case .browser(let active) = self.route,
+                  active == runtime
+            else {
+                return
+            }
+            self.runtimeController?.deliverPushOpened(
+                id: UUID().uuidString,
+                path: OpenMainBotIntent.path
+            )
         }
     }
 
@@ -3937,6 +4096,7 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
             didFinishRuntimeLoading()
+            flushPendingHealthDraftIfNeeded(for: runtime)
         case .handedOff:
             guard attempt.phase != .documentLoaded,
                   attempt.phase != .failed,
@@ -4133,11 +4293,9 @@ final class AppModel: ObservableObject {
             else {
                 return
             }
-            // For this reopen's attempt only: an open that never reaches
-            // its first load leaves nothing for a later one.
-            if self.openRuntime(runtime), let url {
-                self.runtimeStartURL = (runtime, self.runtimeIdentity, url)
-            }
+            // Pass `url` into `openRuntime` so `runtimeStartURL` is bound to
+            // the attempt's real identity even if the AI-consent gate pauses first.
+            _ = self.openRuntime(runtime, startURL: url)
         }
     }
 
@@ -4825,7 +4983,8 @@ final class AppModel: ObservableObject {
     @discardableResult
     private func openRuntime(
         _ runtime: MobileRuntimeContext,
-        loadReason: DirectPathUse.PageLoadReason? = nil
+        loadReason: DirectPathUse.PageLoadReason? = nil,
+        startURL: URL? = nil
     ) -> Bool {
         // The open path asks `keepsSelectedRuntime`: a push update the open
         // itself starts (or any selection-keeping request) does not end it;
@@ -4860,27 +5019,35 @@ final class AppModel: ObservableObject {
             aiConsentTask = nil
             aiConsentPendingOpen = nil
             aiConsentPrompt = nil
-            let opened = openRuntimeAfterAIConsent(runtime, loadReason: loadReason)
+            let opened = openRuntimeAfterAIConsent(
+                runtime,
+                loadReason: loadReason,
+                startURL: startURL
+            )
             if opened {
                 refreshAIServicesInBackground(for: runtime)
             }
             return opened
         }
-        // Gate path: fetch this Avibe's AI service names without showing an
-        // empty page over the list. Nothing of the Avibe's Workbench is loaded
-        // until every service on it has consent under this account.
+        // Gate path: fetch this Avibe's AI & speech service names without showing
+        // an empty page over the list. Fail closed if the URL has no valid origin.
         aiConsentTask?.cancel()
         aiConsentPendingOpen = nil
         aiConsentPrompt = nil
         guard let origin = WebOrigin(url: runtime.instance.url) else {
-            return openRuntimeAfterAIConsent(runtime, loadReason: loadReason)
+            clearPendingPushOpened()
+            stopRuntime()
+            route = .onboarding(.instances)
+            return false
         }
         let discovery = resolvedAIServiceDiscovery()
-        let timeout = aiConsentDiscoveryTimeout
         let accountID = runtime.account.id
         let instanceID = runtime.instance.id
         let instanceName = runtime.instance.name
         let storeID = runtime.websiteDataStoreID
+        let timeout = aiConsentStore.lastKnownServices(accountID: accountID, instanceID: instanceID) == nil
+            ? aiConsentFirstDiscoveryTimeout
+            : aiConsentDiscoveryTimeout
         let prepareRouteClosure: (@MainActor () async -> Void)? = directPathController.map { controller in
             { [weak self] in
                 guard let self, self.sessionCoordinator.keepsSelectedRuntime(runtime) else { return }
@@ -4890,7 +5057,7 @@ final class AppModel: ObservableObject {
             }
         }
         aiConsentTask = Task { @MainActor [weak self] in
-            let result = await discovery.discover(
+            let rawResult = await discovery.discover(
                 accountID: accountID,
                 instanceID: instanceID,
                 origin: origin,
@@ -4905,6 +5072,10 @@ final class AppModel: ObservableObject {
                 return
             }
             self.aiConsentTask = nil
+            let acceptedBefore = self.aiConsentStore.acceptedKeys(forAccount: accountID)
+            let result = rawResult.resolvedForAccount(acceptedKeys: acceptedBefore, instanceID: instanceID)
+            let speechKeyAlreadyAccepted = result.voice.speechServiceKey(instanceID: instanceID)
+                .map { acceptedBefore.contains($0) } ?? false
             if !self.aiConsentStore.needsConsent(
                 accountID: accountID,
                 instanceID: instanceID,
@@ -4918,24 +5089,41 @@ final class AppModel: ObservableObject {
                 // If this account already accepted the speech service on another Avibe
                 // (or a previous write failed) and this home reports `consent: null`,
                 // write the grant once before loading the page.
-                if result.voice.needsServerGrantWrite
+                if result.voice.isServerNotAsked
                     && !self.aiConsentStore.wasVoiceConsentWritten(accountID: accountID, instanceID: instanceID)
                 {
-                    await self.syncVoiceConsentAfterAcceptance(runtime: runtime, voice: result.voice)
+                    await self.syncVoiceConsentAfterAcceptance(
+                        runtime: runtime,
+                        voice: result.voice,
+                        speechKeyWasAlreadyAccepted: speechKeyAlreadyAccepted
+                    )
                     guard !Task.isCancelled, self.sessionCoordinator.keepsSelectedRuntime(runtime) else {
                         return
                     }
                 } else if result.voice.consent == .declined {
                     self.aiConsentStore.clearVoiceConsentPendingWrite(accountID: accountID, instanceID: instanceID)
                 }
-                _ = self.openRuntimeAfterAIConsent(runtime, loadReason: loadReason)
+                _ = self.openRuntimeAfterAIConsent(
+                    runtime,
+                    loadReason: loadReason,
+                    startURL: startURL
+                )
+                Task { @MainActor [weak self] in
+                    await self?.onAIConsentGranted(accountID, instanceID)
+                }
                 return
             }
             // Keep the list behind the sheet rather than a blank loading view.
             if self.route == .loading {
                 self.route = .onboarding(.instances)
             }
-            self.aiConsentPendingOpen = (runtime: runtime, loadReason: loadReason, result: result)
+            self.aiConsentPendingOpen = (
+                runtime: runtime,
+                loadReason: loadReason,
+                startURL: startURL,
+                result: result,
+                speechKeyWasAlreadyAccepted: speechKeyAlreadyAccepted
+            )
             self.aiConsentPrompt = AIConsentPrompt(
                 id: UUID(),
                 accountID: accountID,
@@ -4950,7 +5138,8 @@ final class AppModel: ObservableObject {
     @discardableResult
     private func openRuntimeAfterAIConsent(
         _ runtime: MobileRuntimeContext,
-        loadReason: DirectPathUse.PageLoadReason? = nil
+        loadReason: DirectPathUse.PageLoadReason? = nil,
+        startURL: URL? = nil
     ) -> Bool {
         guard sessionCoordinator.keepsSelectedRuntime(runtime) else {
             return false
@@ -4985,6 +5174,9 @@ final class AppModel: ObservableObject {
             for: runtime,
             phase: directPathController == nil ? .connecting : .preparingRoute
         )
+        if let startURL {
+            runtimeStartURL = (runtime, identity, startURL)
+        }
         let resolvedLoadReason: DirectPathUse.PageLoadReason
         if !hasOpenedFirstRuntime {
             hasOpenedFirstRuntime = true
@@ -6103,8 +6295,11 @@ final class AppModel: ObservableObject {
         aiConsentBackgroundRefreshTask = nil
         aiConsentPendingOpen = nil
         aiConsentPrompt = nil
-        activeAccountHealthConnectInstanceID = nil
+        activeAccountHealthConnect = nil
+        pendingHealthDraft = nil
+        isAccountHealthConnecting = false
         accountHealthSheet = nil
+        healthSync?.setAccountPreApprovedRequestID(nil)
         finishAccountHealthSheet()
         // An account change ends a claimed confirmation too.
         invalidatePendingSystemSchedule(includingClaims: true)

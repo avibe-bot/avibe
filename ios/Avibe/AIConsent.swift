@@ -31,23 +31,62 @@ struct AIVoiceObservation: Codable, Equatable, Sendable {
         instanceKind: .unknown
     )
 
-    /// True when the sheet should include the speech service row and mention voice.
-    /// Unavailable, viewer 403, older Avibes (which ask in the page as today), and
-    /// accounts that explicitly declined speech in Settings omit the speech row.
-    var showsSpeechRow: Bool {
+    /// True when the speech row should appear for an account whose previously accepted keys are
+    /// `acceptedKeys` on `instanceID`.
+    /// - Unavailable, viewer 403, or older Avibes (which ask in the page as today) omit it.
+    /// - `.notAsked` and `.granted` include it.
+    /// - `.declined` includes it ONLY when this speech service's key was NOT accepted before
+    ///   (Product 86598: who once said no and now says yes here has speech on; who already
+    ///   accepted here and later turned speech off in Settings keeps it off).
+    func showsSpeechRow(acceptedKeys: Set<String> = [], instanceID: String = "") -> Bool {
         guard available else { return false }
         switch consent {
         case .notAsked, .granted:
             return true
-        case .declined, .olderAvibe, .unavailable:
+        case .declined:
+            guard let key = speechServiceKey(instanceID: instanceID) else { return false }
+            return !acceptedKeys.contains(key)
+        case .olderAvibe, .unavailable:
             return false
         }
     }
 
+    /// Stable consent key for this observation's speech service (personal stays per account;
+    /// organization is scoped by `instanceID`).
+    func speechServiceKey(instanceID: String) -> String? {
+        guard available else { return nil }
+        switch consent {
+        case .olderAvibe, .unavailable:
+            return nil
+        case .notAsked, .granted, .declined:
+            switch instanceKind {
+            case .personal:
+                return AIServiceEntry.personalSpeech().key
+            case .organization, .unknown:
+                return AIServiceEntry.organizationSpeech(instanceID: instanceID).key
+            }
+        }
+    }
+
     /// True when accepting the sheet should write `PUT /api/asr/consent` (`{"choice":"granted"}`).
-    /// Never writes over `"declined"`, never writes when already `"granted"`, and never
-    /// writes to an older Avibe without the route.
-    var needsServerGrantWrite: Bool {
+    /// - Always true for `.notAsked`.
+    /// - True for `.declined` ONLY when this speech service's key was NOT accepted before.
+    /// - Never true for `.granted`, `.olderAvibe`, or `.unavailable`.
+    func needsServerGrantWrite(speechKeyWasAlreadyAccepted: Bool = false) -> Bool {
+        guard available else { return false }
+        switch consent {
+        case .notAsked:
+            return true
+        case .declined:
+            return !speechKeyWasAlreadyAccepted
+        case .granted, .olderAvibe, .unavailable:
+            return false
+        }
+    }
+
+    /// True only when the home explicitly reports `consent: null` (used for background retry
+    /// and raised-disclosure detection; background retry NEVER writes over `.declined`).
+    var isServerNotAsked: Bool {
         available && consent == .notAsked
     }
 }
@@ -61,12 +100,13 @@ struct AIServiceEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     /// Stable deduplication and consent-storage identity:
-    /// - `"vendor:<canonical>"` for a known official AI maker
-    /// - `"custom:<lowercased sanitized display_name>"` for an owner-named relay/source
-    /// - `"speech:alibaba_model_studio"` or `"speech:organization"` for speech services
-    /// - `"fallback:<instanceID>"` for "or another service set up on this Avibe"
+    /// - `"vendor:<canonical>"` for a known official AI maker (per account)
+    /// - `"custom:<instanceID>:<lowercased sanitized display_name>"` for an owner-named relay/source (per Avibe)
+    /// - `"speech:alibaba_model_studio"` for personal speech (per account)
+    /// - `"speech:organization:<instanceID>"` for organization speech (per Avibe)
+    /// - `"fallback:<instanceID>"` for "or another service set up on this Avibe" (per Avibe)
     let key: String
-    /// Human-readable display name for model/relay rows; localized via `kind` for speech/other.
+    /// Human-readable display name for model/relay rows; localized via `role`/`isOrganizationSpeech` for speech/other.
     let displayName: String
     /// Canonical lowercase vendor identifier when a brand mark is known.
     let vendorID: String?
@@ -103,9 +143,9 @@ struct AIServiceEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
         )
     }
 
-    static func custom(displayName: String) -> AIServiceEntry {
+    static func custom(displayName: String, instanceID: String) -> AIServiceEntry {
         AIServiceEntry(
-            key: "custom:\(displayName.lowercased())",
+            key: "custom:\(instanceID):\(displayName.lowercased())",
             displayName: displayName,
             vendorID: nil,
             role: .model
@@ -123,9 +163,9 @@ struct AIServiceEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
         )
     }
 
-    static func organizationSpeech() -> AIServiceEntry {
+    static func organizationSpeech(instanceID: String) -> AIServiceEntry {
         AIServiceEntry(
-            key: "speech:organization",
+            key: "speech:organization:\(instanceID)",
             displayName: "organization",
             vendorID: nil,
             role: .speech,
@@ -151,20 +191,69 @@ struct AIServiceDiscoveryResult: Equatable, Sendable {
     /// True only when neither model list could be read (timeout, network error, viewer 403),
     /// so the three-maker fallback list was substituted.
     let usedFallback: Bool
+    /// True only when BOTH `GET /api/models/sources` and `GET /api/models/agents` answered.
+    /// Background refresh only replaces `lastKnownServices` when `isComplete` is true so a
+    /// partial hiccup never inserts `fallback:<instance>` and breaks cached consent / side button.
+    let isComplete: Bool
     let voice: AIVoiceObservation
 
     init(
         services: [AIServiceEntry],
         usedFallback: Bool,
+        isComplete: Bool? = nil,
         voice: AIVoiceObservation = .unavailable
     ) {
         self.services = services
         self.usedFallback = usedFallback
+        self.isComplete = isComplete ?? !usedFallback
         self.voice = voice
     }
 
     var includesSpeech: Bool {
         services.contains { $0.role == .speech }
+    }
+
+    /// Returns a copy adjusted for `acceptedKeys` on `instanceID`: if the home reports
+    /// `voice.consent == .declined` and this account has NOT previously accepted the speech key,
+    /// appends the speech row (at the end) so accepting the sheet turns speech on. If the account
+    /// already accepted the speech key earlier and turned it off in Settings, leaves speech out.
+    func resolvedForAccount(
+        acceptedKeys: Set<String>,
+        instanceID: String
+    ) -> AIServiceDiscoveryResult {
+        guard voice.available, voice.consent == .declined else {
+            return self
+        }
+        let showsSpeech = voice.showsSpeechRow(acceptedKeys: acceptedKeys, instanceID: instanceID)
+        var updated = services.filter { $0.role != .speech }
+        if showsSpeech,
+           let entry = AIServiceDiscoveryParser.speechEntry(
+               for: voice,
+               instanceID: instanceID,
+               acceptedKeys: acceptedKeys
+           )
+        {
+            updated.append(entry)
+        }
+        return AIServiceDiscoveryResult(
+            services: updated,
+            usedFallback: usedFallback,
+            isComplete: isComplete,
+            voice: voice
+        )
+    }
+
+    func withVoiceConsent(_ consent: ServerVoiceConsentState) -> AIServiceDiscoveryResult {
+        AIServiceDiscoveryResult(
+            services: services,
+            usedFallback: usedFallback,
+            isComplete: isComplete,
+            voice: AIVoiceObservation(
+                available: voice.available,
+                consent: consent,
+                instanceKind: voice.instanceKind
+            )
+        )
     }
 }
 
@@ -184,7 +273,7 @@ struct AIConsentPrompt: Identifiable, Equatable, Sendable {
 /// Parses `GET /api/models/sources`, `GET /api/models/agents`, `GET /api/asr/status`, and
 /// `GET /api/session` into the exact list of AI & speech services shown on the consent sheet.
 ///
-/// Disclosure rules (Product 85992, iOS lead 85986 & 85995, Gate Deputy 84962):
+/// Disclosure rules (Product 85992, iOS lead 85986/85995/86131/86598, Gate Deputy 84962):
 /// - Official vendor sources (empty `base_url` OR `base_url` matching that vendor's official
 ///   host) show the maker name.
 /// - Custom or relay sources (non-official `base_url` or `vendor == "custom"`) show sanitized
@@ -193,15 +282,14 @@ struct AIConsentPrompt: Identifiable, Equatable, Sendable {
 ///   appends "or another service set up on this Avibe".
 /// - Direct-mode backends with `cli_present != true` are skipped.
 /// - Direct-mode `claude`, `codex`, and `antigravity` name the service behind the backend
-///   (Anthropic, OpenAI, Google), never the model makers in their catalog (a Claude model
-///   served through Antigravity goes to Google, not Anthropic).
+///   (Anthropic, OpenAI, Google), never the model makers in their catalog.
 /// - Direct-mode open backends (e.g. `opencode`) inspect `catalog_models[].models_dev_id`;
 ///   any model whose maker is not in our table sets `needsOther`.
-/// - When either `sources` or `agents` could not be read, `needsOther` is set.
+/// - When either `sources` or `agents` could not be read, `needsOther` is set and `isComplete` is false.
 /// - When both lists were read and nothing is connected, show only "other services" (plus the
 ///   speech row if available) — never invent the three makers.
-/// - When neither list could be read, return Anthropic, OpenAI, Google, plus "other services"
-///   (and the speech row if available).
+/// - Order: models, then "or another service set up on this Avibe" (if applicable), then the
+///   speech service LAST.
 enum AIServiceDiscoveryParser {
     private static let majorOrder: [String: Int] = [
         "anthropic": 0,
@@ -308,7 +396,8 @@ enum AIServiceDiscoveryParser {
 
     static func fallback(
         instanceID: String,
-        voice: AIVoiceObservation = .unavailable
+        voice: AIVoiceObservation = .unavailable,
+        acceptedKeys: Set<String> = []
     ) -> AIServiceDiscoveryResult {
         var services: [AIServiceEntry] = [
             .vendor("anthropic", displayName: "Anthropic"),
@@ -316,25 +405,30 @@ enum AIServiceDiscoveryParser {
             .vendor("google", displayName: "Google"),
             .otherServices(instanceID: instanceID),
         ]
-        if let speech = speechEntry(for: voice) {
+        if let speech = speechEntry(for: voice, instanceID: instanceID, acceptedKeys: acceptedKeys) {
             services.append(speech)
         }
         return AIServiceDiscoveryResult(
             services: services,
             usedFallback: true,
+            isComplete: false,
             voice: voice
         )
     }
 
-    static func speechEntry(for voice: AIVoiceObservation) -> AIServiceEntry? {
-        guard voice.showsSpeechRow else { return nil }
+    static func speechEntry(
+        for voice: AIVoiceObservation,
+        instanceID: String,
+        acceptedKeys: Set<String> = []
+    ) -> AIServiceEntry? {
+        guard voice.showsSpeechRow(acceptedKeys: acceptedKeys, instanceID: instanceID) else {
+            return nil
+        }
         switch voice.instanceKind {
         case .personal:
             return .personalSpeech()
         case .organization, .unknown:
-            // When `instance_kind` is `"organization"` (or unreadable from `/api/session`),
-            // never claim Alibaba Cloud Model Studio.
-            return .organizationSpeech()
+            return .organizationSpeech(instanceID: instanceID)
         }
     }
 
@@ -408,7 +502,8 @@ enum AIServiceDiscoveryParser {
         sourcesData: Data?,
         agentsData: Data?,
         instanceID: String,
-        voice: AIVoiceObservation = .unavailable
+        voice: AIVoiceObservation = .unavailable,
+        acceptedKeys: Set<String> = []
     ) -> AIServiceDiscoveryResult {
         var byKey: [String: AIServiceEntry] = [:]
         var needsOther = false
@@ -446,16 +541,15 @@ enum AIServiceDiscoveryParser {
                     byKey[entry.key] = entry
                 } else {
                     // Custom source or non-official relay: display_name alone; never base_url,
-                    // account_label, or billing/plan.
+                    // account_label, or billing/plan. Keyed by instanceID so the same name on
+                    // another owner's Avibe asks again.
                     if let displayName {
-                        let entry = AIServiceEntry.custom(displayName: displayName)
+                        let entry = AIServiceEntry.custom(displayName: displayName, instanceID: instanceID)
                         byKey[entry.key] = entry
                     } else if let maker {
-                        // Unnamed source with a known vendor falls back to its maker.
                         let entry = AIServiceEntry.vendor(maker.id, displayName: maker.name)
                         byKey[entry.key] = entry
                     } else {
-                        // Unnamed custom source: never show its address.
                         needsOther = true
                     }
                 }
@@ -479,8 +573,7 @@ enum AIServiceDiscoveryParser {
                     // A direct backend with cli_present == false has nothing installed; skip it.
                     guard cliPresent else { continue }
                     // Direct claude, codex, and antigravity name the service behind the backend,
-                    // not the maker of each model in their catalog (e.g. Claude through
-                    // Antigravity goes to Google, not Anthropic).
+                    // not the maker of each model in their catalog.
                     if let fixedMaker = directBackendMaker[backend] {
                         let entry = AIServiceEntry.vendor(fixedMaker.id, displayName: fixedMaker.name)
                         byKey[entry.key] = entry
@@ -495,7 +588,6 @@ enum AIServiceDiscoveryParser {
                                 let entry = AIServiceEntry.vendor(maker.id, displayName: maker.name)
                                 byKey[entry.key] = entry
                             } else {
-                                // Unrecognized direct model maker: never drop silently.
                                 needsOther = true
                             }
                         }
@@ -503,8 +595,6 @@ enum AIServiceDiscoveryParser {
                         needsOther = true
                     }
                 } else if !sourcesParsed {
-                    // Partial read where `sources` could not be read: inspect Hub catalog_models
-                    // as a best-effort list (`needsOther` is also set below).
                     if let models = agent["catalog_models"] as? [[String: Any]] {
                         for model in models {
                             let devID = model["models_dev_id"] as? String
@@ -519,19 +609,15 @@ enum AIServiceDiscoveryParser {
             }
         }
 
-        // Neither endpoint answered: return the three-maker fallback + speech (if any) + other.
+        // Neither endpoint answered: return the three-maker fallback + other + speech LAST.
         if !sourcesParsed && !agentsParsed {
-            return fallback(instanceID: instanceID, voice: voice)
+            return fallback(instanceID: instanceID, voice: voice, acceptedKeys: acceptedKeys)
         }
 
-        // Partial read (either `sources` or `agents` could not be read): append "other services"
-        // so direct backends or relays from the unread list are never silently omitted.
-        if !sourcesParsed || !agentsParsed {
+        let isComplete = sourcesParsed && agentsParsed
+        if !isComplete {
             needsOther = true
         }
-
-        // Both lists read cleanly, and nothing is connected: do NOT invent the three makers;
-        // show only "other services" (and the speech row if available).
         if byKey.isEmpty {
             needsOther = true
         }
@@ -553,12 +639,13 @@ enum AIServiceDiscoveryParser {
         if needsOther {
             ordered.append(.otherServices(instanceID: instanceID))
         }
-        if let speech = speechEntry(for: voice) {
+        if let speech = speechEntry(for: voice, instanceID: instanceID, acceptedKeys: acceptedKeys) {
             ordered.append(speech)
         }
         return AIServiceDiscoveryResult(
             services: ordered,
             usedFallback: false,
+            isComplete: isComplete,
             voice: voice
         )
     }
@@ -567,18 +654,16 @@ enum AIServiceDiscoveryParser {
 /// Persistence boundary for per-account AI-service consent, per-instance last-known services,
 /// and per-instance speech-consent write state.
 protocol AIConsentStoring: AnyObject {
+    func acceptedKeys(forAccount accountID: String) -> Set<String>
+    func lastKnownServices(accountID: String, instanceID: String) -> [AIServiceEntry]?
     func needsConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) -> Bool
     func hasCachedConsent(accountID: String, instanceID: String) -> Bool
     func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult)
     func updateLastKnownServices(accountID: String, instanceID: String, result: AIServiceDiscoveryResult)
     func noteAlreadyConsented(accountID: String, instanceID: String, result: AIServiceDiscoveryResult)
 
-    /// Records that `PUT /api/asr/consent` (`{"choice":"granted"}`) succeeded for this Avibe.
     func markVoiceConsentWritten(accountID: String, instanceID: String)
-    /// Records that `PUT /api/asr/consent` failed after user accepted; retry once at next open
-    /// only while the home still says `consent: null`.
     func markVoiceConsentPendingWrite(accountID: String, instanceID: String)
-    /// Clears a pending retry (e.g. when the home now says `"granted"` or `"declined"`).
     func clearVoiceConsentPendingWrite(accountID: String, instanceID: String)
     func hasPendingVoiceConsentWrite(accountID: String, instanceID: String) -> Bool
     func wasVoiceConsentWritten(accountID: String, instanceID: String) -> Bool
@@ -617,15 +702,17 @@ final class AIConsentStore: AIConsentStoring {
     }
 
     func needsConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) -> Bool {
-        if needsConsent(accountID: accountID, services: result.services) {
+        let accepted = acceptedKeys(forAccount: accountID)
+        let resolved = result.resolvedForAccount(acceptedKeys: accepted, instanceID: instanceID)
+        if needsConsent(accountID: accountID, services: resolved.services) {
             return true
         }
         // The App's voice consent was previously written to this home, yet the home now reports
         // `consent: null` again — its disclosure revision was raised. Ask once more.
-        if result.voice.needsServerGrantWrite && wasVoiceConsentWritten(accountID: accountID, instanceID: instanceID) {
+        if resolved.voice.isServerNotAsked && wasVoiceConsentWritten(accountID: accountID, instanceID: instanceID) {
             return true
         }
-        if isVoiceDisclosureRaised(accountID: accountID, instanceID: instanceID) && result.includesSpeech {
+        if isVoiceDisclosureRaised(accountID: accountID, instanceID: instanceID) && resolved.includesSpeech {
             return true
         }
         return false
@@ -642,8 +729,6 @@ final class AIConsentStore: AIConsentStoring {
         return list
     }
 
-    /// True when this Avibe has a previously recorded service list, every service on it has
-    /// already been accepted by `accountID`, and the home's voice disclosure has not been raised.
     func hasCachedConsent(accountID: String, instanceID: String) -> Bool {
         guard !isVoiceDisclosureRaised(accountID: accountID, instanceID: instanceID),
               let known = lastKnownServices(accountID: accountID, instanceID: instanceID)
@@ -653,7 +738,6 @@ final class AIConsentStore: AIConsentStoring {
         return !needsConsent(accountID: accountID, services: known)
     }
 
-    /// Records the user's explicit acceptance of all services shown for `(accountID, instanceID)`.
     func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {
         var acceptedMap = (defaults.dictionary(forKey: Self.acceptedServicesKey) as? [String: [String]]) ?? [:]
         var keys = Set(acceptedMap[accountID] ?? [])
@@ -667,20 +751,19 @@ final class AIConsentStore: AIConsentStoring {
     }
 
     /// Updates the cached service list after a quiet background refresh.
-    /// Never overwrites a known list with a transient fallback result.
-    /// Also notices when a home whose voice consent was previously written now says `consent: null`
-    /// (disclosure revision raised) so the next opening asks once more.
+    /// Saves ONLY when BOTH `sources` and `agents` answered (`result.isComplete && !result.usedFallback`),
+    /// so a partial hiccup never inserts `fallback:<instance>` and revokes the cached fast path / side button.
     func updateLastKnownServices(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {
-        if result.voice.needsServerGrantWrite && wasVoiceConsentWritten(accountID: accountID, instanceID: instanceID) {
+        if result.voice.isServerNotAsked && wasVoiceConsentWritten(accountID: accountID, instanceID: instanceID) {
             setFlag(true, forKey: Self.voiceDisclosureRaisedKey, accountID: accountID, instanceID: instanceID)
             setFlag(false, forKey: Self.voiceWrittenKey, accountID: accountID, instanceID: instanceID)
         }
-        guard !result.usedFallback, !result.services.isEmpty else { return }
-        saveLastKnown(accountID: accountID, instanceID: instanceID, services: result.services)
+        guard result.isComplete, !result.usedFallback, !result.services.isEmpty else { return }
+        let accepted = acceptedKeys(forAccount: accountID)
+        let resolved = result.resolvedForAccount(acceptedKeys: accepted, instanceID: instanceID)
+        saveLastKnown(accountID: accountID, instanceID: instanceID, services: resolved.services)
     }
 
-    /// Records the last-known services when all of them were already consented on another Avibe
-    /// under the same account, so subsequent opens of this Avibe take the zero-latency fast path.
     func noteAlreadyConsented(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {
         guard !result.services.isEmpty else { return }
         saveLastKnown(accountID: accountID, instanceID: instanceID, services: result.services)

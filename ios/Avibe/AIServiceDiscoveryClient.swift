@@ -173,71 +173,54 @@ final class LiveAIServiceDiscoveryClient: AIServiceDiscovering, HealthAccountAPI
         target: VoiceCaptureTarget,
         deadline: ContinuousClock.Instant
     ) async -> FetchAttempt {
+        let remaining = ContinuousClock.now.duration(to: deadline)
         let remainingSeconds = Self.remainingSeconds(until: deadline)
-        guard remainingSeconds > 0.1 else { return .failed }
+        guard remaining > .milliseconds(100), remainingSeconds > 0.1 else { return .failed }
 
         let client = VoiceCaptureInstanceClient(target: target)
+        // Strictly enforce the discovery deadline by closing the underlying
+        // WebView client (which immediately cancels any pending load continuation
+        // and stops navigation rather than waiting for WebKit's 10 s timeout).
+        let deadlineTimer = Task { @MainActor in
+            try? await Task.sleep(for: remaining)
+            guard !Task.isCancelled else { return }
+            client.close()
+        }
         defer {
+            deadlineTimer.cancel()
             if let barrier = client.releaseBarrier {
                 onReleaseBarrier(barrier)
             }
             client.close()
         }
 
-        let sourcesResponse = try? await Self.withDeadline(deadline) {
-            try await client.request("GET", "/api/models/sources", deadline: remainingSeconds)
-        }
-        if let sourcesResponse, sourcesResponse.redirected || sourcesResponse.status == 401 {
-            return .needsSession
-        }
+        // Run all four read-only GETs concurrently; VoiceCaptureInstanceClient
+        // coalesces `ensureReady` and session-cookie copy across overlapping calls.
+        async let sourcesTask = try? client.request("GET", "/api/models/sources", deadline: remainingSeconds)
+        async let agentsTask = try? client.request("GET", "/api/models/agents", deadline: remainingSeconds)
+        async let asrTask = try? client.request("GET", "/api/asr/status", deadline: remainingSeconds)
+        async let sessionTask = try? client.request("GET", "/api/session", deadline: remainingSeconds)
 
-        let agentsRemaining = Self.remainingSeconds(until: deadline)
-        let agentsResponse: VoiceCaptureInstanceClient.Response?
-        if agentsRemaining > 0.1 {
-            agentsResponse = try? await Self.withDeadline(deadline) {
-                try await client.request("GET", "/api/models/agents", deadline: agentsRemaining)
-            }
-        } else {
-            agentsResponse = nil
-        }
+        let (sourcesResponse, agentsResponse, asrResponse, sessionResponse) = await (
+            sourcesTask, agentsTask, asrTask, sessionTask
+        )
 
-        if sourcesResponse == nil, let agentsResponse,
-           agentsResponse.redirected || agentsResponse.status == 401
-        {
-            return .needsSession
-        }
-
-        let asrRemaining = Self.remainingSeconds(until: deadline)
-        let asrResponse: VoiceCaptureInstanceClient.Response?
-        if asrRemaining > 0.1 {
-            asrResponse = try? await Self.withDeadline(deadline) {
-                try await client.request("GET", "/api/asr/status", deadline: asrRemaining)
-            }
-        } else {
-            asrResponse = nil
-        }
-
-        let sessionRemaining = Self.remainingSeconds(until: deadline)
-        let sessionResponse: VoiceCaptureInstanceClient.Response?
-        if sessionRemaining > 0.1 {
-            sessionResponse = try? await Self.withDeadline(deadline) {
-                try await client.request("GET", "/api/session", deadline: sessionRemaining)
-            }
-        } else {
-            sessionResponse = nil
-        }
+        let sawSignInRequired = [sourcesResponse, agentsResponse, asrResponse, sessionResponse]
+            .compactMap { $0 }
+            .contains { $0.redirected || $0.status == 401 }
 
         let sourcesData = Self.jsonData(from: sourcesResponse)
         let agentsData = Self.jsonData(from: agentsResponse)
         let asrData = Self.jsonData(from: asrResponse)
         let sessionData = Self.jsonData(from: sessionResponse)
+
+        if sourcesData == nil && agentsData == nil && asrData == nil {
+            return sawSignInRequired ? .needsSession : .failed
+        }
         let voice = AIServiceDiscoveryParser.parseVoiceObservation(
             asrStatusData: asrData,
             sessionData: sessionData
         )
-        guard sourcesData != nil || agentsData != nil || asrData != nil else {
-            return .failed
-        }
         return .answered(
             AIServiceDiscoveryParser.parse(
                 sourcesData: sourcesData,
@@ -262,23 +245,28 @@ final class LiveAIServiceDiscoveryClient: AIServiceDiscovering, HealthAccountAPI
             storeIdentifier: storeIdentifier
         )
         let deadline = ContinuousClock.now.advanced(by: timeout)
+        let remaining = ContinuousClock.now.duration(to: deadline)
         let remainingSeconds = Self.remainingSeconds(until: deadline)
-        guard remainingSeconds > 0.1 else { return false }
+        guard remaining > .milliseconds(100), remainingSeconds > 0.1 else { return false }
         let client = VoiceCaptureInstanceClient(target: target)
+        let deadlineTimer = Task { @MainActor in
+            try? await Task.sleep(for: remaining)
+            guard !Task.isCancelled else { return }
+            client.close()
+        }
         defer {
+            deadlineTimer.cancel()
             if let barrier = client.releaseBarrier {
                 onReleaseBarrier(barrier)
             }
             client.close()
         }
-        guard let response = try? await Self.withDeadline(deadline, operation: {
-            try await client.request(
-                "PUT",
-                "/api/asr/consent",
-                json: ["choice": "granted"],
-                deadline: remainingSeconds
-            )
-        }) else {
+        guard let response = try? await client.request(
+            "PUT",
+            "/api/asr/consent",
+            json: ["choice": "granted"],
+            deadline: remainingSeconds
+        ) else {
             return false
         }
         return !response.redirected && (200..<300).contains(response.status)
@@ -430,25 +418,54 @@ final class LiveAIServiceDiscoveryClient: AIServiceDiscovering, HealthAccountAPI
             sessionID = VoiceCaptureInstanceClient.mainSessionID
         }
 
-        let existingDraft: String?
+        var existingDraft: String?
+        var expectedUpdatedAt: String?
         if let draft = try? await client.request("GET", "/api/sessions/\(sessionID)/draft", deadline: timeout),
            (200..<300).contains(draft.status)
         {
-            existingDraft = draft.json?["text"] as? String
-        } else {
-            existingDraft = nil
+            let parsed = Self.extractDraftState(from: draft.json)
+            existingDraft = parsed.text
+            expectedUpdatedAt = parsed.updatedAt
         }
 
-        let merged = HealthDraftStaging.mergedDraft(existing: existingDraft, prompt: text)
-        guard let put = try? await client.request(
-            "PUT",
-            "/api/sessions/\(sessionID)/draft",
-            json: ["text": merged],
-            deadline: timeout
-        ) else {
+        for attempt in 0..<2 {
+            let merged = HealthDraftStaging.mergedDraft(existing: existingDraft, prompt: text)
+            let payload: [String: Any] = [
+                "text": merged,
+                "expected_updated_at": expectedUpdatedAt ?? NSNull(),
+            ]
+            guard let put = try? await client.request(
+                "PUT",
+                "/api/sessions/\(sessionID)/draft",
+                json: payload,
+                deadline: timeout
+            ) else {
+                return false
+            }
+            if !put.redirected, (200..<300).contains(put.status) {
+                return true
+            }
+            // Retry once on CAS draft_conflict using the server's latest draft revision
+            // so newer user edits are never overwritten.
+            if attempt == 0, put.status == 409,
+               (put.json?["code"] as? String) == "draft_conflict"
+            {
+                let latest = Self.extractDraftState(from: put.json)
+                existingDraft = latest.text
+                expectedUpdatedAt = latest.updatedAt
+                continue
+            }
             return false
         }
-        return (200..<300).contains(put.status)
+        return false
+    }
+
+    static func extractDraftState(from body: [String: Any]?) -> (text: String?, updatedAt: String?) {
+        guard let body else { return (nil, nil) }
+        let draftObject = (body["draft"] as? [String: Any]) ?? body
+        let text = draftObject["text"] as? String
+        let updatedAt = draftObject["updated_at"] as? String
+        return (text, updatedAt)
     }
 
     private static func jsonData(from response: VoiceCaptureInstanceClient.Response?) -> Data? {
@@ -466,26 +483,6 @@ final class LiveAIServiceDiscoveryClient: AIServiceDiscovering, HealthAccountAPI
         let duration = ContinuousClock.now.duration(to: deadline)
         let (seconds, attoseconds) = duration.components
         return max(0, Double(seconds) + Double(attoseconds) / 1e18)
-    }
-
-    private static func withDeadline<T: Sendable>(
-        _ deadline: ContinuousClock.Instant,
-        operation: @escaping @MainActor () async throws -> T
-    ) async throws -> T? {
-        let remaining = ContinuousClock.now.duration(to: deadline)
-        guard remaining > .zero else { return nil }
-        return try await withThrowingTaskGroup(of: T?.self) { group in
-            group.addTask { @MainActor in
-                try await operation()
-            }
-            group.addTask {
-                try await Task.sleep(for: remaining)
-                return nil
-            }
-            let first = try await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
     }
 }
 

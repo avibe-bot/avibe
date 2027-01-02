@@ -293,12 +293,13 @@ final class AIConsentTests: XCTestCase {
             voice: orgVoice
         )
         XCTAssertTrue(unreadable.usedFallback)
+        XCTAssertFalse(unreadable.isComplete)
         XCTAssertEqual(unreadable.services.map(\.key), [
             "vendor:anthropic",
             "vendor:openai",
             "vendor:google",
             "fallback:inst-unreadable",
-            "speech:organization",
+            "speech:organization:inst-unreadable",
         ])
     }
 
@@ -308,23 +309,98 @@ final class AIConsentTests: XCTestCase {
 
         let notAsked = try JSONSerialization.data(withJSONObject: ["available": true, "consent": NSNull()])
         let obs1 = AIServiceDiscoveryParser.parseVoiceObservation(asrStatusData: notAsked, sessionData: personalSession)
-        XCTAssertTrue(obs1.showsSpeechRow)
-        XCTAssertTrue(obs1.needsServerGrantWrite)
-        XCTAssertEqual(AIServiceDiscoveryParser.speechEntry(for: obs1), .personalSpeech())
+        XCTAssertTrue(obs1.showsSpeechRow(acceptedKeys: [], instanceID: "inst-1"))
+        XCTAssertTrue(obs1.needsServerGrantWrite(speechKeyWasAlreadyAccepted: false))
+        XCTAssertEqual(AIServiceDiscoveryParser.speechEntry(for: obs1, instanceID: "inst-1"), .personalSpeech())
 
         let obsOrg = AIServiceDiscoveryParser.parseVoiceObservation(asrStatusData: notAsked, sessionData: orgSession)
-        XCTAssertTrue(obsOrg.showsSpeechRow)
-        XCTAssertEqual(AIServiceDiscoveryParser.speechEntry(for: obsOrg), .organizationSpeech())
+        XCTAssertTrue(obsOrg.showsSpeechRow(acceptedKeys: [], instanceID: "inst-org"))
+        XCTAssertEqual(
+            AIServiceDiscoveryParser.speechEntry(for: obsOrg, instanceID: "inst-org"),
+            .organizationSpeech(instanceID: "inst-org")
+        )
 
+        // Declined on home: shown & written when the speech key is NEW to this account;
+        // omitted & untouched when already accepted earlier (turned off in Settings).
         let declined = try JSONSerialization.data(withJSONObject: ["available": true, "consent": "declined"])
         let obsDeclined = AIServiceDiscoveryParser.parseVoiceObservation(asrStatusData: declined, sessionData: personalSession)
-        XCTAssertFalse(obsDeclined.showsSpeechRow)
-        XCTAssertFalse(obsDeclined.needsServerGrantWrite)
+        XCTAssertTrue(obsDeclined.showsSpeechRow(acceptedKeys: [], instanceID: "inst-1"))
+        XCTAssertTrue(obsDeclined.needsServerGrantWrite(speechKeyWasAlreadyAccepted: false))
+        XCTAssertFalse(obsDeclined.showsSpeechRow(acceptedKeys: [AIServiceEntry.personalSpeech().key], instanceID: "inst-1"))
+        XCTAssertFalse(obsDeclined.needsServerGrantWrite(speechKeyWasAlreadyAccepted: true))
 
         let older = try JSONSerialization.data(withJSONObject: ["available": true])
         let obsOlder = AIServiceDiscoveryParser.parseVoiceObservation(asrStatusData: older, sessionData: personalSession)
-        XCTAssertFalse(obsOlder.showsSpeechRow)
-        XCTAssertFalse(obsOlder.needsServerGrantWrite)
+        XCTAssertFalse(obsOlder.showsSpeechRow(acceptedKeys: [], instanceID: "inst-1"))
+        XCTAssertFalse(obsOlder.needsServerGrantWrite(speechKeyWasAlreadyAccepted: false))
+    }
+
+    func testCustomRelayAndOrganizationSpeechKeysAreScopedPerAvibe() {
+        let suite = "AIConsentScopingTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AIConsentStore(defaults: defaults)
+
+        let avibe1 = AIServiceDiscoveryResult(
+            services: [
+                .vendor("openai", displayName: "OpenAI"),
+                .custom(displayName: "Relay", instanceID: "inst-1"),
+                .organizationSpeech(instanceID: "inst-1"),
+            ],
+            usedFallback: false,
+            isComplete: true
+        )
+        store.recordConsent(accountID: "acct-1", instanceID: "inst-1", result: avibe1)
+
+        // Same maker on inst-2 does not ask again.
+        let avibe2MakerOnly = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        XCTAssertFalse(store.needsConsent(accountID: "acct-1", instanceID: "inst-2", result: avibe2MakerOnly))
+
+        // Same relay name on inst-2 IS another company -> must ask again.
+        let avibe2Relay = AIServiceDiscoveryResult(
+            services: [.custom(displayName: "Relay", instanceID: "inst-2")],
+            usedFallback: false,
+            isComplete: true
+        )
+        XCTAssertTrue(store.needsConsent(accountID: "acct-1", instanceID: "inst-2", result: avibe2Relay))
+
+        // Another organization's speech service on inst-2 -> must ask again.
+        let avibe2OrgSpeech = AIServiceDiscoveryResult(
+            services: [.organizationSpeech(instanceID: "inst-2")],
+            usedFallback: false,
+            isComplete: true
+        )
+        XCTAssertTrue(store.needsConsent(accountID: "acct-1", instanceID: "inst-2", result: avibe2OrgSpeech))
+    }
+
+    func testPartialBackgroundRefreshDoesNotRevokeCachedConsentOrSideButton() {
+        let suite = "AIConsentPartialRefreshTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AIConsentStore(defaults: defaults)
+
+        let complete = AIServiceDiscoveryResult(
+            services: [.vendor("anthropic", displayName: "Anthropic"), .vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        store.recordConsent(accountID: "acct-1", instanceID: "inst-1", result: complete)
+        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-1", instanceID: "inst-1"))
+
+        // Partial read (`sources` ok, `agents` failed -> isComplete == false, carries fallback:<inst-1>):
+        // must NOT overwrite lastKnownServices or break cached consent.
+        let partial = AIServiceDiscoveryResult(
+            services: [.vendor("anthropic", displayName: "Anthropic"), .otherServices(instanceID: "inst-1")],
+            usedFallback: false,
+            isComplete: false
+        )
+        store.updateLastKnownServices(accountID: "acct-1", instanceID: "inst-1", result: partial)
+        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-1", instanceID: "inst-1"))
+        XCTAssertEqual(store.lastKnownServices(accountID: "acct-1", instanceID: "inst-1"), complete.services)
     }
 
     // MARK: - Store (per account, per service name, per-Avibe fallback, disclosure revision)
@@ -380,9 +456,10 @@ final class AIConsentTests: XCTestCase {
         let refreshedWithRelay = AIServiceDiscoveryResult(
             services: [
                 .vendor("openai", displayName: "OpenAI"),
-                .custom(displayName: "New Relay"),
+                .custom(displayName: "New Relay", instanceID: "inst-1"),
             ],
-            usedFallback: false
+            usedFallback: false,
+            isComplete: true
         )
         store.updateLastKnownServices(accountID: "acct-a", instanceID: "inst-1", result: refreshedWithRelay)
         XCTAssertFalse(store.hasCachedConsent(accountID: "acct-a", instanceID: "inst-1"))
@@ -558,13 +635,309 @@ final class AIConsentTests: XCTestCase {
         }
         XCTAssertEqual(discovery.voiceGrantCalls, ["instance-1"])
 
-        // 5. Selecting instance-2 (only already-accepted OpenAI) opens without prompting.
+        // 5. Selecting instance-2 (only already-accepted OpenAI) opens without prompting
+        //    and still releases any parked voice takes for instance-2.
         _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-2")
         try await waitUntil {
             if case .browser(let runtime) = appModel.route { return runtime.instance.id == "instance-2" }
             return false
         }
         XCTAssertNil(appModel.aiConsentPrompt)
+        try await waitUntil { grantedEvents.contains { $0.1 == "instance-2" } }
+    }
+
+    func testAgreeOpensImmediatelyWithoutWaitingForHangingVoiceDelivery() async throws {
+        let discovery = StubAIServiceDiscovery()
+        discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        var voiceTaskStarted = false
+        let appModel = try await makeConsentAppModel(
+            discovery: discovery,
+            onGranted: { _, _ in
+                voiceTaskStarted = true
+                // Simulate a voice delivery that hangs indefinitely.
+                try? await Task.sleep(for: .seconds(60))
+            }
+        )
+
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-1")
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        appModel.answerAIConsent(true)
+
+        // The Avibe must open immediately rather than waiting behind voice delivery.
+        try await waitUntil(timeout: .seconds(2)) {
+            if case .browser(let runtime) = appModel.route { return runtime.instance.id == "instance-1" }
+            return false
+        }
+        try await waitUntil(timeout: .seconds(2)) { voiceTaskStarted }
+    }
+
+    func testDeclinedSpeechNewToAccountWritesOnAgreeAndSuccessfulRetryDoesNotLookLikeRaisedDisclosure() async throws {
+        let discovery = StubAIServiceDiscovery()
+        // Home starts with consent: "declined", and this account has NEVER accepted speech on this phone.
+        let declinedVoice = AIVoiceObservation(available: true, consent: .declined, instanceKind: .personal)
+        discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true,
+            voice: declinedVoice
+        )
+        let appModel = try await makeConsentAppModel(discovery: discovery)
+
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-1")
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        XCTAssertTrue(appModel.aiConsentPrompt?.includesSpeech == true)
+        appModel.answerAIConsent(true)
+        try await waitUntil {
+            if case .browser(let runtime) = appModel.route { return runtime.instance.id == "instance-1" }
+            return false
+        }
+        // Accepting a sheet whose speech row was NEW to the account writes grant even over declined.
+        XCTAssertEqual(discovery.voiceGrantCalls, ["instance-1"])
+
+        // Now test Codex finding 3: failed initial write -> successful background retry on next open
+        // must NOT mark disclosure raised!
+        discovery.grantVoiceShouldSucceed = false
+        let notAskedVoice = AIVoiceObservation(available: true, consent: .notAsked, instanceKind: .personal)
+        discovery.resultsByInstance["instance-2"] = AIServiceDiscoveryResult(
+            services: [.vendor("anthropic", displayName: "Anthropic"), .personalSpeech()],
+            usedFallback: false,
+            isComplete: true,
+            voice: notAskedVoice
+        )
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-2")
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        appModel.answerAIConsent(true)
+        try await waitUntil {
+            if case .browser(let runtime) = appModel.route { return runtime.instance.id == "instance-2" }
+            return false
+        }
+        XCTAssertTrue(appModel.aiConsentStore.hasPendingVoiceConsentWrite(accountID: "account-1", instanceID: "instance-2"))
+
+        // Second open triggers background retry which succeeds; cached consent must remain TRUE.
+        discovery.grantVoiceShouldSucceed = true
+        let callsBefore = discovery.calls.count
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-2")
+        try await waitUntil {
+            discovery.calls.count > callsBefore
+                && appModel.aiConsentStore.wasVoiceConsentWritten(accountID: "account-1", instanceID: "instance-2")
+        }
+        XCTAssertTrue(appModel.aiConsentStore.hasCachedConsent(accountID: "account-1", instanceID: "instance-2"))
+    }
+
+    func testNotificationAndShortcutGateNotNowLoadsNothingAndAgreePreservesConversationPath() async throws {
+        let discovery = StubAIServiceDiscovery()
+        discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI"), .personalSpeech()],
+            usedFallback: false,
+            isComplete: true,
+            voice: AIVoiceObservation(available: true, consent: .notAsked, instanceKind: .personal)
+        )
+        let appModel = try await makeConsentAppModel(discovery: discovery)
+
+        // 1. Notification tap -> Not Now -> list in view, nothing loaded, zero writes.
+        NotificationCenter.default.post(
+            name: .avibePushNotificationTapped,
+            object: nil,
+            userInfo: [
+                "payload": [
+                    "avibe": [
+                        "account_id": "account-1",
+                        "instance_origin": "https://instance-one.example",
+                        "url": "/chat/ses_from_push",
+                    ]
+                ]
+            ]
+        )
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        XCTAssertEqual(appModel.route, .onboarding(.instances))
+        XCTAssertEqual(appModel.runtimeIdentity, 0)
+        appModel.answerAIConsent(false)
+        XCTAssertEqual(appModel.route, .onboarding(.instances))
+        XCTAssertEqual(appModel.runtimeIdentity, 0)
+        XCTAssertTrue(discovery.voiceGrantCalls.isEmpty)
+
+        // 2. App Shortcut (Open Main Bot) -> Not Now -> list in view, nothing loaded, zero writes.
+        appModel.openSelectedInstance(path: OpenMainBotIntent.path)
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        appModel.answerAIConsent(false)
+        XCTAssertEqual(appModel.route, .onboarding(.instances))
+        XCTAssertEqual(appModel.runtimeIdentity, 0)
+        XCTAssertTrue(discovery.voiceGrantCalls.isEmpty)
+
+        // 3. Shortcut again -> Agree -> opens `.browser` with runtimeIdentity == 1 (matching
+        //    pendingPushOpened's reserved identity) and writes speech consent once.
+        appModel.openSelectedInstance(path: OpenMainBotIntent.path)
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        appModel.answerAIConsent(true)
+        try await waitUntil {
+            if case .browser(let runtime) = appModel.route { return runtime.instance.id == "instance-1" }
+            return false
+        }
+        XCTAssertEqual(appModel.runtimeIdentity, 1)
+        XCTAssertEqual(discovery.voiceGrantCalls, ["instance-1"])
+    }
+
+    func testAccountHealthBeforeFirstOpenAndBusyIndicatorAndDraftRevisionParsing() async throws {
+        // Verify draft revision extraction (both nested `draft` and top-level shapes).
+        let nested = LiveAIServiceDiscoveryClient.extractDraftState(
+            from: ["draft": ["text": "hello", "updated_at": "2027-01-02T12:00:00Z"]]
+        )
+        XCTAssertEqual(nested.text, "hello")
+        XCTAssertEqual(nested.updatedAt, "2027-01-02T12:00:00Z")
+
+        let discovery = StubAIServiceDiscovery()
+        discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        let healthAPI = StubHealthAccountAPI()
+        healthAPI.connectOutcome = .olderHome
+        let appModel = try await makeConsentAppModel(
+            discovery: discovery,
+            healthAPI: healthAPI,
+            healthDataAvailable: true
+        )
+
+        // User has NOT opened instance-1 yet (no device link and no AI consent yet).
+        // Tapping Apple Health -> Allow and Continue must NOT show "connection failed";
+        // it stages the draft and opens instance-1 (which presents the AI consent sheet first).
+        let openTask = Task { @MainActor in
+            await appModel.openHealthFromAccount()
+        }
+        try await waitUntil { appModel.accountHealthSheet != nil }
+        appModel.confirmAccountHealthConnect()
+        _ = await openTask.value
+        XCTAssertEqual(healthAPI.draftCalls.count, 1)
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        XCTAssertEqual(appModel.aiConsentPrompt?.instanceID, "instance-1")
+    }
+
+    func testAccountHealthOverOpenAvibeDismissesAccountAndShowsReplacementSheet() async throws {
+        let discovery = StubAIServiceDiscovery()
+        discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        let healthAPI = StubHealthAccountAPI()
+        let requestID = "dreq_0123456789abcdef0123456789abcdef"
+        let displayID = "0123456789abcdef0123456789abcdef"
+        let linkEpoch = "fedcba9876543210fedcba9876543210"
+        healthAPI.connectOutcome = .request(id: requestID)
+
+        let linkStore = MemoryDeviceLinkStore()
+        linkStore.records = [
+            DeviceLinkRecord(
+                accountID: "account-1",
+                instanceID: "instance-1",
+                origin: "https://instance-one.example",
+                installationID: "install-health-replace",
+                current: DeviceLinkCredential(
+                    bearer: "bearer-replace-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    deviceID: "dev_1",
+                    linkEpoch: linkEpoch,
+                    shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        ]
+        let channel = FakeDeviceChannel()
+        let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+        let leaseExpires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(60))
+        channel.respond = { request in
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: ["device_channel": 1, "device_id": "dev_1", "link_epoch": linkEpoch],
+                    retryAfter: nil
+                )
+            case .claim:
+                if request.body["request_id"] as? String == requestID {
+                    return DeviceChannelResponse(
+                        status: 200,
+                        body: [
+                            "device_channel": 1,
+                            "requests": [
+                                [
+                                    "id": requestID,
+                                    "operation": "health.connect",
+                                    "instance_id": "instance-1",
+                                    "device_id": "dev_1",
+                                    "link_epoch": linkEpoch,
+                                    "generation": 1,
+                                    "lease_token": "lease-token-replace-0123456789abcdef",
+                                    "deadline_at": deadline,
+                                    "lease_expires_at": leaseExpires,
+                                    "display_id": displayID,
+                                    "args": [
+                                        "metrics": ["steps", "sleep"],
+                                        "confirmed_metrics": [] as [String],
+                                        "replaces_device_name": "Old iPhone 15",
+                                    ],
+                                ]
+                            ],
+                        ],
+                        retryAfter: nil
+                    )
+                }
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "requests": []], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "ok": true], retryAfter: nil)
+            }
+        }
+
+        let healthDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HealthReplaceAccountTest.\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: healthDir) }
+        let healthSync = HealthSyncCoordinator(directory: healthDir)
+
+        let appModel = try await makeConsentAppModel(
+            discovery: discovery,
+            healthAPI: healthAPI,
+            healthSync: healthSync,
+            deviceLinkStore: linkStore,
+            deviceChannelClient: channel,
+            healthDataAvailable: true
+        )
+        appModel.aiConsentStore.recordConsent(
+            accountID: "account-1",
+            instanceID: "instance-1",
+            result: discovery.resultsByInstance["instance-1"]!
+        )
+
+        // Open instance-1, then present Account over it (as tapping the avatar does).
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-1")
+        try await waitUntil {
+            if case .browser(let rt) = appModel.route { return rt.instance.id == "instance-1" }
+            return false
+        }
+        appModel.showAccount()
+        XCTAssertTrue(appModel.route.coversRuntime)
+
+        // Open Apple Health from Account and tap Allow and Continue.
+        let openTask = Task { @MainActor in
+            await appModel.openHealthFromAccount()
+        }
+        try await waitUntil { appModel.accountHealthSheet != nil }
+        appModel.confirmAccountHealthConnect()
+
+        // The Account sheet must dismiss so RootView's HealthConsentHost is uncovered,
+        // and the second sheet naming the replaced phone ("Old iPhone 15") must appear.
+        try await waitUntil(timeout: .seconds(5)) {
+            !appModel.route.coversRuntime && healthSync.consent?.replacesName == "Old iPhone 15"
+        }
+        XCTAssertEqual(healthSync.consent?.replacesName, "Old iPhone 15")
+        XCTAssertFalse(appModel.route.coversRuntime)
+
+        // Declining the replacement sheet settles cleanly and finishes the account open task.
+        healthSync.answerConsent(false)
+        _ = await openTask.value
     }
 
     func testAppModelAccountHealthOlderHomeStagesDraftWithoutSending() async throws {
@@ -592,6 +965,7 @@ final class AIConsentTests: XCTestCase {
         XCTAssertFalse(status.connected)
         XCTAssertTrue(status.canConnect)
 
+        // 1. Account-page Health connect on an older home stages the draft and opens Main Bot.
         let openTask = Task { @MainActor in
             await appModel.openHealthFromAccount()
         }
@@ -604,7 +978,6 @@ final class AIConsentTests: XCTestCase {
 
         appModel.confirmAccountHealthConnect()
         _ = await openTask.value
-        XCTAssertEqual(healthAPI.connectCalls.count, 1)
         XCTAssertEqual(healthAPI.draftCalls.count, 1)
         XCTAssertEqual(healthAPI.draftCalls.first?.target.instanceID, "instance-1")
         XCTAssertFalse(healthAPI.draftCalls.first?.text.isEmpty ?? true)
@@ -613,6 +986,9 @@ final class AIConsentTests: XCTestCase {
     private func makeConsentAppModel(
         discovery: StubAIServiceDiscovery,
         healthAPI: StubHealthAccountAPI = StubHealthAccountAPI(),
+        healthSync: HealthSyncCoordinator? = nil,
+        deviceLinkStore: DeviceLinkStoring? = nil,
+        deviceChannelClient: DeviceChannelRequesting? = nil,
         healthDataAvailable: Bool = false,
         onGranted: @escaping @MainActor (String, String) async -> Void = { _, _ in }
     ) async throws -> AppModel {
@@ -675,8 +1051,15 @@ final class AIConsentTests: XCTestCase {
             ),
             runtimeOpenTiming: WebKitReadiness.LaunchTolerantTiming(),
             badgeCenter: AIConsentTestBadgeCenter(),
+            healthSync: healthSync,
+            deviceLinkStore: deviceLinkStore,
+            deviceChannelClient: deviceChannelClient,
+            deviceResultStore: DeviceResultMemoryStore(),
+            deviceChannelEnabled: deviceChannelClient != nil,
             aiServiceDiscovery: discovery,
+            aiConsentFirstDiscoveryTimeout: .milliseconds(500),
             aiConsentDiscoveryTimeout: .milliseconds(500),
+            accountSheetDismissDelay: .zero,
             onAIConsentGranted: onGranted,
             healthAccountAPI: healthAPI,
             healthDataAvailable: { healthDataAvailable }

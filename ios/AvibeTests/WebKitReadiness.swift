@@ -931,6 +931,8 @@ final class ClockBeats: @unchecked Sendable {
 /// already-consented account and test unrelated flows (direct path, push,
 /// badges, alarms). `AIConsentTests` always exercises the real `AIConsentStore`.
 final class PreConsentedAIConsentStore: AIConsentStoring {
+    func acceptedKeys(forAccount accountID: String) -> Set<String> { [] }
+    func lastKnownServices(accountID: String, instanceID: String) -> [AIServiceEntry]? { nil }
     func needsConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) -> Bool { false }
     func hasCachedConsent(accountID: String, instanceID: String) -> Bool { true }
     func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}

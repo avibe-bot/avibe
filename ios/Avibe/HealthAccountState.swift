@@ -131,10 +131,16 @@ enum HealthAccountResolver {
             return (status, .ownerConnected(target: target, metrics: metrics))
         }
 
-        // 2. Not connected: resolve the target Avibe (selected instance, else first owned, else first).
+        // 2. Not connected: prefer the selected Avibe ONLY if the signed-in account owns it;
+        //    otherwise the first Avibe they own; otherwise fall back to the member sheet
+        //    (selected instance if any, else first).
+        let selected = snapshot.selectedInstanceID.flatMap { id in
+            snapshot.instances.first { $0.id == id }
+        }
         let targetInstance: MobileInstance? =
-            snapshot.selectedInstanceID.flatMap { id in snapshot.instances.first { $0.id == id } }
+            (selected?.relationship == "owner" ? selected : nil)
             ?? snapshot.instances.first { $0.relationship == "owner" }
+            ?? selected
             ?? snapshot.instances.first
 
         guard let instance = targetInstance,

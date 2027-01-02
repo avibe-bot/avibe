@@ -7,6 +7,9 @@ struct HealthConsentView: View {
     /// Non-nil when opened from the Account page for an already-synced Avibe:
     /// replaces the Allow button with the synced status sentence and keeps `(i)`.
     var connectedStatusText: String? = nil
+    /// True while creating the self-initiated `health.connect` request from Account:
+    /// keeps the sheet visible with a working indicator on the Allow button.
+    var isConnecting: Bool = false
     /// The history wording (#4510): only when the instance invites it, that
     /// is for a claim over the device link (`HealthConsentRequest.offersHistory`).
     var history: Bool { request.offersHistory }
@@ -109,18 +112,27 @@ struct HealthConsentView: View {
                             .accessibilityIdentifier("health.ok")
                     } else {
                         Button { answer(true) } label: {
-                            Text(String(localized: "health.allow"))
-                                .font(.body.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .foregroundStyle(AvibeStyle.onAccent)
-                                .background(AvibeStyle.accent, in: RoundedRectangle(cornerRadius: 12))
+                            Group {
+                                if isConnecting {
+                                    ProgressView()
+                                        .tint(AvibeStyle.onAccent)
+                                } else {
+                                    Text(String(localized: "health.allow"))
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(AvibeStyle.onAccent)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(AvibeStyle.accent, in: RoundedRectangle(cornerRadius: 12))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isConnecting)
                         .accessibilityIdentifier("health.allow")
                         Button(String(localized: "health.not_now"), role: .cancel) { answer(false) }
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
+                            .disabled(isConnecting)
                             .accessibilityIdentifier("health.not_now")
                     }
                 }
@@ -179,6 +191,7 @@ struct HealthConsentView: View {
 struct HealthAccountSheetView: View {
     let form: HealthAccountSheetForm
     var pageColorScheme: PageColorScheme? = nil
+    var isConnecting: Bool = false
     let onConnect: () -> Void
     let onDismiss: () -> Void
 
@@ -198,7 +211,8 @@ struct HealthAccountSheetView: View {
                         onDismiss()
                     }
                 },
-                pageColorScheme: pageColorScheme
+                pageColorScheme: pageColorScheme,
+                isConnecting: isConnecting
             )
         case .ownerConnected(let target, let metrics):
             HealthConsentView(

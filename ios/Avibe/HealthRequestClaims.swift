@@ -166,6 +166,7 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
     private let approval: @MainActor (_ claim: DeviceRequestClaim, _ displayID: String) async -> HealthPageAnswer?
     private let canPresent: @MainActor (_ instanceID: String) -> Bool
     private let isInFront: @MainActor () -> Bool
+    private let onFinished: (@MainActor (_ requestID: String) -> Void)?
 
     /// `approval` asks the claim's instance page for the signed approval of
     /// exactly the decision (`display_id`) the sheet showed.
@@ -173,17 +174,27 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
         health: @escaping @MainActor () -> HealthSyncCoordinator?,
         canPresent: @escaping @MainActor (String) -> Bool,
         isInFront: @escaping @MainActor () -> Bool,
-        approval: @escaping @MainActor (DeviceRequestClaim, String) async -> HealthPageAnswer?
+        approval: @escaping @MainActor (DeviceRequestClaim, String) async -> HealthPageAnswer?,
+        onFinished: (@MainActor (_ requestID: String) -> Void)? = nil
     ) {
         self.health = health
         self.canPresent = canPresent
         self.isInFront = isInFront
         self.approval = approval
+        self.onFinished = onFinished
     }
 
     func handle(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
         // Not a claim Health can read, or no Health here: left to its lease.
-        guard let health = health(), let request = HealthRequestClaim.request(from: claim) else { return }
+        guard let health = health(), let request = HealthRequestClaim.request(from: claim) else {
+            onFinished?(claim.id)
+            return
+        }
+        defer {
+            if claim.operation == .healthConnect {
+                onFinished?(claim.id)
+            }
+        }
         let outcome: HealthLinkOutcome
         switch claim.operation {
         case .healthConnect:

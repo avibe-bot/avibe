@@ -21,6 +21,7 @@ APP_SOURCES = ROOT / "ios/Avibe"
 NATIVE_BRIDGE = APP_SOURCES / "NativeBridge.swift"
 WEBVIEW_CONFIG_CARRIERS = sorted(
     [
+        APP_SOURCES / "AIServiceDiscoveryClient.swift",
         APP_SOURCES / "AvibePage.swift",
         APP_SOURCES / "DepartedInstanceData.swift",
         APP_SOURCES / "MobileAuthTransport.swift",

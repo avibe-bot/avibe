@@ -122,6 +122,37 @@ final class HealthAccountStateTests: XCTestCase {
         )
     }
 
+    func testMemberSelectedStillPrefersOwnedAvibeWhenUserOwnsAnother() {
+        let team = makeInstance(id: "inst-team", name: "Team Avibe", host: "team.avibe.bot", relationship: "shared")
+        let own = makeInstance(id: "inst-own", name: "My Mac", host: "own.avibe.bot", relationship: "owner")
+        let (status, form) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-reviewer",
+                instances: [team, own],
+                selectedInstanceID: "inst-team",
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+
+        XCTAssertTrue(status.available)
+        XCTAssertFalse(status.connected)
+        XCTAssertTrue(status.canConnect)
+        XCTAssertEqual(
+            form,
+            .ownerNotConnected(
+                target: HealthConnectionTarget(
+                    accountID: "acct-reviewer",
+                    instanceID: "inst-own",
+                    name: "My Mac",
+                    origin: "https://own.avibe.bot"
+                ),
+                metrics: HealthQueryWindow.metrics
+            )
+        )
+    }
+
     func testConnectedPairingFromAnotherAccountDoesNotLeak() {
         let home = makeInstance(id: "inst-1", name: "Mac Studio", host: "home.avibe.bot", relationship: "owner")
         let otherAccountPairing = HealthAccountSnapshot.ConnectedPairing(

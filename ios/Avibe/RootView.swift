@@ -60,6 +60,7 @@ struct RootView: View {
             HealthAccountSheetView(
                 form: form,
                 pageColorScheme: pageColorScheme,
+                isConnecting: appModel.isAccountHealthConnecting,
                 onConnect: { appModel.confirmAccountHealthConnect() },
                 onDismiss: { appModel.dismissAccountHealthSheet() }
             )
@@ -105,7 +106,8 @@ struct RootView: View {
                     startScreen: startScreen,
                     returnToRuntime: appModel.returnToRuntime,
                     healthStatus: appModel.healthAccountStatus,
-                    openHealth: appModel.openHealthFromAccount
+                    openHealth: appModel.openHealthFromAccount,
+                    waitForOpenSettlement: appModel.waitForAIConsentDiscovery
                 )
                 .ignoresSafeArea(.container, edges: .all)
             }
@@ -187,6 +189,7 @@ struct RootView: View {
                 returnToRuntime: appModel.returnToRuntime,
                 healthStatus: appModel.healthAccountStatus,
                 openHealth: appModel.openHealthFromAccount,
+                waitForOpenSettlement: appModel.waitForAIConsentDiscovery,
                 // The sheet takes the instance page's appearance (falling back
                 // to the last remembered scheme for this instance, or the
                 // system's on a first launch), so it does not flash or turn

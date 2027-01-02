@@ -155,6 +155,7 @@ private struct AIConsentContentHeightKey: PreferenceKey {
 
 private struct AIServiceRow: View {
     let service: AIServiceEntry
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var labelText: String {
         if service.isFallbackOther {
@@ -194,22 +195,38 @@ private struct AIServiceRow: View {
             .accessibilityHidden(true)
 
             if let roleText {
-                // Keep name (leading) and small role word (trailing) side by side,
-                // each allowed up to two lines on narrow widths or large text sizes.
-                HStack(alignment: .center, spacing: 10) {
-                    Text(labelText)
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(roleText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.trailing)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .layoutPriority(1)
+                if dynamicTypeSize.isAccessibilitySize {
+                    // At accessibility text sizes never clip the service name: show
+                    // both whole with no line limit and the small word below the name.
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(labelText)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(roleText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    // Keep name (leading) and small role word (trailing) side by side,
+                    // each allowed up to two lines on narrow widths.
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(labelText)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(roleText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(1)
+                    }
                 }
             } else {
                 Text(labelText)

@@ -40,6 +40,7 @@ struct MobileOnboardingContainer: UIViewControllerRepresentable {
             canConnect: false
         )
     }
+    var waitForOpenSettlement: () async -> Void = {}
     /// The instance page's scheme for a sheet over it; `nil` follows the system.
     var pageColorScheme: PageColorScheme? = nil
 
@@ -52,7 +53,8 @@ struct MobileOnboardingContainer: UIViewControllerRepresentable {
             returnToRuntime: returnToRuntime,
             dismissSurface: returnToRuntime,
             healthStatus: healthStatus,
-            openHealth: openHealth
+            openHealth: openHealth,
+            waitForOpenSettlement: waitForOpenSettlement
         )
         controller.pageColorScheme = pageColorScheme
         return controller

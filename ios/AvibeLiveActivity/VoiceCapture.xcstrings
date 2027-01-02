@@ -518,13 +518,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open Avibe to confirm AI services before sending."
+            "value" : "Saved. Open Avibe and agree, then it can be sent."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开 Avibe 确认 AI 服务后即可发送。"
+            "value" : "已保存。打开 Avibe 同意后再发送。"
           }
         }
       }

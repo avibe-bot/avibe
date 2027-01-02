@@ -884,7 +884,9 @@ const KEY_PREFIXES = [
 const NON_KEY_LITERALS = [
   // Mobile request operations / native bridge method, never translation keys.
   'health.connect',
+  'health.open',
   'health.refresh',
+  'health.status',
   // Monaco theme tokens and editor actions. Read by the editor, never by i18next.
   'editor.action.selectAll',
   'editor.background',

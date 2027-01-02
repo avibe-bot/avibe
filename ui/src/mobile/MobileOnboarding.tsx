@@ -1291,7 +1291,7 @@ function MobileOnboardingScreens() {
   // factor until its one notice.
   const pendingWeakPassword = useRef<WeakPasswordReason[] | null>(null);
   const [weakPasswordReasons, setWeakPasswordReasons] = useState<WeakPasswordReason[]>([]);
-  const [healthStatus, setHealthStatus] = useState<MobileHealthStatus | null>(null);
+  const [healthState, setHealthState] = useState<{ accountId: string; status: MobileHealthStatus } | null>(null);
   const [healthBusy, setHealthBusy] = useState(false);
   const owner = useOperationOwner<BusyAction | SignInBusyAction>();
   const {
@@ -1307,18 +1307,18 @@ function MobileOnboardingScreens() {
   const accountId = signedIn?.account.id ?? null;
   const selectedInstanceId = signedIn?.selected_instance_id ?? null;
   const instanceCount = signedIn?.instances.length ?? 0;
+  const healthStatus = accountId && healthState?.accountId === accountId ? healthState.status : null;
 
   useEffect(() => {
     if (screen !== 'account' || !accountId || mobilePlatform() !== 'ios') {
-      if (!accountId) setHealthStatus(null);
       return undefined;
     }
     let live = true;
     const loadHealth = () => {
       void readMobileHealthStatus().then((status) => {
-        if (live) setHealthStatus(status);
+        if (live) setHealthState({ accountId, status });
       }, () => {
-        if (live) setHealthStatus(null);
+        if (live) setHealthState(null);
       });
     };
     const onVisible = () => {
@@ -1333,14 +1333,14 @@ function MobileOnboardingScreens() {
   }, [screen, accountId, selectedInstanceId, instanceCount]);
 
   const openHealth = useCallback(() => {
-    if (isOperationLocked() || healthBusy) return;
+    if (isOperationLocked() || healthBusy || !accountId) return;
     setHealthBusy(true);
     void openMobileHealth().then((status) => {
-      setHealthStatus(status);
+      setHealthState({ accountId, status });
     }, () => {}).finally(() => {
       setHealthBusy(false);
     });
-  }, [healthBusy, isOperationLocked]);
+  }, [accountId, healthBusy, isOperationLocked]);
   // The sign-in steps are the shared flow's (#3946); this page keeps the session and what follows.
   const signIn = useSignInFlow<MobileSessionState, BusyAction>({
     adapter: mobileSignInAdapter,
@@ -1517,8 +1517,10 @@ function MobileOnboardingScreens() {
     setOpeningId(instance.id);
     try {
       await sheetRefreshSettled.current;
-      // Native opens the instance and takes this page away; the row says Opening until then.
+      // Native opens the instance (or presents the pre-open consent sheet) and
+      // resolves once discovery settles; clear `openingId` so Not Now leaves the row idle.
       await selectMobileInstance(instance.id);
+      if (ownsOperation(token)) setOpeningId(null);
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       setOpeningId(null);
