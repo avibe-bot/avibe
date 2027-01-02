@@ -65,26 +65,43 @@ export const ANY_SERVICE: AiService[] = [
   { name: 'Google', vendor: 'gemini' },
 ];
 
-/** The question before an Avibe is opened: what he sends, who passes it on, and to which AI services
- *  by name, each on its own line with its mark where the product has one. `others` ends the list of an
- *  Avibe that cannot say which. */
+/** The one question before an Avibe is opened: who answers him, what goes to them, and their names as a
+ *  plain list, each with its mark where the product has one (a letter where it has none, as the model list
+ *  does). `others` ends the list of an Avibe that cannot say which. `speech` adds the service that turns
+ *  speech into text, with what it is for small beside its name; `named` says it in the text as well. */
 export function AiServicesQuestion({
   instance,
   services,
   others = false,
+  speech,
   underneath,
 }: {
   instance: string;
   services: AiService[];
   others?: boolean;
+  speech?: 'listed' | 'named';
   underneath: ReactNode;
 }) {
   const t = useDraft();
   const { language } = useTranslation().i18n;
+  const en = language.startsWith('en');
+  const speechName = t('阿里云百炼', 'Alibaba Cloud Model Studio');
+  const named = speech === 'named';
+  // Chinese: each phrase stays whole when the text breaks.
+  const phrases = [
+    '回答你的，',
+    `是「${instance}」`,
+    ...(named ? ['上接好的 AI；', '听写语音的，', `是${speechName}。`] : ['上接好的 AI，']),
+    '你在这里发的消息、图片、',
+    '文件和语音会发给它们。',
+  ];
+  const sentence = named
+    ? `The AI services connected to ${instance} answer you; ${speechName} turns speech into text. Messages, photos, files, and voice you send here go to them.`
+    : `The AI services connected to ${instance} answer you. Messages, photos, files, and voice you send here go to them.`;
   return (
     <FormSheet
       underneath={underneath}
-      title={t('你发的内容会交给 AI 服务', 'What you send goes to AI services')}
+      title={t('开始之前', 'Before you start')}
       fit
       bar={(
         <>
@@ -93,13 +110,8 @@ export function AiServicesQuestion({
         </>
       )}
     >
-      <p className="px-4 pt-1 text-[17px] leading-[24px]">
-        {language.startsWith('en')
-          ? `${instance} passes the messages, photos, files, and voice you send here to the AI services it uses:`
-          // Each phrase stays whole when the sentence breaks.
-          : ['你在这里发的消息、图片、文件和语音，', `会由「${instance}」`, '交给它用的 AI 服务：'].map((phrase) => (
-            <span key={phrase} className="inline-block">{phrase}</span>
-          ))}
+      <p data-ai-text="" className="px-4 pt-1 text-[17px] leading-[24px]">
+        {en ? sentence : phrases.map((phrase) => <span key={phrase} className="inline-block">{phrase}</span>)}
       </p>
       <ul data-ai-services="" className={cn(group, 'mt-3')}>
         {services.map((service) => (
@@ -117,8 +129,22 @@ export function AiServicesQuestion({
             {t('或这台 Avibe 上接好的其他服务', 'or another service set up on this Avibe')}
           </li>
         )}
+        {speech && (
+          <li data-ai-speech="" className={row}>
+            <span className="grid w-6 shrink-0 scale-[1.3] place-items-center">
+              <VendorGlyph vendor={speechName} />
+            </span>
+            {/* What it is for stands beside the name, and under it where the two do not fit one line. */}
+            <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5">
+              <span>{speechName}</span>
+              <span className="text-[13px] leading-[18px] text-muted">
+                {named ? t('听写、念出来', 'speech to text, reading aloud') : t('听写语音', 'speech to text')}
+              </span>
+            </span>
+          </li>
+        )}
       </ul>
-      <p className="px-4 pt-4 text-[15px] leading-5 text-primary-ink">{t('隐私政策', 'Privacy Policy')}</p>
+      <p className="px-4 pt-4 text-[13px] leading-[18px] text-primary-ink">{t('隐私政策', 'Privacy Policy')}</p>
     </FormSheet>
   );
 }
