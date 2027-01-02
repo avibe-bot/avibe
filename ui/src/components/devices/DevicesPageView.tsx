@@ -626,10 +626,18 @@ const functionState = (t: TFunction, fn: DeviceFunction) => (
 );
 const functionOn = (fn: DeviceFunction) => (fn.kind === 'computerUse' ? fn.status === 'ready' : fn.on);
 
+/** 「健康 · 今天 07:42 同步」: that this person's Health is connected, and when it last came. Never what came. */
+function healthLine(t: TFunction, language: string, device: Device): string | null {
+  const health = device.functions.find((each): each is Extract<DeviceFunction, { kind: 'health' }> => each.kind === 'health');
+  const synced = health?.on && health.awaitingAdoption !== true && health.syncedAt ? timeParts(health.syncedAt, language) : null;
+  return synced && t(healthSyncedKeys[synced.day], { data: t(functionKeys.health), date: synced.date, time: synced.time });
+}
+
 function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) => void }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
-  const offered = device.functions.filter(functionOn).map((each) => t(functionKeys[each.kind]));
+  const health = healthLine(t, i18n.language, device);
+  const offered = device.functions.filter((each) => functionOn(each) && !(health && each.kind === 'health')).map((each) => t(functionKeys[each.kind]));
   // A device with no name of its own is already named by its kind: the line does not say it twice.
   // An unknown kind ("设备") says nothing a name does not.
   const bare = !device.client.version && !device.client.platform;
@@ -682,7 +690,10 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
           {device.kind === 'host' && <Badge variant="secondary">{t('devices.list.runsAvibe')}</Badge>}
         </div>
         <div className="mt-0.5 text-[11px] leading-relaxed text-muted md:truncate">{second}</div>
-        {where && <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted md:hidden">{where}</div>}
+        {/* ui/design: settings/devices-health/owner-phone. On a phone it stands where the last visit stood: an
+            iPhone that syncs has been heard from, whenever its App was last opened (the detail says that). */}
+        {health && <div data-device-health="" className="mt-0.5 text-[11px] leading-relaxed text-foreground">{health}</div>}
+        {where && (!health || device.online) && <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted md:hidden">{where}</div>}
       </div>
       {where && <div className="hidden shrink-0 items-center gap-1.5 text-[12px] text-muted md:flex">{where}</div>}
       <ChevronRight className="size-4 shrink-0 text-muted" />
