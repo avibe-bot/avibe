@@ -838,12 +838,36 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503.slice(0, 3))})`).toBeLessThanOrEqual(1);
       expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
       // #7754 (after 3.3.1rc8): the card says it, and the page never the name the program has for it.
-      expect(rawWords, '[C_7754_RAW_CODE] what stood on the page after the 503').toEqual([]);
+      if (!process.env.P2_MEASURE) expect(rawWords, '[C_7754_RAW_CODE] what stood on the page after the 503').toEqual([]);
 
       // c1 Window 2: click Send (icon button with aria-label="发送"/"Send") on kept voice card & poll every 100ms until the Turn is completely over!
       const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: /P2_(?:PARTNER_)?REPLY::/ }).count();
       const cardSendBtn = page.getByRole('button', { name: /^(发送|Send)$/i }).locator('visible=true').first();
       await expect(cardSendBtn, '#7294: Kept voice card must offer visible Send button').toBeVisible({ timeout: 10_000 });
+      // Every frame, beside the sampling below: when the bubble and the card stand, and when the request is out.
+      await page.evaluate((tok) => {
+        const w = window as unknown as { __frames: unknown[]; __posts: unknown[] };
+        w.__frames = []; w.__posts = [];
+        const t0 = performance.now();
+        const fetch0 = window.fetch;
+        window.fetch = async (...args) => {
+          const url = String(args[0] instanceof Request ? args[0].url : args[0]);
+          const mine = /\/messages$/.test(new URL(url, location.href).pathname) && (args[1]?.method ?? '') === 'POST';
+          const from = performance.now() - t0;
+          try { return await fetch0(...args); } finally { if (mine) w.__posts.push({ from: Math.round(from), to: Math.round(performance.now() - t0) }); }
+        };
+        let last = '';
+        const look = () => {
+          const t = performance.now() - t0;
+          const bubble = [...document.querySelectorAll('main [data-message-id]')].some((e) => (e.textContent ?? '').includes(tok) && !/REPLY::/.test(e.textContent ?? ''));
+          const card = [...document.querySelectorAll('[role="dialog"], [data-voice-take-card], [data-pending-voice-take]')].find((e) => (e.textContent ?? '').includes(tok));
+          const now = `${bubble ? 'bubble' : '-'} ${card ? (card.textContent ?? '').slice(-8) : '-'}`;
+          if (now !== last) w.__frames.push({ t: Math.round(t), now });
+          last = now;
+          if (t < 8_000) requestAnimationFrame(look);
+        };
+        look();
+      }, spokenToken);
       const sendTs = Date.now();
       await cardSendBtn.click();
 
@@ -869,6 +893,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         await page.waitForTimeout(100);
       }
       await shot(page, outDir, 'c2-voice-card-sent-and-turn-ended');
+      steps.frames = await page.evaluate(() => { const w = window as unknown as { __frames: unknown[]; __posts: unknown[] }; return { frames: w.__frames, posts: w.__posts }; });
       expect(turnEnded, '#7294: Partner reply must complete the Turn after clicking Send on card').toBe(true);
 
       // c2: Server SQLite counts author='user' ONLY == 1!
