@@ -4193,7 +4193,8 @@ def carry_accepted_inputs(
             # The original's time keeps its place in the queue, ahead of later inputs.
             insert_delivery(
                 conn, delivery_id=carried_id, session_id=str(row["session_id"]),
-                priority=row['priority'] if unread else 'p3', state='queued',
+                # P0 has spent its interrupt; only P1 and P3 are claimable in the queue.
+                priority='p1' if unread and row['priority'] in ('p0', 'p1') else 'p3', state='queued',
                 snapshot=snapshot, dispatch_text=str(envelope[1] or ""), now=row["submitted_at"],
                 history_event=next(
                     (event for event in history["events"] if event.get("kind") == "admission"), None

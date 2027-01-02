@@ -443,6 +443,107 @@ def test_late_acceptance_of_report_after_stop_starts_it_once(managers):
     assert [text for _, text in starts].count("late report") == 1
 
 
+@pytest.fixture
+def vibey_managers(managers):
+    from storage.models import agent_sessions
+
+    with managers[2].begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_fsm').values(
+            agent_backend='vibey', agent_variant='vibey', agent_name='vibey',
+        ))
+    return managers
+
+
+@pytest.mark.parametrize('sender', ['person', 'page', 'im', 'letter', 'letter_at_deadline'])
+async def test_fresh_input_does_not_wait_for_a_backlog_of_unread_letters(vibey_managers, monkeypatch, sender):
+    """A slow receipt for each old letter used to block the person's first claim indefinitely."""
+    import threading
+
+    manager, _, engine, _, _ = vibey_managers
+    await _activate(manager)
+    harness = dict(source='harness', author='harness', message_type='harness')
+    with engine.begin() as conn:
+        for index in range(12):
+            body = f'old letter {index}'
+            store.insert_delivery(
+                conn, delivery_id=f'old-{index}', session_id='ses_fsm', priority='p1', state='queued',
+                snapshot=store.message_snapshot(scope_id=None, session_id='ses_fsm', platform='avibe', text=body,
+                                                native_message_id=f'origin-{index}', **harness),
+                dispatch_text=body, history_event={'kind': store.TURN_CARRY_HISTORY_KIND, 'unread': True},
+            )
+    loop, release = asyncio.get_running_loop(), threading.Event()
+    first = loop.create_future()
+    persist = store.materialize_steer_acceptance
+
+    def slow_store(conn, *, leader_delivery_id, **kwargs):
+        if not release.is_set():
+            loop.call_soon_threadsafe(first.set_result, leader_delivery_id)
+            assert release.wait(5)
+        return persist(conn, leader_delivery_id=leader_delivery_id, **kwargs)
+
+    monkeypatch.setattr(store, 'materialize_steer_acceptance', slow_store)
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    if sender == 'page':
+        harness['author_name'] = 'show_intent'
+    elif sender == 'im':
+        harness['metadata'] = {'scheduled_provenance': {'platform_specific': {'im_origin': 'room'}}}
+    elif sender == 'letter_at_deadline':
+        manager.INPUT_ORDER_SECONDS = 0
+    request = DeliveryRequest(session_id='ses_fsm', priority='p1', content='new', delivery_id='new',
+                              **({} if sender == 'person' else harness))
+    sending = asyncio.create_task(manager.deliver(request, context=_context()))
+    try:
+        claimed = await asyncio.wait_for(first, 3)
+        assert claimed.startswith('old-') if sender == 'letter' else claimed == 'new'
+    finally:
+        release.set()
+        result = await asyncio.wait_for(sending, 5)
+    assert result.state == 'accepted'
+
+
+async def test_unread_interrupting_letter_returns_as_a_claimable_input(vibey_managers):
+    """P0 is an interrupt command, not a priority the queue can dispatch."""
+    manager, _, engine, _, _ = vibey_managers
+    result = await manager.deliver(DeliveryRequest(
+        session_id='ses_fsm', priority='p0', content='urgent', source='harness', author='harness', message_type='harness',
+    ), context=_context())
+    tid = result.turn_id
+    with engine.begin() as conn:
+        turn = store.get_turn(conn, tid)
+        assert turn['backend'] == 'vibey'
+        store.bind_native_start(conn, tid, expected_version=turn['version'], runtime_key=tid, runtime_turn_id=tid, native_turn_id=tid)
+        store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+        original = store.get_delivery(conn, result.delivery_id)
+        assert original['priority'] == 'p0' and original['state'] == 'accepted'
+        store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
+                               evidence={'output_provenance': {'error_kind': 'network', 'read_through': 0}})
+        head = store.claimable_fifo_head(conn, 'ses_fsm')
+        assert head and head['priority'] == 'p1' and head['submitted_at'] == original['submitted_at']
+        assert head['dispatch_text'] == 'urgent' and store.turn_carry(head)['unread']
+
+
+async def test_vibey_can_record_a_start_after_identity_lookup_failed(vibey_managers):
+    from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN
+
+    manager, _, engine, _, starts = vibey_managers
+    context = _context()
+    result = await manager.deliver(DeliveryRequest(session_id='ses_fsm', priority='p1', content='first'), context=context)
+    tid = result.turn_id
+    context.platform_specific.update({'turn_token': tid, AGENT_RUNTIME_TURN_KEY: 'key', AGENT_RUNTIME_TURN_TOKEN: 'runtime'})
+
+    def unavailable(*args):
+        raise RuntimeError('identity temporarily unavailable')
+
+    manager._active_identity = unavailable
+    assert manager.schedule_native_start(context, backend='vibey', runtime_key='key', runtime_turn_id='runtime') is None
+    manager._active_identity = lambda *_: (tid, 'native')
+    manager.retry_vibey_start_receipt(context)
+    await manager._join_session_native_start('ses_fsm')
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, result.delivery_id)['state'] == 'accepted'
+    assert len(starts) == 1
+
+
 @pytest.mark.parametrize('outcome', ['failed', 'canceled'])
 async def test_late_unread_letter_joins_the_running_successor_once(managers, outcome):
     """A late receipt used to leave the unread report behind every new steer, or lose it on success."""
