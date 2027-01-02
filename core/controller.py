@@ -565,6 +565,7 @@ class Controller:
             self.model_hub_service.migration_guard = self.backend_restart_coordinator.migration_guard
             self.model_hub_service.migration_reconcile_auth = self.backend_restart_coordinator.reconcile_migration_auth
             self.model_hub_service.on_verified_route_inference = self.session_turns.record_verified_outage_recovery
+            self.model_hub_service.on_source_recovered = self.session_turns.free_recovered_routes
             self.model_hub_service.only_waits_for_the_engine = lambda: only_waits_for_the_engine(self)
         self.backend_restart_coordinator.restore_migration_blocks()
 
