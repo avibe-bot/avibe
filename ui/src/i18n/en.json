@@ -8878,7 +8878,7 @@
       "noticeLimit": "1Password’s requests for today are used up; they return at {{until}}.",
       "noticeLimitSoon": "1Password’s requests for today are used up. Try again later.",
       "noticeRefused": "1Password no longer accepts this access.",
-      "noticeCannotOpen": "This is another computer, so the old token doesn’t work here.",
+      "noticeCannotOpen": "The old token doesn't work on this computer.",
       "vaultGone": "1Password no longer gives access to this vault.",
       "tomorrowTime": "{{time}} tomorrow",
       "entryTitle": "An entry in 1Password",

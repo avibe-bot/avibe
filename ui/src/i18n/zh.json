@@ -8878,7 +8878,7 @@
       "noticeLimit": "1Password 今天的次数用完了，{{until}} 恢复。",
       "noticeLimitSoon": "1Password 今天的次数用完了，过一阵再试。",
       "noticeRefused": "1Password 不再接受这个授权了。",
-      "noticeCannotOpen": "换了电脑，原来的令牌用不了了。",
+      "noticeCannotOpen": "原来的令牌在这台电脑上用不了了。",
       "vaultGone": "1Password 那边不再给这个保险库了。",
       "tomorrowTime": "明天 {{time}}",
       "entryTitle": "1Password 里的条目",

@@ -386,7 +386,7 @@ const designFrames = frames([
   ),
   desktop(
     'moved-home',
-    '④ 换了电脑：原来的令牌用不了了，一句话和同一个按钮',
+    '④ 原来的令牌在这台电脑上用不了了：一句话和同一个按钮',
     1110,
     undefined,
     desktopFixtures('cannot_open'),
