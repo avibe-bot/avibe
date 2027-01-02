@@ -21,10 +21,10 @@ jobs:
           - { label: FTM-WK-Desktop, kind: ftm, browser: webkit, device: desktop, only: '', hold_engine: '1' }
           - { label: FTM-Cr-Phone, kind: ftm, browser: chromium, device: phone, only: '', hold_engine: '0' }
           - { label: FTM-WK-Phone, kind: ftm, browser: webkit, device: phone, only: '', hold_engine: '0' }
-          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a,b,b4,c,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a,b,b4,c,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a,b,b4,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a,b,b4,d,e,f,h,i,p,q', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a,b,b4,c,d,e,f,h,i,p,q,r', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a,b,b4,c,d,e,f,h,i,p,q,r', hold_engine: '0' }
+          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a,b,b4,d,e,f,h,i,p,q,r', hold_engine: '0' }
+          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a,b,b4,d,e,f,h,i,p,q,r', hold_engine: '0' }
           - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
           - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
           - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
@@ -44,9 +44,9 @@ jobs:
         run: |
           set -euo pipefail
           curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          mkdir -p /tmp/wheel; gh run download 53337295197 -R avibe-bot/avibe -n trial-3.3.1rc12-primary -D /tmp/early && F="$(find /tmp/early -name avibe_os-3.3.1rc12-py3-none-any.whl | head -1)" && mv "$F" "$WHL"
-          test "$(stat -c%s "$WHL")" = 26210863
-          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = 1088d509dcd14a0e9918e30a21c7e327dfdc53445cf8d260fecaf2226a05e249
+          mkdir -p /tmp/wheel; gh run download 53341072362 -R avibe-bot/avibe -n trial-3.3.1rc12-primary -D /tmp/early && F="$(find /tmp/early -name avibe_os-3.3.1rc12-py3-none-any.whl | head -1)" && mv "$F" "$WHL"
+          test "$(stat -c%s "$WHL")" = 26214376
+          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = d75441a43c3d846fd685e488aafe3c8cdb72c21aa66ed2c380b816d16600db69
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
