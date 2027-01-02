@@ -386,7 +386,7 @@ def read_box(conn, sid, *, address, number, now, budget: int) -> tuple[dict, int
         for item in items:
             if item['number'] in senders:
                 with matters.aside(conn, sid):  # The letter is what counts.
-                    if notes := matters.read_in_the_inbox(conn, sid, senders[item['number']], item['answers']):
+                    if notes := matters.read_in_the_inbox(conn, sid, senders[item['number']], item['number'], item['answers']):
                         item['next'] = notes
     return dict(ok=True, items=items, remaining=total-len(items)), budget
 

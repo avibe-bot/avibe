@@ -75,8 +75,8 @@ time in it is the half hour a maker rests before he is asked.
   is taken in hand meanwhile. The end of the matter that a letter began is the answer to it as well. A letter wakes its
   receiver anyway, so nobody is woken for it: the Session's own words stand
   before the letter, in `vibe inbox read` too, and the line above them says what they were written for. A letter that names no
-  number counts as the answer, one that answers another letter does not. "Got it, I start" uses them up: the same wait
-  written again in that Turn stands for the next word.
+  number counts as the answer, one that answers another letter, or was written before the question, does not. "Got it, I
+  start" uses them up: the same wait written again in that Turn stands for the next word.
   Every wait of the Turn that would not be kept comes back in the same Turn, once, with the reason (`closing_slip.refused`):
   nobody would ever wake a Session that sleeps on its own matter, on an answer it has had, or on a Session that is not there.
 - **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
