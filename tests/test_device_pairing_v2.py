@@ -912,6 +912,25 @@ def test_a_start_that_times_out_ends_its_own_child(tmp_path, monkeypatch):
     assert children and children[0].terminated  # A failed start can never come up later.
 
 
+def test_start_cannot_report_success_with_a_stuck_loser(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+    from avibe_device import v2_service
+    from avibe_device.v2 import PairingError
+
+    child = Mock(pid=123)
+    child.poll.return_value = None
+    child.wait.side_effect = subprocess.TimeoutExpired("serve-v2", 1)
+    monkeypatch.setattr(v2_service, "launch", lambda *args, **kwargs: child)
+    monkeypatch.setattr(v2_service, "_ready_listener", lambda root: (456, {"host": "127.0.0.1", "port": 9000}))
+    with pytest.raises(PairingError, match="listener_failed"):
+        v2_service.start(tmp_path, bind="127.0.0.1", port=9000, timeout=2)
+    child.terminate.assert_called_once_with()
+    child.kill.assert_called_once_with()
+    assert child.wait.call_count == 2
+    assert all(0 <= call.kwargs["timeout"] <= 2 for call in child.wait.call_args_list)
+
+
 def test_listener_diagnostics_drop_free_text_and_bound_storage(tmp_path):
     from io import BytesIO
     from types import SimpleNamespace
@@ -1041,7 +1060,7 @@ def test_stop_after_concurrent_starts_cannot_revive_listener(lifecycle_env, monk
             v2_service.stop(root)
 
 
-def test_listener_lifecycle_matrix(lifecycle_env):
+def test_listener_lifecycle_matrix(lifecycle_env, monkeypatch):
     import signal
     import threading
     import time
@@ -1088,9 +1107,18 @@ def test_listener_lifecycle_matrix(lifecycle_env):
             v2_service.start(root, bind="127.0.0.1", port=taken, timeout=4)
     assert listener(root) is None and not lease_held(root)
 
-    # (8) Concurrent starts: one listener, both callers see it ready or a clean failure.
+    # (8) Put all three starts past the idempotent fast path before any child wins.
     port = _port()
     results = []
+    children = []
+    contenders = threading.Barrier(3, timeout=8)
+    launch = v2_service.launch
+
+    def concurrent_launch(*args, **kwargs):
+        contenders.wait()
+        child = launch(*args, **kwargs)
+        children.append(child)
+        return child
 
     def begin():
         try:
@@ -1098,11 +1126,18 @@ def test_listener_lifecycle_matrix(lifecycle_env):
         except PairingError as error:
             results.append(error.code)
 
-    threads = [threading.Thread(target=begin) for _ in range(3)]
-    [thread.start() for thread in threads]
-    [thread.join() for thread in threads]
+    with monkeypatch.context() as starts:
+        starts.setattr(v2_service, "launch", concurrent_launch)
+        threads = [threading.Thread(target=begin) for _ in range(3)]
+        [thread.start() for thread in threads]
+        [thread.join() for thread in threads]
     assert results == [{"host": "127.0.0.1", "port": port}] * 3  # Every caller sees the one listener.
     pid = _spawned_pid(root)
+    assert len(children) == 3
+    for child in children:
+        if child.pid != pid:
+            child.wait(timeout=5)
+    assert [child.pid for child in children if child.poll() is None] == [pid]
 
     # (2) target and (6) reset need the lease: refused while a listener serves.
     with pytest.raises(PairingError, match="stop_device_before_target_change"):
