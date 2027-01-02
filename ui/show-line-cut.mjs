@@ -2,14 +2,13 @@
 import { execFileSync } from "node:child_process"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import net from "node:net"
-import { join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import * as playwright from "@playwright/test"
 
 const engine = process.argv[2]
 const vibe = (...args) => execFileSync(process.env.VIBE, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] })
-const made = vibe("show", "new", "--title", "Line")
-console.log(made.slice(0, 600))
-const sid = /ses[a-z0-9]{8,}/.exec(made)[0]
+const sid = execFileSync(join(dirname(process.env.VIBE), "python"), [resolve("show-session.py")], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim().split("\n").at(-1)
+console.log(vibe("show", "path", "--session-id", sid).slice(0, 600))
 const root = join(process.env.AVIBE_HOME, "show", sid)
 rmSync(join(root, "src"), { recursive: true, force: true })
 mkdirSync(join(root, "src"), { recursive: true })
