@@ -528,6 +528,45 @@ describe('DevicesPage · devices', () => {
     expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
   });
 
+  it('says in a person’s own iPhone row that Health came and when, to the owner too, who can do nothing with it', async () => {
+    const at = (minute: number, extra: Partial<Device>): Device => ({
+      ...iphone, online: undefined, lastActiveAt: '2026-01-02T03:04:05Z', ...extra,
+      functions: [
+        { kind: 'notifications', on: true, canChange: extra.group !== 'others' },
+        { kind: 'health', on: true, canChange: extra.group !== 'others', data: ['sleep'], syncedAt: new Date(new Date().setHours(0, minute, 0, 0)).toISOString() },
+      ],
+    });
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([
+      macbook, at(1, {}), at(2, { id: 'his', group: 'others', name: 'iPhone 13', person: 'max@example.com', account: 'max@example.com' }),
+    ], { healthHistory: true }));
+    mount();
+
+    const row = (await screen.findByText('iPhone 13')).closest('button')!;
+    expect(row.textContent).toContain('健康 · 今天 00:02 同步');
+    expect(row.textContent).not.toContain('睡眠');
+    expect(row.textContent).not.toContain('1月2日'); // one time in a row: the last visit is in the detail
+    expect(screen.getByText('健康 · 今天 00:01 同步')).toBeTruthy();
+
+    fireEvent.click(row);
+    expect(await screen.findAllByText('已开启')).toHaveLength(2); // notifications and Health, both only to read
+    expect(screen.queryByRole('switch', { name: '健康' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
+  it('tells a member where to connect his own Health, and a viewer nothing', async () => {
+    const off: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([off]));
+    const member = mount('/settings/remote-access', 'member');
+    fireEvent.click(await screen.findByText('iPhone'));
+    expect(await screen.findByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeTruthy();
+    member.unmount();
+
+    mount('/settings/remote-access', 'guest');
+    fireEvent.click(await screen.findByText('iPhone'));
+    await screen.findByRole('dialog');
+    expect(screen.queryByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeNull();
+  });
+
   it('hides Clear Health data in device detail and UnlinkedHealthPanel when health_history is omitted', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(
       snapshot([macbook, iphone], { unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
