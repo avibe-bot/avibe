@@ -3,7 +3,7 @@ mod handshake_limit;
 mod path_report;
 
 use admission::Admissions;
-use handshake_limit::{HandshakeLimit, HandshakePermit};
+use handshake_limit::{HandshakeLimit, HandshakePermit, JustConnected};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use iroh::{
@@ -400,6 +400,7 @@ async fn handle_connection(
     reports: tokio::sync::mpsc::Sender<path_report::Queued>,
     _connection_permit: tokio::sync::OwnedSemaphorePermit,
     config: Arc<StartConfig>,
+    by_address: Option<JustConnected>,
 ) {
     let connection = match time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
         Ok(Ok(connection)) => connection,
@@ -412,6 +413,9 @@ async fn handle_connection(
         control.peer_closed(&endpoint_id, "admission_ended").await;
         return;
     };
+    if let Some(just_connected) = by_address {
+        just_connected.note(*connection.remote_id().as_bytes());
+    }
     connection.set_max_concurrent_bi_streams(VarInt::from_u32(config.max_streams_per_connection));
     let stream_permits = Arc::new(Semaphore::new(config.max_streams_per_connection as usize));
     let mut stream_tasks = JoinSet::new();
@@ -493,12 +497,16 @@ enum FirstPacket {
 /// the relay has checked the sender's key, and a packet is taken only from the
 /// relay this sidecar was given and only for a key that is admitted now. So it
 /// is not asked to come again, which would cost one more round trip through
-/// the relay; every other relay source gets no answer at all.
+/// the relay; every other relay source gets no answer at all. Neither does the
+/// relay's copy of a first packet whose sender has just connected by an address
+/// (`JustConnected`). The relay's word for the sender is used for this choice
+/// and for accounting only: the handshake itself proves the key.
 fn first_packet(
     validated: bool,
     source: &IncomingAddr,
     relay: Option<&RelayMap>,
     admitted: impl Fn(&str) -> bool,
+    just_connected: impl Fn(&[u8; 32]) -> bool,
 ) -> FirstPacket {
     match source {
         IncomingAddr::Ip(_) if !validated => FirstPacket::Retry,
@@ -506,7 +514,11 @@ fn first_packet(
         IncomingAddr::Relay { url, endpoint_id }
             if relay.is_some_and(|map| map.contains(url)) && admitted(&endpoint_id.to_string()) =>
         {
-            FirstPacket::Handshake(None)
+            if just_connected(endpoint_id.as_bytes()) {
+                FirstPacket::Ignore
+            } else {
+                FirstPacket::Handshake(None)
+            }
         }
         _ => FirstPacket::Ignore,
     }
@@ -651,6 +663,7 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
     let expiry_task = tokio::spawn(async move { admissions.run_expiration(expiry_stop).await });
     let control_task = tokio::spawn(run_control_reader(stdin, control.clone()));
     let handshake_limit = HandshakeLimit::new();
+    let just_connected = JustConnected::default();
     let connection_limit = Arc::new(Semaphore::new(config.max_connections as usize));
     let (report_tx, mut report_rx) = path_report::queue(config.max_connections as usize);
     let report_writer = tokio::spawn(async move {
@@ -684,6 +697,7 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
                     &incoming.remote_addr(),
                     config.relay.as_ref(),
                     |id| control.admissions.contains(id),
+                    |key| just_connected.holds(key),
                 ) {
                     FirstPacket::Retry => { let _ = incoming.retry(); continue; }
                     FirstPacket::Ignore => { incoming.ignore(); continue; }
@@ -691,7 +705,7 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
                 };
                 let Ok(permit) = connection_limit.clone().try_acquire_owned() else { incoming.ignore(); continue; };
                 let Some(handshake_permit) = handshake_limit.acquire_source(source) else { incoming.ignore(); continue; };
-                connection_tasks.spawn(handle_connection(incoming, handshake_permit, control.clone(), report_tx.clone(), permit, Arc::clone(&config)));
+                connection_tasks.spawn(handle_connection(incoming, handshake_permit, control.clone(), report_tx.clone(), permit, Arc::clone(&config), source.map(|_| just_connected.clone())));
             }
         }
     }
@@ -752,6 +766,7 @@ mod relay_tests {
         let key = iroh::SecretKey::generate().public();
         let stranger = iroh::SecretKey::generate().public();
         let admitted = |id: &str| id == key.to_string();
+        let nobody = |_: &[u8; 32]| false;
         let ip: SocketAddr = "192.0.2.7:4433".parse().unwrap();
         let by_relay = |url: &RelayUrl, endpoint_id| IncomingAddr::Relay {
             url: url.clone(),
@@ -761,31 +776,70 @@ mod relay_tests {
         // The local way is as before: a Retry first, then the source's own budget.
         for relay in [None, Some(&map)] {
             assert_eq!(
-                first_packet(false, &IncomingAddr::Ip(ip), relay, admitted),
+                first_packet(false, &IncomingAddr::Ip(ip), relay, admitted, nobody),
                 FirstPacket::Retry
             );
             assert_eq!(
-                first_packet(true, &IncomingAddr::Ip(ip), relay, admitted),
+                first_packet(true, &IncomingAddr::Ip(ip), relay, admitted, nobody),
                 FirstPacket::Handshake(Some(ip.ip()))
             );
         }
         // An admitted key by the given relay starts its handshake at once, token or not.
         for validated in [false, true] {
             assert_eq!(
-                first_packet(validated, &by_relay(&ours, key), Some(&map), admitted),
+                first_packet(
+                    validated,
+                    &by_relay(&ours, key),
+                    Some(&map),
+                    admitted,
+                    nobody
+                ),
+                FirstPacket::Handshake(None)
+            );
+            // Its relay copy gets no answer while it has just connected by an address.
+            assert_eq!(
+                first_packet(
+                    validated,
+                    &by_relay(&ours, key),
+                    Some(&map),
+                    admitted,
+                    |id| id == key.as_bytes()
+                ),
+                FirstPacket::Ignore
+            );
+            assert_eq!(
+                first_packet(
+                    validated,
+                    &by_relay(&ours, key),
+                    Some(&map),
+                    admitted,
+                    |id| id == stranger.as_bytes()
+                ),
                 FirstPacket::Handshake(None)
             );
             // Every other relay source gets no answer: not even the Retry it got before.
             assert_eq!(
-                first_packet(validated, &by_relay(&ours, stranger), Some(&map), admitted),
+                first_packet(
+                    validated,
+                    &by_relay(&ours, stranger),
+                    Some(&map),
+                    admitted,
+                    nobody
+                ),
                 FirstPacket::Ignore
             );
             assert_eq!(
-                first_packet(validated, &by_relay(&other, key), Some(&map), admitted),
+                first_packet(
+                    validated,
+                    &by_relay(&other, key),
+                    Some(&map),
+                    admitted,
+                    nobody
+                ),
                 FirstPacket::Ignore
             );
             assert_eq!(
-                first_packet(validated, &by_relay(&ours, key), None, admitted),
+                first_packet(validated, &by_relay(&ours, key), None, admitted, nobody),
                 FirstPacket::Ignore
             );
         }

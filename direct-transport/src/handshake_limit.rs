@@ -127,9 +127,74 @@ impl Drop for HandshakePermit {
     }
 }
 
+/// How long a key counts as just connected. A first packet waits at most three
+/// seconds for its relay in the pinned client before it is dropped there.
+const JUST_CONNECTED: Duration = Duration::from_secs(3);
+const JUST_CONNECTED_KEYS: usize = 64;
+
+/// Keys whose handshake by an address has just finished here.
+///
+/// A device sends its first packet by every way it has. When the copy by the
+/// relay arrives after the device is already connected by an address, it belongs
+/// to a handshake the device has left; started, it would stand until the
+/// deadline in the relay's one budget. Such a copy gets no answer instead.
+#[derive(Clone, Default)]
+pub struct JustConnected(Arc<Mutex<HashMap<[u8; 32], Instant>>>);
+
+impl JustConnected {
+    pub fn note(&self, key: [u8; 32]) {
+        self.note_at(key, Instant::now());
+    }
+
+    pub fn holds(&self, key: &[u8; 32]) -> bool {
+        self.holds_at(key, Instant::now())
+    }
+
+    fn note_at(&self, key: [u8; 32], now: Instant) {
+        let mut keys = self.0.lock().expect("just-connected keys poisoned");
+        keys.retain(|_, at| now.duration_since(*at) < JUST_CONNECTED);
+        // Full of keys that connected within three seconds: the newcomer is not
+        // remembered, and its relay copy is then treated as any first packet.
+        if keys.len() < JUST_CONNECTED_KEYS || keys.contains_key(&key) {
+            keys.insert(key, now);
+        }
+    }
+
+    fn holds_at(&self, key: &[u8; 32], now: Instant) -> bool {
+        let keys = self.0.lock().expect("just-connected keys poisoned");
+        keys.get(key)
+            .is_some_and(|at| now.duration_since(*at) < JUST_CONNECTED)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_counts_as_just_connected_for_three_seconds_and_the_list_is_bounded() {
+        let seen = JustConnected::default();
+        let start = Instant::now();
+        assert!(!seen.holds_at(&[1; 32], start));
+        seen.note_at([1; 32], start);
+        assert!(seen.holds_at(&[1; 32], start + Duration::from_millis(2999)));
+        assert!(!seen.holds_at(&[2; 32], start));
+        assert!(!seen.holds_at(&[1; 32], start + Duration::from_secs(3)));
+        // A later handshake of the same key counts from its own moment.
+        seen.note_at([1; 32], start + Duration::from_secs(2));
+        assert!(seen.holds_at(&[1; 32], start + Duration::from_secs(4)));
+        // Sixty-four keys within three seconds: one more is not remembered, and
+        // is again once the others have aged out.
+        let busy = JustConnected::default();
+        for byte in 0..64 {
+            busy.note_at([byte; 32], start);
+        }
+        busy.note_at([200; 32], start + Duration::from_secs(1));
+        assert!(!busy.holds_at(&[200; 32], start + Duration::from_secs(1)));
+        assert!(busy.holds_at(&[63; 32], start + Duration::from_secs(1)));
+        busy.note_at([200; 32], start + Duration::from_secs(3));
+        assert!(busy.holds_at(&[200; 32], start + Duration::from_secs(3)));
+    }
 
     #[test]
     fn handshake_concurrency_is_bounded_and_recovers_when_a_task_ends() {
