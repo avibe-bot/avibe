@@ -102,8 +102,8 @@ const workEntries: VaultSecret[] = [
 ];
 
 const VAULTS_SUMMARY = [
-  { name: VAULT, count: avibeEntries.length },
-  { name: WORK, count: workEntries.length },
+  { id: VAULT_AVIBE_ID, name: VAULT, count: avibeEntries.length },
+  { id: VAULT_WORK_ID, name: WORK, count: workEntries.length },
 ];
 
 const OP_CAPS = { onepassword: true, onepassword_manage: true };

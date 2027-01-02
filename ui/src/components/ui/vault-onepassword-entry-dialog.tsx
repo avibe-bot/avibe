@@ -8,8 +8,11 @@ import { useTranslation } from 'react-i18next';
 import { useApi, type VaultSecret } from '@/context/ApiContext';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
-import { vaultErrorMessage } from '@/lib/vaultErrors';
-import { normalizeVaultAllowedHost, onePasswordErrorMessage } from '@/lib/vaultOnePassword';
+import {
+  extractOnePasswordError,
+  normalizeVaultAllowedHost,
+  onePasswordEntryErrorMessage,
+} from '@/lib/vaultOnePassword';
 import { normalizeTagOrSkillEntry, partitionTags, toSkillTag } from '@/lib/vaultTags';
 
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
@@ -123,10 +126,12 @@ export function VaultOnePasswordEntryView({
               <Lock className="size-4" />
             </span>
             <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <span className="truncate font-mono text-[15px] font-semibold text-foreground">{secret.name}</span>
+              <span className="break-words [overflow-wrap:anywhere] font-mono text-[15px] font-semibold text-foreground">
+                {secret.name}
+              </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge variant="secondary">{t('vaults.standard')}</Badge>
-                <span className="min-w-0 truncate text-xs text-muted">
+                <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs text-muted">
                   {t('vaults.onepassword.entryVaultMeta', { title, vault: vaultTitle })}
                 </span>
               </div>
@@ -180,11 +185,11 @@ export function VaultOnePasswordEntryView({
                   </li>
                 ))}
               </ul>
-            ) : (
+            ) : !avaultAuthorizationNotice && fieldsKnown ? (
               <div className="rounded-xl border border-edge bg-card px-3.5 py-2.5 text-xs text-muted">
                 {t('vaults.onepassword.noFields')}
               </div>
-            )}
+            ) : null}
           </div>
 
           {fields.length > 0 ? (
@@ -309,13 +314,14 @@ export function VaultOnePasswordEntryDialog({
   onSecretLoaded?: (updated: VaultSecret) => void;
   onSaved: (name: string) => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
+  const tRef = useLatestRef(t);
   const api = useApi();
   const mountedRef = useRef(true);
   const onSecretLoadedRef = useLatestRef(onSecretLoaded);
 
   const [loadedSecret, setLoadedSecret] = useState<VaultSecret>(secret);
-  const [loadingFields, setLoadingFields] = useState(false);
+  const [loadingFields, setLoadingFields] = useState(() => Boolean(open && !secret.onepassword?.fields_known));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [needsAvaultAuth, setNeedsAvaultAuth] = useState(false);
   const [allowHosts, setAllowHosts] = useState<string[]>(() => {
@@ -355,7 +361,7 @@ export function VaultOnePasswordEntryDialog({
             setNeedsAvaultAuth(true);
             return;
           }
-          setLoadError(onePasswordErrorMessage(t, res));
+          setLoadError(onePasswordEntryErrorMessage(tRef.current, res));
           return;
         }
         if (res.secret) {
@@ -364,18 +370,12 @@ export function VaultOnePasswordEntryDialog({
         }
       } catch (err: unknown) {
         if (cancelled || !mountedRef.current) return;
-        const payload =
-          typeof err === 'object' && err !== null && 'payload' in err && typeof err.payload === 'object' && err.payload !== null
-            ? (err.payload as { code?: string; message?: string; retry_after_secs?: number })
-            : {
-                code: typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' ? err.code : undefined,
-                message: err instanceof Error ? err.message : undefined,
-              };
-        if (payload.code === 'avault_authorization_required') {
+        const parsed = extractOnePasswordError(err);
+        if (parsed.code === 'avault_authorization_required') {
           setNeedsAvaultAuth(true);
           return;
         }
-        setLoadError(onePasswordErrorMessage(t, payload));
+        setLoadError(onePasswordEntryErrorMessage(tRef.current, parsed));
       } finally {
         if (!cancelled && mountedRef.current) setLoadingFields(false);
       }
@@ -383,7 +383,7 @@ export function VaultOnePasswordEntryDialog({
     return () => {
       cancelled = true;
     };
-  }, [api, open, secret.name, t]);
+  }, [api, onSecretLoadedRef, open, secret.name, tRef]);
 
   useEffect(() => {
     if (!open || !canManage || typeof api.listSkills !== 'function') return;
@@ -434,17 +434,17 @@ export function VaultOnePasswordEntryDialog({
       );
       if (!mountedRef.current) return;
       if (!res?.ok) {
-        setSaveError(vaultErrorMessage(t, res, t('vaults.request.saveFailed'), i18n.language));
+        setSaveError(t('vaults.request.saveFailed'));
         return;
       }
       onSaved(secret.name);
-    } catch (err: unknown) {
+    } catch {
       if (!mountedRef.current) return;
-      setSaveError(vaultErrorMessage(t, err, t('vaults.request.saveFailed'), i18n.language));
+      setSaveError(t('vaults.request.saveFailed'));
     } finally {
       if (mountedRef.current) setSaving(false);
     }
-  }, [allowHosts, alwaysAsk, api, canManage, hostPending, i18n, loadedSecret.policy, onSaved, saving, secret.name, t, tagPending, tags]);
+  }, [allowHosts, alwaysAsk, api, canManage, hostPending, loadedSecret.policy, onSaved, saving, secret.name, t, tagPending, tags]);
 
   return (
     <VaultOnePasswordEntryView

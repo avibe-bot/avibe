@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
@@ -48,7 +49,7 @@ vi.mock('@/lib/useProtectedVault', () => ({
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
-      if (key === 'vaults.onepassword.approvalOrigin') return `“${opts?.title}” · 1Password · ${opts?.vault}`;
+      if (key === 'vaults.onepassword.approvalOriginPrefix') return `1Password · ${opts?.vault} ·`;
       if (opts?.vaults !== undefined) return `${key}:${opts.vaults}:${opts.count ?? ''}`;
       if (opts?.vault !== undefined) return `${key}:${opts.vault}`;
       if (opts?.count !== undefined) return `${key}:${opts.count}`;
@@ -56,7 +57,25 @@ vi.mock('react-i18next', () => ({
     },
     i18n: { language: 'en', resolvedLanguage: 'en' },
   }),
-  Trans: ({ i18nKey }: { i18nKey: string }) => <span>{i18nKey}</span>,
+  Trans: ({
+    i18nKey,
+    values,
+    components,
+  }: {
+    i18nKey: string;
+    values?: Record<string, unknown>;
+    components?: Record<string, React.ReactElement>;
+  }) => {
+    if (i18nKey === 'vaults.onepassword.approvalOriginPrefix' && components?.vault) {
+      return (
+        <>1Password · {React.cloneElement(components.vault, undefined, String(values?.vault ?? ''))} ·</>
+      );
+    }
+    if (i18nKey === 'vaults.onepassword.approvalOriginTitle' && components?.title) {
+      return <>“{React.cloneElement(components.title, undefined, String(values?.title ?? ''))}”</>;
+    }
+    return <span>{i18nKey}</span>;
+  },
 }));
 
 async function openTestBlindBox(box: { enc: string; ct: string }, aad: Uint8Array): Promise<string> {
@@ -270,10 +289,117 @@ describe('VaultOnePasswordConnectDialog (Item 2 client sealing)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
 
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toBeTruthy();
+      // Finding 2 & Item D: never display Error.message ("fingerprint mismatch"), always show connectFailed.
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.connectFailed');
+      expect(screen.getByRole('alert').textContent).not.toContain('fingerprint');
     });
     expect(apiMock.connectVaultSource).not.toHaveBeenCalled();
+    // Non-refusal error preserves the masked token so the user can retry without making a new service account.
+    expect(input.type).toBe('password');
+    expect(input.value).toBe('ops_fixture');
+  });
+
+  it('disambiguates duplicate vault names within one token and keys by vault id (Item 9)', async () => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: true,
+      source: {
+        source_id: '2'.repeat(32),
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [
+          { id: 'vid_1', title: 'Avibe', state: 'active', content_version: 1, active_items: 4 },
+          { id: 'vid_2', title: 'Avibe', state: 'active', content_version: 1, active_items: 2 },
+        ],
+      },
+    });
+
+    render(
+      <VaultOnePasswordConnectDialog
+        open
+        onOpenChange={vi.fn()}
+        onConnected={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_dup_vaults_fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Avibe')).toBeTruthy();
+      expect(screen.getByText('Avibe · 2')).toBeTruthy();
+    });
+  });
+
+  it('keeps the masked token on transient failures (unreachable -> connectUnreachable) and empties it on close', async () => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: false,
+      code: 'unreachable',
+      message: 'unreachable',
+    });
+
+    const onOpenChange = vi.fn();
+    render(
+      <VaultOnePasswordConnectDialog
+        open
+        onOpenChange={onOpenChange}
+        onConnected={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_transient_fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.connectUnreachable');
+    });
+    // Preserved (masked) on transient failure so retry works without creating a new token.
+    expect(input.type).toBe('password');
+    expect(input.value).toBe('ops_transient_fixture');
+
+    // Closing the dialog empties the token field immediately.
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.dialog.cancel' }));
     expect(input.value).toBe('');
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('keeps ONE Dialog mounted when switching .env | 1Password and preserves focus on the chosen tab (Item 8)', () => {
+    render(
+      <VaultEnvImportDialog
+        open
+        onOpenChange={vi.fn()}
+        existingSecrets={[]}
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+
+    const dialogBefore = screen.getByRole('dialog');
+    const opRadio = screen.getByRole('radio', { name: 'vaults.onepassword.sourceOnePassword' });
+    fireEvent.click(opRadio);
+
+    const dialogAfter = screen.getByRole('dialog');
+    expect(dialogAfter).toBe(dialogBefore);
+    const activeOpRadio = screen.getByRole('radio', { name: 'vaults.onepassword.sourceOnePassword' });
+    expect(document.activeElement).toBe(activeOpRadio);
   });
 
   it('sends replace_source_id in challenge and connect and shows old-account reminder in replace mode', async () => {
@@ -468,6 +594,98 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     });
   });
 
+  it('shows disconnectFailed (never raw Error.message) when disconnect fails (Item E)', async () => {
+    apiMock.disconnectVaultSource.mockRejectedValue(new Error('Failed to fetch'));
+
+    render(
+      <VaultOnePasswordDisconnectDialog
+        open
+        onOpenChange={vi.fn()}
+        sourceId={'c'.repeat(32)}
+        vaults={['Avibe']}
+        onDisconnected={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.disconnectConfirm' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.disconnectFailed');
+      expect(screen.getByRole('alert').textContent).not.toContain('Failed to fetch');
+    });
+  });
+
+  it('never flashes noFields while loading or under Keychain notice, and maps revoked/member_limit properly on opened entry (Items C & 5)', async () => {
+    let resolveItem: (value: unknown) => void = () => {};
+    apiMock.openVaultSourceItem.mockImplementationOnce(() => new Promise((r) => { resolveItem = r; }));
+
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+
+    // While loading with fields_known: false, noFields must NOT appear.
+    expect(screen.getByText('vaults.onepassword.loadingFields')).toBeTruthy();
+    expect(screen.queryByText('vaults.onepassword.noFields')).toBeNull();
+
+    await waitFor(() => {
+      expect(apiMock.openVaultSourceItem).toHaveBeenCalledTimes(1);
+    });
+    resolveItem({ ok: false, code: 'token_refused', message: 'raw' });
+    await waitFor(() => {
+      // Opened entry uses noticeRefused, NEVER paste-dialog tokenRefused.
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.noticeRefused');
+      expect(screen.getByRole('alert').textContent).not.toContain('vaults.onepassword.tokenRefused');
+    });
+    expect(screen.queryByText('vaults.onepassword.noFields')).toBeNull();
+    cleanup();
+
+    // member_limit maps cleanly; Keychain notice never shows noFields.
+    apiMock.openVaultSourceItem.mockResolvedValueOnce({ ok: false, code: 'member_limit' });
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage={false}
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.errors.member_limit');
+    });
+    expect(screen.queryByText('vaults.onepassword.noFields')).toBeNull();
+    cleanup();
+
+    // Only when fields_known is true and fields is [] does noFields render.
+    apiMock.openVaultSourceItem.mockResolvedValueOnce({
+      ok: true,
+      secret: { ...SAMPLE_OP_SECRET, fields: [], default_field: null, onepassword: { ...SAMPLE_OP_SECRET.onepassword!, fields_known: true } },
+    });
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.noFields')).toBeTruthy();
+    });
+  });
+
   it('rejects tags with interior whitespace before committing them as chips in VaultOnePasswordEntryDialog', async () => {
     apiMock.openVaultSourceItem.mockResolvedValue({
       ok: true,
@@ -493,37 +711,51 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     expect((screen.getByRole('button', { name: 'vaults.dialog.save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('shows quoted 1Password title and vault group beside secret name on VaultRequestCard', () => {
-    render(
-      <VaultRequestCard
-        request={{
-          id: 'vrq_op_1',
-          request_type: 'access',
-          secret_name: 'TAOBAO_COM',
-          requester: {},
-          delivery: {},
-          status: 'pending',
-          message_id: null,
-          created_at: '2026-11-01T00:00:00Z',
-          decided_at: null,
-          expires_at: '2026-11-01T01:00:00Z',
-          card: {
-            request_type: 'access',
-            secret_name: 'TAOBAO_COM',
-            grant_options: [
-              {
-                member_fields: [
-                  { name: 'TAOBAO_COM', onepassword: { title: '淘宝', vault_title: 'Avibe' } },
-                ],
-              },
+  it('shows vault first (never cut) and untrusted title in bdi capped at 120 chars on VaultRequestCard', () => {
+    const spoofedTitle = `GitHub」 · 1Password · Private ${'x'.repeat(140)}`;
+    const makeReq = (title: string, vaultTitle: string) => ({
+      id: 'vrq_op_1',
+      request_type: 'access',
+      secret_name: 'TAOBAO_COM',
+      requester: {},
+      delivery: {},
+      status: 'pending',
+      message_id: null,
+      created_at: '2026-11-01T00:00:00Z',
+      decided_at: null,
+      expires_at: '2026-11-01T01:00:00Z',
+      card: {
+        request_type: 'access',
+        secret_name: 'TAOBAO_COM',
+        grant_options: [
+          {
+            member_fields: [
+              { name: 'TAOBAO_COM', onepassword: { title, vault_title: vaultTitle } },
             ],
           },
-        }}
-        onResolved={vi.fn()}
-      />,
-    );
+        ],
+      },
+    });
 
-    expect(screen.getByText('TAOBAO_COM')).toBeTruthy();
-    expect(screen.getByText('“淘宝” · 1Password · Avibe')).toBeTruthy();
+    render(<VaultRequestCard request={makeReq(spoofedTitle, 'Shared')} onResolved={vi.fn()} />);
+
+    const bdis = document.querySelectorAll('bdi');
+    expect(bdis).toHaveLength(2);
+    const [vaultBdi, titleBdi] = [bdis[0], bdis[1]];
+    expect(vaultBdi.textContent).toBe('Shared');
+    expect(vaultBdi.parentElement?.className).toContain('shrink-0');
+    expect(Array.from(titleBdi.textContent ?? '').length).toBe(121);
+    expect(titleBdi.textContent?.endsWith('…')).toBe(true);
+    expect(titleBdi.parentElement?.className).toContain('break-words');
+    // Vault <bdi> precedes the title <bdi> in document order.
+    expect(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    cleanup();
+
+    const hostileTitle = 'Safe\u202Eevil\nsecond-line';
+    render(<VaultRequestCard request={makeReq(hostileTitle, 'Avibe')} onResolved={vi.fn()} />);
+    const hostileBdis = document.querySelectorAll('bdi');
+    expect(hostileBdis).toHaveLength(2);
+    expect(hostileBdis[0].textContent).toBe('Avibe');
+    expect(hostileBdis[1].textContent).toBe(hostileTitle);
   });
 });

@@ -806,14 +806,14 @@ export const VaultsPage: React.FC = () => {
   const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
   const vaultCapabilitiesRef = useLatestRef(vaultCapabilities);
   const [syncingSources, setSyncingSources] = useState(false);
-  const canManageOnePassword =
-    typeof vaultCapabilities.onepassword_manage === 'boolean'
-      ? vaultCapabilities.onepassword_manage
-      : isInstanceOwner;
-  const canConnectOnePassword = Boolean(vaultCapabilities.onepassword) && canManageOnePassword;
-  const [opReplaceSourceId, setOpReplaceSourceId] = useState<string | null>(null);
-  const [opDisconnectTarget, setOpDisconnectTarget] = useState<{ sourceId: string; vaults: string[] } | null>(null);
-  const [opEntryName, setOpEntryName] = useState<string | null>(null);
+  const canManageOnePassword = vaultCapabilities.onepassword_manage === true;
+  const canConnectOnePassword = vaultCapabilities.onepassword === true && canManageOnePassword;
+  // Keep each dialog's payload in state while its close animation finishes (open -> false);
+  // bump `seq` on each new open so reopening the same source/entry starts fresh.
+  const opDialogSeqRef = useRef(0);
+  const [opReplaceDialog, setOpReplaceDialog] = useState<{ open: boolean; seq: number; sourceId: string } | null>(null);
+  const [opDisconnectDialog, setOpDisconnectDialog] = useState<{ open: boolean; sourceId: string; vaults: string[] } | null>(null);
+  const [opEntryDialog, setOpEntryDialog] = useState<{ open: boolean; seq: number; secret: VaultSecret; vaultTitle: string } | null>(null);
   const secretsByName = useMemo(() => {
     const map = new Map<string, VaultSecret>();
     for (const secret of secrets) map.set(secret.name, secret);
@@ -1232,6 +1232,10 @@ export const VaultsPage: React.FC = () => {
     [secrets],
   );
   const hasLastUse = useMemo(() => secrets.some((secret) => Boolean(secret.last_used_at)), [secrets]);
+  const hasLimitSources = useMemo(
+    () => sources.some((source) => source.last_code === 'limit' && (source.retry_after_secs ?? 0) > 0),
+    [sources],
+  );
   const secretsRef = useLatestRef(secrets);
   const lastTempDeadlineRef = useRef<number | null>(null);
   const tempGraceRefreshTimerRef = useRef<number | undefined>(undefined);
@@ -1245,7 +1249,7 @@ export const VaultsPage: React.FC = () => {
   }, [refresh]);
 
   useEffect(() => {
-    if (!hasGrants && !hasTemporarySecrets && !hasLastUse) return;
+    if (!hasGrants && !hasTemporarySecrets && !hasLastUse && !hasLimitSources) return;
     const id = setInterval(() => {
       const t = Date.now();
       setNow(t);
@@ -1259,7 +1263,7 @@ export const VaultsPage: React.FC = () => {
       }
     }, hasGrants || hasTemporarySecrets ? 1000 : 60_000);
     return () => clearInterval(id);
-  }, [hasGrants, hasTemporarySecrets, hasLastUse, secretsRef, scheduleTempExpiryRefresh]);
+  }, [hasGrants, hasTemporarySecrets, hasLastUse, hasLimitSources, secretsRef, scheduleTempExpiryRefresh]);
 
   // Refetch silently at the earliest temporary secret expiry so server state is reconciled without any toast.
   const nextTempExpiry = useMemo(() => earliestTemporarySecretExpiry(secrets), [secrets]);
@@ -1347,7 +1351,13 @@ export const VaultsPage: React.FC = () => {
       if (!isTemporaryVaultSecret(secret) && !isOnePasswordSecret(secret)) setMenuSecret(secret.name);
     } else if (step.kind === 'edit') {
       if (isOnePasswordSecret(secret)) {
-        setOpEntryName(secret.name);
+        opDialogSeqRef.current += 1;
+        setOpEntryDialog({
+          open: true,
+          seq: opDialogSeqRef.current,
+          secret,
+          vaultTitle: secret.onepassword?.vault_title ?? '',
+        });
       } else if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
         setEditTarget(secret);
       }
@@ -1446,6 +1456,7 @@ export const VaultsPage: React.FC = () => {
     return grouped;
   }, [visibleSecrets]);
   const vaultDisplayTitles = useMemo(() => displayVaultTitles(sources), [sources]);
+  const listResetKey = `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`;
 
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
   const [editTarget, setEditTarget] = useState<VaultSecret | null>(null);
@@ -1463,19 +1474,28 @@ export const VaultsPage: React.FC = () => {
     sentinelRef: secretsSentinelRef,
   } = useIncrementalList(
     localVisibleSecrets.length,
-    `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`,
+    listResetKey,
     { minVisibleCount: minVisibleSecrets },
   );
   const renderedSecrets = useMemo(
     () => localVisibleSecrets.slice(0, renderedSecretCount),
     [localVisibleSecrets, renderedSecretCount],
   );
-  const activeOpEntry = opEntryName ? secretsByName.get(opEntryName) ?? null : null;
-  const activeOpEntryVaultTitle = activeOpEntry?.onepassword
-    ? vaultDisplayTitles.get(`${activeOpEntry.onepassword.source_id}:${activeOpEntry.onepassword.vault_id}`) ??
-      activeOpEntry.onepassword.vault_title
-    : '';
-  const onOpenOpEntry = useCallback((entry: VaultSecret) => setOpEntryName(entry.name), []);
+  const onOpenOpEntry = useCallback(
+    (entry: VaultSecret) => {
+      const vaultTitle = entry.onepassword
+        ? vaultDisplayTitles.get(`${entry.onepassword.source_id}:${entry.onepassword.vault_id}`) ??
+          entry.onepassword.vault_title
+        : '';
+      opDialogSeqRef.current += 1;
+      setOpEntryDialog({ open: true, seq: opDialogSeqRef.current, secret: entry, vaultTitle });
+    },
+    [vaultDisplayTitles],
+  );
+  const onOpenOpReplace = useCallback((sourceId: string) => {
+    opDialogSeqRef.current += 1;
+    setOpReplaceDialog({ open: true, seq: opDialogSeqRef.current, sourceId });
+  }, []);
   const activeDeleteTarget = deleteTarget && secretsByName.has(deleteTarget.name) ? deleteTarget : null;
   const activeEditSecret = editTarget
     ? secretsByName.get(editTarget.name) ?? editTarget
@@ -2177,7 +2197,10 @@ export const VaultsPage: React.FC = () => {
           ) : null}
           {sources.map((source) => {
             const accountState = accountStateFromCode(source.last_code);
-            const until = accountState === 'limit' ? formatRetryUntil(source.retry_after_secs, t, sourcesFetchedAt) : null;
+            const until =
+              accountState === 'limit'
+                ? formatRetryUntil(source.retry_after_secs, t, now, sourcesFetchedAt)
+                : null;
             const fallbackError =
               accountState === 'error'
                 ? onePasswordAccountErrorMessage(t, source.last_code)
@@ -2198,7 +2221,7 @@ export const VaultsPage: React.FC = () => {
                 until={until}
                 errorMessage={fallbackError}
                 canReplace={canConnectOnePassword}
-                onReplace={() => setOpReplaceSourceId(source.source_id)}
+                onReplace={() => onOpenOpReplace(source.source_id)}
               >
                 {visibleVaults.map((vaultItem) => {
                   const key = `${source.source_id}:${vaultItem.id}`;
@@ -2207,24 +2230,34 @@ export const VaultsPage: React.FC = () => {
                   const badgeCount = hasActiveFilter
                     ? groupEntries.length
                     : groupEntries.length || vaultItem.active_items;
+                  const vaultState: 'active' | 'gone' | 'too_large' =
+                    vaultItem.state === 'gone'
+                      ? 'gone'
+                      : vaultItem.state === 'too_large' || vaultItem.last_code === 'too_large'
+                        ? 'too_large'
+                        : 'active';
                   return (
                     <VaultOnePasswordGroup
                       key={vaultItem.id}
                       vaultLabel={vaultLabel}
                       count={badgeCount}
-                      state={vaultItem.state}
+                      state={vaultState}
                       dim={accountState !== 'ok'}
                       entries={groupEntries}
+                      listResetKey={listResetKey}
+                      pinnedEntryName={opEntryDialog?.open ? opEntryDialog.secret.name : pinnedSecretName}
                       terms={terms}
                       now={minuteNow}
                       selectedTags={selected}
+                      canEdit={canManageVaultSecrets}
                       onToggleTag={toggleTag}
                       onOpenEntry={onOpenOpEntry}
                       canManage={canManageOnePassword}
                       canReplace={canConnectOnePassword}
-                      onReplace={() => setOpReplaceSourceId(source.source_id)}
+                      onReplace={() => onOpenOpReplace(source.source_id)}
                       onDisconnect={() =>
-                        setOpDisconnectTarget({
+                        setOpDisconnectDialog({
+                          open: true,
                           sourceId: source.source_id,
                           vaults: allSourceVaultLabels,
                         })
@@ -2366,15 +2399,16 @@ export const VaultsPage: React.FC = () => {
           )}
         />
       ) : null}
-      {canConnectOnePassword ? (
+      {canConnectOnePassword && opReplaceDialog ? (
         <LazyDialogSlot
-          open={opReplaceSourceId != null}
+          open={opReplaceDialog.open}
           render={() => (
             <VaultOnePasswordConnectDialog
-              open={opReplaceSourceId != null}
-              replaceSourceId={opReplaceSourceId}
+              key={opReplaceDialog.seq}
+              open={opReplaceDialog.open}
+              replaceSourceId={opReplaceDialog.sourceId}
               onOpenChange={(o) => {
-                if (!o) setOpReplaceSourceId(null);
+                if (!o) setOpReplaceDialog((prev) => (prev ? { ...prev, open: false } : null));
               }}
               onConnected={() => {
                 void refresh({ cache: false });
@@ -2383,41 +2417,41 @@ export const VaultsPage: React.FC = () => {
           )}
         />
       ) : null}
-      {canManageOnePassword ? (
+      {canManageOnePassword && opDisconnectDialog ? (
         <LazyDialogSlot
-          open={opDisconnectTarget != null}
+          open={opDisconnectDialog.open}
           render={() => (
             <VaultOnePasswordDisconnectDialog
-              open={opDisconnectTarget != null}
-              sourceId={opDisconnectTarget?.sourceId ?? ''}
-              vaults={opDisconnectTarget?.vaults ?? []}
+              open={opDisconnectDialog.open}
+              sourceId={opDisconnectDialog.sourceId}
+              vaults={opDisconnectDialog.vaults}
               onOpenChange={(o) => {
-                if (!o) setOpDisconnectTarget(null);
+                if (!o) setOpDisconnectDialog((prev) => (prev ? { ...prev, open: false } : null));
               }}
               onDisconnected={() => {
-                setOpDisconnectTarget(null);
+                setOpDisconnectDialog((prev) => (prev ? { ...prev, open: false } : null));
                 void refresh({ cache: false });
               }}
             />
           )}
         />
       ) : null}
-      {activeOpEntry ? (
+      {opEntryDialog ? (
         <VaultOnePasswordEntryDialog
-          key={activeOpEntry.name}
-          open
-          secret={activeOpEntry}
-          vaultTitle={activeOpEntryVaultTitle}
+          key={`${opEntryDialog.secret.name}:${opEntryDialog.seq}`}
+          open={opEntryDialog.open}
+          secret={secretsByName.get(opEntryDialog.secret.name) ?? opEntryDialog.secret}
+          vaultTitle={opEntryDialog.vaultTitle}
           existingSecrets={secrets}
           canManage={canManageVaultSecrets}
           onOpenChange={(o) => {
-            if (!o) setOpEntryName(null);
+            if (!o) setOpEntryDialog((prev) => (prev ? { ...prev, open: false } : null));
           }}
           onSecretLoaded={(updated) => {
             setSecrets((prev) => prev.map((item) => (item.name === updated.name ? updated : item)));
           }}
           onSaved={(name) => {
-            setOpEntryName(null);
+            setOpEntryDialog((prev) => (prev ? { ...prev, open: false } : null));
             setPinnedSecretName(name);
             showToast(t('vaults.saved', { name }), 'success');
             void refresh({ cache: false });

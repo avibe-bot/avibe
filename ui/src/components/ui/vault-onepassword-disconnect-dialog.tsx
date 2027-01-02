@@ -8,7 +8,6 @@ import { useApi } from '@/context/ApiContext';
 import {
   OP_SERVICE_ACCOUNT_DIRECTORY_URL,
   formatVaultList,
-  onePasswordErrorMessage,
 } from '@/lib/vaultOnePassword';
 
 import { ConfirmDialog } from './confirm-dialog';
@@ -108,20 +107,13 @@ export function VaultOnePasswordDisconnectDialog({
     try {
       const res = await api.disconnectVaultSource(sourceId);
       if (!res?.ok) {
-        setError(onePasswordErrorMessage(t, res));
+        setError(t('vaults.onepassword.disconnectFailed'));
         return;
       }
       onOpenChange(false);
       onDisconnected();
-    } catch (err: unknown) {
-      const payload =
-        typeof err === 'object' && err !== null && 'payload' in err && typeof err.payload === 'object' && err.payload !== null
-          ? (err.payload as { code?: string; message?: string })
-          : {
-              code: typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' ? err.code : undefined,
-              message: err instanceof Error ? err.message : undefined,
-            };
-      setError(onePasswordErrorMessage(t, payload));
+    } catch {
+      setError(t('vaults.onepassword.disconnectFailed'));
     }
   }, [api, onDisconnected, onOpenChange, sourceId, t]);
 

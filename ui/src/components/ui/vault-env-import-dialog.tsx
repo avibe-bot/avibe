@@ -55,7 +55,7 @@ import { isOnePasswordSecret } from '@/lib/vaultOnePassword';
 
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import {
-  VaultOnePasswordConnectDialog,
+  VaultOnePasswordConnectPanel,
   VaultOnePasswordSourceChoice,
   type VaultImportSource,
 } from './vault-onepassword-connect';
@@ -117,6 +117,8 @@ export type VaultEnvImportViewProps = {
   avaultAuthorizationNotice?: React.ReactNode;
   /** Optional `.env file | 1Password` source choice shown at the top of Step 1. */
   sourceChoice?: React.ReactNode;
+  /** When set, replaces the dialog's inner content inside the SAME `<Dialog>` (for 1Password tab). */
+  alternateContent?: React.ReactNode;
   onRawTextChange: (next: string) => void;
   onFileSelected: (file: File) => void;
   onStepChange: (step: EnvImportStep) => void;
@@ -201,6 +203,7 @@ export function VaultEnvImportDialogView({
   protectedGate,
   avaultAuthorizationNotice,
   sourceChoice,
+  alternateContent,
   onRawTextChange,
   onFileSelected,
   onStepChange,
@@ -263,21 +266,23 @@ export function VaultEnvImportDialogView({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent keepOnOutsideClick className={cn(step === 2 ? 'max-w-2xl' : 'max-w-xl')}>
-        <DialogTitle className="sr-only">{title}</DialogTitle>
+      <DialogContent keepOnOutsideClick className={cn(!alternateContent && step === 2 ? 'max-w-2xl' : 'max-w-xl')}>
+        {alternateContent ?? (
+          <>
+            <DialogTitle className="sr-only">{title}</DialogTitle>
 
-        {/* Branded header matching VaultSecretDialog */}
-        <div className="flex min-w-0 items-start gap-3 pr-6">
-          <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent-ink">
-            <FileUp className="size-5" />
-          </span>
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="break-words text-sm font-semibold text-foreground">{title}</span>
-            <span className="break-words text-xs text-muted">{subtitle}</span>
-          </div>
-        </div>
+            {/* Branded header matching VaultSecretDialog */}
+            <div className="flex min-w-0 items-start gap-3 pr-6">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent-ink">
+                <FileUp className="size-5" />
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="break-words text-sm font-semibold text-foreground">{title}</span>
+                <span className="break-words text-xs text-muted">{subtitle}</span>
+              </div>
+            </div>
 
-        <EnvImportStepper step={step} />
+            <EnvImportStepper step={step} />
 
         {error ? (
           <div role="alert" className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive-ink">
@@ -803,6 +808,8 @@ export function VaultEnvImportDialogView({
             </div>
           </div>
         ) : null}
+          </>
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -832,6 +839,7 @@ export function VaultEnvImportDialog({
   const api = useApi();
   const protectedVault = useProtectedVault();
   const [importSource, setImportSource] = useState<VaultImportSource>('env');
+  const [sourceSwitched, setSourceSwitched] = useState(false);
   const [onePasswordSubmitting, setOnePasswordSubmitting] = useState(false);
 
   const updatableSecrets = useMemo(
@@ -888,6 +896,7 @@ export function VaultEnvImportDialog({
 
   const resetAll = useCallback(() => {
     setImportSource('env');
+    setSourceSwitched(false);
     setOnePasswordSubmitting(false);
     setStep(1);
     setRawText('');
@@ -909,11 +918,11 @@ export function VaultEnvImportDialog({
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
-      if (!next && submitting) return;
+      if (!next && (submitting || onePasswordSubmitting)) return;
       if (!next) resetAll();
       onOpenChange(next);
     },
-    [onOpenChange, resetAll, submitting],
+    [onOpenChange, onePasswordSubmitting, resetAll, submitting],
   );
 
   const applySelectionForMode = useCallback(
@@ -1294,31 +1303,17 @@ export function VaultEnvImportDialog({
       <VaultOnePasswordSourceChoice
         value={importSource}
         disabled={submitting || onePasswordSubmitting}
+        autoFocusSelected={sourceSwitched}
         onChange={(next) => {
           if (submitting || onePasswordSubmitting) return;
           setError(null);
+          setSourceSwitched(true);
           setImportSource(next);
         }}
       />
     ) : null;
 
-  if (canConnectOnePassword && !startProtected && importSource === 'onepassword') {
-    return (
-      <VaultOnePasswordConnectDialog
-        open={open}
-        onOpenChange={(next) => {
-          if (!next && onePasswordSubmitting) return;
-          if (!next) resetAll();
-          onOpenChange(next);
-        }}
-        sourceChoice={sourceChoice}
-        onSubmittingChange={setOnePasswordSubmitting}
-        onConnected={() => {
-          onOnePasswordConnected?.();
-        }}
-      />
-    );
-  }
+  const showOnePassword = canConnectOnePassword && !startProtected && importSource === 'onepassword';
 
   return (
     <VaultEnvImportDialogView
@@ -1326,6 +1321,18 @@ export function VaultEnvImportDialog({
       onOpenChange={handleOpenChange}
       step={step}
       sourceChoice={sourceChoice}
+      alternateContent={
+        showOnePassword ? (
+          <VaultOnePasswordConnectPanel
+            sourceChoice={sourceChoice}
+            onSubmittingChange={setOnePasswordSubmitting}
+            onClose={() => handleOpenChange(false)}
+            onConnected={() => {
+              onOnePasswordConnected?.();
+            }}
+          />
+        ) : undefined
+      }
       rawText={rawText}
       fileName={fileName}
       entries={parsed.entries}

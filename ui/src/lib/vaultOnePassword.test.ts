@@ -1,14 +1,20 @@
 import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
+
 import {
   accountStateFromCode,
+  clipOnePasswordApprovalTitle,
   displayVaultTitles,
+  extractOnePasswordError,
   formatRetryUntil,
   formatVaultList,
   normalizeVaultAllowedHost,
   onePasswordAccountErrorMessage,
-  onePasswordErrorMessage,
+  onePasswordConnectErrorMessage,
+  onePasswordEntryErrorMessage,
   onePasswordMemberOrigin,
 } from './vaultOnePassword';
 
@@ -29,18 +35,26 @@ describe('vaultOnePassword helpers', () => {
     expect(accountStateFromCode('cannot_open')).toBe('cannot-open');
     expect(accountStateFromCode('helper_unavailable')).toBe('error');
     expect(accountStateFromCode('agent_required')).toBe('error');
+    expect(accountStateFromCode('busy')).toBe('error');
   });
 
-  it('formats retry_after_secs into same-day, tomorrow, and later local times', () => {
-    const base = new Date(2026, 10, 1, 16, 0, 0).getTime();
-    expect(formatRetryUntil(undefined, fakeT, base)).toBeNull();
-    expect(formatRetryUntil(0, fakeT, base)).toBeNull();
-    expect(formatRetryUntil(90 * 60, fakeT, base)).toBe('17:30');
-    expect(formatRetryUntil(16 * 3600 + 13 * 60, fakeT, base)).toBe('明天 08:13');
-    expect(formatRetryUntil(50 * 3600, fakeT, base)).toBe('11-03 18:00');
+  it('formats retry_after_secs against the live page clock nowMs (Item 10)', () => {
+    const fetchedAt = new Date(2026, 10, 1, 16, 0, 0).getTime();
+    const retrySecs = 16 * 3600 + 13 * 60; // next day 08:13
+    expect(formatRetryUntil(undefined, fakeT, fetchedAt)).toBeNull();
+    expect(formatRetryUntil(0, fakeT, fetchedAt)).toBeNull();
+    expect(formatRetryUntil(90 * 60, fakeT, fetchedAt, fetchedAt)).toBe('17:30');
+    expect(formatRetryUntil(retrySecs, fakeT, fetchedAt, fetchedAt)).toBe('明天 08:13');
+    // After midnight, page clock `nowMs` is on Nov 2 -> same day `08:13` instead of stale `明天 08:13`.
+    const afterMidnight = new Date(2026, 10, 2, 0, 5, 0).getTime();
+    expect(formatRetryUntil(retrySecs, fakeT, afterMidnight, fetchedAt)).toBe('08:13');
+    // Once the recovery instant has passed, return null so caller shows noticeLimitSoon.
+    const pastRecovery = new Date(2026, 10, 2, 8, 15, 0).getTime();
+    expect(formatRetryUntil(retrySecs, fakeT, pastRecovery, fetchedAt)).toBeNull();
+    expect(formatRetryUntil(50 * 3600, fakeT, fetchedAt, fetchedAt)).toBe('11-03 18:00');
   });
 
-  it('disambiguates duplicate vault titles across multiple accounts', () => {
+  it('disambiguates duplicate vault titles across accounts and within a single token (Item 9)', () => {
     const labels = displayVaultTitles([
       {
         source_id: 'a'.repeat(32),
@@ -48,7 +62,7 @@ describe('vaultOnePassword helpers', () => {
         last_code: null,
         vaults: [
           { id: 'v1', title: 'Avibe', state: 'active', content_version: 1, active_items: 2 },
-          { id: 'v2', title: '工作', state: 'active', content_version: 1, active_items: 1 },
+          { id: 'v2', title: 'Avibe', state: 'active', content_version: 1, active_items: 1 },
         ],
       },
       {
@@ -59,8 +73,8 @@ describe('vaultOnePassword helpers', () => {
       },
     ]);
     expect(labels.get(`${'a'.repeat(32)}:v1`)).toBe('Avibe');
-    expect(labels.get(`${'a'.repeat(32)}:v2`)).toBe('工作');
-    expect(labels.get(`${'b'.repeat(32)}:v3`)).toBe('Avibe · 2');
+    expect(labels.get(`${'a'.repeat(32)}:v2`)).toBe('Avibe · 2');
+    expect(labels.get(`${'b'.repeat(32)}:v3`)).toBe('Avibe · 3');
   });
 
   it('formats vault lists in Chinese and English', () => {
@@ -70,29 +84,72 @@ describe('vaultOnePassword helpers', () => {
     expect(formatVaultList(['Avibe', 'Work', 'Ops'], 'en')).toBe('“Avibe”, “Work” and “Ops”');
   });
 
-  it('returns drawn lines for drawn codes and backend message for undrawn codes', () => {
-    expect(onePasswordErrorMessage(fakeT, { code: 'token_refused', message: 'raw' })).toBe('vaults.onepassword.tokenRefused');
-    expect(onePasswordErrorMessage(fakeT, { code: 'revoked', message: 'raw' })).toBe('vaults.onepassword.tokenRefused');
-    expect(onePasswordErrorMessage(fakeT, { code: 'unreachable', message: 'raw' })).toBe('vaults.onepassword.noticeUnreachable');
-    expect(onePasswordErrorMessage(fakeT, { code: 'too_many_vaults', message: 'Too many vaults.' })).toBe('Too many vaults.');
-    expect(onePasswordErrorMessage(fakeT, { code: 'helper_unavailable', message: 'Update Avibe first.' })).toBe('Update Avibe first.');
+  it('maps place-specific error sentences for account (A), opened entry (C), and connect (D) and ignores Error.message (Finding 2)', () => {
+    // A. Account banner
+    expect(onePasswordAccountErrorMessage(fakeT, 'helper_unavailable')).toBe('vaults.onepassword.errors.helper_unavailable');
+    expect(onePasswordAccountErrorMessage(fakeT, 'agent_required')).toBe('vaults.onepassword.errors.agent_required');
+    expect(onePasswordAccountErrorMessage(fakeT, 'busy')).toBe('vaults.onepassword.noticeFailed');
+    expect(onePasswordAccountErrorMessage(fakeT, 'failed')).toBe('vaults.onepassword.noticeFailed');
+    expect(onePasswordAccountErrorMessage(fakeT, 'unknown_future_code')).toBe('vaults.onepassword.noticeFailed');
+
+    // C. Opened entry
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'token_refused' })).toBe('vaults.onepassword.noticeRefused');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'revoked' })).toBe('vaults.onepassword.noticeRefused');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'cannot_open' })).toBe('vaults.onepassword.noticeCannotOpen');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'unreachable' })).toBe('vaults.onepassword.entryUnreachable');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'member_limit' })).toBe('vaults.onepassword.errors.member_limit');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'busy' })).toBe('vaults.onepassword.errors.busy');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'not_found' })).toBe('vaults.onepassword.errors.not_found');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'too_large' })).toBe('vaults.onepassword.errors.too_large');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'unknown' })).toBe('vaults.onepassword.errors.failed');
+
+    // D. Connect & replace dialog
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'token_refused' })).toBe('vaults.onepassword.tokenRefused');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'too_many_vaults' })).toBe('vaults.onepassword.errors.too_many_vaults');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'busy' })).toBe('vaults.onepassword.errors.busy');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'unreachable' })).toBe('vaults.onepassword.connectUnreachable');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'failed' })).toBe('vaults.onepassword.connectFailed');
+    expect(onePasswordConnectErrorMessage(fakeT, {})).toBe('vaults.onepassword.connectFailed');
+
+    // Finding 2: thrown Error.message is never extracted or shown.
+    expect(extractOnePasswordError(new Error('avault public key fingerprint mismatch'))).toEqual({
+      code: undefined,
+      retry_after_secs: undefined,
+    });
+    expect(extractOnePasswordError(new Error('Failed to fetch'))).toEqual({
+      code: undefined,
+      retry_after_secs: undefined,
+    });
   });
 
-  it('normalizes allowed hosts identically to VaultSecretForm', () => {
+  it('pins approved catalog wording in en.json and zh.json (Findings 13 & 14)', () => {
+    expect(en.vaults.onepassword.noticeCannotOpen).toBe('The old token doesn’t work on this computer.');
+    expect(zh.vaults.onepassword.noticeCannotOpen).toBe('原来的令牌在这台电脑上用不了了。');
+    expect(en.vaults.onepassword.errors.helper_unavailable).toBe(
+      'Avibe on this computer cannot connect 1Password. It needs an update first.',
+    );
+    expect(zh.vaults.onepassword.errors.helper_unavailable).toBe(
+      '这台电脑上的 Avibe 连不了 1Password，需要先更新。',
+    );
+    expect(en.vaults.onepassword.errors.member_limit).toBe(
+      'Members’ looks into 1Password are used up for today; the owner of this Avibe can still open it.',
+    );
+    expect(zh.vaults.onepassword.errors.member_limit).toBe(
+      '今天成员查看 1Password 的次数用完了，这台 Avibe 的所有者还可以打开。',
+    );
+  });
+
+  it('normalizes allowed hosts identically to VaultSecretForm and clips long approval titles at 120 chars', () => {
     expect(normalizeVaultAllowedHost('GitHub.com')).toBe('github.com');
     expect(normalizeVaultAllowedHost('.example.com')).toBe('.example.com');
     expect(normalizeVaultAllowedHost('::1')).toBe('::1');
     expect(normalizeVaultAllowedHost('https://github.com')).toBeNull();
     expect(normalizeVaultAllowedHost('github.com:443')).toBeNull();
-  });
 
-  it('translates persisted account error codes instead of exposing raw identifiers', () => {
-    expect(onePasswordAccountErrorMessage(fakeT, 'agent_required')).toBe('vaults.onepassword.errors.agent_required');
-    expect(onePasswordAccountErrorMessage(fakeT, 'helper_unavailable')).toBe('vaults.onepassword.errors.helper_unavailable');
-    expect(onePasswordAccountErrorMessage(fakeT, 'unknown_future_code')).toBe('vaults.onepassword.errors.failed');
-    expect(onePasswordErrorMessage(fakeT, { code: 'agent_required', message: 'agent_required' })).toBe(
-      'vaults.onepassword.errors.agent_required',
-    );
+    expect(clipOnePasswordApprovalTitle('淘宝')).toBe('淘宝');
+    const long = 'a'.repeat(150);
+    expect(Array.from(clipOnePasswordApprovalTitle(long))).toHaveLength(121);
+    expect(clipOnePasswordApprovalTitle(long).endsWith('…')).toBe(true);
   });
 
   it('extracts untrusted 1Password origin metadata from approval grant_options member_fields', () => {

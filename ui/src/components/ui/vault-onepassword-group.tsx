@@ -21,6 +21,7 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 import { cn } from '@/lib/utils';
 import type { OnePasswordAccountState } from '@/lib/vaultOnePassword';
 import { VaultRowTags } from '@/components/workbench/VaultListTags';
+import { useIncrementalList } from '@/components/workbench/useIncrementalList';
 
 import { Badge } from './badge';
 import { Button } from './button';
@@ -154,6 +155,7 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
   terms,
   now,
   selectedTags,
+  canEdit,
   onToggleTag,
   onOpenEntry,
 }: {
@@ -162,6 +164,7 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
   terms: readonly string[];
   now: number;
   selectedTags: string[];
+  canEdit: boolean;
   onToggleTag: (tag: string) => void;
   onOpenEntry: (entry: VaultSecret) => void;
 }) {
@@ -222,29 +225,31 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
           </Badge>
         ) : null}
       </div>
-      <div className="shrink-0">
-        <Popover open={menuOpen} onOpenChange={setMenuOpen}>
-          <PopoverTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label={t('vaults.rowActions')} aria-haspopup="menu">
-              <MoreHorizontal className="size-4" />
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-44 p-1" role="menu">
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                onOpenEntry(entry);
-              }}
-              className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
-            >
-              <Pencil className="size-4 text-muted" />
-              {t('vaults.editSecret')}
-            </button>
-          </PopoverContent>
-        </Popover>
-      </div>
+      {canEdit ? (
+        <div className="shrink-0">
+          <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+            <PopoverTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label={t('vaults.rowActions')} aria-haspopup="menu">
+                <MoreHorizontal className="size-4" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-44 p-1" role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenEntry(entry);
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
+              >
+                <Pencil className="size-4 text-muted" />
+                {t('vaults.editSecret')}
+              </button>
+            </PopoverContent>
+          </Popover>
+        </div>
+      ) : null}
     </li>
   );
 });
@@ -252,15 +257,21 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
 export type VaultOnePasswordGroupProps = {
   /** Vault label shown after `1Password · ` (disambiguated as `Avibe · 2` across accounts). */
   vaultLabel: string;
-  /** Number shown in the group header badge (omitted when `state === 'gone'`). */
+  /** Number shown in the group header badge (omitted when `state` is `gone` or `too_large`). */
   count: number;
-  state: 'active' | 'gone';
+  state: 'active' | 'gone' | 'too_large';
   /** True when the parent account is in trouble; dims entries without deleting them. */
   dim?: boolean;
   entries: VaultSecret[];
+  /** Filter/sort key resetting the 60-row progressive rendering slice. */
+  listResetKey?: string;
+  /** Secret name that must remain included in the rendered slice. */
+  pinnedEntryName?: string | null;
   terms: readonly string[];
   now: number;
   selectedTags: string[];
+  /** Whether the current user may edit Vault entries (shows row 「⋯」 -> Edit). */
+  canEdit: boolean;
   onToggleTag: (tag: string) => void;
   onOpenEntry: (entry: VaultSecret) => void;
   /** Whether the current user may manage this connection (shows the group 「⋯」 menu). */
@@ -278,9 +289,12 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
   state,
   dim = false,
   entries,
+  listResetKey = '',
+  pinnedEntryName = null,
   terms,
   now,
   selectedTags,
+  canEdit,
   onToggleTag,
   onOpenEntry,
   canManage,
@@ -291,6 +305,24 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
   const { t } = useTranslation();
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const heading = t('vaults.onepassword.groupHeading', { vault: vaultLabel });
+
+  const minVisibleCount = useMemo(() => {
+    if (!pinnedEntryName) return 0;
+    const idx = entries.findIndex((entry) => entry.name === pinnedEntryName);
+    return idx >= 0 ? idx + 1 : 0;
+  }, [entries, pinnedEntryName]);
+
+  const {
+    visibleCount,
+    hasMore,
+    loadMore,
+    sentinelRef,
+  } = useIncrementalList(entries.length, listResetKey, { minVisibleCount });
+
+  const renderedEntries = useMemo(
+    () => entries.slice(0, visibleCount),
+    [entries, visibleCount],
+  );
 
   const handleReplace = useCallback(() => {
     setGroupMenuOpen(false);
@@ -307,7 +339,7 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
       <div className="flex items-center gap-2 px-1">
         <Link2 className="size-4 shrink-0 text-accent-ink" />
         <span className="truncate text-sm font-semibold">{heading}</span>
-        {state === 'gone' ? null : <Badge variant="secondary">{count}</Badge>}
+        {state === 'active' ? <Badge variant="secondary">{count}</Badge> : null}
         <span className="flex-1" />
         {canManage ? (
           <Popover open={groupMenuOpen} onOpenChange={setGroupMenuOpen}>
@@ -351,21 +383,35 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
         <p role="status" className="rounded-xl border border-edge bg-surface px-4 py-3 text-sm text-muted">
           {t('vaults.onepassword.vaultGone')}
         </p>
-      ) : entries.length > 0 ? (
-        <ul aria-label={heading} className="flex flex-col gap-2">
-          {entries.map((entry) => (
-            <OnePasswordEntryRow
-              key={entry.name}
-              entry={entry}
-              dim={dim}
-              terms={terms}
-              now={now}
-              selectedTags={selectedTags}
-              onToggleTag={onToggleTag}
-              onOpenEntry={onOpenEntry}
-            />
-          ))}
-        </ul>
+      ) : state === 'too_large' ? (
+        <p role="status" className="rounded-xl border border-edge bg-surface px-4 py-3 text-sm text-muted">
+          {t('vaults.onepassword.errors.list_too_large')}
+        </p>
+      ) : renderedEntries.length > 0 ? (
+        <>
+          <ul aria-label={heading} className="flex flex-col gap-2">
+            {renderedEntries.map((entry) => (
+              <OnePasswordEntryRow
+                key={entry.name}
+                entry={entry}
+                dim={dim}
+                terms={terms}
+                now={now}
+                selectedTags={selectedTags}
+                canEdit={canEdit}
+                onToggleTag={onToggleTag}
+                onOpenEntry={onOpenEntry}
+              />
+            ))}
+          </ul>
+          {hasMore ? (
+            <div ref={sentinelRef} className="flex justify-center py-2">
+              <Button type="button" variant="outline" size="xs" onClick={loadMore}>
+                {t('workbench.inbox.loadMore')}
+              </Button>
+            </div>
+          ) : null}
+        </>
       ) : null}
     </section>
   );

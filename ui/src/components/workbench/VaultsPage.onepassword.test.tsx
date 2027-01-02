@@ -256,9 +256,11 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
       // ONE notice for the whole account, NOT two.
       expect(screen.getAllByText('vaults.onepassword.noticeRefused')).toHaveLength(1);
     });
-    // Non-owner sees NO group menu and NO New token button in the notice.
+    // Non-owner without management sees NO group menu, NO New token button, and NO row edit menu (Item 12).
     expect(screen.queryByRole('button', { name: 'vaults.onepassword.groupActionsLabel' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
+    const avibeGroup = screen.getByRole('region', { name: '1Password · Avibe' });
+    expect(within(avibeGroup).queryByRole('button', { name: 'vaults.rowActions' })).toBeNull();
 
     // Opening Import dialog hides the 1Password choice for non-owners.
     fireEvent.click(screen.getByRole('button', { name: 'vaults.envImport.button' }));
@@ -315,5 +317,160 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
       expect(screen.getAllByText('vaults.envImport.title').length).toBeGreaterThan(0);
     });
     expect(screen.queryByRole('radiogroup', { name: 'vaults.onepassword.sourceLabel' })).toBeNull();
+  });
+
+  it('withholds connect, group menu, and New token button when capabilities.onepassword_manage is missing even for owner', async () => {
+    authState.capabilities = {
+      is_instance_owner: true,
+      can_manage_instance: true,
+      can_use_vault_secrets: true,
+    };
+    const revokedSources: VaultSourceSummary[] = [
+      { ...SOURCES_OK[0], last_code: 'revoked' },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: revokedSources });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      // Positive capability word `onepassword_manage` is absent.
+      capabilities: { onepassword: true },
+      sources: revokedSources,
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('1Password · Avibe')).toBeTruthy();
+      expect(screen.getAllByText('vaults.onepassword.noticeRefused')).toHaveLength(1);
+    });
+    expect(screen.queryByRole('button', { name: 'vaults.onepassword.groupActionsLabel' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.envImport.button' }));
+    await waitFor(() => {
+      expect(screen.getAllByText('vaults.envImport.title').length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByRole('radiogroup', { name: 'vaults.onepassword.sourceLabel' })).toBeNull();
+  });
+
+  it('grows a large 1Password group 60 rows at a time via useIncrementalList (Item 6) and shows list_too_large per vault (Item B)', async () => {
+    const manyEntries: VaultSecret[] = Array.from({ length: 130 }, (_, index) => ({
+      ...OP_SECRET_1,
+      name: `OP_ITEM_${String(index + 1).padStart(3, '0')}`,
+      onepassword: {
+        ...OP_SECRET_1.onepassword!,
+        item_id: `item_${index + 1}`,
+        title: `Entry ${index + 1}`,
+      },
+    }));
+    const sourcesWithLarge: VaultSourceSummary[] = [
+      {
+        source_id: SOURCE_A,
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [
+          { id: 'va1', title: 'Avibe', state: 'active', content_version: 1, active_items: 130 },
+          { id: 'va2', title: 'Huge', state: 'too_large', content_version: null, active_items: 0 },
+        ],
+      },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: sourcesWithLarge });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: manyEntries,
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: sourcesWithLarge,
+    });
+
+    renderPage();
+
+    const avibeGroup = await screen.findByRole('region', { name: '1Password · Avibe' });
+    expect(within(avibeGroup).getAllByRole('listitem')).toHaveLength(60);
+    const hugeGroup = screen.getByRole('region', { name: '1Password · Huge' });
+    expect(within(hugeGroup).getByText('vaults.onepassword.errors.list_too_large')).toBeTruthy();
+
+    fireEvent.click(within(avibeGroup).getByRole('button', { name: 'workbench.inbox.loadMore' }));
+    expect(within(avibeGroup).getAllByRole('listitem')).toHaveLength(120);
+
+    fireEvent.click(within(avibeGroup).getByRole('button', { name: 'workbench.inbox.loadMore' }));
+    expect(within(avibeGroup).getAllByRole('listitem')).toHaveLength(130);
+    expect(within(avibeGroup).queryByRole('button', { name: 'workbench.inbox.loadMore' })).toBeNull();
+  });
+
+  it('never lets a 1Password entry titled "github" hide own GITHUB_TOKEN and GITHUB_DEPLOY_KEY in search, keeping own list above groups (86269)', async () => {
+    const githubToken: VaultSecret = {
+      ...LOCAL_SECRET,
+      name: 'GITHUB_TOKEN',
+      description: 'Personal GitHub token',
+    };
+    const githubDeploy: VaultSecret = {
+      ...LOCAL_SECRET,
+      name: 'GITHUB_DEPLOY_KEY',
+      description: 'Deploy key',
+    };
+    const opGithubExact: VaultSecret = {
+      ...OP_SECRET_1,
+      name: 'OP_GITHUB_SHARED',
+      onepassword: {
+        ...OP_SECRET_1.onepassword!,
+        title: 'github',
+      },
+    };
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: SOURCES_OK });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [githubToken, githubDeploy, opGithubExact],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: SOURCES_OK,
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('3 secrets')).toBeTruthy();
+    });
+    const listCallsBeforeSearch = apiMock.listVaultSecrets.mock.calls.length;
+
+    fireEvent.change(screen.getByLabelText('vaults.search.label'), { target: { value: 'github' } });
+
+    await waitFor(() => {
+      expect(screen.getByText('3 / 3 secrets')).toBeTruthy();
+    });
+    // Client-side filter only: searching does not ask the home again.
+    expect(apiMock.listVaultSecrets.mock.calls.length).toBe(listCallsBeforeSearch);
+
+    const ownList = screen.getByRole('list', { name: 'vaults.title' });
+    const avibeGroup = screen.getByRole('region', { name: '1Password · Avibe' });
+    // Both own secrets stand in our own list; the 1Password entry stands in its group below.
+    expect(ownList.textContent).toContain('GITHUB_TOKEN');
+    expect(ownList.textContent).toContain('GITHUB_DEPLOY_KEY');
+    expect(avibeGroup.textContent).toContain('OP_GITHUB_SHARED');
+    expect(ownList.compareDocumentPosition(avibeGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('keeps Disconnect dialog vault names intact while open transitions to false (Item 11)', async () => {
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: SOURCES_OK,
+    });
+
+    renderPage();
+
+    const avibeGroup = await screen.findByRole('region', { name: '1Password · Avibe' });
+    fireEvent.click(within(avibeGroup).getByRole('button', { name: 'vaults.onepassword.groupActionsLabel' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'vaults.onepassword.menuDisconnect' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(screen.getByRole('dialog').textContent).toContain('vaults.onepassword.disconnectTitle');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    // Dialog closes cleanly without flashing an empty-vault single-group description.
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
   });
 });

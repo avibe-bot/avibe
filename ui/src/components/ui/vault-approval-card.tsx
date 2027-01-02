@@ -25,6 +25,7 @@ import { setCachedProtectedPasskeyKeys } from '@/lib/vaultPasskeys';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 import { vaultHasNamedFieldShape, vaultFieldNames, vaultRecordName } from '@/lib/vaultFields';
 import { onePasswordMemberOrigin } from '@/lib/vaultOnePassword';
+import { OnePasswordOriginLabel } from './vault-onepassword-origin-label';
 import { usePreparedRequest } from '@/lib/usePreparedRequest';
 import { openVaultAuthorizationWindow, type VaultSandboxSignScheme } from '@/lib/vaultSandboxClient';
 import { SigningAddressList } from './signing-address-list';
@@ -948,9 +949,7 @@ export const VaultApprovalCard: React.FC<{
                   <Badge variant="outline" className={WRITTEN_CHIP}>
                     {name}
                   </Badge>
-                  <span className="min-w-0 truncate text-xs text-muted">
-                    {t('vaults.onepassword.approvalOrigin', { title: origin.title, vault: origin.vaultTitle })}
-                  </span>
+                  <OnePasswordOriginLabel origin={origin} />
                 </span>
               ) : (
                 <Badge key={name} variant="outline" className={WRITTEN_CHIP}>
@@ -966,11 +965,7 @@ export const VaultApprovalCard: React.FC<{
                   option ? [option] : card?.grant_options,
                   memberNames[0] ?? card?.secret_name,
                 );
-                return origin ? (
-                  <span className="min-w-0 max-w-full truncate text-xs text-muted">
-                    {t('vaults.onepassword.approvalOrigin', { title: origin.title, vault: origin.vaultTitle })}
-                  </span>
-                ) : null;
+                return origin ? <OnePasswordOriginLabel origin={origin} /> : null;
               })()}
             </>
           )}

@@ -40,17 +40,25 @@ export function isTokenRefusedCode(code: string | null | undefined): boolean {
   return code === 'token_refused' || code === 'revoked';
 }
 
-/** Format `retry_after_secs` as local clock time (e.g. `明天 08:13` / `08:13 tomorrow`). */
+/**
+ * Format `retry_after_secs` as local clock time (e.g. `明天 08:13` / `08:13 tomorrow`).
+ * The target instant is anchored to `baseMs` (when the response arrived) so it never drifts,
+ * while same-day vs tomorrow is evaluated against the page's current clock `nowMs`.
+ */
 export function formatRetryUntil(
   retryAfterSecs: number | undefined,
   t: TFunction,
   nowMs: number = Date.now(),
+  baseMs: number = nowMs,
 ): string | null {
   if (retryAfterSecs == null || !Number.isFinite(retryAfterSecs) || retryAfterSecs <= 0) {
     return null;
   }
+  const targetMs = baseMs + retryAfterSecs * 1000;
+  if (targetMs <= nowMs) return null;
+
   const now = new Date(nowMs);
-  const target = new Date(nowMs + retryAfterSecs * 1000);
+  const target = new Date(targetMs);
   const pad = (n: number) => String(n).padStart(2, '0');
   const time = `${pad(target.getHours())}:${pad(target.getMinutes())}`;
 
@@ -71,8 +79,8 @@ export function formatRetryUntil(
 }
 
 /**
- * Disambiguate vault titles across connected 1Password accounts.
- * A second account with a vault of the same name renders as `<title> · 2`.
+ * Disambiguate vault titles across connected 1Password accounts (and within a single token).
+ * A second vault of the same name renders as `<title> · 2`.
  */
 export function displayVaultTitles(sources: readonly VaultSourceSummary[]): Map<string, string> {
   const seen = new Map<string, number>();
@@ -122,46 +130,143 @@ export function normalizeVaultAllowedHost(raw: string): string | null {
   return new RegExp(`^${label}(?:\\.${label})*$`).test(core) ? host : null;
 }
 
-const ACCOUNT_ERROR_KEYS = {
-  helper_unavailable: 'vaults.onepassword.errors.helper_unavailable',
-  agent_required: 'vaults.onepassword.errors.agent_required',
-  too_many_vaults: 'vaults.onepassword.errors.too_many_vaults',
-  too_large: 'vaults.onepassword.errors.too_large',
-  list_too_large: 'vaults.onepassword.errors.list_too_large',
-  not_found: 'vaults.onepassword.errors.not_found',
-  wrong_kind: 'vaults.onepassword.errors.wrong_kind',
-  failed: 'vaults.onepassword.errors.failed',
-} as const;
+export type OnePasswordErrorShape = {
+  code?: string | null;
+  retry_after_secs?: number;
+};
 
-type KnownOnePasswordErrorCode = keyof typeof ACCOUNT_ERROR_KEYS;
-
-function isKnownOnePasswordErrorCode(code: string): code is KnownOnePasswordErrorCode {
-  return Object.prototype.hasOwnProperty.call(ACCOUNT_ERROR_KEYS, code);
+/** Extract ONLY structured code & retry_after_secs from a response or thrown error. Never reads Error.message. */
+export function extractOnePasswordError(err: unknown): OnePasswordErrorShape {
+  if (typeof err !== 'object' || err === null) return {};
+  const payload =
+    'payload' in err && typeof err.payload === 'object' && err.payload !== null
+      ? (err.payload as Record<string, unknown>)
+      : (err as Record<string, unknown>);
+  const code =
+    typeof payload.code === 'string'
+      ? payload.code
+      : 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : undefined;
+  const retry = typeof payload.retry_after_secs === 'number' ? payload.retry_after_secs : undefined;
+  return { code, retry_after_secs: retry };
 }
 
 /**
- * Translate a persisted account-level `last_code` from `GET /api/vault/secrets`
- * (which carries only the code, not a localized message). Never displays a raw identifier.
+ * A. Account banner above a token's groups: never shows a single-entry sentence ("这个条目")
+ * above whole groups, and never displays a raw error code identifier.
  */
 export function onePasswordAccountErrorMessage(
   t: TFunction,
   code: string | null | undefined,
 ): string {
-  if (code && isKnownOnePasswordErrorCode(code)) {
-    return t(ACCOUNT_ERROR_KEYS[code]);
-  }
+  if (code === 'helper_unavailable') return t('vaults.onepassword.errors.helper_unavailable');
+  if (code === 'agent_required') return t('vaults.onepassword.errors.agent_required');
   if (code === 'avault_authorization_required') {
     return t('errors.avault_authorization_required', {
-      defaultValue: t('vaults.onepassword.errors.failed'),
+      defaultValue: t('vaults.onepassword.noticeFailed'),
     });
   }
-  return t('vaults.onepassword.errors.failed');
+  return t('vaults.onepassword.noticeFailed');
 }
+
+/**
+ * C. Opened entry (`POST /api/vault/sources/item`): maps codes to entry-scoped sentences.
+ * Never displays the paste-token sentence or any raw Error.message.
+ */
+export function onePasswordEntryErrorMessage(
+  t: TFunction,
+  error: OnePasswordErrorShape | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  switch (error?.code) {
+    case 'token_refused':
+    case 'revoked':
+      return t('vaults.onepassword.noticeRefused');
+    case 'cannot_open':
+      return t('vaults.onepassword.noticeCannotOpen');
+    case 'unreachable':
+      return t('vaults.onepassword.entryUnreachable');
+    case 'limit': {
+      const until = formatRetryUntil(error?.retry_after_secs, t, nowMs);
+      return until
+        ? t('vaults.onepassword.noticeLimit', { until })
+        : t('vaults.onepassword.noticeLimitSoon');
+    }
+    case 'member_limit':
+      return t('vaults.onepassword.errors.member_limit');
+    case 'not_found':
+      return t('vaults.onepassword.errors.not_found');
+    case 'too_large':
+      return t('vaults.onepassword.errors.too_large');
+    case 'busy':
+      return t('vaults.onepassword.errors.busy');
+    case 'memory_limit':
+      return t('vaults.onepassword.errors.memory_limit');
+    case 'helper_unavailable':
+      return t('vaults.onepassword.errors.helper_unavailable');
+    case 'agent_required':
+      return t('vaults.onepassword.errors.agent_required');
+    case 'vault_gone':
+      return t('vaults.onepassword.vaultGone');
+    case 'wrong_kind':
+      return t('vaults.onepassword.errors.wrong_kind');
+    default:
+      return t('vaults.onepassword.errors.failed');
+  }
+}
+
+/**
+ * D. Connect & 换令牌 dialog (`POST /api/vault/sources/{challenge,connect}`):
+ * maps codes to connect-scoped sentences. Every unknown code, empty reply, or thrown Error
+ * (including fingerprint mismatch or network failure) becomes `connectFailed`.
+ */
+export function onePasswordConnectErrorMessage(
+  t: TFunction,
+  error: OnePasswordErrorShape | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  switch (error?.code) {
+    case 'token_refused':
+    case 'revoked':
+      return t('vaults.onepassword.tokenRefused');
+    case 'too_many_vaults':
+      return t('vaults.onepassword.errors.too_many_vaults');
+    case 'limit': {
+      const until = formatRetryUntil(error?.retry_after_secs, t, nowMs);
+      return until
+        ? t('vaults.onepassword.noticeLimit', { until })
+        : t('vaults.onepassword.noticeLimitSoon');
+    }
+    case 'busy':
+      return t('vaults.onepassword.errors.busy');
+    case 'helper_unavailable':
+      return t('vaults.onepassword.errors.helper_unavailable');
+    case 'agent_required':
+      return t('vaults.onepassword.errors.agent_required');
+    case 'unreachable':
+      return t('vaults.onepassword.connectUnreachable');
+    default:
+      return t('vaults.onepassword.connectFailed');
+  }
+}
+
+export const MAX_OP_APPROVAL_TITLE_CHARS = 120;
 
 export type OnePasswordOriginSummary = {
   title: string;
   vaultTitle: string;
 };
+
+/**
+ * Cap an untrusted 1Password entry title to at most 120 code points for approval/request cards.
+ * Backend performs title cleaning once; the page only isolates with `<bdi>` and cuts length.
+ */
+export function clipOnePasswordApprovalTitle(title: string): string {
+  const chars = Array.from(title);
+  if (chars.length <= MAX_OP_APPROVAL_TITLE_CHARS) return title;
+  return `${chars.slice(0, MAX_OP_APPROVAL_TITLE_CHARS).join('')}…`;
+}
 
 type MemberFieldWithOrigin = {
   name?: string;
@@ -191,28 +296,4 @@ export function onePasswordMemberOrigin(
     }
   }
   return null;
-}
-
-/** Turn a backend 1Password error response into a user-facing line. */
-export function onePasswordErrorMessage(
-  t: TFunction,
-  error: { code?: string | null; message?: string | null; retry_after_secs?: number } | null | undefined,
-  nowMs: number = Date.now(),
-): string {
-  const code = error?.code ?? null;
-  if (isTokenRefusedCode(code)) return t('vaults.onepassword.tokenRefused');
-  if (code === 'unreachable') return t('vaults.onepassword.noticeUnreachable');
-  if (code === 'limit') {
-    const until = formatRetryUntil(error?.retry_after_secs, t, nowMs);
-    return until
-      ? t('vaults.onepassword.noticeLimit', { until })
-      : t('vaults.onepassword.noticeLimitSoon');
-  }
-  if (code === 'vault_gone') return t('vaults.onepassword.vaultGone');
-  if (code === 'cannot_open') return t('vaults.onepassword.noticeCannotOpen');
-  if (error?.message && error.message.trim() && error.message.trim() !== code) {
-    return error.message;
-  }
-  if (code) return onePasswordAccountErrorMessage(t, code);
-  return t('vaults.onepassword.errors.failed');
 }

@@ -10,6 +10,7 @@ import { vaultRequestNeedsFullRead } from '@/lib/vaultFullRequest';
 import { partitionTags } from '@/lib/vaultTags';
 import { onePasswordMemberOrigin } from '@/lib/vaultOnePassword';
 import { isTemporaryVaultRequest, temporaryVaultRequestMinutes } from '@/lib/vaultTemporary';
+import { OnePasswordOriginLabel } from './vault-onepassword-origin-label';
 import { Badge } from './badge';
 import { Button } from './button';
 import { LazyDialog } from './lazy-dialog';
@@ -193,11 +194,7 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
           <span className="text-[12px] text-muted">{meta.title}</span>
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="truncate font-mono text-[13px] font-semibold text-foreground">{name}</span>
-            {primaryOrigin ? (
-              <span className="min-w-0 max-w-full truncate text-xs text-muted">
-                {t('vaults.onepassword.approvalOrigin', { title: primaryOrigin.title, vault: primaryOrigin.vaultTitle })}
-              </span>
-            ) : null}
+            {primaryOrigin ? <OnePasswordOriginLabel origin={primaryOrigin} /> : null}
             {extra > 0 ? <Badge variant="secondary">+{extra}</Badge> : null}
             {isTemporary && temporaryMinutes != null ? (
               <Badge variant="success">{t('vaults.requests.tempDuration', { minutes: temporaryMinutes })}</Badge>
