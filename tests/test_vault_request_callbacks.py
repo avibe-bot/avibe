@@ -984,6 +984,38 @@ def test_live_waiter_keeps_its_approval_past_its_wall_clock_deadline_and_across_
     assert vs.probe_lock_holder(vs.request_waiter_lock_path(paths.get_sqlite_state_path(), waiter_id)) in {"free", "missing"}
 
 
+@pytest.mark.parametrize('busy', [True, False], ids=['busy', 'locked'])
+def test_claimed_resume_keeps_its_run_id_only_on_writer_contention(monkeypatch, tmp_path, busy):
+    """A rejected enqueue precedes the existing enqueue-before-mark restart coverage."""
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+    from vibe import cli
+
+    engine = cli._open_vault_engine()
+    with engine.begin() as conn:
+        req = _owner_request(conn, 'CLAIM_BUSY')
+        _grant_from_request(conn, req)
+        row = _row(conn, req['id'])
+    service, requests = _callback_service(monkeypatch, tmp_path, backend='sqlite')
+
+    def refuse(*args, **kwargs):
+        original = sqlite3.OperationalError('database is locked' if busy else 'database table is locked')
+        raise OperationalError('BEGIN IMMEDIATE', (), original)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(requests.sqlite_backend, 'enqueue_run', refuse)
+        assert service()._process_vault_callback_sync(row) == ('pending' if busy else 'failed')
+    assert not requests.list_pending()
+    with engine.connect() as conn:
+        current = _row(conn, req['id'])
+        assert _callback_status(conn, req['id']) == ('pending' if busy else 'failed')
+        claimed_id = json.loads(current['delivery'])['continuation']['run_id']
+    if busy:
+        assert service()._process_vault_callback_sync(current) == 'sent'
+        assert [run.id for run in requests.list_pending()] == [claimed_id]
+
+
 @pytest.mark.parametrize("backend", ["sqlite", "file"])
 def test_claimed_callback_survives_enqueue_before_mark_and_refuses_a_later_waiter(monkeypatch, tmp_path, backend):
     from vibe import cli

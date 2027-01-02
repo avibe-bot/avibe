@@ -5372,6 +5372,10 @@ class ScheduledTaskService:
         except ValueError:
             status = "skipped"
         except Exception as exc:
+            if claim.action == "deliver" and claim.run_id and _is_sqlite_busy(exc):
+                # The next sweep reuses the claimed Run id. Never retire the
+                # continuation just because another writer won this attempt.
+                return "pending"
             logger.error(
                 "Vault request callback failed for %s: %s",
                 request_id,
