@@ -8716,9 +8716,11 @@ def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
 
 def revoke_browser_session_with_cleanup(
     payload: Mapping[str, Any], *, logout: bool = False, account: bool = False, proof: tuple[str, str] | None = None,
-    proof_generation: str | None = None,
+    proof_generation: str | None = None, on_ended: Callable[[], None] = lambda: None,
 ) -> tuple[bool, bool]:
     """Durably sign one browser session out; report revocation and deferred cleanup separately.
+
+    ``on_ended``: this very call ended a live session; one that was out already is recorded the same and ends nothing.
 
     ``account``: avibe.bot is asked to end the sign-in of this browser there as well, with the computer's proof of
     ``proof_generation`` (``credential_scope``).
@@ -8751,7 +8753,7 @@ def revoke_browser_session_with_cleanup(
             proof=proof,
             binding=payload.get("_device_binding"),
             subject=payload.get("sub"),
-            on_revoked=lambda: publish_browser_session_revoked(session_id),
+            on_revoked=lambda: (publish_browser_session_revoked(session_id), on_ended()),
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)

@@ -12648,6 +12648,7 @@ def remote_access_logout():
     deferred = False
     signed_in = False
     go = None
+    ended = []
     body = request.json if isinstance(request.json, dict) else {}
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
@@ -12659,9 +12660,9 @@ def remote_access_logout():
         passes = account and body.get("goes_on") is True and not remote_access.account_sign_in_is_known(identity)
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
             identity, logout=not keep, account=account, proof=proof,
-            proof_generation=credential_scope(config)[1] if account else None,
+            proof_generation=credential_scope(config)[1] if account else None, on_ended=lambda: ended.append(True),
         )
-        if passes and revocation_recorded and (credentials := request_credentials(config.remote_access.vibe_cloud)):
+        if passes and ended and revocation_recorded and (credentials := request_credentials(config.remote_access.vibe_cloud)):
             go = way_out(credentials, _effective_request_host())
     elif proof:
         device_proofs.forget_cookie(proof)

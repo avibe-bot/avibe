@@ -5,7 +5,7 @@ import { ApiError } from './apiClient/transport';
 import { isDesktopShell } from './desktopShell';
 import { isNativeShell } from './native';
 import { shouldDeferRemoteAuthRedirect } from './remoteAuth';
-import { leadThisTab, markSignedOut, SIGNED_OUT_PATH } from './signedOutHere';
+import { leadsItself, leadThisTab, markSignedOut, SIGNED_OUT_PATH } from './signedOutHere';
 
 /** The Avibe itself asks avibe.bot for three seconds at most. */
 const ANSWER_MS = 8_000;
@@ -35,7 +35,7 @@ export function useAuthAccount() {
   }, [getAuthSession]);
 
   const handleSignOut = useCallback(async () => {
-    if (signingOut) return;
+    if (signingOut || leadsItself()) return;  // Also from a second menu: its answer would overtake the first one.
     setSigningOut(true);
     // Signed out, he stands on a page that says so, and nothing goes on by itself:
     // "/" would lead on to the sign-in, and through it perhaps straight back in.
@@ -49,22 +49,27 @@ export function useAuthAccount() {
     let next = '/';
     if (account) markSignedOut(true);
     leadThisTab(goesOn);
-    // The sign-out can have gone through and its answer be lost. Then this tab does not stay at what he read: "/" shows how it stands.
-    const lost = goesOn ? window.setTimeout(() => {
+    // While this tab leads itself, nothing else takes it away from what he read.
+    const notLonger = (to: string) => window.setTimeout(() => {
       leadThisTab(false);
-      window.location.assign('/');
-    }, ANSWER_MS) : undefined;
+      window.location.assign(to);
+    }, ANSWER_MS);
+    // The sign-out can have gone through and its answer be lost: "/" shows how it stands.
+    const lost = goesOn ? notLonger('/') : undefined;
     try {
       const { go } = await signOut(account, goesOn);
       if (account) next = go ?? SIGNED_OUT_PATH;
     } catch (error) {
-      // Where no answer came nobody knows, and the mark stays: one that is still in takes it off again (`noteSignedIn`).
-      if (account && error instanceof ApiError) markSignedOut(false);
+      // Only the Avibe's own no says that he is still in. A line that broke behind the sign-out says nothing, and the mark stays:
+      // one that is still in takes it off again (`noteSignedIn`).
+      if (account && error instanceof ApiError && error.code === 'remote_logout_unavailable') markSignedOut(false);
       leadThisTab(false);
     } finally {
       window.clearTimeout(lost);
     }
     window.location.assign(next);
+    // avibe.bot may not answer this browser, and until it does, this page stands here as he left it.
+    if (next !== '/' && next !== SIGNED_OUT_PATH) notLonger(SIGNED_OUT_PATH);
   }, [signingOut, signOut]);
 
   return { email, signingOut, signOut: handleSignOut };

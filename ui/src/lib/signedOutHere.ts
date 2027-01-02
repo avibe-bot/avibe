@@ -44,7 +44,7 @@ export function noteSignedIn(): void {
 // for whoever sits here now.
 if (typeof window !== 'undefined') {
   window.addEventListener('pageshow', (event) => {
-    if (!event.persisted || !signedOutHere() || window.location.pathname.startsWith('/new-device/')) return;
+    if (!event.persisted || !signedOutHere() || /^\/new-device(\/|$)/.test(window.location.pathname)) return;
     leads = false;
     window.location.replace(SIGNED_OUT_PATH);
   });

@@ -56,9 +56,15 @@ def dispatch(credentials, reference):
     return post_once(credentials, '/account-sessions/revoke', {'account_session_ref': reference}, lambda response: response.status)
 
 
+_WAYS_OUT = threading.BoundedSemaphore(4)  # Also those nobody waits for any more: a line that hangs can hold one for long.
+
+
 def way_out(credentials, host, *, patience=3.0):
     """Where a browser passes by avibe.bot, so that its own sign-in there ends as well, and comes back to ``host``. None where nobody
-    says so in time, as an avibe.bot that does not know the question yet: then the person is signed out here only."""
+    says so in time, as an avibe.bot that does not know the question yet, and where too many are asking already: then the person is
+    signed out here only."""
+    if not _WAYS_OUT.acquire(blocking=False):
+        return None
     url = credentials[0].rstrip('/') + '/oauth/sign-out?'
     said = []
 
@@ -68,8 +74,18 @@ def way_out(credentials, host, *, patience=3.0):
         if isinstance(go, str) and go.startswith(url):
             said.append(go)
 
-    asking = threading.Thread(target=post_once, args=(credentials, '/sign-out-link', {'host': host}, read), daemon=True)
-    asking.start()
+    def ask():
+        try:
+            post_once(credentials, '/sign-out-link', {'host': host}, read)
+        finally:
+            _WAYS_OUT.release()
+
+    asking = threading.Thread(target=ask, daemon=True)
+    try:
+        asking.start()
+    except RuntimeError:  # No thread to be had.
+        _WAYS_OUT.release()
+        return None
     asking.join(patience)  # Names and addresses are looked up in there too, and no one of them has a limit of its own.
     return said[0] if said else None
 

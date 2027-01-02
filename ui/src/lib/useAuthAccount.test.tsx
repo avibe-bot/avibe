@@ -30,6 +30,7 @@ const press = async () => {
 it.each([
   ['signed out, he stands on the page that says so, and nothing leads back in', async () => ({ ok: true }), '/new-device/wait?left', true, true],
   ['not recorded, nothing says that he is signed out', async () => { throw new ApiError('not recorded', 503, 'remote_logout_unavailable'); }, '/', true, false],
+  ['the line broke behind the sign-out, which is no answer of the Avibe', async () => { throw new ApiError('bad gateway', 502, null); }, '/', true, true],
   ['no answer at all, he may well be signed out', async () => { throw new TypeError('Failed to fetch'); }, '/', true, true],
   ['the phone App keeps its own account', async () => ({ ok: true }), '/', false, false],
 ])('%s', async (_name, answer, to, account, marked) => {
@@ -49,6 +50,23 @@ it('goes by avibe.bot only where a page can go there and come back', async () =>
   expect(went.mock.calls).toEqual([['/new-device/wait?left']]);
 });
 
+it('does not stay at his chats when avibe.bot does not answer this browser', async () => {
+  const way = 'https://avibe.bot/oauth/sign-out?link=x';
+  api.signOut.mockResolvedValue({ ok: true, go: way });
+  const { result } = renderHook(() => useAuthAccount());
+  await waitFor(() => expect(result.current.email).toBe('max@example.test'));
+  const other = renderHook(() => useAuthAccount());
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    await act(() => result.current.signOut());
+    await act(() => other.result.current.signOut());  // From a second menu, while the first is on its way.
+    await act(() => vi.advanceTimersByTimeAsync(7_000));
+    expect([went.mock.calls, leadsItself(), api.signOut.mock.calls.length]).toEqual([[[way]], true, 1]);
+    await act(() => vi.advanceTimersByTimeAsync(1_500));
+  } finally { vi.useRealTimers(); }
+  expect([went.mock.calls, leadsItself()]).toEqual([[[way], ['/new-device/wait?left']], false]);
+});
+
 it('shows nothing of the page he left when the browser brings it back from memory', async () => {
   const replaced = vi.fn();
   const at = (pathname: string) => vi.stubGlobal('location', { ...window.location, pathname, search: '', assign: went, replace: replaced });
@@ -63,8 +81,10 @@ it('shows nothing of the page he left when the browser brings it back from memor
   expect(replaced.mock.calls).toEqual([['/new-device/wait?left']]);
   expect(leadsItself()).toBe(false);
   // The page that says so stays, and so does one of somebody who is in.
-  at('/new-device/wait');
-  back(true);
+  for (const path of ['/new-device/wait', '/new-device']) {
+    at(path);
+    back(true);
+  }
   at('/chat/1');
   markSignedOut(false);
   back(true);
