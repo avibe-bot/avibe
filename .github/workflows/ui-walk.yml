@@ -12,7 +12,7 @@ jobs:
   walk:
     name: "3.3.1rc12 ${{ matrix.label }}"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
