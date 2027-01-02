@@ -17,6 +17,7 @@ jobs:
         with: {version: "0.13.7", enable-cache: false}
       - run: python3 probe-two-homes/homes.py install
       - run: python3 probe-two-homes/homes.py start
+      - run: python3 probe-two-homes/homes.py model
       - run: python3 probe-two-homes/homes.py words
       - if: always()
         run: python3 probe-two-homes/homes.py look

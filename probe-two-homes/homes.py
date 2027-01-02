@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Two Avibes side by side on one hosted machine, each with its own home, program and port: walnut (the newest preview) and hazel (3.3.0).
-homes.py install | start | words | look      No account, no model. Everything here is made up, so all of it may be printed."""
-import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.request
+homes.py install | start | model | words | look      No account, no model. Everything here is made up, so all of it may be printed."""
+import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(os.environ["HOMES_ROOT"])
 HOMES = {
     "walnut": dict(tag="gh-v3.3.1rc11", wheel="avibe_os-3.3.1rc11-py3-none-any.whl", sha="bbcf0155085c839a4e67cefac8caf200edac6f931c8899206e34d159eaaac7e1", port=15123),
-    "hazel": dict(tag="v3.3.0", wheel="avibe_os-3.3.0-py3-none-any.whl", sha="", port=15223),
+    "hazel": dict(tag="v3.3.0", wheel="avibe_os-3.3.0-py3-none-any.whl", sha="2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f", port=15223),
 }
 SEED = """
 import os, sys
@@ -56,21 +56,57 @@ def start():
         run(name, "vibe", "--version"); run(name, "vibe", "status")
 
 
+class Api:
+    """The home's own local pages' interface, as its Models page uses it."""
+    def __init__(self, name):
+        import http.cookiejar
+        self.base = f"http://127.0.0.1:{HOMES[name]['port']}"; self.jar = http.cookiejar.CookieJar()
+        self.open = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(self.jar)).open
+        self.token = json.load(self.open(self.base + "/api/csrf-token", timeout=20))["csrf_token"]
+
+    def __call__(self, method, path, payload=None):
+        request = urllib.request.Request(self.base + path, method=method, data=None if payload is None else json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json", "X-Vibe-CSRF-Token": self.token, "Origin": self.base})
+        try: return json.load(self.open(request, timeout=150))
+        except urllib.error.HTTPError as e: raise SystemExit(f"{method} {path}: {e.code} {e.read(600)}")
+
+
+def model():
+    """Both partners get a made-up model that runs one command of ours in each Turn."""
+    for n, name in enumerate(HOMES):
+        port = 18080 + n; home = ROOT / name
+        subprocess.Popen([sys.executable, str(Path(__file__).parent / "stub.py"), str(port), str(home / "next"), str(home / "stub.log")], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1); api = Api(name); api("POST", "/api/models/runtime/start")
+        source = api("POST", "/api/models/sources", dict(kind="api_key", vendor="custom", display_name="Made up", base_url=f"http://127.0.0.1:{port}/v1", key="made-up-key-0001", protocol="openai_chat"))["source"]
+        base = api("GET", "/api/models/agents/vibey/models")["agent"].get("catalog_models") or []
+        api("PUT", "/api/models/agents/vibey/models", dict(baseline=base, models=[*base, dict(id="made-up", origin="manual")]))
+        api("PUT", "/api/models/agents/vibey/chain?model=made-up", dict(hops=[dict(source_id=source["id"], model_id="made-up")]))
+        run(name, "vibe", "agent", "update", "vibey", "--model", "made-up"); run(name, "vibe", "session", "update", "--session-id", "ses_main", "--model", "made-up")
+
+
+def said(name):
+    with db(name) as c: return c.execute("select m.rowid, m.author, m.type, m.content_text, m.content_json, m.metadata_json from messages m where m.session_id='ses_main' order by m.rowid").fetchall()
+
+
+def partner(name, command, mark, seconds=90):
+    """One Turn of the partner in which it runs COMMAND; ends when MARK stands in its chat with the user."""
+    (ROOT / name / "next").write_text(command)
+    began = time.time(); run(name, "vibe", "send", "main", "--json", stdin="Say it.\n")
+    while time.time() - began < seconds:
+        if any(mark in str(r[3]) and r[1] == "agent" for r in said(name)): print(f"[{name}] '{mark}' stands in the chat after {time.time() - began:.1f} s", flush=True); return True
+        time.sleep(0.5)
+    print(f"[{name}] NOT THERE: {mark}", flush=True); return False
+
+
 def words():
     for name in HOMES:
-        bots = run(name, "vibe", "bot", "list", "--json") ; del bots
-        with db(name) as c:
-            tables = [r[0] for r in c.execute("select name from sqlite_master where type='table'")]; print(f"[{name}] tables {len(tables)}")
-            rows = c.execute("select id, agent_name, status from agent_sessions limit 10").fetchall() if "agent_sessions" in tables else []; print(f"[{name}] sessions {rows}")
-        for session in [r[0] for r in rows][:2] or ["main"]:
-            first = run(name, "vibe", "send", session, "--json", stdin=f"PUSHWALK 1 {int(time.time())}\n", AVIBE_SESSION_ID=session)
-            try: number = json.loads(first.stdout.strip().splitlines()[-1])["number"]
-            except (ValueError, KeyError, IndexError): continue
-            run(name, "vibe", "send", "--edit", f"{session}/{number}", "--json", stdin=f"PUSHWALK 11 {int(time.time())}\n", AVIBE_SESSION_ID=session)
-        with db(name) as c:
-            cols = [r[1] for r in c.execute("pragma table_info(messages)")]; print(f"[{name}] messages columns {cols}")
-            pick = [x for x in ("id", "session_id", "type", "author", "author_type", "content_text", "created_at") if x in cols]
-            for r in c.execute(f"select {','.join(pick)} from messages order by rowid desc limit 6"): print(f"[{name}] message {str(r)[:300]}")
+        ok = partner(name, """printf 'PUSHWALK 1 %s\\n' "$(date +%s)" | vibe send ses_main --json > "$AVIBE_HOME/said.json"; cat "$AVIBE_HOME/said.json" """, "PUSHWALK 1 ")
+        file = ROOT / name / "avibe/said.json"; print(f"[{name}] said {file.read_text() if file.exists() else None}")
+        if ok:
+            number = json.loads(file.read_text())["number"]; time.sleep(5)
+            partner(name, f"""printf 'PUSHWALK 11 %s\\n' "$(date +%s)" | vibe send --edit ses_main/{number} --json""", "PUSHWALK 11 ")
+        for r in said(name): print(f"[{name}] {str(r)[:420]}")
+        print((ROOT / name / "stub.log").read_text()[-2500:])
 
 
 def look():
@@ -79,4 +115,4 @@ def look():
     print(subprocess.run("free -m; ps -eo rss,args --sort=-rss | head -12 | cut -c1-150; nproc", shell=True, capture_output=True, text=True).stdout)
 
 
-{"install": install, "start": start, "words": words, "look": look}[sys.argv[1]]()
+{"install": install, "start": start, "model": model, "words": words, "look": look}[sys.argv[1]]()
