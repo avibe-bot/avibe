@@ -9,6 +9,7 @@ import type { TFunction } from 'i18next';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
+import { InfoHint } from '../ui/info-hint';
 import { KeptTail } from '../ui/kept-tail';
 import { deviceTime, joinParts, longDay, recordFrom, recordSeen, regionName, timeParts } from './format';
 import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
@@ -100,7 +101,7 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
           <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] leading-relaxed text-foreground">
             <p><KeptTail text={t('devices.guard.justOn', { count: guard.justOn.known })} /></p>
             {/* Asked once, in the answer to the press that turned it on; 「知道了」 leaves it, and the row keeps the way. */}
-            {asked && <p data-guard-passkey-ask=""><KeptTail text={t('devices.guard.passkey.ask')} /></p>}
+            {asked && <p data-guard-passkey-ask="">{t('devices.guard.passkey.ask')} <KeptTail text={t('devices.guard.passkey.why')} /></p>}
             {asked?.failed && <p role="alert" className="text-gold-ink">{t('devices.guard.failed')}</p>}
           </div>
           <div className="flex shrink-0 items-center gap-2 self-start">
@@ -467,7 +468,7 @@ export function PasskeyPage({ host, state, again = false, onMake }: { host: stri
           {t(state === 'done' && again ? 'devices.guard.passkey.page.doneAgain' : over ? over[0] : again ? 'devices.guard.passkey.enableIt' : 'devices.guard.passkey.createIt')}
         </h1>
         <p className="mt-2 text-[14px] leading-relaxed text-muted">
-          {t(state === 'lost' && again ? 'devices.guard.passkey.page.lostLeadAgain' : over ? over[1] : 'devices.guard.passkey.ask')}
+          {t(state === 'lost' && again ? 'devices.guard.passkey.page.lostLeadAgain' : over ? over[1] : 'devices.guard.passkey.why')}
         </p>
         {state === 'failed' && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>}
         {!over && (
@@ -517,7 +518,10 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
     // A sentence keeps its width: on a phone the buttons go under it.
     <div ref={row} tabIndex={-1} data-passkey-row={state} className="flex flex-wrap items-center justify-end gap-x-3 border-t border-border px-5 py-1.5 text-[12px] text-muted outline-none">
       <div className={cn('flex-1 py-1 leading-relaxed', line || passkey.failed ? 'min-w-52' : 'min-w-0')}>
-        <span>{t('devices.guard.passkey.title')}</span>
+        <span className="inline-flex items-center gap-1">
+          {t('devices.guard.passkey.title')}
+          <InfoHint hover collisionPadding={16} label={t('devices.guard.passkey.whyLabel')} content={t('devices.guard.passkey.why')} />
+        </span>
         {line && <span className="block text-foreground">{line}</span>}
         {passkey.failed && !asks && <span role="alert" className="block text-gold-ink">{t('devices.guard.failed')}</span>}
       </div>

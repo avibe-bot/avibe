@@ -139,7 +139,7 @@ it('says where it can be done in a place that cannot ask for it, and does not us
   here.able = false;
   await mount();
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥未创建 · 在浏览器里创建'));
-  expect(row()!.querySelector('button')).toBeNull();
+  expect(screen.queryByRole('button', { name: /^创建/ })).toBeNull();
   expect(devicesApi.askPasskey).not.toHaveBeenCalled();
   home.key = { ...KEPT, state: 'stopped', stopped: 'iPhone 17 Pro' };
   act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
@@ -187,7 +187,7 @@ it('asks for it in the lines after the switch, in one place, and the row keeps t
   home.on = false;
   await mount();
   fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
-  await waitFor(() => expect(lines()?.textContent).toContain('其他设备都用不了时，可以用通行密钥确认新设备。'));
+  await waitFor(() => expect(lines()?.textContent).toContain('其他设备都用不了时，可以用一把通行密钥确认新设备。 这一把专门用来确认新设备，和登录用的、保险库用的都分开，只由你自己的 Avibe 保管和核对。'));
   expect(devicesApi.setGuard).toHaveBeenCalledWith(true, true);
   expect(row(), 'asked in one place').toBeNull();
   touch.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
@@ -241,4 +241,17 @@ it('offers none to make while remote access is off, for there is no address to m
   await waitFor(() => expect(devicesApi.passkey).toHaveBeenCalled());
   await act(async () => { await Promise.resolve(); });
   expect(row()).toBeNull();
+});
+
+it('says in every state of the row why there is one more, at a tap', async () => {
+  await mount();
+  for (const key of [{ state: 'none' }, KEPT, { ...KEPT, state: 'stopped', stopped: 'iPhone 17 Pro' }, { state: 'moved' }] as PasskeyWay[]) {
+    home.key = key;
+    act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
+    await waitFor(() => expect(row()?.dataset.passkeyRow).toBe(key.state));
+    fireEvent.click(button(/^为什么单独一把$/));
+    expect(await screen.findByText(/^这一把专门用来确认新设备/)).toBeTruthy();
+    fireEvent.click(button(/^为什么单独一把$/));
+    await waitFor(() => expect(screen.queryByText(/^这一把专门用来确认新设备/)).toBeNull());
+  }
 });
