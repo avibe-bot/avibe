@@ -458,7 +458,7 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
   let authWin: Page | null = null;
   const popupPages: Page[] = [];
   const attachedAuths: AttachedAuth[] = [];
-  const attachedPageSet = new Set<Page>();
+  const attachedPromises = new Map<Page, Promise<AttachedAuth>>();
   const sandboxResponses: Array<{ url: string; status: number }> = [];
   const pageErrors: string[] = [];
 
@@ -478,26 +478,29 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
   };
 
   async function attachVirtualAuth(target: Page): Promise<AttachedAuth> {
-    const existing = attachedAuths.find((a) => a.page === target);
+    const existing = attachedPromises.get(target);
     if (existing) return existing;
-    attachedPageSet.add(target);
-    const cdp = await context.newCDPSession(target);
-    await cdp.send('WebAuthn.enable', { enableUI: false });
-    const res = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        ctap2Version: 'ctap2_1',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        hasPrf: true,
-        automaticPresenceSimulation: true,
-      },
-    });
-    const entry: AttachedAuth = { page: target, cdp, authenticatorId: res.authenticatorId };
-    attachedAuths.push(entry);
-    return entry;
+    const p = (async () => {
+      const cdp = await context.newCDPSession(target);
+      await cdp.send('WebAuthn.enable', { enableUI: false });
+      const res = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+        options: {
+          protocol: 'ctap2',
+          ctap2Version: 'ctap2_1',
+          transport: 'internal',
+          hasResidentKey: true,
+          hasUserVerification: true,
+          isUserVerified: true,
+          hasPrf: true,
+          automaticPresenceSimulation: true,
+        },
+      });
+      const entry: AttachedAuth = { page: target, cdp, authenticatorId: res.authenticatorId };
+      attachedAuths.push(entry);
+      return entry;
+    })();
+    attachedPromises.set(target, p);
+    return p;
   }
 
   async function setAllAuthenticatorsUserVerified(isUserVerified: boolean): Promise<void> {
@@ -749,15 +752,15 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
       ignoreHTTPSErrors: true,
     });
     await context.addInitScript(HARNESS_INIT_SCRIPT);
+    page = await context.newPage();
+    wirePageListeners(page);
+    await attachVirtualAuth(page);
     context.on('page', (pop) => {
       if (pop === page) return;
       popupPages.push(pop);
       wirePageListeners(pop);
       void attachVirtualAuth(pop).catch(() => {});
     });
-    page = await context.newPage();
-    wirePageListeners(page);
-    await attachVirtualAuth(page);
   });
 
   test.afterAll(async () => {

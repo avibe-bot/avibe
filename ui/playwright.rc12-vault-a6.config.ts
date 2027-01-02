@@ -19,6 +19,12 @@ export default defineConfig({
     screenshot: 'off',
   },
   projects: [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    {
+      name: 'chromium',
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: { args: ['--disable-popup-blocking'] },
+      },
+    },
   ],
 });
