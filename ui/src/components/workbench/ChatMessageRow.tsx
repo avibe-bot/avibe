@@ -872,6 +872,8 @@ const MessageRowInner = memo(function MessageRowInner({
     const brokeOff = isBrokeOffNotice(message);
     const rawNotifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
     const notifyBody = brokeOff ? stripBrokeOffLeadingCross(rawNotifyBody) : rawNotifyBody;
+    // The same without the search in the page, which looks through the stored text.
+    const said = brokeOff ? stripBrokeOffLeadingCross(quotaBody ?? resultPresentation.body) : quotaBody ?? resultPresentation.body;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -908,7 +910,7 @@ const MessageRowInner = memo(function MessageRowInner({
                   </span>
                 )}
               </span>
-              <FailureDetails message={message} />
+              <FailureDetails message={message} said={said} />
             </span>
           </div>
           {failureSource ? (
