@@ -82,6 +82,11 @@ def model():
         api("PUT", "/api/models/agents/vibey/models", dict(baseline=base, models=[*base, dict(id="made-up", origin="manual")]))
         api("PUT", "/api/models/agents/vibey/chain?model=made-up", dict(hops=[dict(source_id=source["id"], model_id="made-up")]))
         run(name, "vibe", "agent", "update", "vibey", "--model", "made-up")
+        # Its chat exists only once somebody has written to it.
+        run(name, "vibe", "send", "main", "--json", stdin="Hello.\n")
+        for _ in range(120):
+            if any(r[2] == "result" for r in said(name)): break
+            time.sleep(1)
         # A timer of the partner's own wakes it: no word of the user stands in the chat, and none below a message it changes.
         made = run(name, "vibe", "task", "add", "--name", "walk", "--session-id", "ses_main", "--cron", "0 0 1 1 *", "--message", "Go on.")
         text = made.stdout; (home / "task").write_text(re.search(r'"id": "([0-9a-f]{12})"', text)[1])
