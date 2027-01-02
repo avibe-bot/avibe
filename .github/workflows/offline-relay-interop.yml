@@ -52,3 +52,10 @@ jobs:
           manual_key_path = "$fixture/relay.key"
           EOF
           sudo env TEST_EXE="$TEST_EXE" RELAY_EXE="$RUNNER_TEMP/stock/bin/iroh-relay" unshare --net bash "$GITHUB_WORKSPACE/direct-transport/scripts/relay-interop-netns.sh" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/peer-python/bin/python"
+          # PROBE ONLY, never merged: time dials through the relay, with a delay on lo.
+          sudo modprobe sch_netem || { sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; } || echo "no sch_netem module"
+          for local in "" 1; do
+            for delay in 50; do
+              sudo env TEST_EXE="$TEST_EXE" RELAY_EXE="$RUNNER_TEMP/stock/bin/iroh-relay" PROBE_DRIVER=relay_dial_probe.py PROBE_DELAY_MS="$delay" PROBE_LO_UDP="$local" unshare --net bash "$GITHUB_WORKSPACE/direct-transport/scripts/relay-interop-netns.sh" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/peer-python/bin/python" || echo "PROBE FAILED at delay=$delay local=$local"
+            done
+          done

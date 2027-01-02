@@ -49,6 +49,15 @@ impl StopSignal {
 
 #[derive(Debug, Clone, Copy)]
 struct SidecarError(&'static str);
+// PROBE ONLY, never merged: lines on stderr only when the probe's driver asks for them.
+macro_rules! probe_line {
+    ($($arg:tt)*) => {
+        if std::env::var_os("AVIBE_PROBE_LINES").is_some() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 type Result<T> = std::result::Result<T, SidecarError>;
 
 #[derive(Deserialize)]
@@ -402,10 +411,15 @@ async fn handle_connection(
     config: Arc<StartConfig>,
     by_address: Option<ExpectedCopies>,
 ) {
+    let probe_started = Instant::now();
     let connection = match time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
         Ok(Ok(connection)) => connection,
-        _ => return,
+        _ => {
+            probe_line!("PROBE hs_unfinished after_ms={}", probe_started.elapsed().as_millis());
+            return;
+        }
     };
+    probe_line!("PROBE hs_done after_ms={}", probe_started.elapsed().as_millis());
     drop(handshake_permit);
     let endpoint_id = connection.remote_id().to_string();
     let Some(epoch) = control.admissions.connection_epoch(&connection) else {
@@ -694,19 +708,32 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
                     control.fail(SidecarError("endpoint_closed")).await;
                     break;
                 };
+                // PROBE ONLY, never merged: the answer of before, for the number of before.
+                if std::env::var_os("AVIBE_PROBE_OLD_RETRY").is_some() && !incoming.remote_addr_validated() {
+                    let _ = incoming.retry();
+                    continue;
+                }
                 let source = match first_packet(
                     incoming.remote_addr_validated(),
                     &incoming.remote_addr(),
                     config.relay.as_ref(),
                     |id| control.admissions.contains(id),
-                    |key| expected_copies.take(key),
+                    |key| {
+                        let taken = std::env::var_os("AVIBE_PROBE_NO_DEDUP").is_none() && expected_copies.take(key);
+                        if taken { probe_line!("PROBE copy_unanswered"); }
+                        taken
+                    },
                 ) {
                     FirstPacket::Retry => { let _ = incoming.retry(); continue; }
                     FirstPacket::Ignore => { incoming.ignore(); continue; }
                     FirstPacket::Handshake(source) => source,
                 };
                 let Ok(permit) = connection_limit.clone().try_acquire_owned() else { incoming.ignore(); continue; };
-                let Some(handshake_permit) = handshake_limit.acquire_source(source) else { incoming.ignore(); continue; };
+                let Some(handshake_permit) = handshake_limit.acquire_source(source) else {
+                    probe_line!("PROBE hs_refused src={}", if source.is_none() { "relay" } else { "ip" });
+                    incoming.ignore(); continue;
+                };
+                probe_line!("PROBE hs_start src={}", if source.is_none() { "relay" } else { "ip" });
                 connection_tasks.spawn(handle_connection(incoming, handshake_permit, control.clone(), report_tx.clone(), permit, Arc::clone(&config), source.map(|_| expected_copies.clone())));
             }
         }
