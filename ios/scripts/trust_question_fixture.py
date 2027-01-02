@@ -636,12 +636,20 @@ def trust_trial_env(required, env, temp):
             try:
                 if not borrowed:
                     subprocess.run(["xcrun", "simctl", "boot", owned], check=True, timeout=60)
-                subprocess.run(["xcrun", "simctl", "bootstatus", owned, "-b"], check=True, timeout=180)
-                subprocess.run(
-                    ["xcrun", "simctl", "keychain", owned, "add-root-cert", report["ca_pem"]],
-                    check=True,
-                    timeout=120,
-                )
+                # A second simulator beside the gate's own boots slowly on a busy runner: the gate's own bound.
+                subprocess.run(["xcrun", "simctl", "bootstatus", owned, "-b"], check=True, timeout=600)
+                for attempt in range(3):
+                    try:
+                        subprocess.run(
+                            ["xcrun", "simctl", "keychain", owned, "add-root-cert", report["ca_pem"]],
+                            check=True,
+                            timeout=180,
+                        )
+                        break
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+                        if attempt == 2:
+                            raise
+                        time.sleep(15)
                 yield {
                     **env,
                     "SIMULATOR_ID": owned,
