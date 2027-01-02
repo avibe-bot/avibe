@@ -33,7 +33,7 @@ CLOSING_SLIP = (
     '{{"doing": {{"rc36": "signing the Mac build", "test machine": {{"done": "free again"}}}},\n'
     ' "next": {{"dark cards": {{"after": "sesk8m4q2p7x/rc36", "message": "push it, then onto test-app"}}}}}}\n'
     "doing: each matter you have in hand, by name. It stands until you end it with done or dropped; whoever waits for it is woken with your words.\n"
-    "next: what you wait for, SESSION/NAME as `vibe who` shows it or a message you sent the user. When it has ended, your message comes back to you.\n"
+    "next: what you wait for: SESSION/NAME as `vibe who` shows it, a message you sent, or a SESSION and its next message. Then your message comes back to you.\n"
     "Leave out what has not changed; null drops a plan."
 )
 

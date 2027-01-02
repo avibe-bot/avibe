@@ -409,6 +409,10 @@ def _matter(news: Mapping[str, Any]) -> str:
         return f"nobody goes on here, each waits for the next: {ring}"
     if kind == "answered":
         return f"the user has answered {name}, which you waited for"
+    if kind == "letter":
+        return f"the letter of {who} that you waited for has come"
+    if kind in ("reset", "left", "gone") and not name:
+        return f"{who}, whose letter you wait for, {'is put away' if kind == 'gone' else 'is no partner any more' if kind == 'left' else 'had its memory reset'}"
     if kind == "reset":
         return f'"{name}" of {who} has ended: its memory was reset; ask it again if you still need this'
     if kind == "left":

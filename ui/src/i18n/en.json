@@ -11361,6 +11361,7 @@
       "waits": "Waiting on",
       "allWaits": "All {{count}}",
       "nextOn": "Waits for {{who}}: {{matter}}",
+      "nextHears": "Waits to hear from {{who}}",
       "nextHis": "Waits for your answer",
       "nextGo": "Go to that message",
       "runningSessions": "Running sessions",

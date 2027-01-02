@@ -11361,6 +11361,7 @@
       "waits": "在等什么",
       "allWaits": "全部 {{count}} 件",
       "nextOn": "等{{who}}的「{{matter}}」",
+      "nextHears": "等{{who}}回话",
       "nextHis": "等你回话",
       "nextGo": "去看那条消息",
       "runningSessions": "正在跑的会话",
