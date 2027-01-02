@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { desktopLocale, hasDesktopClient, presentDesktopClaim } from './bridge';
-import { DESKTOP_CLAIM_REFUSED_EVENT } from './claimContract';
+import { DESKTOP_CLAIM_REFUSED_EVENT, type DesktopClaimPage } from './claimContract';
 
 /** How long a request the shell did not act on keeps the button from asking again. */
 const REQUEST_HOLD_MS = 3000;
@@ -12,10 +12,12 @@ const REQUEST_HOLD_MS = 3000;
  * shell to show its claim dialog (avibe://desktop/claim), which signs in if needed, binds, and
  * returns to this same page. After a press the button is off until the page is shown again or a
  * moment passes, so requests never stack (native reviewer, 2026-11-23). The page learns the
- * result as it learns any binding: by reading the status again when it is shown. `refused`: the
- * shell said that it does not open the dialog for this press; the next press clears it.
+ * result as it learns any binding: by reading the status again when it is shown.
+ * `_page`: where the caller stands. The shell looks for itself; naming it here only makes sure that
+ * it is a page the shell knows. `refused`: the shell said that it does not open the dialog for this
+ * press; the next press clears it.
  */
-export function useDesktopClaimRequest() {
+export function useDesktopClaimRequest(_page: DesktopClaimPage) {
   const { i18n } = useTranslation();
   const [requested, setRequested] = useState(false);
   const [refused, setRefused] = useState(false);

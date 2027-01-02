@@ -364,7 +364,7 @@ export function DevicesPage() {
     void load();
   }, [load]);
   const flow = useClaimFlow({ kind: 'claim', locale: i18n.language, onEnd, returned });
-  const claimRequest = useDesktopClaimRequest();
+  const claimRequest = useDesktopClaimRequest(DEVICES_PATH);
 
   // One navigation settles the address this page was opened at: on to the connection page for a
   // bind-again, else the callback's word is removed. Never both, or the second undoes the first.

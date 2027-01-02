@@ -10,7 +10,7 @@ import { hasDesktopClient } from '../../desktop/bridge';
 import { useDesktopClaimRequest } from '../../desktop/useDesktopClaimRequest';
 import { onPageReactivated } from '../../lib/pageActivity';
 import { devicesApi } from '../devices/api';
-import { DEVICES_PATH } from '../devices/paths';
+import { DEVICES_PATH, SETUP_REMOTE_ACCESS_PATH } from '../devices/paths';
 import type { ClaimProblem } from '../devices/types';
 import { useClaimFlow, type ClaimEnd } from '../devices/useClaimFlow';
 import { useRebindOffered } from '../devices/useRebindOffered';
@@ -33,7 +33,7 @@ export function SetupRemoteAccess() {
   const flow = useClaimFlow({ kind: 'claim', locale: i18n.language, onEnd });
 
   const desktop = hasDesktopClient();
-  const claimRequest = useDesktopClaimRequest();
+  const claimRequest = useDesktopClaimRequest(SETUP_REMOTE_ACCESS_PATH);
   // Opened again while bound (the back button after turning it on), or shown again after the
   // Desktop's claim dialog bound it: nothing to offer here.
   useEffect(() => {

@@ -6,11 +6,12 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
-import { DESKTOP_CLAIM_REFUSED_EVENT } from './claimContract';
+import { DESKTOP_CLAIM_PAGES, DESKTOP_CLAIM_REFUSED_EVENT } from './claimContract';
 import { useDesktopClaimRequest } from './useDesktopClaimRequest';
 import { DevicesPageView } from '../components/devices/DevicesPageView';
 import { SetupRemoteAccessView } from '../components/onboarding/SetupRemoteAccessView';
 import en from '../i18n/en.json';
+import { APPLICATION_ROUTE_PATHS } from '../lib/applicationRoutes';
 
 const asked = vi.hoisted(() => vi.fn(() => true));
 vi.mock('./bridge', async (original) => ({ ...(await original<typeof import('./bridge')>()), presentDesktopClaim: asked }));
@@ -19,11 +20,11 @@ vi.mock('../components/Wizard', () => ({ SetupHeader: () => null }));
 const SENTENCE = en.devices.reach.dialogNotOpened;
 const i18n = createInstance();
 function Setup() {
-  const claim = useDesktopClaimRequest();
+  const claim = useDesktopClaimRequest('/setup/remote-access');
   return <SetupRemoteAccessView surface="desktop" busy={claim.requested} refused={claim.refused} onTurnOn={claim.request} />;
 }
 function Devices() {
-  const claim = useDesktopClaimRequest();
+  const claim = useDesktopClaimRequest('/settings/remote-access');
   return <DevicesPageView reach={{ state: 'off', surface: 'desktop', busy: claim.requested, refused: claim.refused }} devices={[]} onTurnOn={claim.request} />;
 }
 const open = (page: React.ReactNode) => render(<I18nextProvider i18n={i18n}><MemoryRouter>{page}</MemoryRouter></I18nextProvider>);
@@ -66,4 +67,9 @@ it('says it also when the answer comes after the button was free again', () => {
   act(() => { vi.advanceTimersByTime(10_000); });
   refuse();
   expect(screen.getByRole('alert').textContent).toBe(SENTENCE);
+});
+
+it('the pages that may ask are addresses of the Workbench', () => {
+  // Its own test holds this list to the routes.
+  for (const page of DESKTOP_CLAIM_PAGES) expect(APPLICATION_ROUTE_PATHS).toContain(page);
 });
