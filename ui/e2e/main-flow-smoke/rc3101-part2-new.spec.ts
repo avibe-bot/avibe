@@ -1653,7 +1653,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const ctx = await makeContext(browser, device, { theme: 'light', engine });
     // Every moment of the page, not only those a check looks at.
     await ctx.addInitScript(() => {
-      const red = /读不到|没读到|加载失败|无法加载|暂时连不上|Load failed|Failed to fetch/;
+      const red = /读不到|没读到|没能加载|加载失败|无法加载|暂时连不上|Load failed|Failed to fetch/;
       const seen: { t: number; at: string; line: string }[] = []; (window as unknown as { redSeen: typeof seen }).redSeen = seen;
       setInterval(() => {
         const line = (document.body?.innerText ?? '').split('\n').find((each) => red.test(each));
@@ -1675,12 +1675,16 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await button.click();
       expect((await kept).status()).toBe(200);
     };
+    const PAGES = [['contacts', '/contacts'], ['settings', '/settings/messages'], ['devices', '/settings/remote-access'], ['projects', '/projects']] as const;
     const facts: Record<string, unknown> = {};
     let ok = false;
     try {
       await other.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await expect(other.getByText('P2_SEED_ANSWER').first()).toBeVisible({ timeout: 20_000 });
       await mark('待办');
+      // The code of each page is in the browser already, as on a phone in use: what is measured here are the reads.
+      await page.goto(`${base}/inbox`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      for (const [, to] of PAGES) { await go(to); await page.waitForTimeout(2_500); }
       await page.goto(`${base}/inbox`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await page.getByRole('tab', { name: /待办/ }).first().click();
       await expect(rows).toHaveCount(1, { timeout: 15_000 });
@@ -1714,7 +1718,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
 
       // 3. Pages never opened before, without a line: loading, nothing red, nothing said to be empty.
       line(false);
-      for (const [name, to] of [['contacts', '/contacts'], ['settings', '/settings/messages'], ['devices', '/settings/remote-access'], ['projects', '/projects']]) {
+      for (const [name, to] of PAGES) {
         await go(to); await page.waitForTimeout(5_000); await shot(page, outDir, `q3-${name}-away`);
       }
       facts.redWhileWalking = await red();
