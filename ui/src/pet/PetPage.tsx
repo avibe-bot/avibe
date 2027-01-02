@@ -5,6 +5,7 @@ import clsx from 'clsx';
 import { ChevronUp, KeyRound, X } from 'lucide-react';
 
 import { ApiError, useApi, type InboxSession, type RunningAgent, type VaultRequest, type WorkbenchMessage } from '@/context/ApiContext';
+import { REFUSED_SEND_STATUSES } from '@/context/apiErrorParse';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useWorkbenchInbox } from '@/context/WorkbenchInboxContext';
 import { Button } from '@/components/ui/button';
@@ -71,7 +72,6 @@ const HISTORY_STICK_PX = 8;
 const MAX_COLLAPSED_LAYERS = 3;
 const MAX_COLLAPSED_COUNT = 99;
 const EMPTY_INBOX: InboxSession[] = [];
-const REFUSED_SEND_STATUSES = new Set([400, 403, 404, 409, 422]);
 const sendRefused = (error: unknown) => error instanceof ApiError && REFUSED_SEND_STATUSES.has(error.status);
 
 type StopPhase = 'confirm' | 'stopping' | 'stopped' | 'exited' | 'failed';

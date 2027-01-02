@@ -8,7 +8,7 @@ import { useBots } from '../../context/BotsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useOpenNewSessionSheet } from '../../context/NewSessionSheetContext';
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
-import { isBareCode, parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
+import { isBareCode, REFUSED_SEND_STATUSES, parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
 import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
 import { isChunkLoadError } from '../../lib/chunkLoadError';
@@ -181,7 +181,7 @@ export function MainBotHome() {
         // took the message (`dispatch_pending`), a 5xx, or anything else may already be in the
         // conversation, so it is treated like a lost response (the same rule as useNewSession).
         const refused = body?.state === 'retired'
-          || ([400, 403, 404, 409, 422].includes(response.status) && body?.dispatch_error !== 'dispatch_pending');
+          || (REFUSED_SEND_STATUSES.has(response.status) && body?.dispatch_error !== 'dispatch_pending');
         if (!refused) {
           setUncertain(true);
           setError(t('bots.conversation.sendStatusUnknown', { name }));
@@ -242,6 +242,8 @@ export function MainBotHome() {
     );
   }
 
+  // While a message is on its way the box stays empty for it: refused, its words come back there.
+  const suggest = (ask: string) => { if (!sendingRef.current) composerRef.current?.setDraft(ask); };
   const addModel = () => navigate(MODEL_HUB_SETTINGS_PATH, { state: settingsOverlayContinuationState(location) });
   return (
     <HomeLayout>
@@ -254,10 +256,10 @@ export function MainBotHome() {
         )}
       >
         <Suspense fallback={null}>
-          <LazyHomeGuide owner={capabilities.is_instance_owner} noModel={noModel} name={name} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
+          <LazyHomeGuide owner={capabilities.is_instance_owner} noModel={noModel} name={name} onAsk={suggest} />
         </Suspense>
       </ErrorBoundary>
-      <HomeAsks asks={asks} quiet={noModel} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
+      <HomeAsks asks={asks} quiet={noModel} onAsk={suggest} />
       <div className="flex flex-col gap-2">
         <Composer
           ref={composerRef}

@@ -1,4 +1,4 @@
-import { selectApiErrorFields } from '../../../context/apiErrorParse';
+import { REFUSED_SEND_STATUSES, selectApiErrorFields } from '../../../context/apiErrorParse';
 import type { TurnActivityGroupWire } from '../../agentActivity';
 import type { AgentGraphVisibility } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
@@ -477,7 +477,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
         // message. What is dictated in the pet has no card.
         unnamed: (status) => {
-          const told = payload.metadata?.input_surface === 'mini' ? status >= 500 : payload.metadata?.input === 'voice';
+          const told = payload.metadata?.input_surface === 'mini' ? !REFUSED_SEND_STATUSES.has(status) : payload.metadata?.input === 'voice';
           return told ? null : 'chat.queue.sendFailed';
         },
       }),

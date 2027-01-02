@@ -214,6 +214,7 @@ describe('ApiProvider expected error codes', () => {
     [{ error: { code: 'x_y', message: 'The file is too large.' } }, 413, spoken, 'The file is too large.'],
     // The pet says itself that it does not know whether it arrived; a refusal it does not explain.
     [{ error: 'service_unavailable' }, 503, pet, null],
+    [null, 429, pet, null],
     [{ error: 'x_y' }, 409, { ...spoken, ...pet }, 'chat.queue.sendFailed'],
   ])('tells in words, and once, that a message was not sent: %j %i %j', async (body, status, metadata, words) => {
     const api = await mountApi();

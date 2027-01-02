@@ -69,7 +69,7 @@ export type ApiRequestOptions = {
   expectedCodes?: readonly string[];
   /** Where the answer gives no reason a person can read, only a name of the program or nothing: the key of the
    *  sentence the toast shows instead, or null for none. */
-  unnamed?: (status: number) => string | null;
+  unnamed?: (status: number) => 'chat.queue.sendFailed' | null;
 };
 
 export type ApiGetOptions = {
