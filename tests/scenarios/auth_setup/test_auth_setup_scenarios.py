@@ -76,6 +76,7 @@ from tests.test_rebind_routes import machine as rebind_machine
 from tests.test_remote_rebind_cli import bound_terminal as bound_terminal, terminal as terminal
 from tests.test_remote_sign_in_again import _grants as grant_avibe_again, damaged as damaged
 from tests.test_system_secrets import custody as custody
+from tests.test_vault_sources import home as source_home  # noqa: F401
 from storage import remote_access_authorization_service
 from tests.scenario_harness.model_hub_native_oauth import (
     CustodiedNativeOAuthScenarioHarness,
@@ -7712,6 +7713,106 @@ def test_avault_keychain_authorization_recovers_a_failed_vault_call(monkeypatch,
     assert retried.status_code == 200
     assert retried.get_json()["public_key"] == "pk"
     assert avault.calls().count("key authorize") == 1
+
+
+def test_onepassword_setup_recovery_replacement_and_disconnect(source_home, monkeypatch, tmp_path):
+    """AUTH-SETUP-217: recover from a resident Keychain refusal with a fresh approval.
+    AUTH-SETUP-004: connect and read back both vaults after reopening SQLite.
+    AUTH-SETUP-168: a refused replacement leaves the original connection intact.
+    AUTH-SETUP-005: the accepted replacement keeps the entry and its restrictions.
+    AUTH-SETUP-006: disconnect the replacement and retire the resident reference.
+    """
+    from sqlalchemy import select
+    from storage.models import state_meta, vault_secrets
+    from storage.vault_sources import ENVELOPE_KEY
+    from tests.scenario_harness.avault_keychain import use_fake_avault_on_mac
+    from tests.test_vault_sources import A, B, BOX, LOGIN, SECOND, SID
+
+    engine, agent = source_home
+    mac = use_fake_avault_on_mac(monkeypatch, tmp_path, version="0.1.23")
+    mac.bind_in_process(monkeypatch)
+    monkeypatch.setattr("vibe.system_secrets.wake_after_authorization", lambda: None)
+    owner, reader = app.test_client(), app.test_client()
+    headers = csrf_headers(owner)
+    prefix = "/api/vault/sources/"
+    auth = "/api/vault/avault-authorization"
+
+    def connect(sid, replaces=None):
+        target = dict(source_id=sid, replace_source_id=replaces)
+        challenge = owner.post(prefix + "challenge", json=target, headers=headers)
+        assert challenge.status_code == 200
+        key = challenge.get_json()
+        assert key["public_key"] == "test"
+        approval = {k: key[k] for k in ("nonce", "expires_at_unix")}
+        # The browser supplies a new opaque box for each approval. Only the resident opens it.
+        box = {**BOX, "ct": f"fixture-box-{len(agent.calls)}"}
+        start = len(agent.calls)
+        response = owner.post(prefix + "connect", headers=headers, json={**target, "approval": approval, "blind_box": box})
+        assert agent.calls[start] == dict(type="source.connect", source_id=sid, approval=approval, blind_box=box)
+        return response
+
+    def inventory(sid=None):
+        engine.dispose()  # Neither the writer's response nor an uncommitted connection is evidence.
+        response = reader.get("/api/vault/secrets")
+        assert response.status_code == 200
+        listed = response.get_json()
+        with engine.connect() as conn:
+            envelopes = conn.scalars(select(state_meta.c.key).where(state_meta.c.key.startswith(ENVELOPE_KEY))).all()
+            assert envelopes == ([] if sid is None else [ENVELOPE_KEY + sid])
+        if sid is None:
+            assert listed["sources"] == listed["secrets"] == []
+            return
+        source, = listed["sources"]
+        assert source["source_id"] == sid
+        assert [(v["id"], v["active_items"]) for v in source["vaults"]] == [(A, 1), (B, 0)]
+        entry, = listed["secrets"]
+        origin = entry["onepassword"]
+        assert (entry["name"], origin["source_id"], origin["vault_id"], origin["item_id"]) == ("WORK", sid, A, LOGIN)
+        return entry
+
+    agent.failure = ("source.connect", "keychain_authorization_required")
+    blocked = connect(SID)
+    assert blocked.status_code == 409 and blocked.get_json()["code"] == "avault_authorization_required"
+    inventory()
+    status = owner.get(auth).get_json()
+    assert status["required"] and status["attempt"] is None and "key authorize" not in mac.calls()
+    assert owner.post(auth, headers=headers, json={}).status_code == 200
+    deadline = time.monotonic() + 10
+    while (status := owner.get(auth).get_json())["attempt"]["state"] == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert status["attempt"]["state"] == "succeeded" and not status["required"]
+    assert mac.calls().count("key authorize") == 1
+    agent.failure = None
+    assert connect(SID).status_code == 200
+    assert agent.calls[0]["approval"]["nonce"] != agent.calls[1]["approval"]["nonce"]
+    assert inventory(SID)["onepassword"]["title"] == "Work"
+
+    settings = {"tags": ["ops"], "policy": {"allowed_hosts": ["api.example.test"]}, "always_ask": True}
+    assert owner.patch("/api/vault/secrets/WORK", headers=headers, json=settings).status_code == 200
+    with engine.connect() as conn:
+        original_id = conn.execute(select(vault_secrets.c.id)).scalar_one()
+
+    def check_settings(sid):
+        entry = inventory(sid)
+        assert entry["tags"] == ["ops"] and entry["policy"]["always_ask"] is True
+        assert entry["policy"]["allowed_hosts"] == ["api.example.test"]
+        with engine.connect() as conn:
+            assert conn.execute(select(vault_secrets.c.id)).scalar_one() == original_id
+        return entry["onepassword"]["title"]
+
+    agent.failure = ("source.connect", "token_refused")
+    refused = connect(SECOND, SID)
+    assert refused.status_code == 409 and refused.get_json()["code"] == "token_refused"
+    assert check_settings(SID) == "Work"
+    agent.failure = None
+    agent.entries[A][0]["title"] = "Renamed"
+    assert connect(SECOND, SID).status_code == 200
+    assert check_settings(SECOND) == "Renamed"
+    assert agent.calls[-1] == {"type": "source.forget", "source_id": SID}
+    assert owner.delete(prefix + SECOND, headers=headers).status_code == 200
+    inventory()
+    assert agent.calls[-1] == {"type": "source.forget", "source_id": SECOND}
 
 
 def test_avault_keychain_authorization_recovers_paused_platform_credentials(monkeypatch, tmp_path):
