@@ -27,17 +27,22 @@ def _load(name: str, filename: str):
 
 check_elf = _load("iroh_android_check_elf", "check_elf.py")
 release = _load("iroh_android_release", "release.py")
+publish_release = _load("iroh_android_publish_release", "publish_release.py")
 
 
 def build_synthetic_elf(
     abi: str,
     *,
     load_align: int = check_elf.PAGE_ALIGN_16KB,
+    load_offset: int = 0,
+    load_vaddr: int = 0,
     api_level: int = 26,
     ndk_version: str = "r27c",
     ndk_build: str = "12479018",
     gnu_build_id: bytes | None = b"\xaa\xbb\xcc\xdd",
     include_jni_symbol: bool = True,
+    jni_sym_type: int = check_elf.STT_FUNC,
+    jni_sym_visibility: int = check_elf.STV_DEFAULT,
     e_type: int = check_elf.ET_DYN,
     machine_override: int | None = None,
 ) -> bytes:
@@ -70,13 +75,15 @@ def build_synthetic_elf(
     sym_name = check_elf.JNI_INIT_SYMBOL if include_jni_symbol else "other_symbol"
     sym_offset = len(strtab)
     strtab += sym_name.encode("utf-8") + b"\x00"
+    st_info = (check_elf.STB_GLOBAL << 4) | (jni_sym_type & 0x0F)
+    st_other = jni_sym_visibility & 0x03
 
     if elf_class == 1:
         ehdr_size, ph_size, sh_size, sym_size = 52, 32, 40, 16
-        dynsym = b"\x00" * sym_size + struct.pack("<IIIBBH", sym_offset, 0x1000, 16, (check_elf.STB_GLOBAL << 4) | 2, 0, 1)
+        dynsym = b"\x00" * sym_size + struct.pack("<IIIBBH", sym_offset, 0x1000, 16, st_info, st_other, 1)
     else:
         ehdr_size, ph_size, sh_size, sym_size = 64, 56, 64, 24
-        dynsym = b"\x00" * sym_size + struct.pack("<IBBHQQ", sym_offset, (check_elf.STB_GLOBAL << 4) | 2, 0, 1, 0x1000, 16)
+        dynsym = b"\x00" * sym_size + struct.pack("<IBBHQQ", sym_offset, st_info, st_other, 1, 0x1000, 16)
 
     phoff = ehdr_size
     phnum = 2
@@ -97,7 +104,7 @@ def build_synthetic_elf(
             "<HHIIIIIHHHHHH",
             e_type, machine, 1, 0, phoff, shoff, 0, ehdr_size, ph_size, phnum, sh_size, shnum, 0,
         )
-        ph_load = struct.pack("<IIIIIIII", check_elf.PT_LOAD, 0, 0, 0, 4096, 4096, 5, load_align)
+        ph_load = struct.pack("<IIIIIIII", check_elf.PT_LOAD, load_offset, load_vaddr, 0, 4096, 4096, 5, load_align)
         ph_note = struct.pack("<IIIIIIII", check_elf.PT_NOTE, note_off, note_off, note_off, len(notes), len(notes), 4, 4)
         sh_null = b"\x00" * sh_size
         sh_str = struct.pack("<IIIIIIIIII", 0, check_elf.SHT_STRTAB, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
@@ -107,7 +114,7 @@ def build_synthetic_elf(
             "<HHIQQQIHHHHHH",
             e_type, machine, 1, 0, phoff, shoff, 0, ehdr_size, ph_size, phnum, sh_size, shnum, 0,
         )
-        ph_load = struct.pack("<IIQQQQQQ", check_elf.PT_LOAD, 5, 0, 0, 0, 4096, 4096, load_align)
+        ph_load = struct.pack("<IIQQQQQQ", check_elf.PT_LOAD, 5, load_offset, load_vaddr, 0, 4096, 4096, load_align)
         ph_note = struct.pack("<IIQQQQQQ", check_elf.PT_NOTE, 4, note_off, note_off, note_off, len(notes), len(notes), 4)
         sh_null = b"\x00" * sh_size
         sh_str = struct.pack("<IIQQQQIIQQ", 0, check_elf.SHT_STRTAB, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
@@ -124,6 +131,7 @@ def build_synthetic_aar(
     load_align: int = check_elf.PAGE_ALIGN_16KB,
     classes_bytes: bytes = b"synthetic-classes-jar",
     extra_entry: tuple[str, bytes] | None = None,
+    elf_kwargs_by_abi: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
     manifest = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -133,15 +141,18 @@ def build_synthetic_aar(
         "</manifest>\n"
     ).encode("utf-8")
     libraries = {}
+    overrides = elf_kwargs_by_abi or {}
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("R.txt", b"")
         archive.writestr("AndroidManifest.xml", manifest)
         archive.writestr("classes.jar", classes_bytes)
         archive.writestr("META-INF/com/android/build/gradle/aar-metadata.properties", b"aarFormatVersion=1.0\n")
         for abi in sorted(check_elf.ABI_SPECS):
-            elf = build_synthetic_elf(abi, load_align=load_align, api_level=api_level)
+            kw = {"load_align": load_align, "api_level": api_level, **overrides.get(abi, {})}
+            elf = build_synthetic_elf(abi, **kw)
             archive.writestr(f"jni/{abi}/libiroh_ffi.so", elf)
-            libraries[abi] = check_elf.inspect_elf(elf, abi, api_level)
+            if not overrides:
+                libraries[abi] = check_elf.inspect_elf(elf, abi, api_level)
         if extra_entry is not None:
             archive.writestr(extra_entry[0], extra_entry[1])
     return libraries
@@ -156,22 +167,40 @@ class ElfCheckTests(unittest.TestCase):
     def test_valid_32bit_and_64bit_android_elfs_pass(self):
         for abi in check_elf.ABI_SPECS:
             with self.subTest(abi=abi):
-                elf = build_synthetic_elf(abi, api_level=26, load_align=0x4000)
+                elf = build_synthetic_elf(abi, api_level=26, load_align=0x4000, load_offset=0x4000, load_vaddr=0x8000)
                 info = check_elf.inspect_elf(elf, abi, 26)
                 self.assertEqual(info["android_api"], 26)
                 self.assertEqual(info["load_alignment"], "0x4000")
                 self.assertEqual(info["ndk_build"], "12479018")
                 self.assertEqual(info["gnu_build_id"], "aabbccdd")
 
-    def test_4kb_alignment_wrong_api_wrong_machine_and_missing_jni_fail(self):
+    def test_4kb_alignment_congruence_wrong_api_machine_and_non_callable_jni_fail(self):
         with self.assertRaisesRegex(check_elf.ElfCheckError, "non-16KB"):
             check_elf.inspect_elf(build_synthetic_elf("arm64-v8a", load_align=0x1000), "arm64-v8a", 26)
+        with self.assertRaisesRegex(check_elf.ElfCheckError, "congruence mismatch"):
+            check_elf.inspect_elf(
+                build_synthetic_elf("arm64-v8a", load_align=0x4000, load_offset=0x1000, load_vaddr=0x2000),
+                "arm64-v8a",
+                26,
+            )
         with self.assertRaisesRegex(check_elf.ElfCheckError, "Android API level"):
             check_elf.inspect_elf(build_synthetic_elf("arm64-v8a", api_level=21), "arm64-v8a", 26)
         with self.assertRaisesRegex(check_elf.ElfCheckError, "ELF machine"):
             check_elf.inspect_elf(build_synthetic_elf("arm64-v8a", machine_override=62), "arm64-v8a", 26)
-        with self.assertRaisesRegex(check_elf.ElfCheckError, "missing exported JNI symbol"):
+        with self.assertRaisesRegex(check_elf.ElfCheckError, "missing exported callable JNI function"):
             check_elf.inspect_elf(build_synthetic_elf("x86_64", include_jni_symbol=False), "x86_64", 26)
+        with self.assertRaisesRegex(check_elf.ElfCheckError, "missing exported callable JNI function"):
+            check_elf.inspect_elf(
+                build_synthetic_elf("arm64-v8a", jni_sym_visibility=2),  # STV_HIDDEN
+                "arm64-v8a",
+                26,
+            )
+        with self.assertRaisesRegex(check_elf.ElfCheckError, "missing exported callable JNI function"):
+            check_elf.inspect_elf(
+                build_synthetic_elf("arm64-v8a", jni_sym_type=1),  # STT_OBJECT
+                "arm64-v8a",
+                26,
+            )
 
     def test_aar_and_apk_layout_checks_fail_closed(self):
         classes = b"published-classes-jar"
@@ -191,6 +220,17 @@ class ElfCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(check_elf.ElfCheckError, "unexpected AAR layout"):
             check_elf.verify_aar(bad_extra, 26, classes_sha)
 
+        bad_hidden_arm64 = self.directory / "bad-hidden-arm64.aar"
+        build_synthetic_aar(
+            bad_hidden_arm64,
+            min_sdk=26,
+            api_level=26,
+            classes_bytes=classes,
+            elf_kwargs_by_abi={"arm64-v8a": {"jni_sym_visibility": 2}},
+        )
+        with self.assertRaisesRegex(check_elf.ElfCheckError, "arm64-v8a: missing exported callable JNI function"):
+            check_elf.verify_aar(bad_hidden_arm64, 26, classes_sha)
+
         with self.assertRaisesRegex(check_elf.ElfCheckError, "classes.jar SHA-256"):
             check_elf.verify_aar(aar, 26, "0" * 64)
 
@@ -208,10 +248,24 @@ class ReleaseTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_REF": "refs/heads/master",
             "GITHUB_REPOSITORY": "avibe-bot/avibe",
+            "GITHUB_SHA": self.sha,
+            "GITHUB_RUN_ID": "123",
         }
 
-    def fixture(self, *, control_pm: int = 3, qualified_pm: int = 0, qualified_udp: int = 42):
+    def fixture(
+        self,
+        *,
+        control_pm: int = 3,
+        qualified_pm: int = 0,
+        qualified_udp: int = 42,
+        qualified_start: int = 1,
+        qualified_end: int = 1,
+        qualified_survived: bool = True,
+    ):
         d = self.directory
+        for item in list(d.iterdir()):
+            if item.is_file():
+                item.unlink()
         classes_bytes = b"fixture-published-classes-jar"
         classes_sha = hashlib.sha256(classes_bytes).hexdigest()
         aar_path = d / self.aar
@@ -243,8 +297,22 @@ class ReleaseTests(unittest.TestCase):
             f"Dependency verification failed for {self.aar}\n", encoding="utf-8",
         )
         (d / "android-runtime-test.log").write_text("Android runtime qualification PASSED\n", encoding="utf-8")
-        (d / "control-capture.log").write_text(f"portmapper_packets={control_pm}\n", encoding="utf-8")
-        (d / "qualified-capture.log").write_text(f"portmapper_packets={qualified_pm}\n", encoding="utf-8")
+        (d / "control-capture.log").write_text(
+            "tcpdump_survived=true\n"
+            "capture_start_markers=1\n"
+            "capture_end_markers=1\n"
+            "total_udp_packets=55\n"
+            f"portmapper_packets={control_pm}\n",
+            encoding="utf-8",
+        )
+        (d / "qualified-capture.log").write_text(
+            f"tcpdump_survived={'true' if qualified_survived else 'false'}\n"
+            f"capture_start_markers={qualified_start}\n"
+            f"capture_end_markers={qualified_end}\n"
+            f"total_udp_packets={qualified_udp}\n"
+            f"portmapper_packets={qualified_pm}\n",
+            encoding="utf-8",
+        )
         runtime = {
             "schema_version": 1,
             "emulator_image": self.config["ANDROID_EMULATOR_IMAGE"],
@@ -258,6 +326,9 @@ class ReleaseTests(unittest.TestCase):
             "control": {
                 "coordinate": "computer.iroh:iroh-android:1.2.0",
                 "instrumentation_passed": True,
+                "tcpdump_survived": True,
+                "capture_start_markers": 1,
+                "capture_end_markers": 1,
                 "total_udp_packets": 55,
                 "portmapper_packets": control_pm,
             },
@@ -266,6 +337,9 @@ class ReleaseTests(unittest.TestCase):
                 "kotlin_api_coordinate": "computer.iroh:iroh:1.2.0",
                 "instrumentation_passed": True,
                 "direct_connection_exercised": True,
+                "tcpdump_survived": qualified_survived,
+                "capture_start_markers": qualified_start,
+                "capture_end_markers": qualified_end,
                 "total_udp_packets": qualified_udp,
                 "portmapper_packets": qualified_pm,
             },
@@ -308,17 +382,41 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result["source_commit"], self.sha)
         self.assertEqual(result["sha256"], release.digest(self.directory / self.aar))
 
-    def test_runtime_capture_refusals(self):
+    def test_runtime_capture_refusals_and_log_json_consistency(self):
         for name, kwargs, error in (
             ("control_no_portmapper", {"control_pm": 0}, "positive control did not emit"),
             ("qualified_emits_portmapper", {"qualified_pm": 1}, "qualified library emitted portmapper"),
             ("qualified_vacuous_capture", {"qualified_udp": 0}, "qualified capture recorded no UDP"),
+            ("qualified_missing_start_marker", {"qualified_start": 0}, "qualified capture missing start marker"),
+            ("qualified_missing_end_marker", {"qualified_end": 0}, "qualified capture missing end marker"),
+            ("qualified_tcpdump_died", {"qualified_survived": False}, "qualified tcpdump did not survive"),
         ):
             with self.subTest(name=name):
                 pins = self.fixture(**kwargs)
                 with patch.object(release, "pins", return_value=pins):
                     with self.assertRaisesRegex(ValueError, error):
                         release.prepare(self.directory, self.tag, self.sha, "123")
+
+        # Contradictory capture log (total_udp_packets=0) against positive JSON must fail.
+        pins = self.fixture(qualified_udp=42)
+        (self.directory / "qualified-capture.log").write_text(
+            "tcpdump_survived=true\n"
+            "capture_start_markers=1\n"
+            "capture_end_markers=1\n"
+            "total_udp_packets=0\n"
+            "portmapper_packets=0\n",
+            encoding="utf-8",
+        )
+        with patch.object(release, "pins", return_value=pins):
+            with self.assertRaisesRegex(ValueError, "disagrees with JSON"):
+                release.prepare(self.directory, self.tag, self.sha, "123")
+
+    def test_unexpected_extra_file_in_dist_is_rejected(self):
+        pins = self.fixture()
+        (self.directory / "iroh-android-other.aar").write_bytes(b"stray unvalidated aar")
+        with patch.object(release, "pins", return_value=pins):
+            with self.assertRaisesRegex(ValueError, "unexpected file"):
+                release.prepare(self.directory, self.tag, self.sha, "123")
 
     def test_forbidden_portmapper_feature_in_graph_refuses(self):
         pins = self.fixture()
@@ -391,19 +489,19 @@ class ReleaseTests(unittest.TestCase):
                 release.support_bundle(source, self.directory, source / "Cargo.lock", list(release.ANDROID_TARGETS))
 
     def test_publication_commands_require_backstop_but_pr_dry_run_does_not(self):
-        env = {**self.env, "GITHUB_SHA": self.sha, "GITHUB_RUN_ID": "123"}
         for command, explicit_tag in (("prepare", False), ("prepare", True), ("preflight", True)):
             for proof_succeeds in (False, True):
                 with self.subTest(command=command, explicit_tag=explicit_tag, proof_succeeds=proof_succeeds):
                     pins = self.fixture()
-                    with patch.object(release, "pins", return_value=pins):
-                        release.prepare(self.directory, self.tag, self.sha, "123")
+                    if command == "preflight":
+                        with patch.object(release, "pins", return_value=pins):
+                            release.prepare(self.directory, self.tag, self.sha, "123")
                     argv = ["release.py", command, "--directory", str(self.directory)]
                     if explicit_tag:
                         argv += ["--tag", self.tag]
                     failure = None if proof_succeeds else subprocess.CalledProcessError(1, "backstop")
                     with patch.object(release, "pins", return_value=pins), \
-                         patch.dict(release.os.environ, env, clear=True), \
+                         patch.dict(release.os.environ, self.env, clear=True), \
                          patch.object(sys, "argv", argv), \
                          patch.object(release, "gh_json", return_value=[[]]), \
                          patch.object(release.subprocess, "run", side_effect=failure) as backstop:
@@ -420,8 +518,113 @@ class ReleaseTests(unittest.TestCase):
                         ], check=True)
                     else:
                         backstop.assert_not_called()
-                    state = release.read_json(self.directory / release.RELEASE_NAME)["release_state"]
-                    self.assertEqual(state, "published" if command == "preflight" and proof_succeeds else "pending")
+                    if command == "prepare" and explicit_tag and not proof_succeeds:
+                        self.assertFalse((self.directory / release.RELEASE_NAME).exists())
+                    else:
+                        state = release.read_json(self.directory / release.RELEASE_NAME)["release_state"]
+                        self.assertEqual(state, "published" if command == "preflight" and proof_succeeds else "pending")
+
+    def test_create_only_publisher_uploads_verified_set_and_refuses_conflicts(self):
+        pins = self.fixture()
+        with patch.object(release, "pins", return_value=pins):
+            candidate = release.prepare(self.directory, self.tag, self.sha, "123")
+        candidate["release_state"] = "published"
+        (self.directory / release.RELEASE_NAME).write_text(json.dumps(candidate, indent=2), encoding="utf-8")
+
+        class FakeClient:
+            def __init__(self, *, fail_ref=False, existing_draft=False, move_ref_before_finalize=False):
+                self.fail_ref = fail_ref
+                self.existing_draft = existing_draft
+                self.move_ref_before_finalize = move_ref_before_finalize
+                self.calls = []
+                self.uploaded = []
+                self.draft_created = False
+
+            def list_releases(self):
+                self.calls.append("list_releases")
+                if self.existing_draft:
+                    return [{"id": 99, "tag_name": "iroh-android-v1.2.0-1", "draft": True}]
+                if self.draft_created:
+                    return [{"id": 42, "tag_name": "iroh-android-v1.2.0-1", "draft": True}]
+                return []
+
+            def create_tag_ref(self, tag, sha):
+                self.calls.append(("create_tag_ref", tag, sha))
+                if self.fail_ref:
+                    raise publish_release.PublishError("GitHub API POST failed (HTTP 422): Reference already exists")
+                return {"ref": f"refs/tags/{tag}", "object": {"sha": sha}}
+
+            def create_draft_release(self, tag, sha, name, body):
+                self.calls.append(("create_draft_release", tag, sha))
+                self.draft_created = True
+                return {
+                    "id": 42,
+                    "tag_name": tag,
+                    "draft": True,
+                    "assets": [],
+                    "upload_url": "https://uploads.github.com/repos/avibe-bot/avibe/releases/42/assets{?name,label}",
+                }
+
+            def upload_asset(self, upload_url, path):
+                self.uploaded.append(path.name)
+                return {"name": path.name}
+
+            def get_tag_ref(self, tag):
+                self.calls.append(("get_tag_ref", tag))
+                return {"ref": f"refs/tags/{tag}", "object": {"sha": ("b" * 40) if self.move_ref_before_finalize else "a" * 40}}
+
+            def finalize_release(self, release_id):
+                self.calls.append(("finalize_release", release_id))
+                return {
+                    "id": release_id,
+                    "tag_name": "iroh-android-v1.2.0-1",
+                    "draft": False,
+                    "assets": [{"name": name} for name in self.uploaded],
+                }
+
+        ok_client = FakeClient()
+        finalized = publish_release.publish_release(ok_client, self.directory, self.tag, self.env)
+        self.assertEqual(finalized["id"], 42)
+        self.assertFalse(finalized["draft"])
+        self.assertEqual(
+            set(ok_client.uploaded),
+            set(candidate["assets"].keys()) | {release.RELEASE_NAME},
+        )
+        self.assertIn(("finalize_release", 42), ok_client.calls)
+
+        # Existing draft blocks before tag creation.
+        draft_client = FakeClient(existing_draft=True)
+        with self.assertRaisesRegex(publish_release.PublishError, "already exists"):
+            publish_release.publish_release(draft_client, self.directory, self.tag, self.env)
+        self.assertEqual(draft_client.calls, ["list_releases"])
+
+        # Concurrent ref creation (HTTP 422) blocks before creating or adopting any release.
+        ref_client = FakeClient(fail_ref=True)
+        with self.assertRaisesRegex(publish_release.PublishError, "HTTP 422"):
+            publish_release.publish_release(ref_client, self.directory, self.tag, self.env)
+        self.assertFalse(ref_client.draft_created)
+
+        # Moved tag ref blocks before finalizing draft.
+        moved_client = FakeClient(move_ref_before_finalize=True)
+        with self.assertRaisesRegex(publish_release.PublishError, "moved before finalization"):
+            publish_release.publish_release(moved_client, self.directory, self.tag, self.env)
+        self.assertNotIn(("finalize_release", 42), moved_client.calls)
+
+        # Extra unvalidated file in dist blocks before touching GitHub.
+        (self.directory / "stray.aar").write_bytes(b"extra")
+        stray_client = FakeClient()
+        with self.assertRaisesRegex(publish_release.PublishError, "unvalidated files"):
+            publish_release.publish_release(stray_client, self.directory, self.tag, self.env)
+        self.assertEqual(stray_client.calls, [])
+
+    def test_workflow_upload_paths_are_explicit_without_globs(self):
+        workflow_text = (release.ROOT / ".github/workflows/iroh-android-gate.yml").read_text(encoding="utf-8")
+        self.assertNotIn("iroh-android-*.aar", workflow_text)
+        self.assertNotIn("feature-graph-*.txt", workflow_text)
+        self.assertNotIn("softprops/action-gh-release", workflow_text)
+        self.assertIn(self.aar, workflow_text)
+        for target in release.ANDROID_TARGETS:
+            self.assertIn(f"feature-graph-{target}.txt", workflow_text)
 
     def test_auxiliary_tag_is_neither_product_nor_android_app_release(self):
         version_helpers = _load("version_helpers", "../../scripts/release_package_version.py")

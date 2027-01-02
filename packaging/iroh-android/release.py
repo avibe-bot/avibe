@@ -152,7 +152,7 @@ def support_bundle(source: Path, output: Path, lockfile: Path, targets: list[str
     print(f"Collected target-resolved Android notices: {result['counts']}")
 
 
-def qualification_files(directory: Path, config: dict[str, str]) -> list[Path]:
+def qualification_files(directory: Path, config: dict[str, str], *, allow_release_manifest: bool = False) -> list[Path]:
     aar = aar_name(config)
     names = [
         aar, f"{aar}.sha256", SUPPORT_NAME, "manifest.json",
@@ -161,18 +161,48 @@ def qualification_files(directory: Path, config: dict[str, str]) -> list[Path]:
         "control-capture.log", "qualified-capture.log",
         *(f"feature-graph-{target}.txt" for target in ANDROID_TARGETS),
     ]
+    expected_set = set(names)
+    allowed_set = expected_set | ({RELEASE_NAME} if allow_release_manifest else set())
+    actual_entries = list(directory.iterdir())
+    unexpected = sorted(
+        entry.name for entry in actual_entries
+        if not entry.is_file() or entry.is_symlink() or entry.name not in allowed_set
+    )
+    require(not unexpected, f"unexpected file(s) in qualification directory: {', '.join(unexpected)}")
     result = [directory / name for name in names]
     for path in result:
         require(path.is_file() and path.stat().st_size > 0, f"missing artifact: {path.name}")
     return result
 
 
-def prepare(directory: Path, tag: str, source_sha: str, run_id: str) -> dict:
+def parse_capture_log(path: Path, label: str) -> dict[str, int | bool]:
+    text = path.read_text(encoding="utf-8")
+    values: dict[str, str] = {}
+    for key in (
+        "tcpdump_survived",
+        "capture_start_markers",
+        "capture_end_markers",
+        "total_udp_packets",
+        "portmapper_packets",
+    ):
+        matches = re.findall(rf"^{re.escape(key)}=([^\r\n]+)$", text, re.M)
+        require(len(matches) == 1, f"{label} capture log must declare one exact {key}= line")
+        values[key] = matches[0]
+    require(values["tcpdump_survived"] == "true", f"{label} capture log does not report tcpdump_survived=true")
+    parsed: dict[str, int | bool] = {"tcpdump_survived": True}
+    for key in ("capture_start_markers", "capture_end_markers", "total_udp_packets", "portmapper_packets"):
+        raw = values[key]
+        require(raw.isdecimal(), f"{label} capture log has invalid integer for {key}: {raw!r}")
+        parsed[key] = int(raw)
+    return parsed
+
+
+def prepare(directory: Path, tag: str, source_sha: str, run_id: str, *, allow_release_manifest: bool = False) -> dict:
     config = pins()
     validate_tag(tag, config)
     require(bool(re.fullmatch(r"[0-9a-f]{40}", source_sha)), "invalid source commit")
     require(run_id.isdecimal() and int(run_id) > 0, "invalid qualification run id")
-    files = qualification_files(directory, config)
+    files = qualification_files(directory, config, allow_release_manifest=allow_release_manifest)
     aar = aar_name(config)
     aar_path = directory / aar
     manifest = read_json(directory / "manifest.json")
@@ -218,12 +248,22 @@ def prepare(directory: Path, tag: str, source_sha: str, run_id: str) -> dict:
     control = runtime.get("control") or {}
     qualified = runtime.get("qualified") or {}
     require(control.get("instrumentation_passed") is True, "control instrumentation did not pass")
+    require(control.get("tcpdump_survived") is True, "control tcpdump did not survive probe")
+    require(type(control.get("capture_start_markers")) is int and control["capture_start_markers"] >= 1,
+            "control capture missing start marker")
+    require(type(control.get("capture_end_markers")) is int and control["capture_end_markers"] >= 1,
+            "control capture missing end marker")
     require(type(control.get("total_udp_packets")) is int and control["total_udp_packets"] > 0,
             "control capture recorded no UDP packets")
     require(type(control.get("portmapper_packets")) is int and control["portmapper_packets"] >= 1,
             "positive control did not emit any portmapper packet (port 1900/5351)")
     require(qualified.get("instrumentation_passed") is True, "qualified instrumentation did not pass")
     require(qualified.get("direct_connection_exercised") is True, "qualified test did not exercise direct connection")
+    require(qualified.get("tcpdump_survived") is True, "qualified tcpdump did not survive probe")
+    require(type(qualified.get("capture_start_markers")) is int and qualified["capture_start_markers"] >= 1,
+            "qualified capture missing start marker")
+    require(type(qualified.get("capture_end_markers")) is int and qualified["capture_end_markers"] >= 1,
+            "qualified capture missing end marker")
     require(qualified.get("kotlin_api_coordinate") == "computer.iroh:iroh:1.2.0",
             "qualified test did not use published computer.iroh:iroh:1.2.0 Kotlin classes")
     require(type(qualified.get("total_udp_packets")) is int and qualified["total_udp_packets"] > 0,
@@ -236,11 +276,19 @@ def prepare(directory: Path, tag: str, source_sha: str, run_id: str) -> dict:
             "missing Gradle wrong-checksum refusal evidence")
     runtime_log = (directory / "android-runtime-test.log").read_text(encoding="utf-8")
     require("Android runtime qualification PASSED" in runtime_log, "missing passing runtime log")
-    control_log = (directory / "control-capture.log").read_text(encoding="utf-8")
-    qualified_log = (directory / "qualified-capture.log").read_text(encoding="utf-8")
-    require("portmapper_packets=0" not in control_log and "portmapper_packets=" in control_log,
-            "control capture log missing positive portmapper evidence")
-    require("portmapper_packets=0" in qualified_log, "qualified capture log missing zero-portmapper evidence")
+    for label, section in (("control", control), ("qualified", qualified)):
+        parsed = parse_capture_log(directory / f"{label}-capture.log", label)
+        for field in (
+            "tcpdump_survived",
+            "capture_start_markers",
+            "capture_end_markers",
+            "total_udp_packets",
+            "portmapper_packets",
+        ):
+            require(
+                parsed[field] == section[field],
+                f"{label} capture log {field}={parsed[field]!r} disagrees with JSON {section[field]!r}",
+            )
 
     expected_merged_policy_sha = hashlib.sha256(merged_license_policy_bytes()).hexdigest()
     with zipfile.ZipFile(directory / SUPPORT_NAME) as archive:
@@ -292,6 +340,7 @@ def prepare(directory: Path, tag: str, source_sha: str, run_id: str) -> dict:
         "build_recipe_sha256": digest(HERE / "build-iroh-android.sh"),
         "runtime_test_sha256": digest(HERE / "test-android-runtime.sh"),
         "elf_checker_sha256": digest(HERE / "check_elf.py"),
+        "publish_script_sha256": digest(HERE / "publish_release.py"),
         "license_policy_sha256": digest(BASE_POLICY),
         "license_policy_overlay_sha256": digest(ANDROID_POLICY_OVERLAY),
         "notice_collector_sha256": digest(ROOT / "scripts" / "cargo_notices.py"),
@@ -351,7 +400,10 @@ def main() -> None:
     if args.command == "preflight":
         publication_context(dict(os.environ), tag)
         existing = read_json(args.directory / RELEASE_NAME)
-        fresh = prepare(args.directory, tag, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"])
+        fresh = prepare(
+            args.directory, tag, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
+            allow_release_manifest=True,
+        )
         require(existing == fresh, "release candidate differs from the same-run manifest")
         publication_backstop(os.environ["GITHUB_SHA"])
         refuse_existing_tag(tag)

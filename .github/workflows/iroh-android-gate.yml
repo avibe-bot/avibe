@@ -145,10 +145,13 @@ jobs:
           name: iroh-android-gate-${{ github.sha }}
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/iroh-android-artifacts/iroh-android-*.aar
-            ${{ runner.temp }}/iroh-android-artifacts/iroh-android-*.aar.sha256
+            ${{ runner.temp }}/iroh-android-artifacts/iroh-android-1.2.0-1.aar
+            ${{ runner.temp }}/iroh-android-artifacts/iroh-android-1.2.0-1.aar.sha256
             ${{ runner.temp }}/iroh-android-artifacts/manifest.json
-            ${{ runner.temp }}/iroh-android-artifacts/feature-graph-*.txt
+            ${{ runner.temp }}/iroh-android-artifacts/feature-graph-aarch64-linux-android.txt
+            ${{ runner.temp }}/iroh-android-artifacts/feature-graph-armv7-linux-androideabi.txt
+            ${{ runner.temp }}/iroh-android-artifacts/feature-graph-i686-linux-android.txt
+            ${{ runner.temp }}/iroh-android-artifacts/feature-graph-x86_64-linux-android.txt
             ${{ runner.temp }}/iroh-android-artifacts/elf-check.log
             ${{ runner.temp }}/iroh-android-artifacts/gradle-verification.log
             ${{ runner.temp }}/iroh-android-artifacts/android-runtime-test.json
@@ -232,32 +235,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: python3 "$IROH_GATE_DIR/release.py" preflight --directory dist --tag "$RELEASE_TAG"
-      - name: Publish only this run's verified artifacts (never latest)
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          target_commitish: ${{ github.sha }}
-          name: "Avibe iroh Android binary ${{ inputs.release_tag }}"
-          make_latest: "false"
-          prerelease: false
-          overwrite_files: false
-          fail_on_unmatched_files: true
-          body: |
-            <!-- avibe:update-notification=none -->
-            Qualified iroh Android AAR (no portmapper, 16 KB aligned, API 26), not an Avibe product release.
-            See iroh-android-release.json for the upstream/core versions, NDK/Rust toolchain,
-            emulator runtime proof, provenance, URLs and SHA-256 checksums.
-            Consume iroh-android-support.zip with the AAR for redistribution license/NOTICE texts.
-          files: |
-            dist/iroh-android-*.aar
-            dist/iroh-android-*.aar.sha256
-            dist/iroh-android-support.zip
-            dist/manifest.json
-            dist/iroh-android-release.json
-            dist/elf-check.log
-            dist/gradle-verification.log
-            dist/android-runtime-test.json
-            dist/android-runtime-test.log
-            dist/control-capture.log
-            dist/qualified-capture.log
-            dist/feature-graph-*.txt
+      - name: Publish only this run's verified artifacts via create-only API (never latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 "$IROH_GATE_DIR/publish_release.py" --directory dist --tag "$RELEASE_TAG"

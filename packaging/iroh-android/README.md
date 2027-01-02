@@ -49,9 +49,11 @@ On hosted GitHub Actions `ubuntu-24.04` runners:
    Android NDK (`27.2.12479018`) targeting Android API 26.
 3. Verifies every built `.so` and the assembled AAR with `check_elf.py` and
    `llvm-readelf -lW`: correct ELF class and machine, 16 KB `PT_LOAD`
-   alignment (`0x4000`) on every loadable segment, `.note.android.ident` API
-   level `26`, exported `Java_computer_iroh_IrohAndroid_installAndroidContext`
-   JNI symbol, exact `classes.jar` SHA-256, and `minSdkVersion="26"`.
+   alignment (`0x4000`) and offset/vaddr congruence modulo 16 KB on every
+   loadable segment, `.note.android.ident` API level `26`, exported callable
+   default-visibility `STT_FUNC`
+   `Java_computer_iroh_IrohAndroid_installAndroidContext` JNI symbol, exact
+   `classes.jar` SHA-256, and `minSdkVersion="26"`.
 4. Builds two isolated `app-irohProbe.apk` binaries in temporary copies of
    `android/` (leaving `android/` in the repository untouched):
    - **Control**: published `computer.iroh:iroh-android:1.2.0` from Maven Central.
@@ -66,16 +68,20 @@ On hosted GitHub Actions `ubuntu-24.04` runners:
 6. Verifies the qualified APK's four `lib/<abi>/libiroh_ffi.so` binaries match
    the built AAR's NDK build and API 26, remain 16 KB aligned, and differ from
    the control APK's binaries.
-7. Boots `system-images;android-34;google_apis;x86_64` on KVM and captures
-   network traffic with `tcpdump` across the full `IrohProbe` run (published
-   Kotlin classes calling `IrohAndroid.installAndroidContext`, `Endpoint.bind`,
-   post-bind hold, full direct `CONNECT` + bidirectional stream round trip,
-   post-stream hold, and blocked-read close) for both APKs:
-   - Control APK must pass instrumentation and emit at least one packet to UDP
-     port 1900 or 5351.
+7. Boots an isolated, per-run owned `system-images;android-34;google_apis;x86_64`
+   emulator (dedicated foreground ADB server, unique AVD token verified before
+   any mutation, per-run `mktemp` workspace) on KVM and captures network
+   traffic with a tracked-PID `tcpdump` bracketed by start/end loopback markers
+   across the full `IrohProbe` run (published Kotlin classes calling
+   `IrohAndroid.installAndroidContext`, `Endpoint.bind`, post-bind hold, full
+   direct `CONNECT` + bidirectional stream round trip, post-stream hold, and
+   blocked-read close) for both APKs:
+   - Control APK must pass instrumentation, keep `tcpdump` alive across both
+     bracketing markers, and emit at least one packet to UDP port 1900 or 5351.
    - Qualified APK must pass instrumentation (proving published Kotlin classes
-     match our rebuilt `libiroh_ffi.so`), record non-zero UDP traffic (ruling
-     out an empty capture), and emit zero packets to port 1900 or 5351.
+     match our rebuilt `libiroh_ffi.so`), keep `tcpdump` alive across both
+     bracketing markers, record non-zero UDP traffic, and emit zero packets to
+     port 1900 or 5351.
 8. Collects target-resolved redistribution notices into
    `iroh-android-support.zip` using `scripts/cargo_notices.py` with the merged
    `packaging/iroh-apple/license-sources.json` +
@@ -93,8 +99,14 @@ runs and publication preflight both require an exact-SHA passing full master
 `lint.yml` backstop (`scripts/ci_release_backstop.py --source-sha`) and refuse
 any existing tag or release (including drafts).
 
-Only an explicit `dry_run=false` dispatch on `master` enters `publish`, which
-sets `make_latest: false` and `<!-- avibe:update-notification=none -->`. Owner
+Only an explicit `dry_run=false` dispatch on `master` enters `publish`. After
+`release.py preflight`, `publish_release.py` performs create-only publication
+via the GitHub REST API: it rejects any unexpected file in `dist/`, atomically
+reserves `refs/tags/<tag>` at the proven `GITHUB_SHA` (failing closed on HTTP
+422 conflict), creates a fresh draft release, uploads only the exact verified
+manifest asset set plus `iroh-android-release.json`, rechecks ref immutability
+and release uniqueness, and finalizes only that release ID with
+`make_latest: "false"` and `<!-- avibe:update-notification=none -->`. Owner
 approval is required before running `publish`. After publication, download and
 independently hash every asset before promoting `release.json` to `published`
 and switching `android/` to consume the AAR.

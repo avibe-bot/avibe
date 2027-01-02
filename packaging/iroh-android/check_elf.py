@@ -21,6 +21,8 @@ SHT_DYNSYM = 11
 SHN_UNDEF = 0
 STB_GLOBAL = 1
 STB_WEAK = 2
+STT_FUNC = 2
+STV_DEFAULT = 0
 NT_ANDROID_IDENT = 1
 NT_GNU_BUILD_ID = 3
 JNI_INIT_SYMBOL = "Java_computer_iroh_IrohAndroid_installAndroidContext"
@@ -88,7 +90,7 @@ def inspect_elf(data: bytes, abi: str, expected_api: int) -> dict:
 
     require(e_phnum > 0 and e_phoff + e_phnum * e_phentsize <= len(data), f"{abi}: invalid program headers")
 
-    load_aligns: list[int] = []
+    load_segments: list[tuple[int, int, int]] = []
     android_api: int | None = None
     ndk_version: str | None = None
     ndk_build: str | None = None
@@ -97,15 +99,15 @@ def inspect_elf(data: bytes, abi: str, expected_api: int) -> dict:
     for index in range(e_phnum):
         offset = e_phoff + index * e_phentsize
         if elf_class == 1:
-            p_type, p_offset, _vaddr, _paddr, p_filesz, _memsz, _flags, p_align = struct.unpack_from(
+            p_type, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _flags, p_align = struct.unpack_from(
                 "<IIIIIIII", data, offset
             )
         else:
-            p_type, _flags, p_offset, _vaddr, _paddr, p_filesz, _memsz, p_align = struct.unpack_from(
+            p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, p_align = struct.unpack_from(
                 "<IIQQQQQQ", data, offset
             )
         if p_type == PT_LOAD:
-            load_aligns.append(p_align)
+            load_segments.append((p_offset, p_vaddr, p_align))
         elif p_type == PT_NOTE:
             require(p_offset + p_filesz <= len(data), f"{abi}: truncated PT_NOTE segment")
             step = 8 if p_align == 8 else 4
@@ -131,9 +133,15 @@ def inspect_elf(data: bytes, abi: str, expected_api: int) -> dict:
                 elif name == b"GNU\x00" and ntype == NT_GNU_BUILD_ID and desc:
                     gnu_build_id = desc.hex()
 
-    require(bool(load_aligns), f"{abi}: ELF has no PT_LOAD segments")
-    bad_aligns = [hex(a) for a in load_aligns if a != PAGE_ALIGN_16KB]
+    require(bool(load_segments), f"{abi}: ELF has no PT_LOAD segments")
+    bad_aligns = [hex(p_align) for _, _, p_align in load_segments if p_align != PAGE_ALIGN_16KB]
     require(not bad_aligns, f"{abi}: non-16KB PT_LOAD alignment(s): {', '.join(bad_aligns)}")
+    bad_congruence = [
+        f"p_offset={hex(p_offset)} p_vaddr={hex(p_vaddr)}"
+        for p_offset, p_vaddr, _ in load_segments
+        if (p_offset % PAGE_ALIGN_16KB) != (p_vaddr % PAGE_ALIGN_16KB)
+    ]
+    require(not bad_congruence, f"{abi}: 16KB PT_LOAD offset/vaddr congruence mismatch: {', '.join(bad_congruence)}")
     require(android_api is not None, f"{abi}: missing .note.android.ident API level")
     require(android_api == expected_api, f"{abi}: Android API level is {android_api}, expected {expected_api}")
 
@@ -164,25 +172,33 @@ def inspect_elf(data: bytes, abi: str, expected_api: int) -> dict:
             pos = section["offset"]
             while pos + entsize <= sym_end:
                 if elf_class == 1:
-                    st_name, _val, _sz, st_info, _other, st_shndx = struct.unpack_from("<IIIBBH", data, pos)
+                    st_name, _val, _sz, st_info, st_other, st_shndx = struct.unpack_from("<IIIBBH", data, pos)
                 else:
-                    st_name, st_info, _other, st_shndx, _val, _sz = struct.unpack_from("<IBBHQQ", data, pos)
+                    st_name, st_info, st_other, st_shndx, _val, _sz = struct.unpack_from("<IBBHQQ", data, pos)
                 pos += entsize
                 binding = st_info >> 4
-                if st_shndx != SHN_UNDEF and binding in (STB_GLOBAL, STB_WEAK):
+                sym_type = st_info & 0x0F
+                visibility = st_other & 0x03
+                if (
+                    st_shndx != SHN_UNDEF
+                    and st_shndx < len(sections)
+                    and binding in (STB_GLOBAL, STB_WEAK)
+                    and sym_type == STT_FUNC
+                    and visibility == STV_DEFAULT
+                ):
                     if _cstr(strtab, st_name) == JNI_INIT_SYMBOL:
                         exported_jni = True
                         break
             if exported_jni:
                 break
 
-    require(exported_jni, f"{abi}: missing exported JNI symbol {JNI_INIT_SYMBOL}")
+    require(exported_jni, f"{abi}: missing exported callable JNI function {JNI_INIT_SYMBOL}")
     return {
         "abi": abi,
         "target": spec["target"],
         "size": len(data),
         "sha256": sha256(data),
-        "load_segments": len(load_aligns),
+        "load_segments": len(load_segments),
         "load_alignment": hex(PAGE_ALIGN_16KB),
         "android_api": android_api,
         "ndk_version": ndk_version,

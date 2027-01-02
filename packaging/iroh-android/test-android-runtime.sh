@@ -21,9 +21,36 @@ AAR_PATH="$OUTPUT_DIR/$AAR_NAME"
 
 AAR_SHA256=$(sha256sum "$AAR_PATH" | awk '{print $1}')
 
-WORK_ROOT="${RUNNER_TEMP:-/tmp}/iroh-android-runtime"
-rm -rf "$WORK_ROOT"
-mkdir -p "$WORK_ROOT"
+# Per-invocation isolated workspace and Android home set before any Gradle or AVD work.
+WORK_ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/iroh-android-runtime-XXXXXX")
+export ANDROID_USER_HOME="$WORK_ROOT/android-home"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+
+EMULATOR_PID=""
+ADB_SERVER_PID=""
+EMULATOR_OWNED=0
+ADB_BIN="$ANDROID_HOME/platform-tools/adb"
+adb_cmd=()
+
+cleanup() {
+  set +e
+  if [[ "$EMULATOR_OWNED" -eq 1 && -n "$EMULATOR_PID" && -n "$ADB_SERVER_PID" ]]; then
+    if kill -0 "$EMULATOR_PID" 2>/dev/null && kill -0 "$ADB_SERVER_PID" 2>/dev/null; then
+      "${adb_cmd[@]}" emu kill >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -n "$EMULATOR_PID" ]]; then
+    kill "$EMULATOR_PID" >/dev/null 2>&1 || true
+    wait "$EMULATOR_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$ADB_SERVER_PID" ]]; then
+    kill "$ADB_SERVER_PID" >/dev/null 2>&1 || true
+    wait "$ADB_SERVER_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORK_ROOT"
+}
+trap cleanup EXIT
 
 stage_workspace() {
   local dest=$1
@@ -305,26 +332,22 @@ python3 "$SCRIPT_DIR/check_elf.py" \
   --reject-apk "$CONTROL_APK" \
   > "$WORK_ROOT/qualified-apk-elf.json"
 
-echo '==> boot Android emulator and capture full direct connection with tcpdump'
-export ANDROID_USER_HOME="$WORK_ROOT/android-home"
-export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
-mkdir -p "$ANDROID_AVD_HOME"
+echo '==> boot isolated owned Android emulator and capture full direct connection with tcpdump'
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 
-read -r EMU_PORT ADB_PORT < <(python3 - <<'PY'
+read -r EMU_PORT ADB_PORT AVD_NAME < <(python3 - <<'PY'
+import secrets
 import socket
 
 def can_bind(port: int) -> bool:
-    for family, host in ((socket.AF_INET, "127.0.0.1"),):
-        s = socket.socket(family, socket.SOCK_STREAM)
-        try:
-            s.bind((host, port))
-            return True
-        except OSError:
-            return False
-        finally:
-            s.close()
-    return False
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 
 emu_port = None
 for candidate in range(5560, 5680, 2):
@@ -342,7 +365,8 @@ for candidate in range(5040, 5140):
 if adb_port is None:
     raise SystemExit("could not allocate an unused ADB server port")
 
-print(emu_port, adb_port)
+token = secrets.token_hex(6)
+print(emu_port, adb_port, f"iroh_gate_{token}")
 PY
 )
 
@@ -350,50 +374,94 @@ export ANDROID_ADB_SERVER_PORT="$ADB_PORT"
 export ADB_SERVER_SOCKET="tcp:127.0.0.1:$ADB_PORT"
 export ADB_MDNS_AUTO_CONNECT=0
 export ANDROID_SERIAL="emulator-${EMU_PORT}"
-ADB_BIN="$ANDROID_HOME/platform-tools/adb"
 adb_cmd=("$ADB_BIN" -P "$ADB_PORT" -s "$ANDROID_SERIAL")
 
+# Launch a dedicated foreground ADB server owned by this script. If another
+# process took ADB_PORT in the meantime, this child exits immediately.
+"$ADB_BIN" -P "$ADB_PORT" nodaemon server >"$WORK_ROOT/adb-server.log" 2>&1 &
+ADB_SERVER_PID=$!
+
+adb_ready=0
+for _ in $(seq 1 20); do
+  kill -0 "$ADB_SERVER_PID" 2>/dev/null || {
+    echo "dedicated ADB server failed to start on port $ADB_PORT" >&2
+    cat "$WORK_ROOT/adb-server.log" >&2 || true
+    exit 1
+  }
+  if python3 - "$ADB_PORT" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+  then
+    adb_ready=1
+    break
+  fi
+  sleep 0.5
+done
+[[ "$adb_ready" -eq 1 ]] || { echo "dedicated ADB server did not become ready on port $ADB_PORT" >&2; exit 1; }
+
 echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
-  --force --name iroh_gate --package "$ANDROID_EMULATOR_IMAGE" --device pixel_6
+  --force --name "$AVD_NAME" --package "$ANDROID_EMULATOR_IMAGE" --device pixel_6
 
-EMULATOR_PID=""
-ADB_SERVER_STARTED=0
-cleanup() {
-  set +e
-  if [[ -n "$EMULATOR_PID" ]]; then
-    "${adb_cmd[@]}" emu kill >/dev/null 2>&1 || true
-    kill "$EMULATOR_PID" >/dev/null 2>&1 || true
-    wait "$EMULATOR_PID" >/dev/null 2>&1 || true
-  fi
-  if [[ "$ADB_SERVER_STARTED" -eq 1 ]]; then
-    "$ADB_BIN" -P "$ADB_PORT" kill-server >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup EXIT
-
-"$ADB_BIN" -P "$ADB_PORT" start-server
-ADB_SERVER_STARTED=1
-
-emulator -avd iroh_gate -port "$EMU_PORT" -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot \
+emulator -avd "$AVD_NAME" -port "$EMU_PORT" -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader_indirect > "$WORK_ROOT/emulator.log" 2>&1 &
 EMULATOR_PID=$!
 
-timeout 300 "${adb_cmd[@]}" wait-for-device
+assert_owned_emulator() {
+  kill -0 "$ADB_SERVER_PID" 2>/dev/null || { echo "owned ADB server exited unexpectedly" >&2; exit 1; }
+  kill -0 "$EMULATOR_PID" 2>/dev/null || {
+    echo "owned emulator process exited unexpectedly" >&2
+    tail -n 80 "$WORK_ROOT/emulator.log" >&2 || true
+    exit 1
+  }
+  local reported_avd
+  reported_avd=$("${adb_cmd[@]}" emu avd name 2>/dev/null | tr -d '\r' | sed -n '1p')
+  [[ "$reported_avd" = "$AVD_NAME" ]] || {
+    echo "serial $ANDROID_SERIAL reports AVD '$reported_avd', expected owned '$AVD_NAME'" >&2
+    exit 1
+  }
+  [[ "$("${adb_cmd[@]}" shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r')" = "1" ]] || {
+    echo "serial $ANDROID_SERIAL is not a QEMU emulator" >&2
+    exit 1
+  }
+}
+
 booted=0
 for _ in $(seq 1 150); do
-  if [[ "$("${adb_cmd[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]]; then
-    booted=1
-    break
+  kill -0 "$ADB_SERVER_PID" 2>/dev/null || { echo "owned ADB server died during boot" >&2; exit 1; }
+  kill -0 "$EMULATOR_PID" 2>/dev/null || {
+    echo "owned emulator exited during boot" >&2
+    tail -n 80 "$WORK_ROOT/emulator.log" >&2 || true
+    exit 1
+  }
+  reported_avd=$("${adb_cmd[@]}" emu avd name 2>/dev/null | tr -d '\r' | sed -n '1p')
+  if [[ "$reported_avd" = "$AVD_NAME" ]]; then
+    if [[ "$("${adb_cmd[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]]; then
+      booted=1
+      break
+    fi
   fi
   sleep 2
 done
 [[ "$booted" -eq 1 ]] || { echo "emulator failed to boot" >&2; tail -n 80 "$WORK_ROOT/emulator.log" >&2; exit 1; }
-[[ "$("${adb_cmd[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" = "1" ]]
+
+assert_owned_emulator
+EMULATOR_OWNED=1
 sleep 15
 
+assert_owned_emulator
 "${adb_cmd[@]}" root
 sleep 4
-"${adb_cmd[@]}" wait-for-device
+timeout 60 "${adb_cmd[@]}" wait-for-device
+assert_owned_emulator
 "${adb_cmd[@]}" shell which tcpdump
 "${adb_cmd[@]}" shell ip route
 
@@ -405,10 +473,14 @@ run_capture() {
   local pcap="$WORK_ROOT/${label}.pcap"
   local inst_log="$WORK_ROOT/${label}-instrument.log"
   local cap_log="$OUTPUT_DIR/${label}-capture.log"
+  local remote_pcap="/data/local/tmp/${label}.pcap"
+  local remote_err="/data/local/tmp/${label}.tcpdump.err"
 
+  assert_owned_emulator
   "${adb_cmd[@]}" uninstall bot.avibe.android.irohprobe >/dev/null 2>&1 || true
   local installed=0
   for _ in $(seq 1 12); do
+    assert_owned_emulator
     if "${adb_cmd[@]}" install -r "$apk"; then
       installed=1
       break
@@ -417,23 +489,72 @@ run_capture() {
   done
   [[ "$installed" -eq 1 ]] || { echo "failed to install $label APK" >&2; exit 1; }
 
-  "${adb_cmd[@]}" shell "rm -f /data/local/tmp/${label}.pcap"
-  "${adb_cmd[@]}" shell "tcpdump -i any -n -w /data/local/tmp/${label}.pcap >/dev/null 2>&1 & echo started"
-  sleep 3
+  # Launch tcpdump and capture its exact remote PID. Verify it stays alive and
+  # writes the pcap global header (>= 24 bytes) before issuing start marker.
+  local remote_pid
+  remote_pid=$("${adb_cmd[@]}" shell "rm -f '$remote_pcap' '$remote_err'; tcpdump -i any -n -w '$remote_pcap' </dev/null >/dev/null 2>'$remote_err' & echo \$!" | tr -d '\r\n')
+  [[ "$remote_pid" =~ ^[0-9]+$ ]] || { echo "failed to capture remote tcpdump PID for $label: '$remote_pid'" >&2; exit 1; }
+
+  local tcpdump_ready=0
+  for _ in $(seq 1 20); do
+    "${adb_cmd[@]}" shell "kill -0 $remote_pid" >/dev/null 2>&1 || {
+      echo "ERROR: remote tcpdump (pid $remote_pid) exited before capture became ready" >&2
+      "${adb_cmd[@]}" shell "cat '$remote_err' 2>/dev/null || true" >&2
+      exit 1
+    }
+    local pcap_bytes
+    pcap_bytes=$("${adb_cmd[@]}" shell "stat -c %s '$remote_pcap' 2>/dev/null || echo 0" | tr -d '\r\n')
+    if [[ "$pcap_bytes" =~ ^[0-9]+$ && "$pcap_bytes" -ge 24 ]]; then
+      tcpdump_ready=1
+      break
+    fi
+    sleep 0.5
+  done
+  [[ "$tcpdump_ready" -eq 1 ]] || {
+    echo "ERROR: remote tcpdump did not initialize $remote_pcap" >&2
+    "${adb_cmd[@]}" shell "cat '$remote_err' 2>/dev/null || true" >&2
+    exit 1
+  }
+
+  # Bracketing start marker: 73-byte ICMP echo payload on loopback (IP total length 101).
+  "${adb_cmd[@]}" shell "ping -c 1 -s 73 127.0.0.1 >/dev/null"
+  sleep 1
 
   "${adb_cmd[@]}" shell am instrument -w bot.avibe.android.irohprobe/bot.avibe.android.IrohProbe \
     | tr -d '\r' | tee "$inst_log"
 
   sleep 2
-  "${adb_cmd[@]}" shell 'pkill -INT tcpdump || pkill tcpdump || true'
-  for _ in $(seq 1 10); do
-    if [[ -z "$("${adb_cmd[@]}" shell 'pidof tcpdump 2>/dev/null' | tr -d '\r')" ]]; then
+  # Prove our exact tcpdump process survived across the entire probe.
+  "${adb_cmd[@]}" shell "kill -0 $remote_pid" >/dev/null 2>&1 || {
+    echo "ERROR: remote tcpdump (pid $remote_pid) died before instrumentation completed" >&2
+    "${adb_cmd[@]}" shell "cat '$remote_err' 2>/dev/null || true" >&2
+    exit 1
+  }
+
+  # Bracketing end marker: 97-byte ICMP echo payload on loopback (IP total length 125).
+  "${adb_cmd[@]}" shell "ping -c 1 -s 97 127.0.0.1 >/dev/null"
+  sleep 1
+
+  "${adb_cmd[@]}" shell "kill -0 $remote_pid" >/dev/null 2>&1 || {
+    echo "ERROR: remote tcpdump (pid $remote_pid) died before stop signal" >&2
+    exit 1
+  }
+  "${adb_cmd[@]}" shell "kill -INT $remote_pid"
+
+  local tcpdump_stopped=0
+  for _ in $(seq 1 15); do
+    if ! "${adb_cmd[@]}" shell "kill -0 $remote_pid" >/dev/null 2>&1; then
+      tcpdump_stopped=1
       break
     fi
     sleep 1
   done
-  sleep 1
-  "${adb_cmd[@]}" pull "/data/local/tmp/${label}.pcap" "$pcap"
+  [[ "$tcpdump_stopped" -eq 1 ]] || {
+    echo "ERROR: remote tcpdump (pid $remote_pid) did not exit after SIGINT" >&2
+    exit 1
+  }
+
+  "${adb_cmd[@]}" pull "$remote_pcap" "$pcap"
 
   grep -Fq "INSTRUMENTATION_RESULT: $EXPECTED_RESULT" "$inst_log" || {
     echo "ERROR: $label IrohProbe did not report expected success result" >&2
@@ -444,33 +565,83 @@ run_capture() {
     exit 1
   }
 
-  local total_udp
-  local pm_packets
-  total_udp=$(tcpdump -n -r "$pcap" udp 2>/dev/null | wc -l | awk '{print $1}')
-  pm_packets=$(tcpdump -n -r "$pcap" 'port 1900 or port 5351' 2>/dev/null | wc -l | awk '{print $1}')
+  # Parse pcap without swallowing tcpdump errors or triggering SIGPIPE; any
+  # truncated/corrupt pcap fails closed.
+  python3 - "$label" "$pcap" "$inst_log" "$cap_log" "$WORK_ROOT/${label}-counts.txt" <<'PY'
+from collections import Counter
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-  {
-    echo "=== $label: instrumentation ==="
-    cat "$inst_log"
-    echo "=== $label: packet summary ==="
-    echo "total_udp_packets=$total_udp"
-    echo "portmapper_packets=$pm_packets"
-    echo "=== $label: packets on port 1900 or 5351 ==="
-    tcpdump -n -r "$pcap" 'port 1900 or port 5351' 2>/dev/null | head -n 40
-    echo "=== $label: top UDP destinations ==="
-    tcpdump -n -r "$pcap" udp 2>/dev/null \
-      | awk '{for(i=1;i<=NF;i++) if($i==">") print $(i+1)}' \
-      | sort | uniq -c | sort -rn | head -n 20
-  } | tee "$cap_log"
+label, pcap, inst_log, cap_log, counts_path = sys.argv[1:6]
 
-  echo "$total_udp $pm_packets" > "$WORK_ROOT/${label}-counts.txt"
+def run_tcpdump(expr: str) -> list[str]:
+    proc = subprocess.run(
+        ["tcpdump", "-n", "-r", pcap, expr],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(f"tcpdump failed reading {pcap} ({expr}): {proc.stderr.strip()}")
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+icmp_lines = run_tcpdump("icmp and host 127.0.0.1")
+start_markers = sum(
+    1 for line in icmp_lines
+    if "ICMP echo request" in line and re.search(r"\blength 81\b", line)
+)
+end_markers = sum(
+    1 for line in icmp_lines
+    if "ICMP echo request" in line and re.search(r"\blength 105\b", line)
+)
+if start_markers < 1 or end_markers < 1:
+    raise SystemExit(
+        f"ERROR: {label} capture missing bracketing markers (start={start_markers} end={end_markers}); "
+        f"sample icmp={icmp_lines[:5]}"
+    )
+
+udp_lines = run_tcpdump("udp")
+pm_lines = run_tcpdump("port 1900 or port 5351")
+total_udp = len(udp_lines)
+pm_packets = len(pm_lines)
+
+dest_counts = Counter()
+for line in udp_lines:
+    parts = line.split()
+    for idx, tok in enumerate(parts):
+        if tok == ">" and idx + 1 < len(parts):
+            dest_counts[parts[idx + 1]] += 1
+            break
+
+out_lines = [
+    f"=== {label}: instrumentation ===",
+    Path(inst_log).read_text(encoding="utf-8").rstrip("\n"),
+    f"=== {label}: packet summary ===",
+    "tcpdump_survived=true",
+    f"capture_start_markers={start_markers}",
+    f"capture_end_markers={end_markers}",
+    f"total_udp_packets={total_udp}",
+    f"portmapper_packets={pm_packets}",
+    f"=== {label}: packets on port 1900 or 5351 ===",
+    *pm_lines[:40],
+    f"=== {label}: top UDP destinations ===",
+    *(f"{count:7d} {dest}" for dest, count in dest_counts.most_common(20)),
+]
+text = "\n".join(out_lines) + "\n"
+Path(cap_log).write_text(text, encoding="utf-8")
+sys.stdout.write(text)
+Path(counts_path).write_text(f"{total_udp} {pm_packets} {start_markers} {end_markers}\n", encoding="utf-8")
+PY
 }
 
 run_capture control "$CONTROL_APK"
 run_capture qualified "$QUALIFIED_APK"
 
-read -r CONTROL_UDP CONTROL_PM < "$WORK_ROOT/control-counts.txt"
-read -r QUALIFIED_UDP QUALIFIED_PM < "$WORK_ROOT/qualified-counts.txt"
+read -r CONTROL_UDP CONTROL_PM CONTROL_START CONTROL_END < "$WORK_ROOT/control-counts.txt"
+read -r QUALIFIED_UDP QUALIFIED_PM QUALIFIED_START QUALIFIED_END < "$WORK_ROOT/qualified-counts.txt"
 
 if [[ "$CONTROL_UDP" -le 0 ]]; then
   echo "ERROR: control capture recorded 0 UDP packets" >&2
@@ -492,29 +663,30 @@ fi
 {
   echo "Android runtime qualification PASSED"
   echo "emulator_image=$ANDROID_EMULATOR_IMAGE"
-  echo "control: total_udp_packets=$CONTROL_UDP portmapper_packets=$CONTROL_PM"
-  echo "qualified: total_udp_packets=$QUALIFIED_UDP portmapper_packets=$QUALIFIED_PM"
+  echo "control: total_udp_packets=$CONTROL_UDP portmapper_packets=$CONTROL_PM capture_start_markers=$CONTROL_START capture_end_markers=$CONTROL_END tcpdump_survived=true"
+  echo "qualified: total_udp_packets=$QUALIFIED_UDP portmapper_packets=$QUALIFIED_PM capture_start_markers=$QUALIFIED_START capture_end_markers=$QUALIFIED_END tcpdump_survived=true"
   echo "gradle_strict_verification=passed"
   echo "gradle_negative_refusal=passed"
   echo "apk_elf_verified=true"
 } | tee "$OUTPUT_DIR/android-runtime-test.log"
 
 python3 - "$OUTPUT_DIR" "$ANDROID_EMULATOR_IMAGE" "$ANDROID_EMULATOR_API" "$ANDROID_MIN_SDK" \
-  "$CONTROL_UDP" "$CONTROL_PM" "$QUALIFIED_UDP" "$QUALIFIED_PM" "$AAR_NAME" "$AAR_SHA256" \
-  "$WORK_ROOT/qualified-apk-elf.json" <<'PY'
+  "$CONTROL_UDP" "$CONTROL_PM" "$CONTROL_START" "$CONTROL_END" \
+  "$QUALIFIED_UDP" "$QUALIFIED_PM" "$QUALIFIED_START" "$QUALIFIED_END" \
+  "$AAR_NAME" "$AAR_SHA256" "$WORK_ROOT/qualified-apk-elf.json" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 out = Path(sys.argv[1])
-apk_elf = json.loads(Path(sys.argv[11]).read_text(encoding="utf-8"))
+apk_elf = json.loads(Path(sys.argv[15]).read_text(encoding="utf-8"))
 report = {
     "schema_version": 1,
     "emulator_image": sys.argv[2],
     "emulator_api": int(sys.argv[3]),
     "android_min_sdk": int(sys.argv[4]),
-    "aar_name": sys.argv[9],
-    "aar_sha256": sys.argv[10],
+    "aar_name": sys.argv[13],
+    "aar_sha256": sys.argv[14],
     "gradle_strict_verification": True,
     "gradle_negative_refusal": True,
     "apk_elf_verified": True,
@@ -522,16 +694,22 @@ report = {
     "control": {
         "coordinate": "computer.iroh:iroh-android:1.2.0",
         "instrumentation_passed": True,
+        "tcpdump_survived": True,
+        "capture_start_markers": int(sys.argv[7]),
+        "capture_end_markers": int(sys.argv[8]),
         "total_udp_packets": int(sys.argv[5]),
         "portmapper_packets": int(sys.argv[6]),
     },
     "qualified": {
-        "coordinate": f"bot.avibe.iroh:iroh-android:{sys.argv[9].removeprefix('iroh-android-').removesuffix('.aar')}",
+        "coordinate": f"bot.avibe.iroh:iroh-android:{sys.argv[13].removeprefix('iroh-android-').removesuffix('.aar')}",
         "kotlin_api_coordinate": "computer.iroh:iroh:1.2.0",
         "instrumentation_passed": True,
         "direct_connection_exercised": True,
-        "total_udp_packets": int(sys.argv[7]),
-        "portmapper_packets": int(sys.argv[8]),
+        "tcpdump_survived": True,
+        "capture_start_markers": int(sys.argv[11]),
+        "capture_end_markers": int(sys.argv[12]),
+        "total_udp_packets": int(sys.argv[9]),
+        "portmapper_packets": int(sys.argv[10]),
     },
 }
 (out / "android-runtime-test.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

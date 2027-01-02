@@ -21,6 +21,12 @@ SOURCE_DIR=$(cd "$SOURCE_DIR" && pwd)
 UPSTREAM_AAR="$(cd "$(dirname "$UPSTREAM_AAR")" && pwd)/$(basename "$UPSTREAM_AAR")"
 OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
 
+ACTUAL_COMMIT=$(git -C "$SOURCE_DIR" rev-parse HEAD)
+[[ "$ACTUAL_COMMIT" = "$IROH_FFI_COMMIT" ]] || {
+  echo "iroh-ffi checkout commit is $ACTUAL_COMMIT, expected $IROH_FFI_COMMIT" >&2
+  exit 1
+}
+
 echo "$UPSTREAM_AAR_SHA256  $UPSTREAM_AAR" | sha256sum --check --strict
 
 if ! git -C "$SOURCE_DIR" apply --check "$SCRIPT_DIR/iroh-ffi-no-portmapper.patch"; then
