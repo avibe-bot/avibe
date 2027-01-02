@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event as sa_event, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from core import skill_observability as runtime
@@ -345,6 +345,31 @@ def test_catalog_shares_daily_offers_but_not_loads_or_event_attribution(engine):
         assert set(conn.scalars(select(agent_events.c.session_id).where(
             agent_events.c.event_type == "skill.catalog_result"
         ))) == {first, second}
+
+
+def test_full_catalog_batches_increments_against_current_counts(engine):
+    content = runtime.catalog_result([skill(f"skill-{i}") for i in range(25)])
+    first, other = [runtime.observation("skill.catalog_result", content) for _ in range(2)]
+    for event in (first, other):
+        event["metadata"]["observed_at"] = store.timestamp(NOW)
+
+    batches = []
+    with engine.begin() as conn:
+        # A second receipt for the same buckets lands just before we take the writer.
+        @sa_event.listens_for(conn, "before_cursor_execute", once=True)
+        def compete(*_args):
+            assert write(engine, other) == "accepted"
+
+        @sa_event.listens_for(conn, "before_cursor_execute")
+        def capture(_conn, _cursor, sql, params, _context, many):
+            if sql.startswith("INSERT INTO skill_usage_daily"):
+                batches.append(len(params) if many else 1)
+
+        assert store.record(conn, first, enabled=lambda: True, now=NOW) == "accepted"
+    assert write(engine, first) == "duplicate"
+    with engine.connect() as conn:
+        assert conn.scalars(select(skill_usage_daily.c.catalog_offer_count)).all() == [2] * 25
+    assert batches == [25]
 
 
 def test_catalog_counts_actual_page_and_failures_only_load_attempts(engine):
