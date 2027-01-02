@@ -143,6 +143,8 @@ def test_voice_reliability_handshake_timings_survive_redactor_as_valid_json(ui_l
             "entry": "hold",
             "realtime": False,
             "firstPreviewMs": 1083,
+            "legacyFirstPreviewMs": 865,
+            "firstSpeechMs": 390,
             "stopToFinalMs": 4120,
             "totalDurationMs": 9281,
             "tokenMs": 14,
@@ -163,6 +165,9 @@ def test_voice_reliability_handshake_timings_survive_redactor_as_valid_json(ui_l
     metric = json.loads(line.split("voice_reliability ", 1)[1])
     assert metric["mintMs"] == 14
     assert "tokenMs" not in metric
+    assert metric["firstPreviewMs"] == 1083
+    assert metric["legacyFirstPreviewMs"] == 865
+    assert metric["firstSpeechMs"] == 390
     assert metric["wsOpenMs"] == 420
     assert metric["readyMs"] == 310
     assert metric["totalDurationMs"] == 9281

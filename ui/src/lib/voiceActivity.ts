@@ -52,6 +52,9 @@ export type VoiceActivity = {
    *  reports when it drops a take, so a false block shows up in the logs. */
   loudReadings: () => number;
   peak: () => number;
+  /** Wall-clock timestamp (`Date.now()`) of the first speech reading (`VOICE_SPEECH_RMS`) that
+   *  sustained for at least two consecutive readings (~64 ms), ignoring single-frame clicks. */
+  firstSpeechAt: () => number | undefined;
 };
 
 export const createVoiceActivity = (): VoiceActivity => {
@@ -60,6 +63,8 @@ export const createVoiceActivity = (): VoiceActivity => {
   let loudReadings = 0;
   let peak = 0;
   let sound = false;
+  let pendingSpeechAt: number | undefined;
+  let firstSpeechAt: number | undefined;
   // The indices of the last readings at or above the gate's threshold.
   const loud: number[] = [];
   // A reading's sum of squares carried across PCM chunks.
@@ -82,6 +87,14 @@ export const createVoiceActivity = (): VoiceActivity => {
       if (!Number.isFinite(rms)) return;
       readings += 1;
       peak = Math.max(peak, rms);
+      if (firstSpeechAt === undefined) {
+        if (rms >= VOICE_SPEECH_RMS) {
+          if (pendingSpeechAt === undefined) pendingSpeechAt = Date.now();
+          else firstSpeechAt = pendingSpeechAt;
+        } else {
+          pendingSpeechAt = undefined;
+        }
+      }
       if (rms >= VOICE_ACTIVITY_RMS) voicedMs += VOICE_LEVEL_INTERVAL_MS;
       if (rms < VOICE_SILENCE_RMS) return;
       loudReadings += 1;
@@ -95,6 +108,7 @@ export const createVoiceActivity = (): VoiceActivity => {
     silent: () => readings > 0 && !sound,
     loudReadings: () => loudReadings,
     peak: () => peak,
+    firstSpeechAt: () => firstSpeechAt,
   };
   return activity;
 };

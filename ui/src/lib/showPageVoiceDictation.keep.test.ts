@@ -1837,4 +1837,72 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
       vi.unstubAllGlobals();
     }
   });
+
+  it('measures unified firstPreviewMs and firstSpeechMs from pressedAt while keeping legacyFirstPreviewMs from startedAt', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-01-02T02:00:00.000Z'));
+      const pressedAt = Date.now();
+      vi.advanceTimersByTime(200); // hold threshold delay before dictation starts
+      let rtOptions!: VoiceRealtimeOptions;
+      let pipeOptions!: VoiceRecordingPipelineOptions;
+      const dictation = new ShowPageVoiceDictation({
+        entry: 'hold',
+        pressedAt,
+        before: '',
+        after: '',
+      }, {
+        getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+        createQueue: () => ({ enqueue: async () => undefined }),
+        createRealtime: (options) => {
+          rtOptions = options;
+          return {
+            start: async () => undefined,
+            sendPcm: () => true,
+            finish: async () => ({ text: '你好', cleanup: 'success' }),
+            abort: vi.fn(),
+            timings: () => ({ tokenMs: 2, wsOpenMs: 0, readyMs: 180 }),
+          };
+        },
+        createPipeline: (options) => {
+          pipeOptions = options;
+          return {
+            start: async () => {
+              vi.advanceTimersByTime(150); // mic/adopt startup delay before startedAt
+              return true;
+            },
+            finish: () => {
+              pipeOptions.onSegment(new Blob(['speech']), { durationMs: 1_000, final: true });
+              pipeOptions.onStopped('finish', { pendingSegmentCount: 1 });
+            },
+            abort: vi.fn(),
+          };
+        },
+      });
+      await dictation.start(); // startedAt = pressedAt + 350
+
+      // First sustained human speech arrives 100 ms after startedAt (450 ms after pressedAt).
+      vi.advanceTimersByTime(100);
+      pipeOptions.onPcm?.(new Int16Array(16 * 80).fill(Math.round(0.05 * 32_767)));
+
+      // Empty preview frame is ignored; real word arrives 500 ms after startedAt (850 ms after pressedAt).
+      vi.advanceTimersByTime(150);
+      rtOptions.onPreview?.({ text: '', stash: '' });
+      vi.advanceTimersByTime(250);
+      rtOptions.onPreview?.({ text: '你', stash: '' });
+
+      dictation.finish();
+      await expect(dictation.done).resolves.toBe('你好');
+      expect(dictation.metrics()).toMatchObject({
+        realtime: true,
+        firstPreviewMs: 850,
+        legacyFirstPreviewMs: 500,
+        firstSpeechMs: 450,
+        wsOpenMs: 0,
+        readyMs: 180,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
