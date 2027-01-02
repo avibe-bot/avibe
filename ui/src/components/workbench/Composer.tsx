@@ -1834,6 +1834,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         before: insertion.before,
         after: insertion.after,
         context,
+        origin,
         signal: abortController.signal,
         onWireSend: (backedUp) => {
           if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;

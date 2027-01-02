@@ -153,9 +153,13 @@ import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
 import {
+  getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  LOCAL_HOME_MARK,
   needsHomeRevalidationWait,
   prepareWorkSendOrigin,
   resolveWorkSendOriginSync,
+  sameHomeIdentity,
 } from '../../lib/homeIdentity';
 import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
@@ -2600,6 +2604,22 @@ export const ChatPage: React.FC = () => {
   const onDraftChange = useCallback(
     (text: string) => {
       if (!sessionId) return;
+      // Fence stale callbacks from an earlier reader (e.g. a refused send
+      // unwinding after revalidation confirmed a different person or home) so
+      // they can never stamp text into the new reader's draft cache.
+      if (isDocumentHomeMismatched()) return;
+      const liveIdentity = getConfirmedHomeIdentity();
+      if (
+        liveIdentity
+        && liveIdentity.homeMark !== LOCAL_HOME_MARK
+        && readerPrincipal
+        && (
+          liveIdentity.principal !== readerPrincipal
+          || (readerHomeMark && readerHomeMark !== LOCAL_HOME_MARK && liveIdentity.homeMark !== readerHomeMark)
+        )
+      ) {
+        return;
+      }
       if (isPendingTopicId(sessionId)) {
         const pending = readPendingTopic(sessionId);
         if (pending?.adopted && pending.session) {
@@ -2623,7 +2643,7 @@ export const ChatPage: React.FC = () => {
         if (pending) void api.setSessionDraft(pending.sessionId, pending.text);
       }, 600);
     },
-    [api, sessionId],
+    [api, readerHomeMark, readerPrincipal, sessionId],
   );
   useLayoutEffect(() => {
     onDraftChangeRef.current = onDraftChange;
@@ -4121,6 +4141,24 @@ export const ChatPage: React.FC = () => {
         const send = needsHomeRevalidationWait()
           ? await prepareWorkSendOrigin(sendOpts)
           : resolveWorkSendOriginSync(sendOpts);
+        if (!send.allowed) {
+          const liveNow = getConfirmedHomeIdentity();
+          const readerOrHomeChanged = isDocumentHomeMismatched() || Boolean(
+            send.origin
+            && liveNow
+            && !sameHomeIdentity(send.origin, liveNow),
+          );
+          if (readerOrHomeChanged) {
+            // Preserve Alice's refused message under her own stored v2 recovery
+            // record without letting Composer.submit() call onDraftChange() into
+            // the newly confirmed reader's draft cache.
+            if (keepUntilAnswered) releaseSend(sessionId, clientId);
+            if (sessionId === sessionIdRef.current && !wasWorking && turnEpochAtSend === turnEpochRef.current) {
+              setWorking(false);
+            }
+            return 'kept';
+          }
+        }
         const response = send.allowed
           ? await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
               method: 'POST',

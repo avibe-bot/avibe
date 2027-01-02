@@ -121,6 +121,24 @@ const OWNER_SCOPED_KEYS = [
 ] as const;
 const TERMINAL_SESSION_ID_KEY = 'avibe.terminal.sessionId';
 const TERMINAL_SESSION_ID_PREFIX = 'avibe.terminal.sessionId.';
+const workspaceOwnerClearedListeners = new Set<() => void>();
+
+export function subscribeWorkspaceOwnerCleared(listener: () => void): () => void {
+  workspaceOwnerClearedListeners.add(listener);
+  return () => {
+    workspaceOwnerClearedListeners.delete(listener);
+  };
+}
+
+function notifyWorkspaceOwnerCleared(): void {
+  for (const listener of [...workspaceOwnerClearedListeners]) {
+    try {
+      listener();
+    } catch {
+      // One listener failing must never block remaining workspace resets.
+    }
+  }
+}
 
 /** Empty browser-stored workspace state whose contents are sent back to the
  *  home on reload/launch (open windows & paths, PWA last route, terminal id)
@@ -144,16 +162,72 @@ function clearOwnerScopedServerKeys(): void {
   }
 }
 
-function reconcileOwnerScopedServerKeys(nextOwner: string): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+/** Reconcile persisted workspace ownership synchronously before restoring
+ *  windows or routes. Returns true when another owner's workspace keys were
+ *  cleared so mounted providers can drop restored state immediately. */
+export function reconcileOwnerScopedServerKeys(nextOwner: string | null | undefined): boolean {
+  if (!nextOwner || typeof window === 'undefined' || !window.localStorage) return false;
+  let cleared = false;
   try {
     const prev = window.localStorage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
     if (prev && !isSameReaderOwner(prev, nextOwner)) {
       clearOwnerScopedServerKeys();
+      cleared = true;
     }
     window.localStorage.setItem(OWNER_SCOPED_CACHE_OWNER_KEY, nextOwner);
   } catch {
     // Best-effort cleanup.
+  }
+  if (cleared) notifyWorkspaceOwnerCleared();
+  return cleared;
+}
+
+/** Direct fallback cleanup for `avibe-voice-takes` IndexedDB when localStorage
+ *  is full and could not persist the per-home voice sign-out generation fence
+ *  before the lazy voice store loaded. Removes ONLY takes belonging to
+ *  `departingHomeMark` (plus legacy unmarked takes), never touching other homes. */
+async function deleteHomeVoiceTakesDirectly(departingHomeMark: string): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    const db = await new Promise<IDBDatabase | null>((resolve) => {
+      try {
+        const req = indexedDB.open('avibe-voice-takes', 1);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains('takes')) d.createObjectStore('takes', { keyPath: 'id' });
+          if (!d.objectStoreNames.contains('segments')) {
+            const segs = d.createObjectStore('segments', { keyPath: 'id' });
+            segs.createIndex('byTake', 'take');
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!db) return;
+    try {
+      if (!db.objectStoreNames.contains('takes') || !db.objectStoreNames.contains('segments')) return;
+      const tx = db.transaction(['takes', 'segments'], 'readwrite');
+      const takesStore = tx.objectStore('takes');
+      const segsStore = tx.objectStore('segments');
+      const allTakes = await settle(takesStore.getAll() as IDBRequest<Array<{ id?: string; principal?: string }>>);
+      for (const take of allTakes ?? []) {
+        if (!take || typeof take.id !== 'string') continue;
+        const parsed = typeof take.principal === 'string' ? parseOwnerKey(take.principal) : null;
+        if (parsed !== null && parsed.homeMark !== departingHomeMark) continue;
+        takesStore.delete(take.id);
+        const segKeys = await settle(segsStore.index('byTake').getAllKeys(take.id));
+        for (const segKey of segKeys ?? []) segsStore.delete(segKey);
+      }
+      await transactionDone(tx);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Best-effort cleanup if IndexedDB is unavailable.
   }
 }
 
@@ -325,10 +399,11 @@ export async function forgetLocalSnapshots(): Promise<void> {
   // Advance the departing home's voice sign-out generation here (always loaded)
   // so signing out on a non-chat page before the lazy voice store loads still
   // invalidates that home's retained audio without touching other homes.
-  if (departingParsed) {
-    bumpHomeVoiceSignOutGeneration(departingParsed.homeMark);
-  }
+  const voiceFencePersisted = departingParsed
+    ? bumpHomeVoiceSignOutGeneration(departingParsed.homeMark).persisted
+    : true;
   clearOwnerScopedServerKeys();
+  notifyWorkspaceOwnerCleared();
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(OWNER_SCOPED_CACHE_OWNER_KEY);
@@ -345,7 +420,12 @@ export async function forgetLocalSnapshots(): Promise<void> {
       // One store failing to let go must not keep the others from doing so.
     }
   }
-  await clearLocalSnapshots();
+  await Promise.all([
+    clearLocalSnapshots(),
+    !voiceFencePersisted && departingParsed
+      ? deleteHomeVoiceTakesDirectly(departingParsed.homeMark)
+      : Promise.resolve(),
+  ]);
 }
 
 // Stores that hold a reader's own unsent input (drafts) are not emptied by an

@@ -57,6 +57,9 @@ type DraftEntry = {
   serverEpoch: number;
   /** Originating home+person recorded when this draft was created, or null for unmarked legacy/local work. */
   origin: HomeIdentity | null;
+  /** True when a first legacy v1 -> marked v2 migration hit quota and must
+   *  retire v1 once a later marked write is confirmed persisted. */
+  pendingLegacyRetire?: boolean;
 };
 
 const LOCAL_CACHE_COALESCE_MS = 150;
@@ -228,6 +231,7 @@ export class SessionDraftPersistence {
         rebaseOnConflictServerText,
         serverEpoch: current.serverEpoch,
         origin: current.origin,
+        ...(current.pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
       };
       this.entries.set(sessionId, nextEntry);
       if (!text || resolvesConflict) {
@@ -247,8 +251,13 @@ export class SessionDraftPersistence {
       rebaseOnConflictServerText,
       entryOrigin,
     );
-    if (upgradingLegacyDraft) {
-      this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entryOrigin);
+    let pendingLegacyRetire = current?.pendingLegacyRetire ?? false;
+    if (upgradingLegacyDraft || pendingLegacyRetire) {
+      pendingLegacyRetire = !this.localCache.clearLegacySessionIfPersisted(
+        sessionId,
+        local.mutationId,
+        entryOrigin,
+      );
     }
     if (remoteStamp) {
       sessionDraftAttachmentsCache.stampLegacyIfPresent(sessionId, remoteStamp);
@@ -271,6 +280,7 @@ export class SessionDraftPersistence {
       rebaseOnConflictServerText,
       serverEpoch: current?.serverEpoch ?? this.serverEpochs.get(sessionId) ?? 0,
       origin: entryOrigin === undefined ? null : originOfDraftRecord(local),
+      ...(pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
     });
   }
 
@@ -964,6 +974,11 @@ export class SessionDraftPersistence {
       entry.origin,
     );
     entry.localId = local.mutationId;
+    if (entry.pendingLegacyRetire) {
+      if (this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entry.origin)) {
+        entry.pendingLegacyRetire = false;
+      }
+    }
   }
 
   private flushAllLocalCache(): void {

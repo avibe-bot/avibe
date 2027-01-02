@@ -2061,4 +2061,206 @@ describe('home + person identity contract', () => {
     expect(cache.read('ses_qclear')).toEqual([]);
     expect(backing.has('avibe.session-draft-attachments.v1.ses_qclear')).toBe(false);
   });
+
+  it('blocks VoiceRealtimeSession from opening or sending context/audio while its captured origin is unconfirmed', async () => {
+    const docA = await freshDocument(HOME_A);
+    const consent = await import('./voiceConsent');
+    const { VoiceRealtimeSession } = await import('./voiceRealtime');
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    consent.noteVoiceStatus({ consent: 'granted', available: true } as never);
+    // Simulate a resumed remote tab awaiting live /api/session revalidation.
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+
+    const openSocket = vi.fn();
+    const onError = vi.fn();
+    const rt = new VoiceRealtimeSession({
+      before: 'secret home A draft',
+      after: '',
+      origin: { homeMark: HOME_A, principal: 'remote:alice' },
+      openSocket,
+      onError,
+    });
+    await expect(rt.start()).rejects.toThrow('realtime_origin_blocked');
+    expect(openSocket).not.toHaveBeenCalled();
+    expect(rt.sendPcm(new Int16Array(16))).toBe(false);
+  });
+
+  it('reconciles workspace ownership before WindowManagerProvider restores saved windows on Home A -> Home B switch', async () => {
+    const React = await import('react');
+    const { cleanup, render } = await import('@testing-library/react');
+    const docA = await freshDocument(HOME_A);
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    window.localStorage.setItem(
+      'avibe.workbench.windows.v1',
+      JSON.stringify({
+        version: 1,
+        windows: [{
+          id: 'win-1',
+          appId: 'editor',
+          title: 'Secret Home A Editor',
+          params: { path: '/home-a/secret.txt' },
+          bounds: { x: 100, y: 100, width: 800, height: 600 },
+          z: 1,
+          minimized: false,
+          maximized: false,
+        }],
+      }),
+    );
+
+    // Home B opens on the same origin: WindowManagerProvider must clear Home A's
+    // saved windows synchronously BEFORE restoring them into React state.
+    const docB = await freshDocument(HOME_B);
+    const { InstanceAuthorizationProvider } = await import('../context/InstanceAuthorizationProvider');
+    const { WindowManagerProvider } = await import('../context/WindowManagerProvider');
+    const { useWindowManager } = await import('../context/WindowManagerContext');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })),
+    });
+
+    const seenTitles: string[][] = [];
+    const Probe = () => {
+      const wm = useWindowManager();
+      seenTitles.push(wm.windows.map((w) => w.title ?? ''));
+      return null;
+    };
+    const sessionB = remoteSession(HOME_B, 'bob');
+    docB.homeIdentity.recordLiveAuthSession(sessionB);
+    render(
+      React.createElement(
+        InstanceAuthorizationProvider,
+        { session: sessionB, provisional: false },
+        React.createElement(WindowManagerProvider, null, React.createElement(Probe)),
+      ),
+    );
+    expect(seenTitles.every((titles) => titles.length === 0)).toBe(true);
+    expect(window.localStorage.getItem('avibe.workbench.windows.v1')).toBeNull();
+    cleanup();
+  });
+
+  it('retries legacy v1 draft retirement after a quota-failed first migration once a later coalesced flush persists', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const backing = new Map<string, string>([
+      [
+        'avibe.session-draft.v1.ses_qretire',
+        JSON.stringify({
+          version: 1,
+          text: 'legacy words',
+          serverUpdatedAt: null,
+          dirty: true,
+          mutationId: 'm_old',
+          savedAt: Date.now() - 5000,
+        }),
+      ],
+    ]);
+    let failWrites = true;
+    const storage: Storage = {
+      get length() { return backing.size; },
+      clear: () => backing.clear(),
+      getItem: (k) => backing.get(k) ?? null,
+      key: (i) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k) => { backing.delete(k); },
+      setItem: (k, v) => {
+        if (failWrites) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        backing.set(k, v);
+      },
+    };
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(storage),
+    );
+    // First edit hits quota -> v1 must stay intact.
+    persistence.cache('ses_qretire', 'edit 1 under quota');
+    expect(backing.has('avibe.session-draft.v1.ses_qretire')).toBe(true);
+
+    // Storage frees up -> second edit takes coalesced fast path and flushes v2 -> v1 must now be retired.
+    failWrites = false;
+    persistence.cache('ses_qretire', 'edit 2 writable');
+    persistence.flushLocalCache('ses_qretire');
+    expect(backing.has('avibe.session-draft.v1.ses_qretire')).toBe(false);
+
+    // Clearing and acknowledging must NOT resurrect legacy words.
+    persistence.cache('ses_qretire', '');
+    await persistence.retryAll(async () => ({ ok: true, server: { text: '', updatedAt: 'r1' } }));
+    expect(persistence.peek('ses_qretire') ?? '').toBe('');
+  });
+
+  it('deletes the departing home voice takes directly from IndexedDB when localStorage is full before voiceTakeStore loads', async () => {
+    // Seed takes for Home A and Home B, then reset modules so voiceTakeStore is NOT loaded.
+    const docSeed = await freshDocument(HOME_A);
+    docSeed.localSnapshots.setLocalSnapshotPrincipal(
+      docSeed.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    await docSeed.voiceStore.saveVoiceTake({
+      id: 'take-quota-a',
+      target: 'ses_a',
+      intent: 'insert',
+      createdAt: 1,
+      updatedAt: 1,
+      status: 'pending',
+      segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+    });
+    await docSeed.voiceStore.saveVoiceTakeAudio('take-quota-a', 0, new Blob(['aaa']));
+
+    docSeed.localSnapshots.setLocalSnapshotPrincipal(
+      docSeed.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    await docSeed.voiceStore.saveVoiceTake({
+      id: 'take-quota-b',
+      target: 'ses_b',
+      intent: 'insert',
+      createdAt: 2,
+      updatedAt: 2,
+      status: 'pending',
+      segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+    });
+
+    // Fresh document on Home A WITHOUT importing voiceTakeStore, with localStorage rejecting new keys.
+    vi.resetModules();
+    setDocumentHomeMark(HOME_A);
+    const localSnapshots = await import('./localSnapshots');
+    const homeIdentity = await import('./homeIdentity');
+    const { HOME_VOICE_SIGNOUT_GEN_PREFIX } = await import('./signOutGeneration');
+    localSnapshots.setLocalSnapshotPrincipal(
+      homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const origSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key.startsWith(HOME_VOICE_SIGNOUT_GEN_PREFIX)) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return origSetItem.call(this, key, value);
+    });
+    try {
+      await localSnapshots.forgetLocalSnapshots();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Re-signing into Home A must NOT see the forgotten take, while Home B's take remains intact.
+    const docVerifyA = await freshDocument(HOME_A);
+    docVerifyA.localSnapshots.setLocalSnapshotPrincipal(
+      docVerifyA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(await docVerifyA.voiceStore.readVoiceTakes('ses_a')).toEqual([]);
+
+    const docVerifyB = await freshDocument(HOME_B);
+    docVerifyB.localSnapshots.setLocalSnapshotPrincipal(
+      docVerifyB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    expect((await docVerifyB.voiceStore.readVoiceTakes('ses_b')).map((t) => t.id)).toEqual(['take-quota-b']);
+  });
 });

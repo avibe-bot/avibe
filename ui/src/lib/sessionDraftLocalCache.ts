@@ -192,25 +192,28 @@ export class SessionDraftLocalCache {
 
   /** Remove any superseded pre-update v1 keys for ``sessionId`` ONLY after
    *  confirming the replacement marked v2 mutation actually persisted in
-   *  storage (protecting unsaved words when localStorage hits quota). */
+   *  storage (protecting unsaved words when localStorage hits quota).
+   *  Returns true once legacy keys have been retired (or no upgrade applied),
+   *  and false when retirement must be retried on a later persisted write. */
   clearLegacySessionIfPersisted(
     sessionId: string,
     mutationId: string,
     origin: HomeIdentity | null | undefined,
-  ): void {
-    if (!origin || origin.homeMark === LOCAL_HOME_MARK) return;
+  ): boolean {
+    if (!origin || origin.homeMark === LOCAL_HOME_MARK) return true;
     const target = getSafeLocalStorage(this.storage);
-    if (!target) return;
+    if (!target) return false;
     try {
       const replacement = target.getItem(this.mutationKey(sessionId, mutationId, origin));
-      if (!replacement) return;
+      if (!replacement) return false;
       target.removeItem(this.key(sessionId, null));
       const mutPrefix = this.mutationPrefix(sessionId, null);
       for (const key of this.keys(target)) {
         if (key.startsWith(mutPrefix)) target.removeItem(key);
       }
+      return true;
     } catch {
-      // Best-effort cleanup.
+      return false;
     }
   }
 

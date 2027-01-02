@@ -35,6 +35,11 @@ import {
 } from './voiceCaptureTrace';
 import { VoiceTakeKeeper, type VoiceTakeKeep } from './voiceTakeKeeper';
 import { requestVoiceInputStream } from './voiceInput';
+import {
+  resolveWorkSendOriginSync,
+  type HomeIdentity,
+} from './homeIdentity';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from './voiceContext';
 import {
   VoiceRealtimeSession,
@@ -300,12 +305,16 @@ export class ShowPageVoiceDictation {
   private rejectDone!: (error: unknown) => void;
   readonly done: Promise<string>;
   private readonly lockToken = desktopVoiceLock.token();
+  private readonly origin: HomeIdentity | null;
 
   constructor(
     input: ShowPageVoiceDictationInput,
     dependencies: ShowPageVoiceDictationDependencies = {},
   ) {
     this.input = input;
+    this.origin = resolveWorkSendOriginSync({
+      fallbackOwnerKey: getLocalSnapshotPrincipal(),
+    }).origin;
     this.cleanupContext = { before: input.before, after: input.after };
     this.dependencies = {
       getUserMedia: dependencies.getUserMedia
@@ -342,6 +351,7 @@ export class ShowPageVoiceDictation {
       retrySignal: this.captureRetries.signal,
       dictationId: this.dictationId,
       context: this.context,
+      origin: this.origin,
     });
     this.done = new Promise<string>((resolve, reject) => {
       this.resolveDone = resolve;
@@ -849,6 +859,7 @@ export class ShowPageVoiceDictation {
       before: this.input.before,
       after: this.input.after,
       context: this.context,
+      origin: this.origin,
       signal: this.uploads.signal,
       onWireSend: (backedUp) => {
         if (
@@ -1077,6 +1088,7 @@ export class ShowPageVoiceDictation {
       }, {
         signal: hedgeSignal,
         context: this.context,
+        origin: this.origin,
         retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
       }),
       onHedgeStart: () => {
@@ -1112,6 +1124,7 @@ export class ShowPageVoiceDictation {
     }, {
       signal: this.abortController.signal,
       context: this.context,
+      origin: this.origin,
       retryUntil: this.settleBy ?? Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
     });
     return result.text;

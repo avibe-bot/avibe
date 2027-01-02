@@ -69,14 +69,15 @@ export function readHomeVoiceSignOutGeneration(homeMark: string): number {
   }
 }
 
-export function bumpHomeVoiceSignOutGeneration(homeMark: string): number {
+export function bumpHomeVoiceSignOutGeneration(homeMark: string): { generation: number; persisted: boolean } {
   const next = readHomeVoiceSignOutGeneration(homeMark) + 1;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(`${HOME_VOICE_SIGNOUT_GEN_PREFIX}${encodeURIComponent(homeMark)}`, String(next));
+      return { generation: next, persisted: true };
     }
   } catch {
-    // Best effort: IndexedDB cleanup still removes loaded takes when available.
+    // Caller awaits direct IndexedDB cleanup when storage cannot persist the fence.
   }
-  return next;
+  return { generation: next, persisted: false };
 }

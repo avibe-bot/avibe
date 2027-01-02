@@ -3,6 +3,12 @@ import { useTranslation } from 'react-i18next';
 
 import { APP_REGISTRY, type AppId } from '../apps/registry';
 import { registerNativeWindowCloseConfirmation } from '../apps/nativeWindowCloseGuard';
+import { useInstanceAuthorization } from './InstanceAuthorizationContext';
+import { LOCAL_HOME_MARK, ownerKeyOf } from '../lib/homeIdentity';
+import {
+  reconcileOwnerScopedServerKeys,
+  subscribeWorkspaceOwnerCleared,
+} from '../lib/localSnapshots';
 import {
   WINDOW_RESTORE_PARAM,
   loadWorkbenchWindows,
@@ -71,6 +77,12 @@ export const WindowManagerProvider: React.FC<{
   onWindowForeground,
   isAppAllowed,
 }) => {
+  const auth = useInstanceAuthorization();
+  const activeWorkspaceOwner = auth.readerPrincipal && auth.homeMark && auth.homeMark !== LOCAL_HOME_MARK
+    ? ownerKeyOf({ homeMark: auth.homeMark, principal: auth.readerPrincipal })
+    : (auth.readerPrincipal ?? null);
+  const activeWorkspaceOwnerRef = useLatestRef(activeWorkspaceOwner);
+
   // Through a ref: `focus` and `openApp` are part of the context value every window
   // consumes, so their identity must not change each time the shell recomputes its
   // exit route.
@@ -85,7 +97,10 @@ export const WindowManagerProvider: React.FC<{
 
   // Load the persisted layout and seed the id/z/open sequences past the restored maxima (idempotent)
   // so new windows don't collide with, or open behind, restored ones.
+  // Reconcile workspace ownership synchronously BEFORE reading storage so switching homes
+  // or accounts on the same browser origin empties the previous owner's windows first.
   const loadAndSeed = (allow?: (appId: AppId) => boolean): WindowInstance[] => {
+    reconcileOwnerScopedServerKeys(activeWorkspaceOwnerRef.current);
     const allRestored = loadWorkbenchWindows();
     const restored = allow ? allRestored.filter((w) => allow(w.appId)) : allRestored;
     for (const w of restored) {
@@ -204,6 +219,19 @@ export const WindowManagerProvider: React.FC<{
       saveWorkbenchWindows(buildSnapshot());
     }, 400);
   }, [buildSnapshot, standalone]);
+
+  // If another home or reader takes over (or sign-out runs) while windows are
+  // mounted, cancel any pending layout save and drop every restored window so
+  // the previous owner's paths/layout are never opened or re-persisted.
+  useEffect(() => subscribeWorkspaceOwnerCleared(() => {
+    if (saveTimer.current !== null) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    windowsRef.current = [];
+    setWindows([]);
+    setFocusedId(null);
+  }), [windowsRef]);
 
   const confirmClose = useCallback((id: string): boolean => {
     const message = closeGuards.current.get(id)?.();
