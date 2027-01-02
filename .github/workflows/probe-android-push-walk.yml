@@ -104,7 +104,7 @@ jobs:
         if: env.WALK_MODE == 'whole'
         run: bash walk/probe-android-push/until.sh 41
       - name: The result
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           for _ in $(seq 1 1200); do [ -e "$RUNNER_TEMP/signals/end" ] && break; pgrep -f pushwalk.py >/dev/null || break; sleep 3; done; sleep 2
           grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2} ' "$RUNNER_TEMP/walk.log"; grep -q ' 0 bad ===$' "$RUNNER_TEMP/walk.log"
