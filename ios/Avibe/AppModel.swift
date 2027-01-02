@@ -850,6 +850,11 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Whether the App takes a page's word that it holds its writes, and so
+    /// says `direct` 4. Off: a page is told 3 and gives no word, whatever its
+    /// instance's version, and no path reads ahead of the yes.
+    static let takesPageWord = false
+
     /// Answers `direct.preference` and `direct.setPreference` for the
     /// runtime's pages; `nil` without a direct transport, when there is
     /// nothing to choose between.
@@ -861,6 +866,12 @@ final class AppModel: ObservableObject {
             directMeasureRunner.map { runner in
                 { origin in await runner.measure(forInstanceURL: origin.url) }
             }
+        var writesHeld: (@MainActor (WebOrigin, Bool) -> Void)?
+        if Self.takesPageWord {
+            writesHeld = { [weak self] origin, held in
+                self?.directPathController?.pageWrites(held: held, for: origin)
+            }
+        }
         return DirectPreferenceProvider(
             read: { [weak self] origin in
                 guard let self, let runtime = self.runtimeShowing(origin) else { return nil }
@@ -871,9 +882,7 @@ final class AppModel: ObservableObject {
             },
             acceptsDirectOnly: directOnlyControl != nil,
             measure: measure,
-            writesHeld: { [weak self] origin, held in
-                self?.directPathController?.pageWrites(held: held, for: origin)
-            }
+            writesHeld: writesHeld
         )
     }
 
