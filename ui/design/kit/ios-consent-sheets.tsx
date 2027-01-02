@@ -346,21 +346,20 @@ export function AppleHealthDetails({
   );
 }
 
-/** The system's own question over a sheet (an alert): a title, one line, the answer that cannot be undone in
- *  the App's red, and the way back. The system draws it; this stands in for it. */
+/** The system's own question before an act that cannot be undone, as iOS brings it up from the lower edge,
+ *  where the finger pressed: what it asks and one line, the answer in the App's red, and the way back apart
+ *  from it. What the sheet says above stays in view. The system draws it; this stands in for it. */
 export function SystemQuestion({ title, message, answer, cancel }: { title: string; message: string; answer: string; cancel: string }) {
   return (
-    <div className="absolute inset-0 z-40 grid place-items-center bg-foreground/25 px-14">
-      <div role="alertdialog" data-system-question="" className="w-full overflow-hidden rounded-3xl bg-surface text-center text-foreground shadow-elevation-3">
-        <div className="px-5 pt-5 pb-4">
-          <p className="text-[17px] font-semibold leading-[22px]">{title}</p>
-          <p className="mt-1 text-[13px] leading-[18px]">{message}</p>
+    <div className="absolute inset-0 z-40 flex flex-col justify-end bg-foreground/25 px-2 pb-[calc(env(safe-area-inset-bottom)+0.25rem)]">
+      <div role="alertdialog" data-system-question="" className="overflow-hidden rounded-2xl bg-surface text-center shadow-elevation-3">
+        <div className="px-5 py-3.5 text-[13px] leading-[18px] text-muted">
+          <p className="font-semibold">{title}</p>
+          <p className="mt-0.5">{message}</p>
         </div>
-        <div className="grid grid-cols-2 divide-x divide-border border-t border-border text-[17px] leading-[22px]">
-          <span className="py-3 font-semibold text-primary-ink">{cancel}</span>
-          <span className="py-3 text-destructive-ink">{answer}</span>
-        </div>
+        <div className="border-t border-border py-4 text-[20px] leading-[25px] text-destructive-ink">{answer}</div>
       </div>
+      <div className="mt-2 rounded-2xl bg-surface py-4 text-center text-[20px] font-semibold leading-[25px] text-primary-ink shadow-elevation-3">{cancel}</div>
     </div>
   );
 }
