@@ -27,6 +27,10 @@ export function registerHubOwnershipTest(width: number) {
       state: { status: 'standby', retry_at: null, detail_key: null },
       models: [], last_discovered_at: null,
     };
+    const agent = {
+      id: 'fixture-agent', name: 'claude', backend: 'claude', enabled: true,
+      archived: false, description: '', model: null,
+    };
     const config = () => ({
       version: 'v2', mode: 'self_host',
       setup_completed: completed, setup_state: { needs_setup: !completed },
@@ -108,10 +112,12 @@ export function registerHubOwnershipTest(width: number) {
         });
       }
       if (path === '/api/agents') return answer({
-        ok: true, default_agent_name: 'claude', agents: [{
-          id: 'fixture-agent', name: 'claude', backend: 'claude', enabled: true,
-          archived: false, description: '', model: null,
-        }],
+        ok: true, default_agent_name: 'claude', agents: [agent],
+      });
+      // Entry reads each listed Agent's full record. Unanswered, the page asks for it until it is answered.
+      if (path === '/api/agents/claude') return answer({
+        ok: true, default_agent_name: 'claude',
+        agent: { ...agent, system_prompt: null, created_at: '', metadata: { builtin_default: true } },
       });
       if (path === '/api/projects') return answer({ ok: true, projects: [] });
       if (path === '/api/topic-list') return answer({ projects: [], root: { rows: [], total: 0, next: null, unread: 0 }, open: {}, unread_projects: {} });
