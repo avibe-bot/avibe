@@ -100,6 +100,9 @@ def test_upgrade_preserves_published_member_and_does_not_reinstate_an_ended_owne
         reg.exec_driver_sql('DELETE FROM state_meta WHERE key IN (?,?)', (old, partition.PARTITION))
         reg.exec_driver_sql('UPDATE state_meta SET key=? WHERE key=?', (old, sources.grant_key(g)))
     assert devices.health_status(_asks(member))['device']['id'] == member.device
+    # On the first post-upgrade stop the member is still in the shared
+    # namespace, not the owner's unindexed legacy phone.
+    assert not devices.disconnect_health(invocation())['disconnected']
     partition.recover(open_paired_source)
     assert count(_asks(member)) == 222
     assert not devices.health_status(invocation())['connected']

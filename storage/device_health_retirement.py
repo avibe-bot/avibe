@@ -196,8 +196,13 @@ def begin_erase(reg, *, caller, session=None, source=None):
     intent = dict(nonce=secrets.token_hex(16), file=identity, queue=incarnation, caller=caller, session=session,
                   at=datetime.now(timezone.utc).isoformat())
     sources._set_meta(reg, sources.ERASE_ROOT, intent, time.time())
-    # This user requested the entire data root, not just the present binding.
-    # Only Health authority is withdrawn; links, installation codes and schedules survive.
+    _end_root(reg)
+    return pending(reg)
+
+
+def _end_root(reg):
+    # Explicit full erase and a confirmed in-place transfer consume every
+    # prior publication and personal order, never the shared schedule link.
     c = links.links.c
     reg.execute(links.links.update().where(c.revoked_at.is_(None)).values(grant_id=None,grant_revision=c.grant_revision+1))
     reg.execute(links.codes.update().where(links.codes.c.kind == 'consent').values(digest=None))
@@ -207,7 +212,6 @@ def begin_erase(reg, *, caller, session=None, source=None):
     for prefix in (*sources.SLOT_PREFIXES, sources.CLEAR_PERSON, sources.WITHDRAW_PERSON,
                    'device.health.legacy-interval.v1:', 'device.health.displaced.v1:'):
         reg.execute(state_meta.delete().where(state_meta.c.key.startswith(prefix)))
-    return pending(reg)
 
 
 def _cancel_health(db, now, *, instance=None, session=None, account=None):
@@ -243,6 +247,7 @@ def settle_fresh_transfer(reg, owner, ticket, opener, *, started):
     if store is not None:
         intent = dict(session=None, caller='owner-transfer', at=datetime.now(timezone.utc).isoformat())
         _purge(store, intent, registered, transfer_started=started)
+    _end_root(reg)
     reg.execute(state_meta.delete().where(key, state_meta.c.value_json == raw))
 
 
@@ -351,8 +356,11 @@ def _unindexed_target(reg, scope, owner, source=None):
         return None, None
     with closing(open_mobile_reader(path, source=source)) as db:
         where, params = (' AND instance_id=?', (scope[0],)) if source is not None else ('', ())
-        row = db.execute('SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL'
-                         + where + ' ORDER BY created_at DESC,id LIMIT 1',params).fetchone()
+        # Even before partitioning, a channel enrollment (possibly another
+        # person's) cannot be the owner's unindexed legacy credential.
+        row = db.execute("SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL "
+                         "AND credential_hash NOT LIKE 'channel:%'" + where + ' ORDER BY created_at DESC,id LIMIT 1',
+                         params).fetchone()
     if row is None:
         return None, None
     mid, instance, digest = row

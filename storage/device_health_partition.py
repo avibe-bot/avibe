@@ -78,6 +78,13 @@ def split(reg, db, incarnation):
         except (ValueError, TypeError, KeyError, RecursionError):
             continue  # damaged slots are not evidence and must not prevent unrelated work
         if g.account != g.owner and key == sources._slot_key(sources.grant_owner(g)):
+            # Older in-place transfers could leave the old slot after revoking
+            # its link and purging its private receipt. Never move or revive a
+            # publication without its receipt, or make it veto a successor.
+            if not db.execute('SELECT 1 FROM channel_health_proposals WHERE id=?', (g.id,)).fetchone():
+                if not reg.exec_driver_sql('SELECT 1 FROM device_channel_links WHERE grant_id=? AND epoch=?',
+                                           (g.id, g.epoch)).first():
+                    continue
             data.checked_proposal(db, g)
             if reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (sources.grant_key(g),)).first():
                 raise data.unavailable()
