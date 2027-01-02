@@ -6775,4 +6775,36 @@ describe('iOS voicePermissionRequest under Lockdown Mode and normal mode', () =>
     await flush();
     expect(onEdit).toHaveBeenCalledExactlyOnceWith('撤销恢复的整段文字');
   });
+
+  it('exits settling cleanly to interrupted with retry when transcription is cancelled or sending fails', async () => {
+    // 1. Transcription rejects with cancelled while settling: must leave settling for interrupted/failed (never stuck).
+    const el = await mount();
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    expect(hold.phase).toBe('settling');
+
+    await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('cancelled')));
+    await flush();
+
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.interruptReason).toBe('failed');
+    expect(hold.canRetry).toBe(true);
+
+    // 2. Sending fails after transcription while settling: also exits settling cleanly.
+    cleanup();
+    const failingSend = vi.fn().mockRejectedValue(new Error('send_unavailable'));
+    const el2 = await mount({ send: failingSend });
+    await holdFor(el2);
+    await elapse(1_000);
+    up(el2);
+    expect(hold.phase).toBe('settling');
+
+    await act(async () => pipeline.takes[1].resolve('spoken words to send'));
+    await flush();
+
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.text).toBe('spoken words to send');
+    expect(failingSend).toHaveBeenCalledTimes(1);
+  });
 });

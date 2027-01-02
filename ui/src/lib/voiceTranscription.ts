@@ -1,5 +1,6 @@
 import {
   canSendWorkForOrigin,
+  HOME_REVALIDATION_WAIT_TIMEOUT_MS,
   needsHomeRevalidationWait,
   originHeadersFor,
   prepareWorkSendOrigin,
@@ -430,6 +431,38 @@ const transcribeLocally = async (
   }
 };
 
+// Originating home+person captured when a dictation segment is first queued or
+// finalized so retrying a kept recording after another reader becomes active
+// NEVER relabels the recording under the later reader.
+const segmentOriginMap = new WeakMap<VoiceTranscriptionSegment, HomeIdentity | null>();
+
+function resolveAndStampSegmentsOrigin(
+  segments: readonly VoiceTranscriptionSegment[],
+  explicitOrigin?: HomeIdentity | null,
+): HomeIdentity | null | undefined {
+  if (explicitOrigin !== undefined) {
+    for (const seg of segments) {
+      if (!segmentOriginMap.has(seg)) segmentOriginMap.set(seg, explicitOrigin);
+    }
+    return explicitOrigin;
+  }
+  for (const seg of segments) {
+    if (segmentOriginMap.has(seg)) {
+      return segmentOriginMap.get(seg);
+    }
+  }
+  const captured = resolveWorkSendOriginSync({
+    fallbackOwnerKey: getLocalSnapshotPrincipal(),
+  }).origin;
+  if (captured !== null) {
+    for (const seg of segments) {
+      segmentOriginMap.set(seg, captured);
+    }
+    return captured;
+  }
+  return undefined;
+}
+
 const requestVoiceServer = async (
   blob: Blob | null,
   dependencies: VoiceTranscriptionDependencies = {},
@@ -438,22 +471,6 @@ const requestVoiceServer = async (
   // Every take, a retry or a kept one included, is sent only while this account allows voice
   // input (lib/voiceConsent): a yes taken back here or on another device stops it.
   if (!voiceSendAllowed()) throw new VoiceTranscriptionError('unavailable');
-  // Unified origin gate: live dictation (origin omitted) captures the current
-  // home+person and waits while the page is asking who answers; kept takes pass
-  // their own stored origin (or null if pre-update unmarked) and wait likewise.
-  const originOpts = {
-    capturedOrigin: dependencies.origin,
-    fallbackOwnerKey: getLocalSnapshotPrincipal(),
-    signal: dependencies.signal,
-  };
-  const prepared = needsHomeRevalidationWait()
-    ? await prepareWorkSendOrigin(originOpts)
-    : resolveWorkSendOriginSync(originOpts);
-  const origin = prepared.origin;
-  if (!prepared.allowed) {
-    if (dependencies.signal?.aborted) throw new VoiceTranscriptionError('cancelled');
-    throw new VoiceTranscriptionError('unavailable');
-  }
   const cloudFetch = dependencies.cloudFetch ?? avibeFetch;
   const localFetch = dependencies.localFetch ?? apiFetch;
   const timeoutMs = dependencies.timeoutMs ?? (
@@ -463,7 +480,38 @@ const requestVoiceServer = async (
   );
   const telemetry = dependencies.telemetry ?? emitVoiceTelemetry;
   const attemptCount = dependencies.attemptCount ?? 1;
+  // Dictation's own time limit counts from the start of the attempt (including
+  // any live-session confirmation wait), never starting fresh after the wait.
   const timeout = requestTimeout(timeoutMs, dependencies.signal);
+  // Unified origin gate: live dictation captures its home+person when created
+  // and waits (bounded by both the confirmation wait limit and this request's
+  // own timeout/retry deadline) while the page is asking who answers.
+  const waitTimeoutMs = dependencies.retryUntil !== undefined
+    ? Math.max(0, Math.min(HOME_REVALIDATION_WAIT_TIMEOUT_MS, dependencies.retryUntil - Date.now()))
+    : HOME_REVALIDATION_WAIT_TIMEOUT_MS;
+  const originOpts = {
+    capturedOrigin: dependencies.origin,
+    fallbackOwnerKey: getLocalSnapshotPrincipal(),
+    signal: timeout.signal,
+    timeoutMs: waitTimeoutMs,
+  };
+  let prepared: { allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> };
+  try {
+    prepared = needsHomeRevalidationWait()
+      ? await prepareWorkSendOrigin(originOpts)
+      : resolveWorkSendOriginSync(originOpts);
+  } catch (error) {
+    timeout.cancel();
+    throw error;
+  }
+  const origin = prepared.origin;
+  if (!prepared.allowed) {
+    const timedOut = isTimeoutError(timeout.signal.reason);
+    timeout.cancel();
+    if (dependencies.signal?.aborted) throw new VoiceTranscriptionError('cancelled');
+    if (timedOut) throw new VoiceTranscriptionError('timeout');
+    throw new VoiceTranscriptionError('unavailable');
+  }
   let cloudAttemptCount = attemptCount;
   let cloudStageStartedAt = Date.now();
   let cloudRefreshStarted = false;
@@ -958,6 +1006,7 @@ export class VoiceTranscriptionQueue {
 
   enqueue(segment: VoiceTranscriptionSegment): Promise<void> {
     if (segment.final) return Promise.resolve();
+    resolveAndStampSegmentsOrigin([segment], this.dependencies.origin);
     const task = new Promise<void>((resolve) => {
       this.pending.push({ segment, resolve });
     });
@@ -988,7 +1037,11 @@ export class VoiceTranscriptionQueue {
 
   private async run(entry: VoiceTranscriptionQueueEntry): Promise<void> {
     try {
-      await transcribeVoiceSegment(entry.segment, this.dependencies);
+      const stampedOrigin = resolveAndStampSegmentsOrigin([entry.segment], this.dependencies.origin);
+      const deps = stampedOrigin !== undefined
+        ? { ...this.dependencies, origin: stampedOrigin }
+        : this.dependencies;
+      await transcribeVoiceSegment(entry.segment, deps);
     } finally {
       this.active -= 1;
       entry.resolve();
@@ -1046,7 +1099,11 @@ export const finalizeVoiceDictation = async (
   const prior = ordered.filter((segment) => !segment.final);
   // A segment that has no receipt yet (it failed, or was never sent) is sent again now, with its
   // retries: one failed minute does not void the take, and the last segment is still sent.
-  const { finalize, transcribe, ...requestDependencies } = dependencies;
+  const { finalize, transcribe, ...rawRequestDependencies } = dependencies;
+  const stampedOrigin = resolveAndStampSegmentsOrigin(ordered, rawRequestDependencies.origin);
+  const requestDependencies: VoiceTranscriptionDependencies = stampedOrigin !== undefined
+    ? { ...rawRequestDependencies, origin: stampedOrigin }
+    : rawRequestDependencies;
   if (prior.some((segment) => !segment.receipt)) {
     await transcribeVoiceSegments(prior, { ...requestDependencies, dictationId: input.dictationId, transcribe });
   }

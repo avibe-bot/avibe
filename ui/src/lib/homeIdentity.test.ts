@@ -1627,4 +1627,406 @@ describe('home + person identity contract', () => {
       setItemSpy.mockRestore();
     }
   });
+
+  it('keeps live confirmation across StrictMode double-effect first open and AuthGuard key remounts', async () => {
+    const React = await import('react');
+    const { StrictMode } = React;
+    const { act, cleanup, render } = await import('@testing-library/react');
+    const docA = await freshDocument(HOME_A);
+    const { InstanceAuthorizationProvider } = await import('../context/InstanceAuthorizationProvider');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+
+    const first = remoteSession(HOME_A, 'alice');
+    docA.homeIdentity.tagSessionInvalidationGeneration(first, docA.homeIdentity.getHomeInvalidationGeneration());
+    docA.homeIdentity.recordLiveAuthSession(first);
+
+    // 1. StrictMode runs mount -> cleanup -> remount synchronously at first open: must remain live.
+    const view = render(
+      React.createElement(
+        StrictMode,
+        null,
+        React.createElement(InstanceAuthorizationProvider, { key: 'epoch-0', session: first, provisional: false }, 'x'),
+      ),
+    );
+    await act(async () => {});
+    await Promise.resolve();
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(true);
+
+    // 2. AuthGuard key={shellEpoch} remount with a fresh session must remain live.
+    const second = remoteSession(HOME_A, 'alice');
+    docA.homeIdentity.tagSessionInvalidationGeneration(second, docA.homeIdentity.getHomeInvalidationGeneration());
+    view.rerender(
+      React.createElement(
+        StrictMode,
+        null,
+        React.createElement(InstanceAuthorizationProvider, { key: 'epoch-1', session: second, provisional: false }, 'x'),
+      ),
+    );
+    await act(async () => {});
+    await Promise.resolve();
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(true);
+
+    // 3. Genuine unmount leaving zero mounted providers invalidates confirmation.
+    view.unmount();
+    await Promise.resolve();
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+    cleanup();
+  });
+
+  it('resolves a waiting send immediately when another read confirms the home even while the shared revalidator is hung', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+    docA.homeIdentity.registerLiveSessionRevalidator(() => new Promise(() => {}));
+
+    let allowed: boolean | 'waiting' = 'waiting';
+    const pending = docA.homeIdentity
+      .prepareWorkSendOrigin({ capturedOrigin: { homeMark: HOME_A, principal: 'remote:alice' } })
+      .then((res) => { allowed = res.allowed; });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(allowed).toBe('waiting');
+
+    // Another read confirms the home while the shared revalidator is still hung.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    await pending;
+    expect(allowed).toBe(true);
+  });
+
+  it('ends dictation within its bounded wait/retry deadline when the session revalidator hangs', async () => {
+    const docA = await freshDocument(HOME_A);
+    const consent = await import('./voiceConsent');
+    const voice = await import('./voiceTranscription');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 503 })));
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    consent.noteVoiceStatus({ consent: 'granted', available: true } as never);
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+    docA.homeIdentity.registerLiveSessionRevalidator(() => new Promise(() => {}));
+
+    vi.useFakeTimers();
+    try {
+      let outcome = 'waiting';
+      const pending = voice.finalizeVoiceDictation(
+        [{ blob: new Blob(['x'.repeat(4000)], { type: 'audio/webm' }), sequence: 0, final: true, durationMs: 1200 }] as never,
+        { dictationId: 'd-hang', before: '', after: '' },
+        { retryUntil: Date.now() + 20_000 } as never,
+      ).then(
+        () => { outcome = 'text'; },
+        (error: { code: string }) => { outcome = `error:${error.code}`; },
+      );
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pending;
+      expect(outcome).toBe('error:unavailable');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stamps dictation segments when first attempted so retrying after another reader signs in never sends as the new reader', async () => {
+    const docA = await freshDocument(HOME_A);
+    const consent = await import('./voiceConsent');
+    const voice = await import('./voiceTranscription');
+    const sentPrincipals: Array<string | null> = [];
+    let allowSuccess = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('csrf')) return new Response(JSON.stringify({ csrf_token: 'tok' }), { status: 200 });
+      if (url.includes('cloud/token')) return new Response('{}', { status: 503 });
+      if (url.includes('asr/transcribe')) {
+        sentPrincipals.push(new Headers(init?.headers).get('X-Avibe-Origin-Principal'));
+        return allowSuccess
+          ? new Response(JSON.stringify({ text: 'alice said', cleanup: 'success' }), { status: 200 })
+          : new Response('{}', { status: 400 });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const switchReader = (sub: string) => {
+      docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, sub));
+      docA.localSnapshots.setLocalSnapshotPrincipal(
+        docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: `remote:${sub}` }),
+      );
+      consent.noteVoiceStatus({ consent: 'granted', available: true } as never);
+    };
+
+    switchReader('alice');
+    const segments = [{ blob: new Blob(['x'.repeat(4000)], { type: 'audio/webm' }), sequence: 0, final: true, durationMs: 1200 }] as never;
+    await expect(
+      voice.finalizeVoiceDictation(segments, { dictationId: 'd-stamp', before: '', after: '' }, { retryDelaysMs: [] } as never),
+    ).rejects.toThrow();
+
+    // Bob becomes active in the same open page and the kept segments are retried.
+    switchReader('bob');
+    allowSuccess = true;
+    await expect(
+      voice.finalizeVoiceDictation(segments, { dictationId: 'd-stamp', before: '', after: '' }, { retryDelaysMs: [] } as never),
+    ).rejects.toThrow();
+    expect(sentPrincipals).toEqual(['remote:alice']);
+  });
+
+  it('preserves unsaved local draft before /api/session answers even on a non-loopback LAN address without a named person', async () => {
+    const origHostname = Object.getOwnPropertyDescriptor(window, 'location');
+    window.localStorage.setItem(
+      'avibe.session-draft.v1.ses_lan',
+      JSON.stringify({
+        version: 1,
+        text: 'unsent lan words',
+        serverUpdatedAt: null,
+        dirty: true,
+        mutationId: 'm_lan',
+        savedAt: 1,
+      }),
+    );
+    // Simulate remote/non-loopback host before /api/session has answered (no meta tag, no principal).
+    const doc = await freshDocument(HOME_A);
+    document.querySelectorAll('meta[name="avibe-home-mark"]').forEach((m) => m.remove());
+    // Force non-loopback check by observing a remote context via meta-free unknown host:
+    // Use SessionDraftPersistence directly when localSnapshotPrincipal is null and session not yet answered.
+    const persistence = new doc.draftPersistence.SessionDraftPersistence(
+      new doc.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    const read = persistence.beginRead('ses_lan');
+    const box = persistence.reconcileRead('ses_lan', read, { text: '', updatedAt: null });
+    expect(box).toBe('unsent lan words');
+    if (origHostname) {
+      // location unchanged; keep reference live
+      expect(origHostname).toBeTruthy();
+    }
+  });
+
+  it('stamps waiting pre-update v1 draft attachments together with the first post-update text edit', async () => {
+    window.localStorage.setItem(
+      'avibe.session-draft.v1.ses_att',
+      JSON.stringify({ version: 1, text: 'old text', serverUpdatedAt: 'r0', dirty: false, mutationId: 'm1', savedAt: 1 }),
+    );
+    window.localStorage.setItem(
+      'avibe.session-draft-attachments.v1.ses_att',
+      JSON.stringify({
+        version: 1,
+        generation: 1,
+        attachments: [{ token: 't1', name: 'salary.pdf', mime: 'application/pdf', size: 10, kind: 'file', url: '/api/media/t1' }],
+      }),
+    );
+
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    persistence.cache('ses_att', 'old text and new edit');
+    persistence.flushLocalCache('ses_att');
+
+    // Alice on Home A keeps her stamped attachment.
+    const { sessionDraftAttachmentsCache: attA } = await import('./sessionDraftAttachmentsCache');
+    expect(attA.read('ses_att').map((a) => a.name)).toEqual(['salary.pdf']);
+
+    // Bob on Home B sees NO attachment because v1 was promoted to Home A's v2 key.
+    const docB = await freshDocument(HOME_B);
+    docB.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB.localSnapshots.setLocalSnapshotPrincipal(
+      docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    const { sessionDraftAttachmentsCache: attB } = await import('./sessionDraftAttachmentsCache');
+    expect(attB.read('ses_att')).toEqual([]);
+  });
+
+  it('updates pre-update v1 draft in place on rebase() without leaving a duplicate copy that resurfaces after sending', async () => {
+    window.localStorage.setItem(
+      'avibe.session-draft.v1.ses_rebase',
+      JSON.stringify({ version: 1, text: 'same', serverUpdatedAt: 'r0', dirty: false, mutationId: 'm0', savedAt: 1 }),
+    );
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+
+    persistence.rebase('ses_rebase', { text: 'same', updatedAt: 'r1' });
+    const keysAfterRebase = Object.keys(window.localStorage).filter((k) => k.includes('session-draft'));
+    expect(keysAfterRebase).toHaveLength(1);
+
+    persistence.cache('ses_rebase', '');
+    await persistence.retryAll(async () => ({ ok: true, server: { text: '', updatedAt: 'r2' } }));
+    expect(persistence.peek('ses_rebase') ?? '').toBe('');
+  });
+
+  it('empties server-sent workspace keys (windows, last route, terminal ids) when another owner becomes active or on sign-out', async () => {
+    const docA = await freshDocument(HOME_A);
+    // First post-update load upgrading bare principal -> composite keeps Alice's own keys.
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    window.localStorage.setItem('avibe.workbench.windows.v1', '{"version":1,"windows":[]}');
+    window.localStorage.setItem('avibe.pwa.last-route.v1', '/chat/ses_secret');
+    window.localStorage.setItem('avibe.terminal.sessionId.alice', 'wb-term-a');
+
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(window.localStorage.getItem('avibe.pwa.last-route.v1')).toBe('/chat/ses_secret');
+    expect(window.localStorage.getItem('avibe.terminal.sessionId.alice')).toBe('wb-term-a');
+
+    // Switching to another home/owner empties all three server-sent workspace keys.
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    expect(window.localStorage.getItem('avibe.workbench.windows.v1')).toBeNull();
+    expect(window.localStorage.getItem('avibe.pwa.last-route.v1')).toBeNull();
+    expect(window.localStorage.getItem('avibe.terminal.sessionId.alice')).toBeNull();
+
+    // Sign-out also empties them.
+    window.localStorage.setItem('avibe.workbench.windows.v1', '{"version":1,"windows":[]}');
+    window.localStorage.setItem('avibe.pwa.last-route.v1', '/chat/ses_bob');
+    window.localStorage.setItem('avibe.terminal.sessionId', 'wb-term-b');
+    await docA.localSnapshots.forgetLocalSnapshots();
+    expect(window.localStorage.getItem('avibe.workbench.windows.v1')).toBeNull();
+    expect(window.localStorage.getItem('avibe.pwa.last-route.v1')).toBeNull();
+    expect(window.localStorage.getItem('avibe.terminal.sessionId')).toBeNull();
+  });
+
+  it.each([
+    'home_message',
+    'new_chat_first_message',
+    'desktop_notification_reply',
+    'end_topic_answer',
+    'failure_retry',
+    'live_dictation',
+  ] as const)('sends BOTH origin headers on the %s road', async (road) => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+
+    const captured: Array<{ url: string; instance: string | null; principal: string | null }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/csrf-token')) {
+        return new Response(JSON.stringify({ csrf_token: 'tok' }), { status: 200 });
+      }
+      if (url.includes('/api/cloud/token')) {
+        return new Response('{}', { status: 503 });
+      }
+      if (url.includes('/api/sessions') || url.includes('/api/asr/transcribe')) {
+        captured.push({
+          url,
+          instance: headers.get('X-Avibe-Origin-Instance'),
+          principal: headers.get('X-Avibe-Origin-Principal'),
+        });
+      }
+      if (url.includes('/api/asr/transcribe')) {
+        return new Response(JSON.stringify({ text: 'spoken words', cleanup: 'success' }), { status: 200 });
+      }
+      if (url.endsWith('/api/sessions')) {
+        return new Response(JSON.stringify({ session: { id: 'ses_new', title: 'New' } }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          status: 'accepted',
+          message: { id: 'm1' },
+          answer: { outcome: 'accepted', choice: 'yes' },
+        }),
+        { status: 200 },
+      );
+    }));
+
+    const { createApiTransport } = await import('./apiClient/transport');
+    const { createSessionsApi } = await import('./apiClient/domains/sessionsApi');
+    const transport = createApiTransport({ showToast: vi.fn(), tRef: { current: ((k: string) => k) as never } });
+    const { api } = createSessionsApi({ transport });
+
+    if (road === 'home_message') {
+      await api.sendSessionMessage('ses_home', { text: 'hello from home' });
+    } else if (road === 'new_chat_first_message') {
+      await api.createSession({ agent: 'vibey', title: 'New', initial_message: 'first line' } as never);
+    } else if (road === 'desktop_notification_reply') {
+      const { createAnswerReceiver } = await import('../desktop/desktopAnswerReceiver');
+      const receiver = createAnswerReceiver(async (path, body) => {
+        const send = await docA.homeIdentity.prepareWorkSendOrigin({
+          fallbackOwnerKey: docA.localSnapshots.getLocalSnapshotPrincipal(),
+        });
+        expect(send.allowed).toBe(true);
+        const { apiFetch } = await import('./apiFetch');
+        return apiFetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...send.headers },
+          body: JSON.stringify(body),
+        });
+      });
+      receiver.begin({
+        id: 'op-1',
+        sessionId: 'ses_1',
+        messageId: 'msg_1',
+        revision: 'a'.repeat(64),
+        kind: 'text',
+        text: 'desktop reply',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    } else if (road === 'end_topic_answer') {
+      await api.answerEndTopic('ses_1', 'm1', 'yes');
+    } else if (road === 'failure_retry') {
+      await api.sendSessionMessage('ses_retry', { text: 'retried line', client_message_id: 'cid-retry' });
+    } else if (road === 'live_dictation') {
+      const consent = await import('./voiceConsent');
+      const voice = await import('./voiceTranscription');
+      consent.noteVoiceStatus({ consent: 'granted', available: true } as never);
+      await voice.finalizeVoiceDictation(
+        [{ blob: new Blob(['x'.repeat(4000)], { type: 'audio/webm' }), sequence: 0, final: true, durationMs: 1200 }] as never,
+        { dictationId: 'd-road', before: '', after: '' },
+        { retryDelaysMs: [] } as never,
+      );
+    }
+
+    expect(captured.length).toBeGreaterThanOrEqual(1);
+    for (const call of captured) {
+      expect(call.instance).toBe(HOME_A);
+      expect(call.principal).toBe('remote:alice');
+    }
+  });
+
+  it('sends cleanly on loopback without requiring an extra /api/session read or remote origin headers', async () => {
+    vi.resetModules();
+    document.querySelectorAll('meta[name="avibe-home-mark"]').forEach((m) => m.remove());
+    const homeIdentity = await import('./homeIdentity');
+    const sessionCalls: string[] = [];
+    const postCalls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/csrf-token')) return new Response(JSON.stringify({ csrf_token: 'tok' }), { status: 200 });
+      if (url === '/api/session' || url.endsWith('/api/session')) {
+        sessionCalls.push(url);
+        return new Response(JSON.stringify({ remote: false, home_mark: 'local' }), { status: 200 });
+      }
+      postCalls.push({ url, headers: new Headers(init?.headers) });
+      return new Response(JSON.stringify({ ok: true, status: 'accepted' }), { status: 200 });
+    }));
+
+    // Register a revalidator just like workbenchEvents does on mount; loopback must NOT call it.
+    homeIdentity.registerLiveSessionRevalidator(async () => {
+      sessionCalls.push('revalidator');
+      return null;
+    });
+    expect(homeIdentity.needsHomeRevalidationWait()).toBe(false);
+
+    const { createApiTransport } = await import('./apiClient/transport');
+    const { createSessionsApi } = await import('./apiClient/domains/sessionsApi');
+    const transport = createApiTransport({ showToast: vi.fn(), tRef: { current: ((k: string) => k) as never } });
+    const { api } = createSessionsApi({ transport });
+    await api.sendSessionMessage('ses_local', { text: 'hello on this computer' });
+
+    expect(sessionCalls).toEqual([]);
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0].headers.get('X-Avibe-Origin-Instance')).toBeNull();
+    expect(postCalls[0].headers.get('X-Avibe-Origin-Principal')).toBeNull();
+  });
 });

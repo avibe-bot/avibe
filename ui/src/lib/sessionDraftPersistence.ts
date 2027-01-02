@@ -9,6 +9,7 @@ import {
   type HomeIdentity,
 } from './homeIdentity';
 import { getLocalSnapshotPrincipal } from './localSnapshots';
+import { sessionDraftAttachmentsCache } from './sessionDraftAttachmentsCache';
 import { originOfDraftRecord, SessionDraftLocalCache } from './sessionDraftLocalCache';
 
 export type SessionDraftServerState = {
@@ -248,6 +249,9 @@ export class SessionDraftPersistence {
     );
     if (upgradingLegacyDraft) {
       this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entryOrigin);
+    }
+    if (remoteStamp) {
+      sessionDraftAttachmentsCache.stampLegacyIfPresent(sessionId, remoteStamp);
     }
     this.cancelSessionLocalFlush(sessionId);
     this.entries.set(sessionId, {
@@ -491,7 +495,7 @@ export class SessionDraftPersistence {
       if (cached && cached.text !== server.text) return;
       this.recordServerVersion(sessionId, server.updatedAt);
       if (cached) {
-        this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+        this.localCache.writeClean(sessionId, server.text, server.updatedAt, originOfDraftRecord(cached));
       }
       if (this.activeReads.has(sessionId)) {
         const nextEpoch = (this.serverEpochs.get(sessionId) ?? 0) + 1;
@@ -521,8 +525,9 @@ export class SessionDraftPersistence {
         current.revision += 1;
         current.baseUpdatedAt = server.updatedAt;
       }
-      if (this.localCache.read(sessionId)?.text === server.text) {
-        this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+      const cached = this.localCache.read(sessionId);
+      if (cached?.text === server.text) {
+        this.localCache.writeClean(sessionId, server.text, server.updatedAt, originOfDraftRecord(cached));
       }
       this.cleanupSuccessfulEntry(sessionId);
       return;

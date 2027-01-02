@@ -1,5 +1,7 @@
 import {
   getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
   isRemoteHostContext,
   isValidHomeIdentity,
   LOCAL_HOME_MARK,
@@ -177,9 +179,9 @@ export class SessionDraftAttachmentsCache {
 
   /** Session IDs with locally staged draft attachments for the active home+person. */
   listNonEmptySessionIds(): string[] {
-    if (this.sealed) return [];
+    if (this.sealed || isDocumentHomeMismatched()) return [];
     const remoteScope = this.activeRemoteScope();
-    if (!remoteScope && isRemoteHostContext() && !getLocalSnapshotPrincipal()) {
+    if (!remoteScope && isRemoteHostContext() && (isLiveSessionConfirmed() || unmarkedWorkDisposition() !== 'legacy-passthrough')) {
       return [];
     }
     const candidates = new Set<string>();
@@ -284,14 +286,58 @@ export class SessionDraftAttachmentsCache {
     this.memory.clear();
   }
 
+  /** When a pre-update unmarked draft's text is edited after the update, stamp
+   *  any waiting v1 attachments for the same session to the live home+person
+   *  so draft text and its attachments stay one unit. */
+  stampLegacyIfPresent(
+    sessionId: string,
+    origin: HomeIdentity | null | undefined,
+  ): void {
+    if (this.sealed) return;
+    if (!origin || origin.homeMark === LOCAL_HOME_MARK || !isValidHomeIdentity(origin)) return;
+    const target = getSafeLocalStorage(this.storage);
+    if (!target) return;
+    try {
+      const markedKey = this.key(sessionId, origin);
+      if (parseRecord(target.getItem(markedKey), origin)) return;
+      const legacyKey = this.key(sessionId, null);
+      const legacy = parseRecord(target.getItem(legacyKey), null);
+      if (!legacy) return;
+      target.setItem(
+        markedKey,
+        JSON.stringify({
+          version: 1,
+          generation: legacy.generation,
+          attachments: legacy.attachments,
+          homeMark: origin.homeMark,
+          principal: origin.principal,
+        } satisfies SessionDraftAttachmentsCacheRecord),
+      );
+      // Remove legacy v1 ONLY after confirming the marked v2 record persisted.
+      if (target.getItem(markedKey) !== null) {
+        target.removeItem(legacyKey);
+      }
+      this.highest = Math.max(this.highest, legacy.generation);
+      this.memory.set(this.memoryKey(sessionId, origin), {
+        generation: legacy.generation,
+        attachments: cloneAttachments(legacy.attachments),
+        persistenceFailed: false,
+      });
+    } catch {
+      // Under QuotaExceededError, preserve the existing legacy record intact.
+    }
+  }
+
   reopen(): void {
     this.sealed = false;
   }
 
   private readState(sessionId: string): CacheState {
-    if (this.sealed) return { generation: this.floor, attachments: [], persistenceFailed: false };
+    if (this.sealed || isDocumentHomeMismatched()) {
+      return { generation: this.floor, attachments: [], persistenceFailed: false };
+    }
     const remoteScope = this.activeRemoteScope();
-    if (!remoteScope && isRemoteHostContext() && !getLocalSnapshotPrincipal()) {
+    if (!remoteScope && isRemoteHostContext() && (isLiveSessionConfirmed() || unmarkedWorkDisposition() !== 'legacy-passthrough')) {
       return { generation: this.floor, attachments: [], persistenceFailed: false };
     }
     const memKey = this.memoryKey(sessionId, remoteScope);

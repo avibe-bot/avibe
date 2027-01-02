@@ -17,6 +17,7 @@
 
 import {
   invalidateConfirmedHomeIdentity,
+  isSameReaderOwner,
   parseOwnerKey,
   unmarkedWorkDisposition,
 } from './homeIdentity';
@@ -113,6 +114,49 @@ export function getLocalSnapshotPrincipal(): string | null {
   return principal;
 }
 
+const OWNER_SCOPED_CACHE_OWNER_KEY = 'avibe.owner-cache-owner.v1';
+const OWNER_SCOPED_KEYS = [
+  'avibe.workbench.windows.v1',
+  'avibe.pwa.last-route.v1',
+] as const;
+const TERMINAL_SESSION_ID_KEY = 'avibe.terminal.sessionId';
+const TERMINAL_SESSION_ID_PREFIX = 'avibe.terminal.sessionId.';
+
+/** Empty browser-stored workspace state whose contents are sent back to the
+ *  home on reload/launch (open windows & paths, PWA last route, terminal id)
+ *  when another home or another person becomes the owner, or on sign-out. */
+function clearOwnerScopedServerKeys(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    for (const key of OWNER_SCOPED_KEYS) {
+      window.localStorage.removeItem(key);
+    }
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key === TERMINAL_SESSION_ID_KEY || key?.startsWith(TERMINAL_SESSION_ID_PREFIX)) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) window.localStorage.removeItem(key);
+  } catch {
+    // Best-effort cleanup in restricted storage contexts.
+  }
+}
+
+function reconcileOwnerScopedServerKeys(nextOwner: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const prev = window.localStorage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
+    if (prev && !isSameReaderOwner(prev, nextOwner)) {
+      clearOwnerScopedServerKeys();
+    }
+    window.localStorage.setItem(OWNER_SCOPED_CACHE_OWNER_KEY, nextOwner);
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
 /** Called by the authorization boundary once ``/api/session`` names the reader,
  *  and with null when it no longer does. Setting a principal deletes every
  *  record that belongs to anyone else: a different person signing in on this
@@ -122,7 +166,10 @@ export function setLocalSnapshotPrincipal(next: string | null): void {
   if (normalized === principal) return;
   principal = normalized;
   principalGeneration = readSignOutGeneration();
-  if (normalized) void deleteOtherPrincipals(normalized);
+  if (normalized) {
+    reconcileOwnerScopedServerKeys(normalized);
+    void deleteOtherPrincipals(normalized);
+  }
   for (const listener of principalListeners) listener(normalized);
 }
 
@@ -280,6 +327,14 @@ export async function forgetLocalSnapshots(): Promise<void> {
   // invalidates that home's retained audio without touching other homes.
   if (departingParsed) {
     bumpHomeVoiceSignOutGeneration(departingParsed.homeMark);
+  }
+  clearOwnerScopedServerKeys();
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(OWNER_SCOPED_CACHE_OWNER_KEY);
+    }
+  } catch {
+    // Best-effort cleanup.
   }
   invalidateConfirmedHomeIdentity();
   setLocalSnapshotPrincipal(null);

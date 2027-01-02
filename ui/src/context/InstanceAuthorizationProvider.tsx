@@ -19,6 +19,12 @@ import {
 import { setShownExperiments } from '../lib/experimentsChanged';
 import { setVoiceReader } from '../lib/voiceConsent';
 
+// Count of mounted providers in this document so React StrictMode's synchronous
+// mount -> cleanup -> remount replay and AuthGuard's `key={shellEpoch}` remount
+// never invalidate a live session right before it commits. Only a genuine
+// unmount that leaves zero mounted providers invalidates confirmation.
+let mountedProviders = 0;
+
 export const InstanceAuthorizationProvider = ({
   session,
   provisional = false,
@@ -84,9 +90,6 @@ export const InstanceAuthorizationProvider = ({
 
   // SENDING identity: confirmed ONLY when this session came from a live
   // current /api/session (provisional === false), NEVER from a boot record.
-  // Keep unmount invalidation in a separate mount-only effect so an ordinary
-  // session prop update does not increment invalidationGeneration right before
-  // committing the fresh session object.
   useEffect(() => {
     if (provisional) {
       invalidateConfirmedHomeIdentity();
@@ -94,7 +97,17 @@ export const InstanceAuthorizationProvider = ({
     }
     recordLiveAuthSession(session);
   }, [provisional, session]);
-  useEffect(() => () => invalidateConfirmedHomeIdentity(), []);
+  useEffect(() => {
+    mountedProviders += 1;
+    return () => {
+      mountedProviders = Math.max(0, mountedProviders - 1);
+      queueMicrotask(() => {
+        if (mountedProviders === 0) {
+          invalidateConfirmedHomeIdentity();
+        }
+      });
+    };
+  }, []);
 
   // After the reader is known: a new one has the answer about voice of its own.
   const mayChat = value.capabilities.can_chat;

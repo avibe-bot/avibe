@@ -1,6 +1,8 @@
 import { readStoredDraft, storedDraft, type QuoteTarget } from './draftWithQuote';
 import {
   getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
   isRemoteHostContext,
   isValidHomeIdentity,
   LOCAL_HOME_MARK,
@@ -122,7 +124,8 @@ export class SessionDraftLocalCache {
     return null;
   }
 
-  /** Scope for writing new drafts: uses only a confirmed remote identity (never provisional) or loopback. */
+  /** Scope for writing new drafts: uses a confirmed identity, a verified v3
+   *  display owner (matching the document home mark), or loopback. */
   private writeScope(explicit?: HomeIdentity | null): { scope: HomeIdentity | null; blocked: boolean } {
     if (explicit !== undefined) {
       if (explicit === null) return { scope: null, blocked: false };
@@ -132,6 +135,10 @@ export class SessionDraftLocalCache {
     const confirmed = getConfirmedHomeIdentity();
     if (confirmed) {
       return { scope: confirmed.homeMark === LOCAL_HOME_MARK ? null : confirmed, blocked: false };
+    }
+    const display = parseOwnerKey(getLocalSnapshotPrincipal());
+    if (display) {
+      return { scope: display.homeMark === LOCAL_HOME_MARK ? null : display, blocked: false };
     }
     if (isRemoteHostContext()) {
       return { scope: null, blocked: true };
@@ -158,6 +165,7 @@ export class SessionDraftLocalCache {
   }
 
   read(sessionId: string): SessionDraftCacheRecord | null {
+    if (isDocumentHomeMismatched()) return null;
     const target = getSafeLocalStorage(this.storage);
     if (!target) return null;
     try {
@@ -168,10 +176,10 @@ export class SessionDraftLocalCache {
         return this.legacyFallbackAllowed() ? this.readForScope(target, sessionId, null) : null;
       }
       if (isRemoteHostContext()) {
-        // First load after update replaying a pre-update v2 boot record sets a bare
-        // principal (without homeMark): still read pre-update unmarked drafts so the
-        // server's empty draft cannot overwrite unsaved words before /api/session answers.
-        if (this.legacyFallbackAllowed() && getLocalSnapshotPrincipal()) {
+        // Before live /api/session has answered, read pre-update / local v1 drafts
+        // on every address (including LAN addresses without a named person and the
+        // first load after update) so an empty server draft cannot overwrite unsaved words.
+        if (!isLiveSessionConfirmed() && this.legacyFallbackAllowed()) {
           return this.readForScope(target, sessionId, null);
         }
         return null;

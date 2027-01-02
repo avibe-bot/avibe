@@ -100,6 +100,22 @@ import type {
 } from './MentionEditor';
 import { DeferredMentionEditor } from './deferredMentionEditor';
 import type { MentionReference } from '../../lib/mentions';
+import {
+  getConfirmedHomeIdentity,
+  isRemoteHostContext,
+  LOCAL_HOME_MARK,
+  parseOwnerKey,
+  resolveWorkSendOriginSync,
+  sameHomeIdentity,
+  subscribeConfirmedHomeIdentity,
+  unmarkedWorkDisposition,
+  type HomeIdentity,
+} from '../../lib/homeIdentity';
+import {
+  getLocalSnapshotPrincipal,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../../lib/localSnapshots';
 import { beginVoiceStatusRead, knownVoiceStatus } from '../../lib/voiceAvailability';
 import { requestVoiceInputStream } from '../../lib/voiceInput';
 import { beginVoiceConsentRead, noteVoiceStatus, resolveVoicePress, voiceConsentForPress } from '../../lib/voiceConsent';
@@ -263,24 +279,65 @@ type VoiceRecordingSession = {
   recorderFallback?: boolean;
   /** The take kept on the device until its text is inserted (lib/voiceTakeStore). */
   keeper?: VoiceTakeKeeper;
+  /** Originating home+person captured when this recording was made. */
+  origin: HomeIdentity | null;
 };
 
 // Composer remounts when the user switches chats. Keep pending or retryable
 // audio outside the component; successful finalization retains transcript only.
 const voiceSessionsById = new Map<string, VoiceRecordingSession>();
 
+const voiceSessionBelongsToCurrentReader = (session?: VoiceRecordingSession | null): boolean => {
+  if (!session) return false;
+  if (session.origin === null) {
+    return !isRemoteHostContext() || unmarkedWorkDisposition() === 'legacy-passthrough';
+  }
+  const active = getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal());
+  if (!active) {
+    return session.origin.homeMark === LOCAL_HOME_MARK && !isRemoteHostContext();
+  }
+  return sameHomeIdentity(active, session.origin);
+};
+
+const getOwnedVoiceSession = (voiceKey: string | null | undefined): VoiceRecordingSession | undefined => {
+  if (!voiceKey) return undefined;
+  const session = voiceSessionsById.get(voiceKey);
+  return voiceSessionBelongsToCurrentReader(session) ? session : undefined;
+};
+
 const voiceSessionLocksDraft = (session?: VoiceRecordingSession): boolean => (
-  session != null && ['recording', 'transcribing', 'ready'].includes(session.status)
+  session != null
+  && voiceSessionBelongsToCurrentReader(session)
+  && ['recording', 'transcribing', 'ready'].includes(session.status)
 );
 
-registerPendingVoiceReader(() => Array.from(voiceSessionsById.keys()));
+registerPendingVoiceReader(() => Array.from(voiceSessionsById.values())
+  .filter((session) => voiceSessionBelongsToCurrentReader(session))
+  .map((session) => session.sessionId));
+
+subscribeLocalSnapshotForget((departingOwner) => {
+  const departing = parseOwnerKey(departingOwner);
+  for (const [key, session] of [...voiceSessionsById.entries()]) {
+    const matchesDeparting = departing
+      ? (session.origin === null || sameHomeIdentity(session.origin, departing))
+      : !voiceSessionBelongsToCurrentReader(session);
+    if (!matchesDeparting) continue;
+    session.liveness?.stop();
+    session.abortController.abort();
+    session.realtime?.abort();
+    voiceSessionsById.delete(key);
+  }
+});
 
 const newVoiceDictationId = (): string => (
   globalThis.crypto?.randomUUID?.()
   ?? `voice-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`
 );
 
-const settleVoiceSession = async (session: VoiceRecordingSession): Promise<void> => {
+const settleVoiceSession = async (
+  session: VoiceRecordingSession,
+  retryAnchorMs?: number,
+): Promise<void> => {
   const startedAt = Date.now();
   try {
     session.finalizedSegmentCount = session.segments.filter((segment) => segment.blob).length;
@@ -294,7 +351,8 @@ const settleVoiceSession = async (session: VoiceRecordingSession): Promise<void>
         }, {
           signal: session.abortController.signal,
           context: session.context,
-          retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+          origin: session.origin,
+          retryUntil: (retryAnchorMs ?? session.stoppedAt ?? startedAt) + VOICE_SETTLE_RETRY_WINDOW_MS,
         });
       } finally {
         session.finalizedFailedSegmentCount = session.segments.filter(
@@ -353,12 +411,13 @@ const retryStoredVoiceSession = (session: VoiceRecordingSession): Promise<void> 
   session.retryCount += 1;
   session.status = 'transcribing';
   session.error = undefined;
+  const retryPressedAt = Date.now();
   session.finalization = (async () => {
     if (session.abortController.signal.aborted) {
       deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
       return;
     }
-    await settleVoiceSession(session);
+    await settleVoiceSession(session, retryPressedAt);
     if (session.abortController.signal.aborted) {
       deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
     }
@@ -412,8 +471,9 @@ const voiceSessionVoicedEmpty = (session: VoiceRecordingSession): boolean => (
 );
 
 // A take keeps its audio and can be sent again unless there is nothing to send: no audio, or an
-// empty transcript of a take that was silent.
+// empty transcript of a take that was silent, or the reader has changed.
 function canRetryVoiceSession(session: VoiceRecordingSession): boolean {
+  if (!voiceSessionBelongsToCurrentReader(session)) return false;
   if (!voiceSessionHasAudio(session)) return false;
   return !(
     session.error instanceof VoiceTranscriptionError
@@ -1085,7 +1145,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }))
       : [];
     if (adoptedFromPending) {
-      const liveVoice = voiceSessionsById.get(homeVoiceKey);
+      const liveVoice = getOwnedVoiceSession(homeVoiceKey);
       if (liveVoice) {
         voiceSessionsById.delete(homeVoiceKey);
         liveVoice.sessionId = sessionId;
@@ -1393,6 +1453,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       !unmountedRef.current
       && currentVoiceKey.current === session.sessionId
       && voiceSessionsById.get(session.sessionId) === session
+      && voiceSessionBelongsToCurrentReader(session)
     );
     if (session.status === 'ready' && session.transcript) {
       reportVoiceFinalization(session, session.cleanupOutcome ?? 'success');
@@ -1477,7 +1538,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         }, {
           signal: hedgeSignal,
           context: session.context,
-          retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+          origin: session.origin,
+          retryUntil: (session.stoppedAt ?? Date.now()) + VOICE_SETTLE_RETRY_WINDOW_MS,
         }),
       }, (outcome) => {
         if (session.abortController.signal.aborted) {
@@ -1532,6 +1594,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const retryVoiceSession = async (session: VoiceRecordingSession) => {
     if (!desktopVoiceLock.allowed() || unmountedRef.current || transcribingRef.current) return;
+    if (!voiceSessionBelongsToCurrentReader(session)) {
+      setVoiceRetainedSession((current) => (current === session ? null : current));
+      return;
+    }
     const lockToken = desktopVoiceLock.token();
     transcribingRef.current = true;
     setTranscribing(true);
@@ -1573,9 +1639,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     let timer: ReturnType<typeof setTimeout> | null = null;
     const restore = () => {
       if (!alive) return;
-      const session = voiceSessionsById.get(voiceKey);
+      const session = getOwnedVoiceSession(voiceKey);
       if (!session) {
         setRestoringRecording(false);
+        setVoiceRetainedSession((current) => (
+          current && !voiceSessionBelongsToCurrentReader(current) ? null : current
+        ));
         return;
       }
       if (session.status === 'recording') {
@@ -1599,8 +1668,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       presentVoiceSession(session);
     };
     restore();
+    const stopPrincipal = subscribeLocalSnapshotPrincipal(() => restore());
+    const stopConfirmed = subscribeConfirmedHomeIdentity(() => restore());
     return () => {
       alive = false;
+      stopPrincipal();
+      stopConfirmed();
       if (timer != null) clearTimeout(timer);
     };
   }, [presentVoiceSession, voiceKey]);
@@ -1614,7 +1687,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (
       !voiceKey
       || recordingStartRef.current
-      || voiceSessionsById.has(voiceKey)
+      || getOwnedVoiceSession(voiceKey) !== undefined
     ) {
       return;
     }
@@ -1721,6 +1794,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
       const abortController = new AbortController();
       const captureRetries = new AbortController();
+      const origin = resolveWorkSendOriginSync({
+        fallbackOwnerKey: getLocalSnapshotPrincipal(),
+      }).origin;
       const session: VoiceRecordingSession = {
         lockToken,
         stopWatchingLock,
@@ -1737,12 +1813,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         context,
         activity: voiceRuntime.createVoiceActivity(),
         keeper: voiceKeepTarget ? new voiceRuntime.VoiceTakeKeeper(dictationId, { target: voiceKeepTarget, intent: 'insert' }) : undefined,
+        origin,
         transcriptionQueue: new voiceRuntime.VoiceTranscriptionQueue({
           concurrency: VOICE_TRANSCRIPTION_CONCURRENCY,
           signal: abortController.signal,
           retrySignal: captureRetries.signal,
           dictationId,
           context,
+          origin,
         }),
       };
       session.realtimeState = 'connecting';
@@ -1866,7 +1944,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             session.realtime.abort();
             activateHttpFallback(session);
           }
-          if (!voiceSessionsById.has(session.sessionId)) {
+          if (!getOwnedVoiceSession(session.sessionId)) {
             voiceSessionsById.set(session.sessionId, session);
           }
         },
@@ -1956,10 +2034,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         currentVoiceKey.current = activeVoiceKey;
       }
       const targetVoiceKey = session.sessionId;
-      const previous = voiceSessionsById.get(targetVoiceKey);
+      const previous = getOwnedVoiceSession(targetVoiceKey);
       if (previous) {
-        // A retained batch may have settled while microphone setup was pending.
-        // Preserve it until the user explicitly retries or discards it.
+        // A retained batch for this reader may have settled while microphone setup
+        // was pending. Preserve it until the user explicitly retries or discards it.
         pipeline.abort();
         return;
       }

@@ -351,62 +351,81 @@ export function originHeadersFor(origin: HomeIdentity | null | undefined): Recor
 let sessionRevalidator: (() => Promise<HomeIdentity | null>) | null = null;
 let pendingRevalidation: Promise<HomeIdentity | null> | null = null;
 
+/** Maximum time an interactive send waits for a live `/api/session` answer
+ *  before giving up so a hung request on a dead connection cannot stall forever. */
+export const HOME_REVALIDATION_WAIT_TIMEOUT_MS = 12_000;
+
 export function registerLiveSessionRevalidator(
   fn: (() => Promise<HomeIdentity | null>) | null,
 ): void {
   sessionRevalidator = fn;
+  pendingRevalidation = null;
 }
 
-/** Wait for a live ``/api/session`` confirmation if one is not already active.
- *  Runs on both remote hosts and local/provisional sessions when a revalidator
- *  is registered, or listens briefly for an in-flight confirmation (e.g. a
- *  provider/stream confirmation already in progress). */
-export async function ensureConfirmedHomeIdentity(signal?: AbortSignal): Promise<HomeIdentity | null> {
+/** Wait for whichever live `/api/session` confirmation arrives first (either
+ *  the triggered revalidator or any other live read on the page), bounded by
+ *  ``timeoutMs`` and ``signal`` so a hung connection never stalls a road. */
+export async function ensureConfirmedHomeIdentity(
+  signal?: AbortSignal,
+  timeoutMs: number = HOME_REVALIDATION_WAIT_TIMEOUT_MS,
+): Promise<HomeIdentity | null> {
   if (documentHomeMismatched || signal?.aborted) return null;
   if (liveSessionConfirmed) return confirmedIdentity;
+  if (!sessionRevalidator && !isRemoteHostContext()) return confirmedIdentity;
+
+  const boundedTimeoutMs = Math.max(0, timeoutMs);
+  let flight: Promise<HomeIdentity | null> | null = null;
   if (sessionRevalidator) {
     if (!pendingRevalidation) {
-      pendingRevalidation = sessionRevalidator()
+      const started = sessionRevalidator()
         .catch(() => null)
         .finally(() => {
-          pendingRevalidation = null;
+          if (pendingRevalidation === started) pendingRevalidation = null;
         });
+      pendingRevalidation = started;
     }
-    if (signal) {
-      await new Promise<void>((resolve) => {
-        const onAbort = () => resolve();
-        signal.addEventListener('abort', onAbort, { once: true });
-        void pendingRevalidation?.finally(() => {
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-        });
-      });
-    } else {
-      await pendingRevalidation;
-    }
-    return documentHomeMismatched || signal?.aborted ? null : confirmedIdentity;
+    flight = pendingRevalidation;
   }
-  if (!isRemoteHostContext()) return confirmedIdentity;
-  // No explicit revalidator registered (e.g. isolated unit test or pre-mount):
-  // wait briefly for a live confirmation listener to fire before giving up.
+
+  if (boundedTimeoutMs === 0) {
+    return documentHomeMismatched || signal?.aborted || !liveSessionConfirmed
+      ? null
+      : confirmedIdentity;
+  }
+
   await new Promise<void>((resolve) => {
     let settled = false;
+    let timedOut = false;
     const finish = () => {
       if (settled) return;
       settled = true;
       stop();
       clearTimeout(timer);
       signal?.removeEventListener('abort', finish);
+      // If a hung revalidation flight outlived our wait bound, detach it so a
+      // subsequent user retry on a recovered connection starts a fresh check.
+      if (timedOut && flight && pendingRevalidation === flight) {
+        pendingRevalidation = null;
+      }
       resolve();
     };
     const stop = subscribeConfirmedHomeIdentity(() => {
       if (liveSessionConfirmed || documentHomeMismatched) finish();
     });
-    const timer = setTimeout(finish, 3_000);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      finish();
+    }, boundedTimeoutMs);
     signal?.addEventListener('abort', finish, { once: true });
+    if (flight) {
+      void flight.finally(finish);
+    }
     if (liveSessionConfirmed || documentHomeMismatched || signal?.aborted) finish();
   });
-  return documentHomeMismatched || signal?.aborted ? null : confirmedIdentity;
+
+  return documentHomeMismatched || signal?.aborted || !liveSessionConfirmed
+    ? null
+    : confirmedIdentity;
 }
 
 /** True when an interactive send needs to wait for live `/api/session` confirmation. */
@@ -443,6 +462,7 @@ export async function prepareWorkSendOrigin(options?: {
   capturedOrigin?: HomeIdentity | null;
   fallbackOwnerKey?: string | null;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<{ allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> }> {
   const explicit = options?.capturedOrigin;
   const initialOrigin = explicit !== undefined
@@ -452,7 +472,7 @@ export async function prepareWorkSendOrigin(options?: {
       ?? getConfirmedHomeIdentity()
     );
   if (needsHomeRevalidationWait()) {
-    await ensureConfirmedHomeIdentity(options?.signal);
+    await ensureConfirmedHomeIdentity(options?.signal, options?.timeoutMs);
   }
   if (options?.signal?.aborted) {
     return { allowed: false, origin: initialOrigin ?? null, headers: {} };

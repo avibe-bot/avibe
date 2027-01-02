@@ -124,7 +124,16 @@ export const TerminalTabs: React.FC<{
   useEffect(() => {
     let cancelled = false;
     getAuthSession()
-      .then((s) => !cancelled && setIdentity(s.remote && s.authenticated ? s.sub || s.email : null))
+      .then((s) => {
+        if (cancelled) return;
+        if (!s.remote || !s.authenticated) {
+          setIdentity(null);
+          return;
+        }
+        const reader = s.sub || s.email;
+        const mark = s.authorization_state === 'current' ? s.home_mark : undefined;
+        setIdentity(reader ? (mark ? `${mark}:${reader}` : reader) : null);
+      })
       .catch(() => !cancelled && setIdentity(null));
     return () => {
       cancelled = true;
