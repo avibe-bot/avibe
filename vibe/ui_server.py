@@ -17805,7 +17805,8 @@ async def sessions_messages_create(session_id: str):
         if not _is_sqlite_busy(exc):
             raise
         logger.warning("The database stayed busy; the message for session=%s was not confirmed", session_id)
-        return jsonify({"error": "database_busy"}), 503  # The page says it in its own words, with the draft.
+        # A code without a sentence in the catalog: the page then says its own, that the draft is kept.
+        return jsonify({"error": "send_busy"}), 503
     except revision_replies.ReservationFailed as exc:
         logger.error('Revision reservation rolled back: %s', type(exc.__cause__).__name__)
         return _coded_error_response('unavailable', 'unavailable', 503)

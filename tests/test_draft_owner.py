@@ -1,5 +1,7 @@
 """A Session stores one unsent text. The server keeps it for the Owner alone."""
+import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from sqlalchemy.exc import OperationalError
@@ -101,8 +103,9 @@ def test_a_message_waits_for_the_writer_and_is_kept_when_it_stays_busy(chat, man
     message = {'text': 'half a thought', 'metadata': {'client_message_id': 'one'}}
     first = owner('POST', url + '/messages', payload=message)
     if not taken:
-        # A bare code, for which the page has its own sentence; nothing of SQLite's reaches a person.
-        assert (first.status_code, first.get_json()) == (503, {'error': 'database_busy'})
+        # A bare code the catalog has no sentence for, so the page says its own; nothing of SQLite's reaches a person.
+        assert 'send_busy' not in json.loads((Path(__file__).parents[1] / 'ui/src/i18n/en.json').read_text(encoding='utf-8'))['errors']
+        assert (first.status_code, first.get_json()) == (503, {'error': 'send_busy'})
         assert state(chat)['text'] == 'half a thought'
         first = owner('POST', url + '/messages', payload=message)
     assert first.status_code == 202 and state(chat)['text'] == ''
