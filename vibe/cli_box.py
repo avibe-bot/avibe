@@ -470,7 +470,14 @@ def _render_read_block(item: dict[str, Any]) -> str:
     body = _quote_forged_headers(item["text"])
     if not body.endswith("\n"):
         body += "\n"
-    return "\n".join(lines) + "\n" + body
+    # What the Session wrote for when this letter comes stands before it, as before one that wakes (``storage.matters``).
+    return "".join(_note(note) for note in item.get("next") or ()) + "\n".join(lines) + "\n" + body
+
+
+def _note(note: Any) -> str:
+    if not isinstance(note, str) or not note.startswith("[Next, written by you "):
+        raise ValueError
+    return note
 
 
 def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:

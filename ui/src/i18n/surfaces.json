@@ -708,6 +708,7 @@
     "devices.reach.starting",
     "devices.reach.paused",
     "devices.reach.down",
+    "devices.reach.stuck",
     "devices.reach.good",
     "devices.reach.directOn",
     "devices.reach.openAddress",

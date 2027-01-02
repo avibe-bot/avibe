@@ -422,6 +422,7 @@ describe('ContactsPage', () => {
           { name: '最后一句', message: '他选了就写进去', answer: { session_id: 'top_1', message_id: 'msg_1' } },
           { name: '签好就传', message: '传完核对大小', of: '签名', who: { handle: 'main', display_name: '' } },
           { name: '看读数', message: 'x', of: '一周的数', who: { title: '' } },
+          { name: '合并', message: 'y', of: '', who: { title: '设计评审' } },
         ],
       },
       canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
@@ -431,6 +432,7 @@ describe('ContactsPage', () => {
     const rows = within(section).getAllByRole('button');
     expect(rows.map((row) => row.textContent)).toEqual([
       '最后一句等你回话', `签好就传等${i18n.t('bots.mainDefaultName')}的「签名」`, `看读数等${i18n.t('workbench.untitledSession')}的「一周的数」`,
+      '合并等设计评审回话',
     ]);
     expect(within(section).queryByText('传完核对大小')).toBeNull();
     fireEvent.click(rows[1]);

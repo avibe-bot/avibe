@@ -115,6 +115,25 @@ impl ClaimAction {
     pub fn opens_document(&self) -> bool {
         matches!(self, Self::Open {} | Self::ObserveCurrentBinding {})
     }
+    /// Its own fixed name, for the log. Never anything the page sent along.
+    pub fn step(&self) -> &'static str {
+        match self {
+            Self::Open {} => "open",
+            Self::ObserveCurrentBinding {} => "observe",
+            Self::Read { .. } => "read",
+            Self::Check { .. } => "check",
+            Self::Confirm { .. } => "confirm",
+            Self::SendProofCode { .. } => "send_proof_code",
+            Self::SubmitProofCode { .. } => "submit_proof_code",
+            Self::ReviewAfterProof { .. } => "review_after_proof",
+            Self::SubmitFactorCode { .. } => "submit_factor_code",
+            Self::SubmitFactorPasskey { .. } => "submit_factor_passkey",
+            Self::PrepareTotpSetup { .. } => "prepare_totp_setup",
+            Self::FinishTotpSetup { .. } => "finish_totp_setup",
+            Self::Cancel { .. } => "cancel",
+            Self::OpenElsewhere { .. } => "open_elsewhere",
+        }
+    }
     pub fn cancels(&self) -> bool {
         matches!(self, Self::Cancel { .. })
     }
@@ -909,6 +928,9 @@ impl Coordinator {
             ReplyBody::Conflict(revision, value, Arc::downgrade(&self.inner))
         } else {
             inner.account.session = flow.session;
+            if let Some(origin) = reread {
+                origin.renewed(self, &inner);
+            }
             ReplyBody::Review(revision, value)
         };
         borrow.returned = true;

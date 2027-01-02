@@ -41,7 +41,7 @@ import { NotificationMenu } from './NotificationMenu';
 import { useNotificationMode } from './useNotificationMode';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Presence } from '../ui/presence';
-import { useInboxScrollRestoration } from './useInboxScrollRestoration';
+import { bringTodoIntoSight, useInboxScrollRestoration } from './useInboxScrollRestoration';
 import { TodoTab, TodoWaitingList } from './todo/TodoTab';
 import { useTodos } from './todo/TodosContext';
 import { listedTodoCount, listedWaitingTodos } from './todo/todoStore';
@@ -54,6 +54,8 @@ import { FlipList } from '../ui/flip-list';
 import {
   inboxTabOf,
   keepInboxTab,
+  todoShown,
+  todoToShow,
   type InboxFilter as FilterMode,
 } from '../../lib/inboxFilterMemory';
 
@@ -523,8 +525,8 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // unread, Unread stays open and says so. A visit opens on Unread, also one that comes to /inbox
   // while it is open; going back to a visit finds its own tab (lib/inboxFilterMemory).
   const entryKey = location.key;
-  const [chosen, setChosen] = useState(() => ({ entryKey, tab: inboxTabOf(entryKey) }));
-  const filter = chosen.entryKey === entryKey ? chosen.tab : inboxTabOf(entryKey);
+  const [chosen, setChosen] = useState(() => ({ entryKey, tab: inboxTabOf(entryKey, location.state) }));
+  const filter = chosen.entryKey === entryKey ? chosen.tab : inboxTabOf(entryKey, location.state);
   const setFilter = useCallback((next: FilterMode) => {
     keepInboxTab(entryKey, next);
     setChosen({ entryKey, tab: next });
@@ -553,6 +555,16 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
   const drawnFrom = useMemo(() => ({ visible, visibleLetters, todos }), [visible, visibleLetters, todos]);
   const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, drawnFrom);
+
+  // After the shell has put a new page at its top, which it does in the same commit.
+  const wanted = activeFilter === 'todo' ? todoToShow(location.state) : null;
+  useEffect(() => {
+    if (!wanted || !todosLoadedOnce) return undefined;
+    const frame = requestAnimationFrame(() => {
+      if (bringTodoIntoSight(listRef.current, wanted) || !todos.some((each) => each.id === wanted)) todoShown(location.state);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [location.state, todos, todosLoadedOnce, wanted]);
 
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
   const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {

@@ -16,6 +16,12 @@ One browser, or one app, of one account, on one address of one pairing. This Avi
 (`__Host-vibe_oauth_device`) before the sign-in and keeps a hash (`remote_known_devices.browser`). A private window is
 a new device each time. Nothing avibe.bot says, no name, address or user agent, makes a device known.
 
+An address can have belonged to another Avibe before. This Avibe enters only a number of its own, which it knows by a mark made with
+the key its devices are filed under (the one that signs changes when it is sealed); a browser that brings another gets a fresh one before the sign-in begins (`_own_device_id`). A sign-in that
+comes back with another number than it began with begins once more, by itself. Two kinds have no mark and stay: the one the
+Desktop app makes for each Avibe, and those that stood here before there were marks, a list written down once
+(`known_devices.before_marks`). While the store does not answer, none is entered.
+
 | What happens | Afterwards |
 | --- | --- |
 | its sign-in runs out | known for 400 days after it was last here |
@@ -112,4 +118,5 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 
 Both tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
 signed out in either direction. The switch means nothing to an older version: there new devices come in unasked. Back
-on this version, whoever came in meanwhile has to be confirmed.
+on this version, whoever came in meanwhile has to be confirmed. And a browser that came for the first time meanwhile is new once more: its
+number has no mark and is not in the list.

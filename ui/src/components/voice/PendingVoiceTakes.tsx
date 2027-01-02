@@ -41,6 +41,8 @@ export type PendingVoiceItemProps = {
   retrying?: boolean;
   /** The last attempt failed (as opposed to never tried in this page). */
   failed?: boolean;
+  /** It was to be sent, and did not go. */
+  unsent?: boolean;
   onRetry?: () => void;
   onDiscard?: () => void;
   onInsert?: () => void;
@@ -53,7 +55,7 @@ export type PendingVoiceItemProps = {
  *  say who the take was spoken to: it sits above that conversation's own composer. Its icon says
  *  what is on the device: the words (mint), saved audio waiting for them (amber), or nothing
  *  that could be saved (amber). */
-export function PendingVoiceItem({ take, retrying = false, failed = false, onRetry, onDiscard, onInsert, onSend }: PendingVoiceItemProps) {
+export function PendingVoiceItem({ take, retrying = false, failed = false, unsent = false, onRetry, onDiscard, onInsert, onSend }: PendingVoiceItemProps) {
   const { t } = useTranslation();
   const ready = take.status === 'transcribed' && Boolean(take.text?.trim());
   const hasAudio = keptVoiceTakeHasAudio(take);
@@ -105,6 +107,7 @@ export function PendingVoiceItem({ take, retrying = false, failed = false, onRet
       {ready ? (
         <>
           <p className="line-clamp-2 pr-1.5 text-sm leading-relaxed text-foreground">{take.text}</p>
+          {unsent && <p data-voice-unsent="" className="pr-1.5 text-xs leading-relaxed text-gold-ink">{t('voice.interrupted.sendFailed')}</p>}
           {take.truncated && <p className="pr-1.5 text-xs leading-relaxed text-gold-ink">{t('voice.pending.truncated')}</p>}
           <div className="flex items-center justify-end gap-2">
             <span className="mr-auto -ml-2">{discard}</span>
@@ -195,6 +198,7 @@ export function PendingVoiceTakes({
   });
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
   const markFailed = (id: string) => setFailed((current) => new Set(current).add(id));
+  const [refused, setRefused] = useState<ReadonlySet<string>>(() => new Set());
   useAutoRetry(takes, markFailed);
   if (!takes.length) return null;
   return (
@@ -207,6 +211,8 @@ export function PendingVoiceTakes({
             take={take}
             retrying={isRetryingVoiceTake(take.id)}
             failed={failed.has(take.id)}
+            // A take has the id of a send from its first try on, until the server refuses that id for good.
+            unsent={take.intent === 'send' && (Boolean(take.clientMessageId) || refused.has(take.id))}
             onRetry={() => {
               if (!desktopVoiceLock.allowed()) return;
               if (knownVoiceConsent() !== 'granted') {
@@ -242,6 +248,7 @@ export function PendingVoiceTakes({
                       ...clientMessageMetadata(clientId),
                     };
                     const sent = await onSend(text, metadata);
+                    if (!sent) setRefused((current) => new Set(current).add(take.id));
                     if (!sent && consumeCertainSendRefusal(clientId)) {
                       await setVoiceTakeClientMessageId(stored.id, undefined);
                     }

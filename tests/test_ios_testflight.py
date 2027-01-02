@@ -741,6 +741,15 @@ def test_archive_verification_rejects_notification_service_strings_missing_requi
                 "com.apple.developer.associated-domains": [
                     "webcredentials:avibe.bot",
                     "webcredentials:sandbox.avibe.bot",
+                ]
+            },
+            r"webcredentials:\*\.avibe\.bot",
+        ),
+        (
+            None,
+            {
+                "com.apple.developer.associated-domains": [
+                    *testflight.ASSOCIATED_DOMAINS,
                     "webcredentials:attacker.example",
                 ]
             },
@@ -760,6 +769,7 @@ def test_archive_verification_rejects_notification_service_strings_missing_requi
         "passkeys",
         "passkeys-wildcard",
         "passkeys-without-vault-domain",
+        "passkeys-without-home-addresses",
         "passkeys-extra-domain",
         "team",
         "development-aps",

@@ -493,13 +493,24 @@ pub struct ClientError {
     // Keep the monotonic admission deadline private; the wire carries whole seconds.
     #[serde(skip)]
     pub(super) retry_until: Option<tokio::time::Instant>,
+    // Of an answer of avibe.bot this App has no name for. For the log alone, never for a page.
+    #[serde(skip)]
+    hosted_status: Option<u16>,
 }
 impl ClientError {
+    pub fn hosted_status(&self) -> Option<u16> {
+        self.hosted_status
+    }
+    pub(super) fn answered(mut self, status: u16) -> Self {
+        self.hosted_status = Some(status);
+        self
+    }
     pub fn new(code: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             retry_after_seconds: None,
             retry_until: None,
+            hosted_status: None,
         }
     }
     pub fn pending(code: &str, delay: &serde_json::Value) -> Self {
@@ -509,6 +520,7 @@ impl ClientError {
                 code: code.to_owned(),
                 retry_after_seconds: delay,
                 retry_until: None,
+                hosted_status: None,
             }
         } else {
             Self::new("invalid_response")

@@ -858,7 +858,7 @@ async def test_maintenance_holds_only_its_own_page_and_preserves_turn_order(reso
     monkeypatch.setattr(ShowGitRepository, "maintain", held)
     monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
     service = ShowGitCheckpointService(resolved_git)
-    monkeypatch.setattr(service, "_link_message", lambda platform, message, sid: links.append(sid))
+    monkeypatch.setattr(service, "_link_message", lambda platform, message, sid, scope_id=None: links.append(sid))
     bus = InboxEventBus()
     service.start(bus)
     try:
@@ -870,7 +870,7 @@ async def test_maintenance_holds_only_its_own_page_and_preserves_turn_order(reso
         target.write_text("during pack")
         bus.publish("turn.start", {"session_id": slow})
         waiting = asyncio.create_task(service.wait_for_turn_start(slow))
-        context = SimpleNamespace(platform="slack", message_id="m1", platform_specific={})
+        context = SimpleNamespace(platform="slack", channel_id="C1", user_id="U1", message_id="m1", platform_specific={})
         service.begin_turn(SimpleNamespace(_session_id_from_context=lambda _: other), context)
         assert await asyncio.wait_for(service.wait_for_turn_start(other), 5)
         assert links == [other]

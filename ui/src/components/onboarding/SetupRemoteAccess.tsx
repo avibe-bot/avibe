@@ -33,19 +33,24 @@ export function SetupRemoteAccess() {
   const flow = useClaimFlow({ kind: 'claim', locale: i18n.language, onEnd });
 
   const desktop = hasDesktopClient();
-  const claimRequest = useDesktopClaimRequest();
+  const claimRequest = useDesktopClaimRequest('setup');
   // Opened again while bound (the back button after turning it on), or shown again after the
   // Desktop's claim dialog bound it: nothing to offer here.
   useEffect(() => {
     let current = true;
-    const check = () => {
+    let again: number | undefined;
+    // Shown again once after binding: a read that fails then must not leave the offer standing.
+    const check = (wait = 1000) => {
+      window.clearTimeout(again);
       void devicesApi.status().then((status) => {
         if (current && status.paired === true) navigate(DEVICES_PATH, { replace: true });
-      }).catch(() => undefined);
+      }).catch(() => {
+        if (current) again = window.setTimeout(() => check(Math.min(wait * 2, 30_000)), wait);
+      });
     };
     check();
-    const stop = onPageReactivated(check);
-    return () => { current = false; stop(); };
+    const stop = onPageReactivated(() => check());
+    return () => { current = false; window.clearTimeout(again); stop(); };
   }, [navigate]);
 
   // A claim this tab left open is followed on the Devices page, with its way to cancel: also one
@@ -57,7 +62,7 @@ export function SetupRemoteAccess() {
   }, [navigate, open]);
 
   if (desktop) {
-    return <SetupRemoteAccessView surface="desktop" busy={claimRequest.requested} onTurnOn={claimRequest.request}
+    return <SetupRemoteAccessView surface="desktop" busy={claimRequest.requested} refused={claimRequest.refused} onTurnOn={claimRequest.request}
       onSkip={() => navigate('/', { replace: true })} />;
   }
   return (

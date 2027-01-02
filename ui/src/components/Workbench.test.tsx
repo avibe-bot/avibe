@@ -213,12 +213,12 @@ describe('the Owner home (ui/design: home/home/c-ready-desktop)', () => {
   });
 
   it('keeps the draft and the page when the main Bot refuses the message', async () => {
-    posts.answer = () => Promise.resolve(new Response(JSON.stringify({ error: 'Nope' }), { status: 400 }));
+    posts.answer = () => Promise.resolve(new Response(JSON.stringify({ error: 'The message is too long.' }), { status: 400 }));
     const user = userEvent.setup();
     renderHome();
     await user.type(textbox(), 'Plan my week');
     await user.click(sendButton());
-    expect(await screen.findByText('Nope')).toBeTruthy();
+    expect(await screen.findByText('The message is too long.')).toBeTruthy();
     expect(where()).toBe('/');
     expect(textbox().value).toBe('Plan my week');
   });

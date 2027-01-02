@@ -1515,19 +1515,22 @@ class ShowGitCheckpointService:
         message_id = str(getattr(context, "message_id", None) or "").strip()
         if not platform or platform == "avibe" or not message_id:
             return False
+        from core.message_mirror import scope_id_for_context
+
+        scope_id = scope_id_for_context(context)
         # Capture scalar inputs on the owning loop. The worker never receives or
         # mutates the live context, and never publishes bus lifecycle events.
         self._message_link_jobs[session_id] = self._submit(
-            session_id, self._link_message, platform, message_id, session_id
+            session_id, self._link_message, platform, message_id, session_id, scope_id
         )
         return True
 
     @staticmethod
-    def _link_message(platform: str, message_id: str, session_id: str) -> None:
+    def _link_message(platform: str, message_id: str, session_id: str, scope_id: str | None = None) -> None:
         from core.message_mirror import link_inbound_message_session
 
         if not link_inbound_message_session(
-            platform=platform, native_message_id=message_id, session_id=session_id
+            platform=platform, native_message_id=message_id, session_id=session_id, scope_id=scope_id
         ):
             # Terminal-only hooks may have no dispatch waiter. Log here as well
             # as keeping the failure on the Future consumed by turn-start waits.

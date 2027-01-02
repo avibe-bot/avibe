@@ -53,9 +53,13 @@ def test_answer_time_migration_preserves_old_envelopes_and_adds_no_message_index
         conn.exec_driver_sql('''INSERT INTO session_envelopes
             (message_id,session_id,subject,subject_key,expects,when_,created_at)
             VALUES ('m','chat','Old','old','reply','whenever','2026-12-20T00:00:00Z')''')
-    command.upgrade(cfg, 'head')
+    command.upgrade(cfg, '20261220_0130')
     with engine.begin() as conn:
         assert conn.exec_driver_sql(indexes).all() == before
+    command.upgrade(cfg, 'head')
+    with engine.begin() as conn:
+        retired = {'ix_messages_session_created', 'ix_messages_platform_session_created_id'}
+        assert conn.exec_driver_sql(indexes).all() == [row for row in before if row[0] not in retired]
         assert conn.exec_driver_sql("SELECT subject,answered_at FROM session_envelopes WHERE message_id='m'").one() == ('Old', None)
         assert set(conn.exec_driver_sql('SELECT * FROM session_envelopes LIMIT 0').keys()) == set(envelope_table.c.keys())
         conn.execute(envelope_table.update().values(answered_at=_at(1)))

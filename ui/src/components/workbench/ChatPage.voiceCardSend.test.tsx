@@ -161,7 +161,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
+  // As i18next does with a code nobody has put into words.
+  useTranslation: () => ({
+    t: (key: string, options?: { defaultValue?: string }) => (key === 'errors.service_unavailable' ? options?.defaultValue ?? key : key),
+    i18n: { language: 'en' },
+  }),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
@@ -715,12 +719,18 @@ describeInRooms(
     });
     // Bubble is withdrawn immediately after the failure.
     await waitFor(() => expect(ownBubblesWith('survive reload words')).toHaveLength(0));
+    // Its card says that it was not sent. Nothing says it a second time, least of all in the program's own word.
+    for (const words of [/service_unavailable/, /Failed to fetch/, /sendFailed$/]) {
+      expect(screen.queryAllByText(words).filter((each) => each.closest('main, [role="alert"]') && !each.closest('[role="dialog"], [role="status"]'))).toEqual([]);
+    }
 
     // Full page reload: unmount detaches the take and clears all in-memory refs.
     view.unmount();
     await openChat();
 
     await waitFor(() => expect(keptCardsWith('survive reload words')).toHaveLength(1));
+    // The band of the page says nothing of a spoken message, so what is kept of it does.
+    expect(document.querySelector('[data-voice-unsent]')?.textContent).toBe('voice.interrupted.sendFailed');
     expect(ownBubblesWith('survive reload words')).toHaveLength(0);
     expect(visibleCopiesOf('survive reload words')).toBe(1);
 

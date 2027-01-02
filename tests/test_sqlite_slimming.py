@@ -775,7 +775,7 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
             for row in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
         }
         assert indexes.isdisjoint(expected)
-        assert "ix_messages_session_created" in indexes
+        assert "ix_messages_session_created_id" in indexes
         assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
 
     # Now grow the DB again with old trace events and prove online retention + incremental_vacuum

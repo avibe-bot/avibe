@@ -144,6 +144,7 @@ DESKTOP_SHELL_DIRECT_FILES = frozenset({
     "scripts/desktop_updater.py",
     # Cross-root UI files read directly by desktop/src-tauri Rust boundary tests
     "ui/src/pet/petBridge.ts",
+    "ui/src/desktop/claimContract.json",
     "ui/src/lib/desktopShell.ts",
     "ui/src/lib/applicationRoutes.ts",
     "ui/src/apps/nativeWindowCloseGuard.ts",

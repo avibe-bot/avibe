@@ -164,8 +164,9 @@ export type Reach =
   /** Not bound, in a browser: one action, the name is chosen at avibe.bot. */
   | { state: 'off'; surface: 'browser'; busy?: boolean; problem?: ClaimProblem }
   /** The Desktop App on this computer: one action, which asks the shell for its claim dialog (the
-   *  App's own sign-in if needed, then the name). `busy`: that request was just sent. */
-  | { state: 'off'; surface: 'desktop'; busy?: boolean }
+   *  App's own sign-in if needed, then the name). `busy`: that request was just sent. `refused`: the
+   *  shell did not open the dialog for it. */
+  | { state: 'off'; surface: 'desktop'; busy?: boolean; refused?: boolean }
   /** Turning on. `waiting`: the request is open and not approved at avibe.bot yet; it can be
    *  cancelled. `retrying`: open, and the instance is trying avibe.bot again after it could not be
    *  reached or asked to wait. Otherwise avibe.bot approved and this computer is binding. */
@@ -174,8 +175,9 @@ export type Reach =
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
   | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
-  /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  /** Bound, switched off: the domain is kept. `stuck`: not running though the switch is on, and it cannot start
+   *  again until it is turned off and on at this computer; nothing that needs a connection is offered either. */
+  | { state: 'paused'; host: string; account?: string; stuck?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, and avibe.bot refused this computer's binding (`binding_rejected`). */
   | { state: 'refused'; host: string; account?: string }
   /** The state is being read for the first time. */

@@ -94,6 +94,7 @@ import {
 } from './vault-hd-wallet-steps';
 import { ProtectedHdDone, ProtectedHdLaunchButton, ProtectedHdLaunchNotice, ProtectedHdTierNote, ProtectedHdWindowLine } from './vault-protected-hd-create';
 import { AskTurnOffNote } from './vault-ask-turn-off-note';
+import { VaultEntryNotice } from './vault-entry-notice';
 import { VaultProtectedUnlock } from './vault-protected-unlock';
 import { VaultSecretFieldsEditor, type VaultFieldsCommit } from './vault-secret-fields-editor';
 import { VaultSolanaKeyFields } from './vault-solana-key-fields';
@@ -2433,6 +2434,7 @@ export const VaultSecretForm: React.FC<{
       {isProtectedHd && protectedHdSupported === false ? (
         <span role="note" className="text-xs text-muted">{t('vaults.hd.protectedUnsupported')}</span>
       ) : null}
+      {isProtectedHd && protectedHdSupported === 'app_unavailable' ? <VaultEntryNotice issue="app" /> : null}
       {isProtectedHd && !protectedHdSubmitted(protectedHd.phase) && (entryIssue
         || (protectedHdSupported !== false && protectedVaultStatus !== 'locked' && protectedVaultStatus !== 'unlocked')) ? (
         // No protected vault yet (or still checking): it is set up first, with its Passkey.

@@ -3020,6 +3020,136 @@ final class VoiceCaptureTests: XCTestCase {
         _ = await sending.value
         XCTAssertEqual(world.instance.sent, ["hello"])
     }
+
+    func testFinishSendAcquiresBackgroundTaskBeforeStoppingAudioAndReleasesOnCompletion() async {
+        let world = World()
+        world.instance.holdPost = true
+        let controller = world.controller()
+
+        let started = await controller.toggle()
+        XCTAssertEqual(started, .started)
+        world.audio?.duration = 3
+        let finish = Task { await controller.finish(send: true, cause: "max") }
+        await world.instance.untilHolding()
+
+        let holdIndex = world.events.firstIndex(of: "deliverHold")
+        let stopIndex = world.events.firstIndex(of: "stop")
+        XCTAssertNotNil(holdIndex)
+        XCTAssertNotNil(stopIndex)
+        if let holdIndex, let stopIndex {
+            XCTAssertLessThan(holdIndex, stopIndex, "beginBackgroundTask must start before audio.stop() deactivates the session")
+        }
+        XCTAssertEqual(world.deliverHolds, 1, "background task stays held while deliver() is in flight")
+        XCTAssertEqual(world.deliverHoldAcquires, 1)
+
+        world.instance.release()
+        let sent = await finish.value
+        XCTAssertTrue(sent)
+        XCTAssertEqual(world.deliverHolds, 0, "background task is released once deliver() finishes")
+        XCTAssertEqual(world.deliverHoldReleases, 1)
+    }
+
+    func testCancelShortTakeAndAccountTransitionManageDeliverHoldCleanly() async {
+        // Cancel acquires no delivery hold.
+        let cancelWorld = World()
+        let cancelController = cancelWorld.controller()
+        let cancelStarted = await cancelController.toggle()
+        XCTAssertEqual(cancelStarted, .started)
+        cancelWorld.audio?.duration = 3
+        let cancelled = await cancelController.finish(send: false, cause: "island")
+        XCTAssertFalse(cancelled)
+        XCTAssertEqual(cancelWorld.deliverHoldAcquires, 0)
+        XCTAssertEqual(cancelWorld.deliverHolds, 0)
+
+        // Short take acquires before audio.stop() and releases immediately on early exit.
+        let shortWorld = World()
+        let shortController = shortWorld.controller()
+        let shortStarted = await shortController.toggle()
+        XCTAssertEqual(shortStarted, .started)
+        shortWorld.audio?.duration = 0.2
+        let shortSent = await shortController.finish(send: true, cause: "press")
+        XCTAssertFalse(shortSent)
+        XCTAssertEqual(shortWorld.deliverHoldAcquires, 1)
+        XCTAssertEqual(shortWorld.deliverHolds, 0)
+        XCTAssertEqual(shortWorld.deliverHoldReleases, 1)
+
+        // Account transition releases an in-flight delivery hold at once, and a
+        // stale finish unwinding later must not release a newer capture's hold.
+        let world = World()
+        world.instance.holdPost = true
+        let controller = world.controller()
+        let started = await controller.toggle()
+        XCTAssertEqual(started, .started)
+        world.audio?.duration = 3
+        let finish = Task { await controller.finish(send: true, cause: "interrupted") }
+        await world.instance.untilHolding()
+        XCTAssertEqual(world.deliverHolds, 1)
+
+        _ = controller.cancelForAccountTransition()
+        XCTAssertEqual(world.deliverHolds, 0)
+        XCTAssertEqual(world.deliverHoldReleases, 1)
+        for _ in 0..<400 where world.activities.first?.ended == nil { await Task.yield() }
+        XCTAssertNotNil(world.activities.first?.ended)
+
+        // Start a second capture whose delivery acquires a new hold while the first is still unwinding.
+        let secondStarted = await controller.toggle()
+        XCTAssertEqual(secondStarted, .started)
+        world.audio?.duration = 3
+        let secondFinish = Task { await controller.finish(send: true, cause: "max") }
+        await world.instance.untilHolding(count: 2)
+        XCTAssertEqual(world.deliverHolds, 1)
+
+        // Release the stale first finish (FIFO) and let it unwind; the second hold must stay active.
+        world.instance.release()
+        _ = await finish.value
+        XCTAssertEqual(world.deliverHolds, 1, "unwinding an earlier finish must not release a newer capture's hold")
+
+        world.instance.release()
+        _ = await secondFinish.value
+        XCTAssertEqual(world.deliverHolds, 0)
+        XCTAssertEqual(world.deliverHoldReleases, 2)
+    }
+
+    func testFinishQueuedBehindRunningPassKeepsDeliverHoldUntilPassEnds() async {
+        // First take fails offline before POST and stays in the outbox.
+        let world = World()
+        world.instance.transcribeResult = .failure(VoiceCaptureInstanceClient.Failure.offline)
+        let controller = world.controller()
+        let firstStarted = await controller.toggle()
+        XCTAssertEqual(firstStarted, .started)
+        world.audio?.duration = 3
+        let firstStopped = await controller.finish(send: true, cause: "press")
+        XCTAssertTrue(firstStopped)
+        XCTAssertEqual(world.deliverHolds, 0)
+        XCTAssertEqual(controller.unsentCount, 1)
+
+        // Start a sendKept pass (like beginPress/retry) that holds mid-POST without a deliver hold.
+        world.instance.transcribeResult = .success("hello")
+        world.instance.holdPost = true
+        let pass = Task { await controller.sendKept(.byItself) }
+        await world.instance.untilHolding()
+        XCTAssertEqual(world.deliverHolds, 0)
+
+        // Record a second take while that pass is running and stop it via the 5-minute cap.
+        let secondStarted = await controller.toggle()
+        XCTAssertEqual(secondStarted, .started)
+        world.audio?.duration = 3
+        let queued = await controller.finish(send: true, cause: "max")
+        XCTAssertTrue(queued)
+        XCTAssertEqual(
+            world.deliverHolds, 1,
+            "deliver hold must stay alive after finish returns until the running pass sends the queued take"
+        )
+
+        // Release the first take's POST, then the queued second take's POST.
+        world.instance.release()
+        await world.instance.untilHolding()
+        XCTAssertEqual(world.deliverHolds, 1)
+        world.instance.release()
+        await pass.value
+        XCTAssertEqual(world.deliverHolds, 0, "deliver hold is released once the running pass completes")
+        XCTAssertEqual(world.instance.sent.count, 2)
+    }
 }
 
 // MARK: Fakes
@@ -3075,6 +3205,10 @@ private final class World {
     var released = 0
     /// Background holds for a kept take's retries now open.
     var retryHolds = 0
+    /// Background holds for delivering a stopped take.
+    var deliverHolds = 0
+    var deliverHoldAcquires = 0
+    var deliverHoldReleases = 0
     /// Presses that left no message (`capture_earlier`).
     var earlier: [String] = []
     /// Where takes that are not sent yet are kept; two Worlds on one
@@ -3176,6 +3310,16 @@ private final class World {
             },
             endProcess: { self.ended += 1 },
             noteEndDecision: { self.endDecisions.append($0) },
+            holdWhileDelivering: {
+                self.deliverHoldAcquires += 1
+                self.deliverHolds += 1
+                self.events.append("deliverHold")
+                return {
+                    self.deliverHoldReleases += 1
+                    self.deliverHolds -= 1
+                    self.events.append("deliverRelease")
+                }
+            },
             holdWhileRetrying: {
                 self.retryHolds += 1
                 return { self.retryHolds -= 1 }
@@ -3248,7 +3392,7 @@ private final class FakeInstance: VoiceCaptureInstance {
     var captures: [String?] = []
     var closed = false
     var log: (String) -> Void = { _ in }
-    private var held: CheckedContinuation<Void, Never>?
+    private var held: [CheckedContinuation<Void, Never>] = []
 
     var statusCalls = 0
 
@@ -3256,7 +3400,7 @@ private final class FakeInstance: VoiceCaptureInstance {
         statusCalls += 1
         log("status")
         if holdStatus {
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         let status = try statusResult.get()
         dedupeWindow = status.dedupeWindow
@@ -3271,7 +3415,7 @@ private final class FakeInstance: VoiceCaptureInstance {
 
     func transcribe(audio: Data, name: String, mime: String) async throws -> String {
         if holdTranscribe {
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         transcribed += 1
         if !transcripts.isEmpty { return transcripts.removeFirst() }
@@ -3279,18 +3423,17 @@ private final class FakeInstance: VoiceCaptureInstance {
     }
 
     func release() {
-        held?.resume()
-        held = nil
+        if !held.isEmpty { held.removeFirst().resume() }
     }
 
     /// Whether a request is suspended, waiting for `release()`.
-    var isHolding: Bool { held != nil }
+    var isHolding: Bool { !held.isEmpty }
 
-    /// Waits for a request to be held (a hold that never comes fails the
-    /// test instead of hanging it).
-    func untilHolding(file: StaticString = #filePath, line: UInt = #line) async {
-        for _ in 0..<400 where held == nil { try? await Task.sleep(for: .milliseconds(5)) }
-        if held == nil { XCTFail("no request is held", file: file, line: line) }
+    /// Waits for at least `count` requests to be held (a hold that never comes
+    /// fails the test instead of hanging it).
+    func untilHolding(count: Int = 1, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<400 where held.count < count { try? await Task.sleep(for: .milliseconds(5)) }
+        if held.count < count { XCTFail("expected \(count) held request(s), saw \(held.count)", file: file, line: line) }
     }
 
     func mainBotMessagesPath() async throws -> String {
@@ -3316,7 +3459,7 @@ private final class FakeInstance: VoiceCaptureInstance {
         earliers.append(earlier)
         spokenAts.append(spokenAt)
         if holdPost {
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         // Never made (no document to make it in): nothing reached the instance.
         if let postError, postError as? VoiceCaptureInstanceClient.Failure == .notSent { throw postError }

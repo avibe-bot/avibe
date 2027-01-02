@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VersionInfo } from '../../context/ApiContext';
 import {
   MIGRATING_SERVICE_READINESS,
@@ -165,5 +165,64 @@ describe('useFollowInstall reconnect timeout pausing during database migration',
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(second.result.current.running).toBe(false);
     expect(second.result.current.timedOut).toBe(true);
+  });
+});
+
+describe('a page whose Avibe changes again while it reloads', () => {
+  const NOTE = 'avibe:reloaded-for-version';
+  const reload = vi.fn();
+
+  /** One page of this tab: the module as a fresh page loads it, and the version its first read answers. */
+  async function page(current: string, extra: Partial<VersionInfo> = {}) {
+    vi.resetModules();
+    const fresh = await import('./useFollowInstall');
+    const info = { current, latest: null, has_update: false, error: null, managed_by: 'desktop', ...extra } as VersionInfo;
+    const onRead = vi.fn();
+    const view = renderHook(({ read }) => fresh.useFollowInstall(read, onRead), { initialProps: { read: info } });
+    return { ...view, onRead, answers: (next: string) => act(() => view.result.current.receive({ ...info, current: next, install: undefined })) };
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    vi.stubGlobal('location', { ...window.location, reload });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reloads once more when yet another version answers, and then stays', async () => {
+    const first = await page('3.3.1rc8');
+    first.answers('3.3.1rc8.post6590');
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(NOTE)).toBe('3.3.1rc8.post6590');
+
+    // The pages of 6590 come, but it is gone again before they read who answers.
+    await page('3.3.1rc8');
+    expect(reload).toHaveBeenCalledTimes(2);
+
+    const last = await page('3.3.1rc8');
+    last.answers('3.3.1rc8');
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(last.onRead).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(NOTE)).toBeNull();
+  });
+
+  it('stays when the version it was reloaded for answers, in whichever spelling', async () => {
+    sessionStorage.setItem(NOTE, '3.3.1-rc.8');
+    await page('3.3.1rc8');
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('does so while the second change still runs', async () => {
+    sessionStorage.setItem(NOTE, '3.3.1rc8.post6590');
+    await page('3.3.1rc8', { install: managedInstallInfo.install });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(NOTE)).toBe('3.3.1rc8');
+  });
+
+  it('takes the first version it reads as its own without a note or without a store', async () => {
+    vi.stubGlobal('sessionStorage', { getItem: () => { throw new Error('no'); }, setItem: () => { throw new Error('no'); }, removeItem: () => {} });
+    const view = await page('3.3.1rc8');
+    expect(reload).not.toHaveBeenCalled();
+    view.answers('3.3.1rc9');
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });

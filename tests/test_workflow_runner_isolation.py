@@ -32,8 +32,11 @@ def repository_workflows():
     }
 
 
-def test_r2_secrets_are_confined_to_the_three_release_mirror_jobs():
-    expected = {("release-mirror.yml", "mirror"), ("model-hub-engine-manifest.yml", "upload"), ("program-layer.yml", "publish")}
+def test_r2_secrets_are_confined_to_the_four_release_mirror_jobs():
+    expected = {
+        ("release-mirror.yml", "mirror"), ("release-mirror.yml", "publish-list"),
+        ("model-hub-engine-manifest.yml", "upload"), ("program-layer.yml", "publish"),
+    }
     references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')R2_", re.IGNORECASE)
     consumers = set()
     deployments = set()

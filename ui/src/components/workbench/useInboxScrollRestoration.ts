@@ -57,6 +57,20 @@ function viewportTop(owner: HTMLElement): number {
   return owner === owner.ownerDocument.scrollingElement ? 0 : owner.getBoundingClientRect().top;
 }
 
+/** The row of this to-do in the middle of the list, if it is not in sight already. False while it is not drawn yet. */
+export function bringTodoIntoSight(root: HTMLElement | null, todoId: string): boolean {
+  const owner = root && scrollOwner(root);
+  const row = root && Array.from(root.querySelectorAll<HTMLElement>('[data-todo]:not([data-flip-ghost] *)'))
+    .find((each) => each.dataset.todo === todoId);
+  if (!owner || !row) return false;
+  const rect = row.getBoundingClientRect();
+  const offset = rect.top - viewportTop(owner);
+  const height = owner.clientHeight;
+  // The phone's bar lies over the last of the list.
+  if (offset < 0 || offset + rect.height > height * 0.8) writeAppShellScrollTop(owner, Math.max(0, owner.scrollTop + offset - (height - rect.height) / 2));
+  return true;
+}
+
 export function useInboxScrollRestoration(
   rootRef: RefObject<HTMLDivElement | null>,
   entryKey: string,

@@ -24,6 +24,7 @@ EXPECTED_FETCH_SITES: list[tuple[str, str, str]] = [
     ("ios-gate.yml", "ios-gate-verdict", "Fetch candidate commit objects for read-only policy verification"),
     ("ios-optional-pr.yml", "prepare", "Resolve and validate only_fixture_test against candidate test-owners.tsv"),
     ("ios-optional-pr.yml", "ios-optional-pr-verdict", "Fetch candidate commit objects for read-only policy verification"),
+    ("iroh-android-gate.yml", "gate", "Check out pinned iroh-ffi commit"),
     ("iroh-apple-gate.yml", "gate", "Check out pinned iroh-ffi commit"),
     ("lint.yml", "sensitive-proof", "Identify a proposed channel manifest (including deletion)"),
     ("lint.yml", "unit-test-shards", "Fetch pinned writers for device upgrade tests"),
@@ -292,9 +293,10 @@ def _site_fixture(
         extra_env.update({"ASSET_RELEASE_TAG": tag, "GITHUB_TOKEN": "stub"})
         expected_argv = ["fetch", "--no-tags", "--depth=1", "origin", "refs/heads/master"]
         downstream_signal = "tool"
-    elif (workflow_name, job_id, step_name) == (
-        "iroh-apple-gate.yml", "gate", "Check out pinned iroh-ffi commit"
-    ):
+    elif (workflow_name, job_id, step_name) in {
+        ("iroh-android-gate.yml", "gate", "Check out pinned iroh-ffi commit"),
+        ("iroh-apple-gate.yml", "gate", "Check out pinned iroh-ffi commit"),
+    }:
         gate_dir = tmp_path / "gate"
         gate_dir.mkdir()
         commit = "8888888888888888888888888888888888888888"

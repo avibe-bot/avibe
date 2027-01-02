@@ -28,9 +28,13 @@ def test_upgrade_leaves_old_messages_and_writers_intact_and_no_history_is_querya
     with engine.begin() as conn:
         old = conn.exec_driver_sql(ddl).all()
         conn.exec_driver_sql(insert, ('old',))
-    command.upgrade(cfg, 'head')
+    command.upgrade(cfg, '20261222_0137')
     with engine.begin() as conn:
         assert conn.exec_driver_sql(ddl).all() == old
+    command.upgrade(cfg, 'head')
+    with engine.begin() as conn:
+        retired = {'ix_messages_session_created', 'ix_messages_platform_session_created_id'}
+        assert conn.exec_driver_sql(ddl).all() == [row for row in old if row[0] not in retired]
         assert conn.exec_driver_sql("SELECT content_json FROM messages WHERE id='old'").scalar() == '{"text":"old"}'
         conn.exec_driver_sql(insert, ('prior-writer',))
         for name in _TABLES:
