@@ -75,7 +75,7 @@ from vibe.model_hub_runtime.client import (
     completed_handle,
     engine_disowned_call,
 )
-from vibe.model_hub_runtime.config import expected_model_names, write_engine_config
+from vibe.model_hub_runtime.config import expected_model_names, render_engine_config, write_engine_config
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import (
     EngineRuntimeManager,
@@ -2420,6 +2420,34 @@ def test_mixed_anthropic_credentials_disable_cloak_only_for_api_key_entry(
     assert oauth_path.read_bytes() == oauth_content
     assert "cloak" not in store.credential_metadata(oauth_ref)
     assert "rebuild-mid-system-message" not in store.credential_metadata(oauth_ref)
+
+
+@pytest.mark.parametrize("protocol, section", [
+    ("anthropic", "claude-api-key"), ("openai_responses", "codex-api-key"),
+    ("openai_chat", "openai-compatibility"), ("google", "gemini-api-key"),
+])
+@pytest.mark.parametrize("vendor, base_url, custom", [
+    ("custom", "https://relay.example/v1", True),
+    ("custom", "http://127.0.0.1:8080", True),
+    ("gemini", "https://relay.example", True),  # A relay often stands under a vendor's name.
+    ("custom", "https://API.openai.com/v1", False),
+    ("custom", "https://api.anthropic.com", False),
+    ("custom", "https://generativelanguage.googleapis.com", False),
+])
+def test_only_an_address_that_is_no_vendors_own_gets_compressed_requests(
+    tmp_path: Path, protocol, section, vendor, base_url, custom,
+) -> None:
+    store = EngineStateStore(tmp_path / "state")
+    instance_dir, runtime_secrets = store.prepare_instance("install-1")
+    source = SourceRecord(
+        "src_address01", vendor, protocol, base_url,
+        store.store_api_key("secret", vendor=vendor, protocol=protocol, base_url=base_url), (base_url,), ("m",), "p",
+    )
+    payload = yaml.safe_load(render_engine_config(
+        instance_dir / "config.yaml", host="127.0.0.1", port=18231, auth_dir=store.auth_dir,
+        runtime_secrets=runtime_secrets, sources=[source], state_store=store,
+    ))
+    assert payload[section][0].get("gzip-requests") is (True if custom else None)
 
 
 def test_state_rejects_unsafe_inputs_and_auth_permissions(tmp_path: Path) -> None:

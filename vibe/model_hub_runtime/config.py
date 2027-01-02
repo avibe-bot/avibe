@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Final, Iterable
+from urllib.parse import urlsplit
 
 import yaml
 from packaging.version import InvalidVersion, Version
@@ -14,6 +15,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     google_api_base_url,
     is_opencode_go_endpoint,
     official_api_key_base_url,
+    official_api_key_hosts,
     openai_compatible_endpoint,
     responses_reasoning_shape,
     validate_api_key_auth_scheme,
@@ -193,6 +195,17 @@ def _thinking_support(source: SourceRecord, model: str, reasoning_efforts: tuple
     return {"levels": list(reversed(reasoning_efforts))}
 
 
+def _custom_address(source: SourceRecord) -> dict[str, bool]:
+    """Large requests to an address that is no vendor's own go compressed (gzip), and as they are where it takes none.
+
+    The engine finds that out by itself (CLIProxyAPI, helps/custom_address_gzip.go). One from before v8.1.37-6 passes
+    over the field.
+    """
+
+    host = (urlsplit(source.base_url or "").hostname or "").lower()
+    return {"gzip-requests": True} if host and host not in official_api_key_hosts() else {}
+
+
 def _append_source(
     payload: dict[str, Any],
     source: SourceRecord,
@@ -254,6 +267,7 @@ def _append_source(
             "api-key": api_key,
             "prefix": source.prefix,
             "base-url": root,
+            **_custom_address(source),
         }
         if models:
             # Discovery stores bare ids. Guard legacy/manual names too: the executor adds the collection to the path.
@@ -277,6 +291,7 @@ def _append_source(
             "base-url": anthropic_api_root(base_url),
             "cloak": {"mode": "never"},
             "rebuild-mid-system-message": False,
+            **_custom_address(source),
         }
         if models:
             entry["models"] = models
@@ -292,7 +307,7 @@ def _append_source(
             base_url = official_api_key_base_url(source.vendor)
         if not base_url:
             raise EngineStateError("Responses API source requires a base URL")
-        entry = {"api-key": api_key, "prefix": source.prefix, "base-url": base_url}
+        entry = {"api-key": api_key, "prefix": source.prefix, "base-url": base_url, **_custom_address(source)}
         if native and credential["kind"] == "api_key":
             # The same registration; no second principal/alias. Ordinary HTTP still selects CPA's HTTP executor.
             entry["websockets"] = True
@@ -319,6 +334,7 @@ def _append_source(
             "base-url": openai_compatible_endpoint(base_url),
             "api-key-entries": [{"api-key": api_key}],
             "models": models,
+            **_custom_address(source),
         }
         if is_opencode_go_endpoint(base_url):
             # Go requires a stable conversation ID for routing/cache affinity.
