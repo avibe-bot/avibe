@@ -679,6 +679,7 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
   }
 
   async function openPendingRequestDialog(targetPage: Page, requestId: string, lang: 'zh' | 'en'): Promise<Locator> {
+    await ctrlPost(harness.ready.control_url, '/__control/set-language', { language: lang });
     await targetPage.evaluate((code) => {
       window.localStorage.setItem('i18nextLng', code);
       window.localStorage.setItem('avibe.language-picked', code);
@@ -694,6 +695,28 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
     const primaryBtn = dialog.getByRole('button', { name: lang === 'zh' ? /^(批准|签名)$/ : /^(Approve|Sign)$/ }).first();
     await expect(primaryBtn).toBeEnabled({ timeout: 25_000 });
     return dialog;
+  }
+
+  async function advanceSandboxToReviewCard(win: Page, reviewSelector: string, timeoutMs = 35_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let clickedUnlock = false;
+    while (Date.now() < deadline) {
+      if (await win.locator(reviewSelector).first().isVisible().catch(() => false)) {
+        return;
+      }
+      if (!clickedUnlock && !win.isClosed() && win.url().includes('#mode=authorize')) {
+        const contBtn = win.getByRole('button', { name: /^(Continue|继续)$/ }).first();
+        if ((await contBtn.isVisible().catch(() => false)) && (await contBtn.isEnabled().catch(() => false))) {
+          clickedUnlock = true;
+          await contBtn.click();
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const debugText = await win.evaluate(() => (document.body?.innerText || '').slice(0, 600)).catch(() => '');
+    throw new Error(`Sandbox review selector ${reviewSelector} did not appear (url=${win.url()}, body=${debugText})`);
   }
 
   async function waitForSandboxAuthReady(timeoutMs = 30_000): Promise<Page> {
@@ -767,11 +790,21 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
   test.afterAll(async () => {
     evidence.finished_at = new Date().toISOString();
     await fs.mkdir(ARTIFACT_DIR, { recursive: true });
-    await fs.writeFile(
-      path.join(ARTIFACT_DIR, 'evidence-vault-a6.json'),
-      JSON.stringify(evidence, null, 2),
-      'utf-8',
-    );
+    const evPath = path.join(ARTIFACT_DIR, 'evidence-vault-a6.json');
+    let merged: Record<string, unknown> = {};
+    try {
+      merged = JSON.parse(await fs.readFile(evPath, 'utf-8')) as Record<string, unknown>;
+    } catch {}
+    for (const [k, v] of Object.entries(evidence)) {
+      if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0 && merged[k]) {
+        continue;
+      }
+      if (Array.isArray(v) && v.length === 0 && Array.isArray(merged[k]) && (merged[k] as unknown[]).length > 0) {
+        continue;
+      }
+      merged[k] = v;
+    }
+    await fs.writeFile(evPath, JSON.stringify(merged, null, 2), 'utf-8');
     await context?.close().catch(() => {});
     await harness?.stop();
   });
@@ -1091,8 +1124,9 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
       await siweDlg.getByRole('button', { name: /^Sign$/ }).first().click();
 
       const win2a = await waitForSandboxAuthReady();
-      // Wait for the SIWE card to render inside real sandbox.avibe.bot!
-      await expect(win2a.locator('.any-site')).toHaveText('login.example.test', { timeout: 20_000 });
+      // If page's sandbox iframe is still locked, clear its Unlock step ("Continue") first, then inspect SIWE!
+      await advanceSandboxToReviewCard(win2a, '.any-site');
+      await expect(win2a.locator('.any-site')).toHaveText('login.example.test', { timeout: 10_000 });
       const sandbox2aInfo = await win2a.evaluate(() => ({
         site: document.querySelector('.any-site')?.textContent?.trim() ?? null,
         over: document.querySelector('.any-over')?.textContent?.trim() ?? null,
@@ -1179,13 +1213,14 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
       await expect(blindDlg.getByText('Raw hash: transfer details can’t be shown. Approve only requests you recognise.')).toBeVisible();
       const shot2bCard = await safeScreenshot(page, 'row2b-unrecognised-digest-card.png');
 
-      // 2B-1: Cancel the virtual passkey (isUserVerified = false) -> signs NOTHING, card stays open with clear text!
-      await setAllAuthenticatorsUserVerified(false);
+      // 2B-1: Reach the heavy-warning signing review card first, THEN set virtual passkey isUserVerified = false
+      // right before pressing "Sign anyway" so the signing UV prompt cancels cleanly (signs NOTHING, card retries!).
       const postsBeforeCancel = signPostCount;
       await blindDlg.getByRole('button', { name: /^Sign$/ }).first().click();
 
       const win2bCancel = await waitForSandboxAuthReady();
-      await expect(win2bCancel.locator('.any-heavy')).toBeVisible({ timeout: 20_000 });
+      await advanceSandboxToReviewCard(win2bCancel, '.any-heavy');
+      await expect(win2bCancel.locator('.any-heavy')).toBeVisible({ timeout: 10_000 });
       const sandbox2bHeavy = await win2bCancel.evaluate(() => ({
         kind: document.querySelector('.review-kind')?.textContent?.trim() ?? null,
         heavyLead: document.querySelector('.any-heavy-lead')?.textContent?.trim() ?? null,
@@ -1204,9 +1239,10 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
       expect(sandbox2bHeavy.cancelFirst).toBe(true);
       expect(sandbox2bHeavy.buttons).toContain('Sign anyway');
 
-      // Wait for 500ms anti-clickjacking hold, then click "Sign anyway" while virtual passkey rejects UV!
+      // Wait for 500ms anti-clickjacking hold, then disable UV on virtual passkey and click "Sign anyway"!
       const signAnywayCancelBtn = win2bCancel.getByRole('button', { name: /^Sign anyway$/ }).first();
       await expect(signAnywayCancelBtn).toBeEnabled({ timeout: 10_000 });
+      await setAllAuthenticatorsUserVerified(false);
       await signAnywayCancelBtn.click();
 
       // Wait for approval card to surface the cancelled error and re-enable Sign button.
@@ -1234,7 +1270,8 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
       await signBtnAfterCancel.click();
 
       const win2bRetry = await waitForSandboxAuthReady();
-      await expect(win2bRetry.locator('.any-heavy')).toBeVisible({ timeout: 20_000 });
+      await advanceSandboxToReviewCard(win2bRetry, '.any-heavy');
+      await expect(win2bRetry.locator('.any-heavy')).toBeVisible({ timeout: 10_000 });
       await clickSandboxConfirm(win2bRetry, /^Sign anyway$/, async () => !(await blindDlg.isVisible().catch(() => false)));
       await parkAuthWindow(authWin);
 
@@ -1314,7 +1351,8 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
       await rawDlg.getByRole('button', { name: /^Sign$/ }).first().click();
 
       const win2c = await waitForSandboxAuthReady();
-      await expect(win2c.locator('.any-heavy')).toBeVisible({ timeout: 20_000 });
+      await advanceSandboxToReviewCard(win2c, '.any-heavy');
+      await expect(win2c.locator('.any-heavy')).toBeVisible({ timeout: 10_000 });
       const sandbox2cHeavy = await win2c.evaluate(() => ({
         kind: document.querySelector('.review-kind')?.textContent?.trim() ?? null,
         heavyLead: document.querySelector('.any-heavy-lead')?.textContent?.trim() ?? null,
@@ -1421,6 +1459,8 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
     };
 
     try {
+      // Switch live instance language to Chinese BEFORE loading /vaults via proxy.
+      await ctrlPost(harness.ready.control_url, '/__control/set-language', { language: 'zh' });
       // Load /vaults cleanly in Chinese BEFORE any cut.
       await p3.goto(`${proxyBase}/vaults`, { waitUntil: 'domcontentloaded' });
       await expect(p3.getByRole('button', { name: /^添加密钥$/ }).first()).toBeVisible({ timeout: 25_000 });

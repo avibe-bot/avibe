@@ -12,6 +12,7 @@ Provides a loopback control server for:
 from __future__ import annotations
 
 import argparse
+import http.cookiejar as _cj
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -252,6 +253,32 @@ print(json.dumps({{'digest': digest, 'context': ctx}}, ensure_ascii=False))
             raise RuntimeError(f"build_p2wpkh_context failed: {sp.stderr}")
         return json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
+    def set_language(self, language: str) -> dict[str, Any]:
+        """Update the live Avibe instance language via POST /api/config (with CSRF cookie)."""
+        jar = _cj.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        with opener.open(f"{self.base_url}/api/config", timeout=15) as resp:
+            _ = resp.read()
+        csrf = ""
+        for cookie in jar:
+            if "csrf" in cookie.name.lower():
+                csrf = cookie.value
+                break
+        data = json.dumps({"language": language}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/api/config",
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": self.base_url,
+                "X-Vibe-CSRF-Token": csrf,
+            },
+        )
+        with opener.open(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return {"status": resp.status, "language": body.get("language", language)}
+
     def query_secret_public_key(self, name: str) -> dict[str, Any]:
         """Read ONLY the public_meta signing_public_key column from vault_secrets (never private material)."""
         db_path = self.avibe_home / "state" / "vibe.sqlite"
@@ -372,6 +399,11 @@ def main() -> int:
                 argv = [str(x) for x in (body.get("argv") or [])]
                 timeout = float(body.get("timeout", 45.0))
                 res = ctrl.run_cli(argv, timeout=timeout)
+                self._send(200, {"ok": True, **res})
+                return
+            if parsed.path == "/__control/set-language":
+                lang = str(body.get("language") or "en")
+                res = ctrl.set_language(lang)
                 self._send(200, {"ok": True, **res})
                 return
             if parsed.path == "/__control/build-p2wpkh-context":
