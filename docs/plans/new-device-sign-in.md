@@ -71,6 +71,12 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
   stream or the socket came by that key on the direct ingress; the same entry must say both, confirmed and that key. The
   road stays with the identity that was read on that connection, so whatever asks again later asks for the same one. A
   refusal writes nothing. Nothing records a road yet; without one every way counts, as before.
+  The sign-in keeps the same rule. The number a device is known by (its private cookie) is its number only on a request
+  that came by its road: by any other way it is as if none was brought, so the comer gets a fresh number and waits as a
+  new device. Under the write lock the sign-in asks again (`known_devices.counts_on`), and nothing is looked up, taken
+  over, dropped or written under such a number. A pass to a new address moves such a device only on its road, and no
+  other device onto its number. A sign-out that arrives by another way ends nothing: the browser's copy is cleared, the
+  device keeps its session and its standing.
 - **Notices** need no session, so they ask the same (`device_guard.reaches`): message text goes to confirmed devices only. An
   old subscription that names no device is silent until that device has been here again. Limit: the channel of an
   iPhone app that was linked before goes on; it carries alarms and reminders with their titles, and health requests, no

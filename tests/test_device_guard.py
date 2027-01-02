@@ -348,7 +348,7 @@ def test_a_session_that_an_older_version_gave_a_new_device_does_not_count(instal
         stranger.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
     assert not is_in(stranger) and is_in(his)
     config = remote_access.V2Config.load()
-    assert remote_access.parse_session_cookie(config, stranger._client.cookies.get(remote_access.SESSION_COOKIE_NAME)) is None, "nor for a stream or a socket"
+    assert remote_access.parse_session_cookie(config, stranger._client.cookies.get(remote_access.SESSION_COOKIE_NAME), road=None) is None, "nor for a stream or a socket"
     assert sign_in(monkeypatch, install, stranger).headers["Location"].startswith("/new-device/wait")
 
 

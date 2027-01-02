@@ -1014,7 +1014,7 @@ def test_registered_session_without_stored_authorization_record_ignores_inline_c
         "authorization_ref": identity["authorization_ref"],
         **_session_claims(install, role="owner"),
     })
-    assert remote_access.parse_session_cookie(install, inline_cookie) is None
+    assert remote_access.parse_session_cookie(install, inline_cookie, road=None) is None
     assert client(inline_cookie).get("/api/devices", base_url=ORIGIN).status_code == 401
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.scalar(

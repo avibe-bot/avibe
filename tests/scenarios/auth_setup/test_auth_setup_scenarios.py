@@ -876,7 +876,7 @@ def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, c
         ))
 
     def caller_env(subject, instance_id=None):
-        signed = remote_access.parse_session_cookie(cfg, login(cfg, subject, "owner"))
+        signed = remote_access.parse_session_cookie(cfg, login(cfg, subject, "owner"), road=None)
         actor = resource_access_service.current_resource_context(signed, is_remote=True)
         if instance_id is not None:
             actor = replace(actor, instance_id=instance_id)
@@ -974,7 +974,7 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     }
     monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
     cookie, viewer, did = phone(config, 'test-iphone')
-    signed = remote_access.parse_session_cookie(config, cookie)
+    signed = remote_access.parse_session_cookie(config, cookie, road=None)
     assert signed is not None and signed['sub'] == viewer[1] == subject
     actor = resource_access_service.current_resource_context(signed, is_remote=True)
     session_id = 'ses_mobile_synthetic'

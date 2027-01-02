@@ -2665,6 +2665,8 @@ def cloud_token_for_request(
     config: V2Config | None,
     cookie_value: str | None,
     scope: str = "asr",
+    *,
+    road: str | None,
 ) -> dict[str, Any] | None:
     """Mint a short-lived, subject-bound Cloud ASR token for a remote Member.
 
@@ -2679,7 +2681,7 @@ def cloud_token_for_request(
     if scope != "asr":
         return None
     config = config or V2Config.load()
-    identity = parse_session_identity(config, cookie_value)
+    identity = parse_session_identity(config, cookie_value, road=road)
     if identity is None:
         return None
     resolution = resolve_current_authorization(config, identity)
@@ -8875,10 +8877,12 @@ def make_session_cookie(
     owner_signed_out: Mapping[str, Any] | None = None,
     browser: str | None = None,
     origin: Any = None,
+    road: str | None = None,
 ) -> str:
     """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
     browser already holds; the new one takes over its device row and it is signed out. ``browser`` is
-    the private cookie this browser carries, ``origin`` from where it came (``storage.known_devices``)."""
+    the private cookie this browser carries, ``origin`` from where it came (``storage.known_devices``),
+    ``road`` the transport key the sign-in came by, None by any other way."""
     cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
@@ -8929,7 +8933,7 @@ def make_session_cookie(
     cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
-                            previous=previous, owner_signed_out=owner_signed_out, browser=browser, origin=origin)
+                            previous=previous, owner_signed_out=owner_signed_out, browser=browser, origin=origin, road=road)
     return cookie
 
 
@@ -8945,7 +8949,8 @@ class NewDeviceWaits(Exception):
 
 
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
-                            account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
+                            account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None,
+                            road=None):
     from vibe.account_session_revoke import credential_scope
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
@@ -8963,7 +8968,7 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
         epoch=epoch if account_session_ref else None, reference=account_session_ref, proof_generation=generation,
         account_enroll_before=account_enroll_before, previous=previous,
         owner_signed_out=owner_signed_out, browser=browser, origin=origin,
-        notify_epoch=notify_epoch,
+        notify_epoch=notify_epoch, road=road,
     )
     if browser:
         from vibe.new_device_notices import notify_committed as new_device_committed
@@ -10136,18 +10141,19 @@ def renew_session_cookie(
     return _encode_session_cookie(cloud.signing_secret, identity)
 
 
-def parse_session_cookie(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:
-    """Compatibility wrapper returning only a currently authorized session."""
+def parse_session_cookie(config: V2Config, cookie_value: str | None, *, road: str | None) -> dict[str, Any] | None:
+    """Compatibility wrapper returning only a currently authorized session. ``road`` as for ``parse_session_identity``:
+    whoever reads a cookie says by which transport key it came, or None."""
 
-    identity = parse_session_identity(config, cookie_value)
+    identity = parse_session_identity(config, cookie_value, road=road)
     if identity is None:
         return None
     result = resolve_current_authorization(config, identity)
     return result.payload if result.current else None
 
 
-def validate_session_cookie(config: V2Config, cookie_value: str | None) -> bool:
-    return parse_session_cookie(config, cookie_value) is not None
+def validate_session_cookie(config: V2Config, cookie_value: str | None, *, road: str | None) -> bool:
+    return parse_session_cookie(config, cookie_value, road=road) is not None
 
 
 def session_needs_renewal(

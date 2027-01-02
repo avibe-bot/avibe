@@ -62,6 +62,12 @@ def drop(conn, key: str) -> None:
     conn.execute(known.delete().where(known.c.key == key))
 
 
+def counts_on(conn, browser: str, road: str | None) -> bool:
+    """Whether the number a browser shows is its own on this road. Where an entry with a road of its own carries the
+    number, it is that device's only there: by any other way it says nothing, and whoever shows it is a new device."""
+    return set(conn.scalars(select(known.c.road).where(known.c.browser == browser, known.c.road.is_not(None)))) <= {road}
+
+
 def held_by(conn, binding: str, subject: str, browser: str) -> str | None:
     """The session this browser holds as far as we know. It has room for one: the next sign-in takes it over."""
     return conn.scalar(select(known.c.session_id).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser))
@@ -171,11 +177,11 @@ def recorded(conn, session_id: str) -> bool:
     return conn.scalar(select(known.c.key).where(known.c.session_id == session_id, known.c.browser.is_not(None)).limit(1)) is not None
 
 
-def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str, now: int) -> None:
+def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str, now: int, road: str | None) -> None:
     """A device that was signed in before devices were remembered. Nobody is told about it, and it gets no first coming."""
     row = conn.execute(select(sessions).where(sessions.c.session_id == session_id, sessions.c.binding == binding,
                                               sessions.c.subject == subject, sessions.c.expires_at > now)).mappings().first()
-    if row is None or recorded(conn, session_id):
+    if row is None or recorded(conn, session_id) or not counts_on(conn, browser, road):
         return
     current = {name: row[name] for name in ("session_id", "device_id", "kind", "display_name", "email")}
     # The switch wrote this device down by its session alone: now its browser is there.
@@ -202,10 +208,14 @@ def of_session(conn, session_id: str):
     return tuple(row) if row else None
 
 
-def move(conn, *, binding: str, key: str, from_browser: str, to_browser: str, now: int) -> bool:
-    """The same device under another cookie, once: the pass names the cookie it leaves, and that one is gone afterwards."""
+def move(conn, *, binding: str, key: str, from_browser: str, to_browser: str, now: int, road: str | None) -> bool:
+    """The same device under another cookie, once: the pass names the cookie it leaves, and that one is gone afterwards.
+
+    A device with a road of its own is moved only by a request that came there, and takes no such device's cookie."""
     row = conn.execute(select(known).where(known.c.key == key, known.c.binding == binding)).mappings().first()
     if row is None or row["browser"] != from_browser or not still_known(conn, {**row, "session_id": None}, now):
+        return False
+    if row["road"] not in (None, road) or not counts_on(conn, to_browser, road):
         return False
     other = conn.execute(select(known.c.key, known.c.session_id, known.c.road).where(
         known.c.binding == binding, known.c.subject == row["subject"], known.c.browser == to_browser, known.c.key != key)).first()
@@ -246,7 +256,8 @@ def continues(conn, session_id: str, now: int) -> list[Mapping[str, Any]] | None
     earlier = conn.execute(select(known).where(
         known.c.binding == row["binding"], known.c.subject == row["subject"], known.c.device_id == row["device_id"],
         known.c.kind == "desktop_app", known.c.key != row["key"]).order_by(known.c.last_seen.desc())).mappings().all()
-    earlier = [each for each in earlier if still_known(conn, each, now)]
+    # One with a road of its own is another device as far as this goes: it is neither carried on here nor dropped.
+    earlier = [each for each in earlier if each["road"] is None and still_known(conn, each, now)]
     if not earlier:
         # A run from before devices were remembered: its session is still in the list, and nobody ever wrote down whose it is.
         since = [run["signed_in_at"] for run in runs if not conn.scalar(select(exists().where(known.c.session_id == run["session_id"])))]

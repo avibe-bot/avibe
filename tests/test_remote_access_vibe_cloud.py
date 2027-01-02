@@ -386,8 +386,8 @@ def test_session_cookie_roundtrip() -> None:
 
     cookie = _session_cookie(config)
 
-    assert remote_access.validate_session_cookie(config, cookie) is True
-    assert remote_access.validate_session_cookie(config, cookie + "x") is False
+    assert remote_access.validate_session_cookie(config, cookie, road=None) is True
+    assert remote_access.validate_session_cookie(config, cookie + "x", road=None) is False
 
 
 def test_background_push_inbox_read_does_not_renew_remote_cookie(monkeypatch):
@@ -439,14 +439,14 @@ def test_session_cookie_rejects_empty_session_secret() -> None:
     config = _config()
     config.remote_access.vibe_cloud.session_secret = ""
 
-    assert remote_access.validate_session_cookie(config, "payload.signature") is False
+    assert remote_access.validate_session_cookie(config, "payload.signature", road=None) is False
 
 
 def test_parse_session_cookie_returns_payload_for_fresh_token() -> None:
     config = _config()
     cookie = _session_cookie(config)
 
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
 
     assert payload is not None
     assert payload["email"] == "alex@example.com"
@@ -477,7 +477,7 @@ def test_parse_session_cookie_rejects_legacy_roleless_payload(monkeypatch) -> No
     payload_text = urllib.parse.quote(json.dumps(payload, separators=(",", ":")), safe="")
     signature = remote_access._session_signature(config.remote_access.vibe_cloud.session_secret, payload_text)
 
-    assert remote_access.parse_session_cookie(config, f"{payload_text}.{signature}") is None
+    assert remote_access.parse_session_cookie(config, f"{payload_text}.{signature}", road=None) is None
 
 
 def test_session_claims_reject_missing_or_unknown_instance_role() -> None:
@@ -515,7 +515,7 @@ def test_session_cookie_persists_validated_organization_claims() -> None:
         },
     )
 
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
 
     assert payload is not None
     assert payload["vibe_organization_id"] == "org-1"
@@ -629,7 +629,7 @@ def test_exchange_oauth_code_returns_claims_safe_for_the_local_session(monkeypat
         result["claims"]["sub"],
         session_claims=result["session_claims"],
     )
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
 
     assert result["claims"]["vibe_instance_role"] == issued_role
     assert result["session_claims"] == {
@@ -650,7 +650,7 @@ def test_parse_session_cookie_rejects_tampered_signature() -> None:
     config = _config()
     cookie = _session_cookie(config)
 
-    assert remote_access.parse_session_cookie(config, cookie + "x") is None
+    assert remote_access.parse_session_cookie(config, cookie + "x", road=None) is None
 
 
 def test_organization_session_cookie_uses_server_side_claims_for_large_memberships() -> None:
@@ -674,7 +674,7 @@ def test_organization_session_cookie_uses_server_side_claims_for_large_membershi
 
     assert len(cookie.encode("ascii")) <= remote_access.SESSION_COOKIE_MAX_VALUE_BYTES
     assert group_ids[0] not in cookie
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
     assert payload is not None
     assert payload["vibe_group_ids"] == group_ids
 
@@ -684,7 +684,7 @@ def test_organization_session_cookie_uses_server_side_claims_for_large_membershi
             select(func.count()).select_from(remote_access_authorizations)
         ).scalar_one() == 1
         conn.execute(remote_access_authorizations.delete())
-    assert remote_access.parse_session_cookie(config, cookie) is None
+    assert remote_access.parse_session_cookie(config, cookie, road=None) is None
 
 
 def test_parse_session_cookie_rejects_unregistered_inline_claims_cookie() -> None:
@@ -713,7 +713,7 @@ def test_parse_session_cookie_rejects_unregistered_inline_claims_cookie() -> Non
     )
 
     assert remote_access.parse_session_identity(config, cookie) is None
-    assert remote_access.parse_session_cookie(config, cookie) is None
+    assert remote_access.parse_session_cookie(config, cookie, road=None) is None
     with pytest.raises(ValueError, match="session_authorization_reference_required"):
         remote_access.renew_session_cookie(config, inline_payload)
     with create_sqlite_engine().connect() as conn:
@@ -3805,7 +3805,7 @@ def test_cloud_token_for_request_mints_for_authorized_remote_asr(
 
     monkeypatch.setattr(remote_access, "_json_request", fake_json_request)
 
-    token = remote_access.cloud_token_for_request(config, cookie)
+    token = remote_access.cloud_token_for_request(config, cookie, road=None)
 
     assert token is not None
     assert token["base_url"] == "https://avibe.bot"
@@ -3843,7 +3843,7 @@ def test_cloud_token_relays_only_bounded_string_capabilities(
         minted["capabilities"] = declared
     monkeypatch.setattr(remote_access, "_json_request", lambda *a, **k: minted)
 
-    token = remote_access.cloud_token_for_request(config, cookie)
+    token = remote_access.cloud_token_for_request(config, cookie, road=None)
 
     assert token is not None
     assert token["capabilities"] == relayed
@@ -3862,7 +3862,7 @@ def test_cloud_token_for_request_rejects_non_asr_scope(monkeypatch) -> None:
 
     monkeypatch.setattr(remote_access, "_json_request", fake_json_request)
 
-    assert remote_access.cloud_token_for_request(config, cookie, scope="future") is None
+    assert remote_access.cloud_token_for_request(config, cookie, scope="future", road=None) is None
     assert called is False
 
 
@@ -3872,8 +3872,8 @@ def test_cloud_token_for_request_returns_none_without_valid_session(monkeypatch)
         remote_access, "_json_request", lambda *a, **k: {"access_token": "x", "expires_in": 1}
     )
 
-    assert remote_access.cloud_token_for_request(config, None) is None
-    assert remote_access.cloud_token_for_request(config, "bogus.cookie") is None
+    assert remote_access.cloud_token_for_request(config, None, road=None) is None
+    assert remote_access.cloud_token_for_request(config, "bogus.cookie", road=None) is None
 
 
 def test_cloud_token_for_request_uses_shared_personal_authorization_policy(monkeypatch) -> None:
@@ -3895,7 +3895,7 @@ def test_cloud_token_for_request_uses_shared_personal_authorization_policy(monke
         lambda payload: True,
     )
 
-    assert remote_access.cloud_token_for_request(config, cookie) is not None
+    assert remote_access.cloud_token_for_request(config, cookie, road=None) is not None
     assert called is True
 
 
@@ -3912,7 +3912,7 @@ def test_cloud_token_for_request_requires_editor_role(monkeypatch) -> None:
 
     monkeypatch.setattr(remote_access, "_json_request", fake_json_request)
 
-    assert remote_access.cloud_token_for_request(config, cookie) is None
+    assert remote_access.cloud_token_for_request(config, cookie, road=None) is None
     assert called is False
 
 

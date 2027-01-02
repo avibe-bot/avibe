@@ -2220,9 +2220,30 @@ def _oauth_device_hash(secret: str, device_id: str) -> str:
     return hmac.new(secret.encode("utf-8"), f"device:{device_id}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def _oauth_device_id() -> str:
-    """The caller's stable per-browser binding id from its device cookie (or None)."""
+def _brought_device_id() -> str:
+    """What the device cookie says, unasked. It proves no browser: only ``_oauth_device_id`` does."""
     return getattr(g, "device_id_here", None) or request.cookies.get(REMOTE_OAUTH_DEVICE_COOKIE_NAME) or ""
+
+
+def _oauth_device_id() -> str:
+    """The caller's stable per-browser binding id from its device cookie (or "").
+
+    The number of a device that has a road of its own is its number only on a request that came by that transport key.
+    By any other way it is as if none was brought: the caller is a new device and gets a fresh one. A store that does
+    not answer raises: it has not said whose the number is."""
+    brought = _brought_device_id()
+    if not brought or brought == getattr(g, "device_id_here", None):
+        return brought
+    asked = getattr(g, "device_id_asked", None)
+    if asked is None or asked[0] != brought:
+        from storage import known_devices
+        from storage.db import get_cached_sqlite_engine
+        from storage.importer import ensure_sqlite_state
+
+        ensure_sqlite_state()
+        with get_cached_sqlite_engine().connect() as conn:
+            asked = g.device_id_asked = (brought, known_devices.counts_on(conn, known_devices.browser_hash(brought), _request_road()))
+    return brought if asked[1] else ""
 
 
 def _new_device_id(cloud, number: str | None = None) -> str:
@@ -2289,7 +2310,7 @@ def _use_device_pass(config: V2Config, value: str) -> None:
             expected = _device_pass(cloud.signing_secret, (match[1], browser), int(match[2]))
             if hmac.compare_digest(value, expected) and known_devices.move(
                     conn, binding=remote_access.device_binding(config), key=match[1], from_browser=browser,
-                    to_browser=known_devices.browser_hash(token), now=now):
+                    to_browser=known_devices.browser_hash(token), now=now, road=_request_road()):
                 g.device_id_here = token
     except (OSError, SQLAlchemyError):
         logger.warning("a device could not be carried to the new address")  # It signs in as a new one.
@@ -2468,7 +2489,7 @@ def _redirect_to_vibe_cloud_login(
         proves = True
     except (OSError, SQLAlchemyError):
         # Nothing is entered here, and it is asked again at the return. Until then it proves no browser to the handshake store.
-        device_id, proves = _oauth_device_id(), False
+        device_id, proves = _brought_device_id(), False
     device_hash = _oauth_device_hash(cloud.signing_secret, device_id)
     # Persist the handshake server-side keyed by the state id, so the callback can
     # recover the PKCE secrets by the signed URL state even when the cookie desyncs
@@ -2586,7 +2607,7 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
                 if not try_reserve_write_lock(conn):
                     return  # Somebody is writing. This request does not wait for that; the next one asks again.
                 known_devices.take_over(conn, binding=binding, subject=str(identity["sub"]), session_id=sid,
-                                        browser=known_devices.browser_hash(token), now=int(time.time()))
+                                        browser=known_devices.browser_hash(token), now=int(time.time()), road=_request_road())
                 conn.commit()
     except (OSError, SQLAlchemyError):
         logger.warning("a signed-in device could not be remembered yet")
@@ -11191,6 +11212,7 @@ def remote_access_auth_callback():
                 config, request.cookies.get(remote_access.SESSION_COOKIE_NAME)),
             browser=device_id,
             origin=_sign_in_origin(),
+            road=_request_road(),
         )
     except remote_access.NewDeviceWaits:
         # Written down, and no session: this browser gets a page that says so, until somebody confirms it.
@@ -13147,6 +13169,19 @@ def remote_access_logout():
         else None
     )
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
+    if identity is not None:
+        # A session that does not count here for its road alone ends nothing here either: the device it belongs
+        # to keeps its session and its standing. This browser's copy is cleared below, as for anybody.
+        from sqlalchemy.exc import SQLAlchemyError
+        from storage import device_guard
+        from storage.db import get_cached_sqlite_engine
+
+        try:
+            with get_cached_sqlite_engine().connect() as conn:
+                if device_guard.on_another_road(conn, identity["browser_session_id"], _request_road()):
+                    identity = proof = None
+        except (OSError, SQLAlchemyError):
+            identity, proof, revocation_recorded = None, None, False  # Not known whose it is: nothing is ended, and it says so.
     deferred = False
     signed_in = False
     go = None

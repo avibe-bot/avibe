@@ -1698,7 +1698,7 @@ def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path
     config = _paired_config(tmp_path)
     cookie = _organization_cookie(config)
     identity = remote_access.parse_session_identity(config, cookie)
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
     assert identity is not None
     assert payload is not None
     from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
@@ -1764,7 +1764,7 @@ def test_session_cookie_without_browser_session_id_or_reference_is_rejected(tmp_
             trimmed,
         )
         assert remote_access.parse_session_identity(config, trimmed_cookie) is None
-        assert remote_access.parse_session_cookie(config, trimmed_cookie) is None
+        assert remote_access.parse_session_cookie(config, trimmed_cookie, road=None) is None
         client = app.test_client()
         client.set_cookie(remote_access.SESSION_COOKIE_NAME, trimmed_cookie, domain="alex.avibe.bot")
         assert client.get("/api/session", base_url="https://alex.avibe.bot").get_json()["authenticated"] is False
@@ -2227,7 +2227,7 @@ def test_revision_advance_revokes_active_editor_http_session(
         _personal_cookie(config, role="member", source="email")
         if hosted_change == "personal_email_removal" else _organization_cookie(config)
     )
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
     assert payload is not None
     assert context_from_session_payload(payload).can_chat is True
 
@@ -2329,7 +2329,7 @@ def test_revision_snapshot_expiry_and_renewal_fail_closed(monkeypatch, tmp_path)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _paired_config(tmp_path)
     cookie = _organization_cookie(config)
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
     assert payload is not None
 
     remote_access._replace_authorization_revision(config, 42)
@@ -2361,7 +2361,7 @@ def test_workbench_and_show_sse_end_after_revision_change(monkeypatch, tmp_path)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _paired_config(tmp_path)
     cookie = _organization_cookie(config)
-    payload = remote_access.parse_session_cookie(config, cookie)
+    payload = remote_access.parse_session_cookie(config, cookie, road=None)
     identity = remote_access.parse_session_identity(config, cookie)
     assert payload is not None
     assert identity is not None
@@ -2573,7 +2573,7 @@ async def test_personal_guest_terminal_rechecks_access_before_handoff(
     assert ended == [state]
     assert websocket.calls == [("accept", None), ("close", code)]
     if state == "changed":
-        viewer = remote_access.parse_session_cookie(config, cookie)
+        viewer = remote_access.parse_session_cookie(config, cookie, road=None)
         assert viewer["vibe_instance_role"] == "viewer"
         retry = _remote_terminal_socket(monkeypatch, cookie)
         await ui_server.terminal_websocket(retry, "test")
