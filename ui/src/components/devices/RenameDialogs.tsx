@@ -2,6 +2,7 @@
 // The old name stops working at once and is kept for this account until the day avibe.bot gives;
 // afterwards anyone may claim it. Renaming clears what it can by itself and says plainly what it
 // cannot reach: the list never claims that everything is clean. A view: props only.
+import { useState } from 'react';
 import { Check, Globe, Laptop, LoaderCircle, Monitor, MonitorSmartphone, RotateCcw, Smartphone, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -174,7 +175,8 @@ export function RenameDialogs({ host, rename, address, devices, onHostComputer =
   actions: RenameActions;
 }) {
   const { t, i18n } = useTranslation();
-  const clockMs = now ?? Date.now();
+  const [mountNow] = useState(() => Date.now());
+  const clockMs = now ?? mountNow;
   const close = (open: boolean) => { if (!open) actions.onRenameClose?.(); };
   if (rename.step === 'cleanup') {
     return (

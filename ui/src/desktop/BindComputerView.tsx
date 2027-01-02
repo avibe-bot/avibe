@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useState, type ReactNode } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { Check, Laptop, LoaderCircle, TriangleAlert } from 'lucide-react';
 
@@ -229,6 +229,7 @@ export function BindDialog(props: BindDialogProps) {
 
 function BindDialogBody({ signIn, onElsewhere, onUpgrade, restartable = true, onCheckAgain, onSignInOther, step, account, busy = false, onNameChange, onPick, onConfirm, onSendCode, onCodeChange, onSubmitCode, onBeginSetup, onSavedCodes, onFactorStep, onPasskey, onRestart, onRecover, onUpdates, onClose }: BindDialogProps) {
   const { t, i18n } = useTranslation();
+  const [mountNow] = useState(() => Date.now());
   const language = i18n.resolvedLanguage ?? i18n.language;
 
   if (step.kind === 'signIn') {
@@ -274,7 +275,7 @@ function BindDialogBody({ signIn, onElsewhere, onUpgrade, restartable = true, on
     const typed = step.kind === 'name' || step.kind === 'limit' ? step.name : '';
     const held = (step.kind === 'name' ? step.held ?? [] : step.kind === 'limit' ? step.eligible : []).filter((each) => each.prefix !== typed);
     const at = step.kind === 'limit' && step.earliest ? Date.parse(step.earliest) : NaN;
-    const date = Number.isFinite(at) && at > Date.now() ? new Intl.DateTimeFormat(language, { month: 'short', day: 'numeric' }).format(at) : null;
+    const date = Number.isFinite(at) && at > mountNow ? new Intl.DateTimeFormat(language, { month: 'short', day: 'numeric' }).format(at) : null;
     return <>
       {title(step.kind === 'existing' ? t('desktopAccount.bind.existingTitle') : t('desktopAccount.bind.title'))}
       {changed ? <p role="status" className="mb-4 flex items-start gap-2 text-sm"><Check className="mt-0.5 size-4 shrink-0 text-mint-ink" />{changed.length

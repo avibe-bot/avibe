@@ -83,13 +83,25 @@ const preferenceOf = (choice: NativeDirectChoice): DirectPreference => ({
 });
 
 type Preview = RenamePreview & { name: string };
-const MemoConnectionPageView = memo(function MemoConnectionPageView({
-  timeDisplayKey: _timeDisplayKey,
-  ...props
-}: ConnectionPageViewProps & { timeDisplayKey: string }) {
-  void _timeDisplayKey;
-  return <ConnectionPageView {...props} />;
-});
+const MemoConnectionPageView = memo(
+  function MemoConnectionPageView({
+    timeDisplayKey: _timeDisplayKey,
+    ...props
+  }: ConnectionPageViewProps & { timeDisplayKey: string }) {
+    void _timeDisplayKey;
+    return <ConnectionPageView {...props} />;
+  },
+  (prev, next) => {
+    const keys = Object.keys(next) as Array<keyof typeof next>;
+    if (keys.length !== Object.keys(prev).length) return false;
+    for (const key of keys) {
+      // Raw `now` ticks are gated by `timeDisplayKey` (local midnight + past-due releaseAt crossings).
+      if (key === 'now') continue;
+      if (!Object.is(prev[key], next[key])) return false;
+    }
+    return true;
+  },
+);
 
 export function ConnectionPage() {
   const { t, i18n } = useTranslation();
@@ -1041,7 +1053,17 @@ export function ConnectionPage() {
     openLinkInNewContext(`${window.location.origin}${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`, 'noopener,noreferrer');
   }, []);
 
-  const timeDisplayKey = useMemo(() => computeConnectionTimeDisplayKey(now), [now]);
+  const timeDisplayKey = useMemo(() => {
+    const releaseDates = [
+      ...(addressProp?.retired.map((each) => each.releaseAt) ?? []),
+      addressProp?.operation?.error?.code === 'name_holding_limit_reached' ? addressProp.operation.error.earliestReleaseAt : undefined,
+      renameShown && 'refusal' in renameShown && renameShown.refusal?.code === 'name_holding_limit_reached'
+        ? renameShown.refusal.earliestReleaseAt
+        : undefined,
+    ];
+    const pastMask = releaseDates.map((iso) => (iso && Date.parse(iso) <= now ? '1' : '0')).join('');
+    return `${computeConnectionTimeDisplayKey(now)}|${pastMask}`;
+  }, [addressProp, now, renameShown]);
 
   return (
     <MemoConnectionPageView

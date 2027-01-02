@@ -7,7 +7,7 @@
 // are ordinary switches, refused with one sentence when the change could cut the person off. Last,
 // for the owner: the domain, its rename, and binding remote access again.
 // A view: props only. `ConnectionPage` reads the APIs and passes handlers.
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Check, CircleHelp, History, LoaderCircle, Stethoscope, TriangleAlert, Undo2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -341,7 +341,8 @@ export function ConnectionPageView({
   rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, damagedSignIn, rebindBusy, ...actions
 }: ConnectionPageViewProps) {
   const { t, i18n } = useTranslation();
-  const clockMs = now ?? Date.now();
+  const [mountNow] = useState(() => Date.now());
+  const clockMs = now ?? mountNow;
   const unbindBusy = unbind?.state === 'unbinding' || unbind?.state === 'needsRepair';
   const damagedRebind = rebind?.state === 'damaged';
   // While an unbinding runs or is left for this computer to sort out, the tunnel's own settings and
