@@ -18631,6 +18631,10 @@ def build_parser(*, account_browser: bool = False):
     vault_edit_parser.add_argument("--metadata-json", help="Inline JSON object with description, tags, and/or policy")
     _add_json_noop(vault_edit_parser)
 
+    source_bulk_help = (
+        "From 1Password: --tag/--skill give NAME (the entry's value), --env-from USERNAME, PASSWORD, "
+        "CREDENTIAL, HOSTNAME, PORT, DATABASE, URL; other fields are ONEPW_<NAME>_<FIELD>."
+    )
     vault_run_parser = vault_subparsers.add_parser(
         "run",
         help="Run a command with secrets injected into its environment",
@@ -18639,7 +18643,7 @@ def build_parser(*, account_browser: bool = False):
             "does not print values itself, but the command's own stdout/stderr passes through; "
             "avoid commands that print env vars, config, or secret-bearing errors."
         ),
-        epilog="Example: vibe vault run --env OPENAI_API_KEY --tag deploy --skill github-release -- python sync.py",
+        epilog=source_bulk_help + "\nExample: vibe vault run --env OPENAI_API_KEY --tag deploy --skill github-release -- python sync.py",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe vault run --help",
     )
@@ -18649,19 +18653,14 @@ def build_parser(*, account_browser: bool = False):
         metavar="NAME[,N2]|LOCAL=NAME",
         help="Inject secret NAME or NAME.field as env var NAME (NAME.field defaults to NAME_FIELD; LOCAL=NAME[.field] to rename; comma-separates several). Repeatable.",
     )
-    source_env_from_help = (
-        " For an entry from 1Password, only username, password, credential, hostname, port, database and url come under "
-        "their own names; every other field comes as ONEPW_<NAME>_<FIELD>. To name a variable yourself: --env LOCAL=NAME.field."
-    )
-    source_tag_help = " For an entry from 1Password, its own value comes as NAME; every other field of it comes as ONEPW_<NAME>_<FIELD>."
     vault_run_parser.add_argument(
         "--env-from",
         action="append",
         metavar="NAME[,N2]",
-        help="Expand every field of multi-field secret NAME directly as uppercase env vars (e.g. database_url -> DATABASE_URL, no secret-name prefix). Repeatable." + source_env_from_help,
+        help="Expand every field of multi-field secret NAME directly as uppercase env vars (e.g. database_url -> DATABASE_URL, no secret-name prefix). Repeatable.",
     )
-    vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable." + source_tag_help)
-    vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable." + source_tag_help)
+    vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable.")
+    vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
     vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
                                   help="Require the selected temporary record from this fulfilled request (repeatable)")
     vault_run_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
@@ -18846,6 +18845,7 @@ def build_parser(*, account_browser: bool = False):
             "Advanced/not recommended: render secrets into a file for tools that read config files. "
             "The value lands on disk; prefer 'run' (env-only) where possible."
         ),
+        epilog=source_bulk_help,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe vault inject --help",
     )
@@ -18864,10 +18864,10 @@ def build_parser(*, account_browser: bool = False):
         "--env-from",
         action="append",
         metavar="NAME[,N2]",
-        help="Expand every field of multi-field secret NAME directly as uppercase keys (no secret-name prefix). Repeatable." + source_env_from_help,
+        help="Expand every field of multi-field secret NAME directly as uppercase keys (no secret-name prefix). Repeatable.",
     )
-    vault_inject_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable records from secrets with this tag. Repeatable." + source_tag_help)
-    vault_inject_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable." + source_tag_help)
+    vault_inject_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable records from secrets with this tag. Repeatable.")
+    vault_inject_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
     vault_inject_parser.add_argument("--out", required=True, metavar="FILE", help="Output file (written 0600)")
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
     vault_inject_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")

@@ -11,9 +11,9 @@ from typing import Any, Callable
 from sqlalchemy import case, func, select
 from sqlalchemy.engine import Engine
 
+from core.citations import clean_title
 from storage import vault_crypto, vault_service as vs, vault_sources as store
 from storage.models import state_meta, vault_secrets, vault_sources as accounts, vault_source_vaults as vaults
-from vibe import api
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError, KEYCHAIN_AUTHORIZATION_REQUIRED_CODE
 
 log = logging.getLogger(__name__)
@@ -35,6 +35,8 @@ def _id(sid: Any) -> str:
 
 
 def _available() -> None:
+    # Local list/search must stay independent of the server and agent manager.
+    from vibe import api
     _require(api.avault_supports_onepassword(), "helper_unavailable")
 
 
@@ -56,6 +58,7 @@ def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
 
 def _exchange_once(engine: Engine, ids: set[str], payload: dict) -> dict:
     """Meter each frame before unwrapping it. Never forward provider text."""
+    from vibe import api
     _available()
     manager = api._avault_agent_manager()
     try:
@@ -130,8 +133,16 @@ def _require_current_sources(engine: Engine, payload: dict) -> set[str]:
 
 def deliver(payload: dict) -> dict:
     """Send only after ordinary Standard policy and grant checks. No standalone fallback."""
+    from vibe import api
     engine = api._vault_engine()
     return _exchange(engine, _require_current_sources(engine, payload), payload)
+
+
+def _read_title(row: dict) -> None:
+    # Shared-vault labels reach approval cards. Clean before naming or storing,
+    # never altering the opaque ids used for access and delivery.
+    _require(isinstance(row.get("title"), str))
+    row["title"] = clean_title(row["title"])
 
 
 def _remote_rows(rows: Any, *, field: bool = False) -> list[dict]:
@@ -148,9 +159,11 @@ def _remote_rows(rows: Any, *, field: bool = False) -> list[dict]:
 
 def _listing(engine: Engine, sealed: dict, vid: str) -> dict:
     data = _exchange(engine, {sealed["source"]}, {"type": "source.list", "envelope": sealed, "vault_id": vid})
-    _require(_number(data.get("content_version")) and isinstance(data.get("title"), str))
+    _require(_number(data.get("content_version")))
+    _read_title(data)
     for entry in _remote_rows(data.get("entries")):
-        _require(all(isinstance(entry.get(k), str) for k in ("title", "category", "updated")) and entry["updated"])
+        _read_title(entry)
+        _require(all(isinstance(entry.get(k), str) for k in ("category", "updated")) and entry["updated"])
         _require(isinstance(entry.get("hosts"), list) and all(isinstance(h, str) for h in entry["hosts"]))
     return data
 
@@ -169,6 +182,7 @@ def _target(data: dict) -> tuple[str, str | None]:
 
 
 def challenge(engine: Engine, data: dict, *, user_context: Any, binding: str) -> dict:
+    from vibe import api
     vs.require_instance_owner_access(user_context=user_context)
     sid, old = _target(data)
     _require(binding and not set(data) - {"source_id", "replace_source_id"})
@@ -294,6 +308,7 @@ def _look(engine: Engine, sid: str, reason: str) -> None:
             if conn.execute(accounts.update().where(where).values(last_code=None, retry_until=None, look_id=None)).rowcount and changes:
                 store.reconcile(conn, sid, changes)
     except Exception as exc:
+        from vibe import api
         code = exc.code if isinstance(exc, SourceError) else "failed"
         if isinstance(exc, api.AvaultAuthorizationRequiredError):
             code = "avault_authorization_required"
@@ -376,13 +391,13 @@ def prepare(engine: Engine, refs: list[str], *, tags: list[str] | None = None, u
             if not store.is_source(before) or store.fields_known(meta):
                 continue
             sealed = store.envelope(conn, meta["source_id"])
-        if opening and not vs.resolve_resource_access_context(user_context).is_instance_owner:
-            with engine.begin() as conn:
-                _require(store.begin_look(conn, meta["source_id"], "item"), "limit")
+            if opening and not vs.resolve_resource_access_context(user_context).is_instance_owner:
+                _require(conn.scalar(store.automatic_budget_available(meta["source_id"])), "member_limit")
         result = _exchange(engine, {meta["source_id"]}, dict(type="source.item", envelope=sealed,
                            vault_id=meta["vault_id"], item_id=meta["item_id"]))
         fields = _remote_rows(result.get("fields"), field=True)
         for f in fields:
-            _require(isinstance(f.get("title"), str) and isinstance(f.get("type"), str) and type(f.get("empty")) is bool)
+            _read_title(f)
+            _require(isinstance(f.get("type"), str) and type(f.get("empty")) is bool)
         with engine.begin() as conn:
             store.store_fields(conn, before, fields)

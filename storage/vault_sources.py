@@ -33,7 +33,7 @@ SOURCE_ID = re.compile(r"[0-9a-f]{32}")
 REMOTE_ID = re.compile(r"[a-z0-9]{26}")
 FIELD = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CODES = frozenset({
-    "unreachable", "limit", "busy", "memory_limit", "token_refused", "revoked", "vault_gone", "too_many_vaults",
+    "unreachable", "limit", "member_limit", "busy", "memory_limit", "token_refused", "revoked", "vault_gone", "too_many_vaults",
     "not_found", "too_large", "failed", "agent_required", "helper_unavailable", "cannot_open", "wrong_kind",
 })
 
@@ -260,21 +260,23 @@ def record_cost(conn: Connection, source_id: str, amount: int) -> None:
         index_elements=[counts.c.source_id, counts.c.utc_hour], set_={"requests": counts.c.requests + amount}))
 
 
+def automatic_budget_available(source_id: str):
+    hour = int(time.time()) // 3600
+    return select(func.coalesce(func.sum(counts.c.requests), 0) < AUTOMATIC_BUDGET).where(
+        counts.c.source_id == source_id, counts.c.utc_hour > hour - 24)
+
+
 def begin_look(conn: Connection, source_id: str, reason: str) -> str | None:
+    """Reserve a directory refresh. Opening individual entries never moves its clock."""
     now = int(time.time())
     c = accounts.c
     where = c.source_id == source_id
     if reason != "manual":
         cutoff = now - (PAGE_SECONDS if reason == "page" else MISS_SECONDS)
-        spent = select(func.coalesce(func.sum(counts.c.requests), 0)).where(
-            counts.c.source_id == source_id, counts.c.utc_hour > now // 3600 - 24).scalar_subquery()
-        where &= (c.last_look <= cutoff) & (spent < AUTOMATIC_BUDGET)
+        where &= (c.last_look <= cutoff) & automatic_budget_available(source_id).scalar_subquery()
     # Atomic across CLI, web and controller. A slow old response must not roll a newer look back.
     look = uuid.uuid4().hex
-    values = {"last_look": now}
-    if reason != "item":
-        values["look_id"] = look
-    changed = conn.execute(accounts.update().where(where).values(**values))
+    changed = conn.execute(accounts.update().where(where).values(last_look=now, look_id=look))
     return look if changed.rowcount else None
 
 

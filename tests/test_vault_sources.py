@@ -11,7 +11,9 @@ from sqlalchemy import func, inspect, select
 from core.handlers.vault_requests import _fetch
 from storage import migrations, vault_generation, vault_service as vs, vault_sources as store
 from storage.db import create_sqlite_engine
-from storage.models import metadata, state_meta, vault_operation_challenges, vault_source_requests, vault_secrets, vault_sources
+from storage.models import (
+    metadata, state_meta, vault_operation_challenges, vault_source_requests, vault_source_vaults, vault_secrets, vault_sources,
+)
 from storage.vault_crypto import Sealed
 from vibe import api, cli, vault_sources as op
 from vibe.avault_agent import AvaultAgentClient
@@ -343,6 +345,31 @@ def test_look_cadence_incremental_versions_gone_and_cost_even_on_error(home, cap
     assert _spent(engine) == 807
 
 
+def test_shared_titles_are_one_line_before_storage_search_and_approval(home, capsys):
+    engine, agent = home
+    agent.titles[A] = "Team\u202e\n批准"
+    agent.entries[A] = [_entry(title="Pay\u202e\nRoll")]
+    agent.fields = [_field("password"), _field(OTHER, "Extra\u202e\nKey")]
+    connected = _connect(engine)
+    assert connected["vaults"][0]["title"] == "Team 批准"
+    expected = {"title": "Pay Roll", "vault_title": "Team 批准"}
+    with engine.begin() as conn:
+        assert conn.scalar(select(vault_source_vaults.c.title).where(vault_source_vaults.c.vault_id == A)) == "Team 批准"
+        meta = json.loads(conn.scalar(select(vault_secrets.c.public_meta)))
+        assert expected.items() <= meta.items()
+        vs.update_secret_metadata(conn, "PAY_ROLL", always_ask=True)
+    for action, args in ((cli.cmd_vault_list, ("list",)), (cli.cmd_vault_find, ("find", "Pay Roll"))):
+        assert action(_parse(*args)) == 0
+        row, = json.loads(capsys.readouterr().out)["secrets"]
+        assert row["name"] == "PAY_ROLL" and expected.items() <= row["onepassword"].items()
+    op.prepare(engine, ["PAY_ROLL"])
+    with engine.begin() as conn:
+        assert vs.get_secret_meta(conn, "PAY_ROLL")["fields"] == ["password", "extra_key"]
+        req = vs.create_access_request(conn, "PAY_ROLL", purpose="run")
+        member, = vs.get_request(conn, req["id"])["card"]["grant_options"][0]["member_fields"]
+        assert member["name"] == "PAY_ROLL" and expected.items() <= member["onepassword"].items()
+
+
 def test_unicode_names_and_titles_are_separate_from_approval_identity(home, capsys):
     engine, agent = home
     agent.entries[A] = [dict(_entry(LOGIN, "淘宝"), hosts=["taobao.com"]),
@@ -497,23 +524,78 @@ def test_program_names_are_prefixed_and_explicit_local_create_wins_over_gone(hom
         assert vs.get_secret_meta(conn, "ONEPW_LD_PRELOAD_2")["onepassword"]["item_id"] == OTHER
 
 
+@pytest.mark.no_sqlite_template  # Never seed a shared empty-home template with this paired home's ACL migration.
+def test_remote_manager_can_save_source_metadata_but_not_manage_the_connection(home, tmp_path, monkeypatch):
+    from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
+    from vibe import remote_access, ui_server
+
+    engine, agent = home
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    config = _save_config(tmp_path, paired=True)
+    agent.entries[A] = [_entry(), _entry(OTHER, "Office"), _entry("e" * 26, "Home")]
+    owner = AuthorizationContext(instance_role="owner", subject="owner", organization_id="org",
+                                 instance_access_source="owner", is_remote=True)
+    _connect(engine, owner=owner)
+    with engine.begin() as conn:
+        conn.execute(vault_sources.update().values(last_look=0))
+    agent.calls.clear()
+    client = ui_server.app.test_client()
+    cookie = remote_session_cookie(config, "member@example.test", "manager", role="member", access_source="organization_group",
+                                   organization_id="org", organization_member_id="membership", organization_role="member", group_ids=[])
+    client.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain="alex.avibe.bot")
+    base = "https://alex.avibe.bot"
+    options = dict(headers=csrf_headers(client, base_url=base), base_url=base, environ_base=remote_peer())
+    listed = client.get("/api/vault/secrets", **options).get_json()
+    assert listed["capabilities"]["onepassword_manage"] is False
+    prefix = "/api/vault/sources/"
+    page = client.post(prefix + "sync", json={"force": False}, **options)
+    assert page.status_code == 200 and agent.verbs == ["source.status"]
+    for name in ("WORK", "OFFICE", "HOME", "WORK"):
+        opened = client.post(prefix + "item", json={"name": name}, **options)
+        assert opened.status_code == 200 and opened.get_json()["secret"]["onepassword"]["fields_known"]
+    save = {"policy": {"allowed_hosts": ["api.example.test"]}, "tags": ["ops"], "always_ask": True}
+    result = client.patch("/api/vault/secrets/WORK", json=save, **options)
+    assert result.status_code == 200, result.get_json()
+    body = {"source_id": SECOND, "replace_source_id": SID}
+    assert client.post(prefix + "challenge", json=body, **options).status_code == 403
+    key = op.challenge(engine, body, user_context=owner, binding="browser")
+    body.update(approval={k: key[k] for k in ("nonce", "expires_at_unix")}, blind_box=BOX)
+    assert client.post(prefix + "connect", json=body, **options).status_code == 403
+    assert client.delete(prefix + SID, **options).status_code == 403
+    assert agent.verbs == ["source.status"] + ["source.item"] * 3
+    with engine.connect() as conn:
+        row = vs.get_secret_meta(conn, "WORK", user_context=owner)
+        assert row["tags"] == ["ops"] and row["policy"] == {"allowed_hosts": ["api.example.test"], "always_ask": True}
+        assert row["onepassword"]["source_id"] == SID
+
+
 def test_member_budget_and_guest_visibility(home):
     engine, agent = home
+    agent.entries[A].append(_entry(OTHER, "Other"))
     _connect(engine)
     guest = AuthorizationContext(instance_role="viewer", subject="outside", is_remote=True)
     member = AuthorizationContext(instance_role="member", subject="other", is_remote=True)
     assert api.get_vault_secrets(user_context=guest)["sources"] == []
     assert not api.get_vault_secrets(user_context=guest)["secrets"]
     op.sync(engine, reason="manual", user_context=member)
-    with pytest.raises(vs.SourceError) as refusal:
-        op.prepare(engine, ["WORK"], opening=True, user_context=member)
-    assert refusal.value.code == "limit"
-    assert "source.status" not in agent.verbs and "source.item" not in agent.verbs
+    assert "source.status" not in agent.verbs
     with engine.begin() as conn:
         conn.execute(vault_sources.update().values(last_look=0))
+    op.prepare(engine, ["OTHER"], opening=True, user_context=member)
+    assert agent.verbs[-1] == "source.item"
+    with engine.begin() as conn:
+        assert conn.scalar(select(vault_sources.c.last_look)) == 0
         store.record_cost(conn, SID, 800)
+    agent.calls.clear()
     op.sync(engine, reason="manual", user_context=member)
-    assert "source.status" not in agent.verbs
+    with pytest.raises(vs.SourceError) as refusal:
+        op.prepare(engine, ["WORK"], opening=True, user_context=member)
+    assert refusal.value.code == "member_limit"
+    assert "source.status" not in agent.verbs and "source.item" not in agent.verbs
+    op.prepare(engine, ["WORK"], opening=True, user_context=OWNER)
+    op.prepare(engine, ["WORK"], opening=True, user_context=member)  # Already known costs nothing.
+    assert agent.verbs.count("source.item") == 1
     op.sync(engine, reason="manual", user_context=OWNER)
     assert agent.verbs[-1] == "source.status"
 
