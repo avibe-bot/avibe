@@ -22,6 +22,7 @@ from storage.device_cutover import CutoverNotReady, open_paired_source
 from vibe.connection_settings import suspend_elapsed
 
 
+# Local wall clock: correcting a wrong date between proved refusals can shorten the actual retention period.
 RETENTION = 7 * 86400
 INTERVAL = 3600
 PREFIX = 'device.health.member-access.v1:'
