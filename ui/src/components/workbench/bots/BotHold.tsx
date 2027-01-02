@@ -1,9 +1,11 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
 import { useApi } from '../../../context/ApiContext';
 import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
+import { useToast } from '../../../context/ToastContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { whenIdle } from '@/lib/chatPrefetch';
 import { selectNothingWhileHeld } from '@/lib/fingerHold';
@@ -100,6 +102,8 @@ function ActiveBotHold({
   onHeld: (held: HeldBot | null) => void;
 }) {
   const api = useApi();
+  const { t } = useTranslation();
+  const { showToast } = useToast();
   const navigate = useNavigate();
   const { enabled, botForHandle, displayName } = useBots();
   const botForHandleRef = useRef(botForHandle);
@@ -154,6 +158,7 @@ function ActiveBotHold({
       setTarget(prev);
     },
     onTap: () => tapRef.current?.(),
+    onUnsentAway: (kept) => showToast(t(kept ? 'voice.interrupted.sendFailed' : 'chat.queue.sendFailed'), 'error'),
     onRingStart: () => {
       if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;
       const bot = botForHandle(targetRef.current?.handle);
