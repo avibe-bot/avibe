@@ -922,8 +922,9 @@ def _run_migrations_locked(
         except BackupCopySpaceUnavailableError as exc:
             if not decision.allow_backup_omission:
                 # Clone preparation may have checkpointed WAL; never omit a required
-                # non-epoch-3 backup, and report the post-attempt state honestly.
-                raise InsufficientMigrationSpaceError(exc.plan, recovered=True) from exc
+                # non-epoch-3 backup, and report nothing_changed=False honestly without
+                # asserting crash recovery ran.
+                raise InsufficientMigrationSpaceError(exc.plan, nothing_changed=False) from exc
             # Only capacity admission after an unsupported/busy clone attempt
             # on the proven epoch-3 boundary can omit the copy. Never reinterpret
             # disk I/O or corruption errors. The receipt is written by 0089
@@ -1419,7 +1420,18 @@ def preflight_database(
         (current_revisions, target_revisions)
         if tables - {"alembic_version"} and current_revisions != target_revisions else None
     )
-    if not clone_first_backup and backup is not None and not skip_snapshot and not backup_omitted:
+    unproven_epoch3_edge = (
+        not allow_backup_omission
+        and current_revisions == {"20261112_0088"}
+        and target_revisions == {"20261114_0089"}
+    )
+    if (
+        not clone_first_backup
+        and not unproven_epoch3_edge
+        and backup is not None
+        and not skip_snapshot
+        and not backup_omitted
+    ):
         from storage.migration_space import supports_filesystem_clone
 
         clone_first_backup = supports_filesystem_clone(db_path)

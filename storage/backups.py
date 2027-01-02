@@ -878,8 +878,14 @@ def _backup_binding(path: Path, binding: RegistryBinding | None) -> RegistryBind
     return binding
 
 
-def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, strict: bool = False,
-                               binding: RegistryBinding | None = None) -> bool:
+def _try_clone_sqlite_snapshot(
+    source_path: Path,
+    destination_path: Path,
+    *,
+    strict: bool = False,
+    allow_linux_einval_fallback: bool = False,
+    binding: RegistryBinding | None = None,
+) -> bool:
     """Checkpoint and clone while SQLite itself excludes every other writer.
 
     The caller holds MigrationFileLock, but ordinary SQL writers do not. Keep
@@ -891,6 +897,7 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return False
     binding = _backup_binding(source_path, binding)
+    in_clone_ioctl = False
     try:
         source_db = (binding.open_writer(sqlite3.connect, timeout=0) if binding is not None else
                      sqlite3.connect(f"{source_path.as_uri()}?mode=rw", uri=True, timeout=0))
@@ -903,13 +910,22 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
                 return False
             if binding is not None:
                 binding.check()
+            in_clone_ioctl = True
             _clone_file(source_path, destination_path)
+            in_clone_ioctl = False
         return True
     except (OSError, sqlite3.Error, AttributeError, subprocess.SubprocessError) as exc:
         destination_path.unlink(missing_ok=True)
         if strict:
+            unsupported_errnos = {errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.ENOTTY}
+            # Linux Btrfs FICLONE returns EINVAL for incompatible file flags (e.g. a
+            # NOCOW/NODATASUM database cloned into a normal checksummed backup dir).
+            # Allow falling back to a capacity-checked online copy for required backups
+            # without broadening epoch-3 backup omission.
+            if allow_linux_einval_fallback and in_clone_ioctl and sys.platform.startswith("linux"):
+                unsupported_errnos.add(errno.EINVAL)
             unsupported = isinstance(exc, AttributeError) or (
-                isinstance(exc, OSError) and exc.errno in {errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.ENOTTY}
+                isinstance(exc, OSError) and exc.errno in unsupported_errnos
             )
             busy = isinstance(exc, sqlite3.Error) and (
                 getattr(exc, "sqlite_errorcode", 0) & 0xff in {5, 6}  # SQLITE_BUSY / SQLITE_LOCKED
@@ -1034,9 +1050,13 @@ def _create_sqlite_migration_backup_locked(
 
     try:
         copy_started = time.monotonic()
-        options = {'strict': True} if clone_first else {}
+        options: dict[str, object] = (
+            {"strict": True, "allow_linux_einval_fallback": fallback_migration_space}
+            if clone_first
+            else {}
+        )
         if binding is not None:
-            options['binding'] = binding
+            options["binding"] = binding
         cloned = _try_clone_sqlite_snapshot(source_path, temp_db, **options)
         if binding is not None:
             binding.check()

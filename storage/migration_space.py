@@ -27,10 +27,10 @@ _GIB = 1024 * _MIB
 # genuinely full disks before any WAL checkpoint or directory creation.
 _CLONE_MIGRATION_WORKSPACE_CAP_BYTES = 2 * _GIB
 # Linux <linux/magic.h> superblock magics for unconditionally reflink-capable filesystems.
+# OCFS2 is excluded because reflinks require the optional refcount-tree feature.
 _LINUX_CLONE_FS_MAGICS = frozenset({
     0x9123683E,  # BTRFS_SUPER_MAGIC
     0xCA451A4E,  # BCACHEFS_STATFS_MAGIC
-    0x7461636F,  # OCFS2_SUPER_MAGIC
 })
 _BOUNDARY_MODULE = "storage.alembic.versions.20261114_0089_coordinated_writers"
 
@@ -40,8 +40,9 @@ class MigrationSpaceCheckError(RuntimeError):
 
 
 class InsufficientMigrationSpaceError(MigrationSpaceCheckError):
-    def __init__(self, plan: SpacePlan, *, recovered: bool = False):
+    def __init__(self, plan: SpacePlan, *, recovered: bool = False, nothing_changed: bool | None = None):
         self.plan = plan
+        effective_nothing_changed = (not recovered) if nothing_changed is None else nothing_changed
         # plan_space already groups role paths by pool, database first. Never
         # add deficits from what may be the same underlying free space.
         tightest = min(plan.volumes, key=lambda volume: volume.available_bytes)
@@ -49,11 +50,13 @@ class InsufficientMigrationSpaceError(MigrationSpaceCheckError):
             "kind": "insufficient_disk_space",
             "need_bytes": plan.required_bytes - tightest.available_bytes,
             "path": tightest.paths[0],
-            "nothing_changed": not recovered,
+            "nothing_changed": effective_nothing_changed,
         }
         lines = ["SQLite upgrade not started: insufficient free space for a fresh rollback copy and migration workspace."]
         if recovered:
             lines.insert(0, "SQLite crash recovery already completed; database/journal bytes may have changed.")
+        elif not effective_nothing_changed:
+            lines.insert(0, "SQLite rollback clone preparation already ran; database/WAL bytes may have changed.")
         for volume in plan.volumes:
             if volume.available_bytes < plan.required_bytes:
                 deficit = plan.required_bytes - volume.available_bytes
@@ -62,10 +65,16 @@ class InsufficientMigrationSpaceError(MigrationSpaceCheckError):
                     f"required reserve {_gb(plan.required_bytes)} GB ({plan.required_bytes} bytes). "
                     f"Free at least {_gb(deficit)} GB more here and retry."
                 )
-        lines.append(
-            "This is a conservative reserve, not the measured minimum. "
-            "No database/WAL checkpoint, migration, backup creation or pruning was performed by this admission check."
-        )
+        if effective_nothing_changed:
+            lines.append(
+                "This is a conservative reserve, not the measured minimum. "
+                "No database/WAL checkpoint, migration, backup creation or pruning was performed by this admission check."
+            )
+        else:
+            lines.append(
+                "This is a conservative reserve, not the measured minimum. "
+                "No migration DDL or backup pruning was performed by this admission check."
+            )
         super().__init__("\n".join(lines))
 
 
@@ -90,9 +99,11 @@ class SpacePlan:
     catalog_reference_rows: int | None
     volumes: tuple[Capacity, ...]
 
-    def require(self, *, recovered: bool = False) -> SpacePlan:
+    def require(self, *, recovered: bool = False, nothing_changed: bool | None = None) -> SpacePlan:
         if any(volume.available_bytes < self.required_bytes for volume in self.volumes):
-            raise InsufficientMigrationSpaceError(self, recovered=recovered)
+            raise InsufficientMigrationSpaceError(
+                self, recovered=recovered, nothing_changed=nothing_changed
+            )
         return self
 
     def to_dict(self) -> dict:
@@ -189,10 +200,11 @@ def supports_filesystem_clone(db_path: Path, *, backups_dir: Path | None = None)
         return False
     try:
         source = db_path.expanduser().resolve()
+        source_file_dev = source.stat().st_dev
         source_dir = _existing_directory(source.parent)
         backup_dir = _existing_directory(backups_dir or source.parent / "backups")
-        source_dev = source_dir.stat().st_dev
-        if source_dev != backup_dir.stat().st_dev:
+        source_dir_dev = source_dir.stat().st_dev
+        if source_file_dev != source_dir_dev or source_dir_dev != backup_dir.stat().st_dev:
             return False
         if sys.platform == "darwin":
             return _darwin_volume_supports_clone(source_dir)

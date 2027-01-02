@@ -289,29 +289,62 @@ def test_late_failure_is_not_relabelled_as_premutation_refusal(old_db, monkeypat
         migrations.run_migrations(old_db)
 
 
-def test_supports_filesystem_clone_checks_same_volume_and_platform(tmp_path, monkeypatch):
+def test_supports_filesystem_clone_checks_same_volume_inode_and_platform(tmp_path, monkeypatch):
+    import ctypes
+
     db = tmp_path / "state" / "vibe.sqlite"
     db.parent.mkdir()
     db.write_bytes(b"")
     other_backups = tmp_path / "other-vol" / "backups"
     other_backups.mkdir(parents=True)
 
-    # Cross-device backups cannot clone even on a clone-capable OS.
     real_stat = Path.stat
+    resolved_db = db.resolve()
     resolved_other = other_backups.resolve()
 
-    def fake_stat(self, *args, **kwargs):
+    # Cross-device backups cannot clone even on a clone-capable OS.
+    def fake_stat_other_vol(self, *args, **kwargs):
         st = real_stat(self, *args, **kwargs)
         if self == resolved_other:
             return SimpleNamespace(st_dev=st.st_dev + 9999, st_size=st.st_size, st_mode=st.st_mode)
         return st
 
-    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "stat", fake_stat_other_vol)
     monkeypatch.setattr(space, "_darwin_volume_supports_clone", lambda _: True)
     monkeypatch.setattr(space, "_linux_volume_supports_clone", lambda _: True)
     monkeypatch.setattr(space.sys, "platform", "darwin")
     assert space.supports_filesystem_clone(db) is True
     assert space.supports_filesystem_clone(db, backups_dir=other_backups) is False
+
+    # Single-file bind mount from another device into a clone-capable dir must fail closed.
+    def fake_stat_bind_mount(self, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self == resolved_db:
+            return SimpleNamespace(st_dev=st.st_dev + 8888, st_size=st.st_size, st_mode=st.st_mode)
+        return st
+
+    monkeypatch.setattr(Path, "stat", fake_stat_bind_mount)
+    assert space.supports_filesystem_clone(db) is False
+    monkeypatch.setattr(Path, "stat", real_stat)
+
+    # Missing source file fails closed.
+    assert space.supports_filesystem_clone(tmp_path / "state" / "missing.sqlite") is False
+
+    # Linux superblock magic allowlist: Btrfs/Bcachefs admitted, OCFS2/ext4 rejected.
+    monkeypatch.undo()
+    for magic, expected in (
+        (0x9123683E, True),   # BTRFS_SUPER_MAGIC
+        (0xCA451A4E, True),   # BCACHEFS_STATFS_MAGIC
+        (0x7461636F, False),  # OCFS2_SUPER_MAGIC (optional refcount feature)
+        (0xEF53, False),      # EXT4_SUPER_MAGIC
+    ):
+        def fake_statfs(_path, buf, _magic=magic):
+            ctypes.c_ulong.from_buffer(buf).value = _magic
+            return 0
+
+        fake_libc = SimpleNamespace(statfs=fake_statfs)
+        monkeypatch.setattr(space.ctypes, "CDLL", lambda *_a, **_kw: fake_libc)
+        assert space._linux_volume_supports_clone(db.parent) is expected
 
     # Unsupported OS fails closed.
     monkeypatch.setattr(space.sys, "platform", "win32")
@@ -378,6 +411,7 @@ def test_non_epoch3_clone_first_migration_succeeds_below_full_copy_reserve(tmp_p
 
     # Available space fits clone-backed reserve, but NOT the full 5.5x copy reserve.
     free(monkeypatch, clone_plan.required_bytes)
+    monkeypatch.setattr(backups.sys, "platform", "darwin")
     monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
     monkeypatch.setattr(backups, "_clone_file", shutil.copyfile)
 
@@ -404,6 +438,7 @@ def test_non_epoch3_clone_fallback_refuses_without_omitting_backup_or_running_dd
     assert clone_plan.required_bytes < full_plan.required_bytes
 
     free(monkeypatch, clone_plan.required_bytes)
+    monkeypatch.setattr(backups.sys, "platform", "darwin")
     monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
 
     def fail_enotsup(_src, _dst):
@@ -415,12 +450,46 @@ def test_non_epoch3_clone_fallback_refuses_without_omitting_backup_or_running_dd
     with pytest.raises(space.InsufficientMigrationSpaceError) as exc_info:
         migrations.run_migrations(db, revision="20261112_0088")
 
-    # Must report recovered=True (nothing_changed=False) honestly and never omit a non-epoch-3 backup.
+    # Must report nothing_changed=False honestly WITHOUT falsely asserting crash recovery ran.
     assert exc_info.value.startup_refusal["nothing_changed"] is False
+    assert "crash recovery" not in str(exc_info.value).lower()
+    assert "clone preparation" in str(exc_info.value).lower()
     assert not list((db.parent / "backups").glob("avibe-sqlite-*"))
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0087",)
         assert conn.execute("SELECT 1 FROM state_meta WHERE key='storage.epoch3_backup_skipped'").fetchone() is None
+
+
+def test_linux_btrfs_nocow_einval_falls_back_to_online_copy_when_space_fits(tmp_path, monkeypatch):
+    import errno
+
+    db = tmp_path / "state" / "vibe.sqlite"
+    migrations.run_migrations(db, revision="20261112_0087")
+    full_plan = space.plan_space(db, migration=True, clone_backed=False)
+
+    free(monkeypatch, full_plan.required_bytes)
+    monkeypatch.setattr(backups.sys, "platform", "linux")
+    monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
+
+    def fail_einval(_src, _dst):
+        raise OSError(errno.EINVAL, "Btrfs NODATASUM mismatch")
+
+    monkeypatch.setattr(backups, "_clone_file", fail_einval)
+
+    result = migrations.run_migrations(db, revision="20261112_0088")
+    assert result.backup_omitted is False
+    manifests = list((db.parent / "backups").glob("*/manifest.json"))
+    assert len(manifests) == 1
+    assert json.loads(manifests[0].read_text())["copy_method"] == "sqlite_online_backup"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0088",)
+
+
+def test_unproven_epoch3_edge_keeps_full_coordinated_plan(old_db, monkeypatch):
+    monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
+    decision = migrations.preflight_database(old_db, revision="20261114_0089", read_only=True)
+    assert decision.allow_backup_omission is False
+    assert decision.clone_first_backup is False
 
 
 def test_non_clone_volume_keeps_full_copy_reserve_before_wal_checkpoint(tmp_path, monkeypatch):
