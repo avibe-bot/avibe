@@ -544,6 +544,7 @@ private struct BrowserScreen: View {
 
     @State private var showsAccountFallback = false
     @State private var pageColorScheme: PageColorScheme?
+    @State private var bottomCardPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
 
     /// The scheme of what the status bar sits over: the page's own once it
     /// is known, otherwise the system's. The WebView itself always keeps
@@ -573,6 +574,11 @@ private struct BrowserScreen: View {
         let recovery: AppModel.ListenerRecoveryPresentation = overlay == .none
             ? appModel.listenerRecoveryPresentation(for: runtime)
             : .none
+        let showsBottomOverlayCard =
+            (overlay == .showingCachedLive && attempt != nil)
+            || (overlay == .cachedUnreachable && attempt != nil)
+            || (overlay == .cachedOffline && attempt != nil)
+            || (recovery == .unreachable && !appModel.runtimeHoldsItsAutomaticLoad)
         if let instanceOrigin = WebOrigin(url: instance.url) {
             VStack(spacing: 0) {
                 if showsAccountFallback && !failed {
@@ -664,6 +670,14 @@ private struct BrowserScreen: View {
                                 runtime: runtime
                             )
                         },
+                        observesComposerBottomInset: showsBottomOverlayCard,
+                        composerBottomInsetChanged: { next in
+                            if abs(bottomCardPadding - next) > 0.5 {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    bottomCardPadding = next
+                                }
+                            }
+                        },
                         didCreateController: {
                             appModel.registerRuntimeController(
                                 $0,
@@ -702,12 +716,16 @@ private struct BrowserScreen: View {
                         // The last page is on screen and live to touch: only
                         // the line, and past the long-wait mark one row
                         // saying it is the last content.
-                        CachedRuntimeOpenProgress(attempt: attempt)
+                        CachedRuntimeOpenProgress(
+                            attempt: attempt,
+                            bottomPadding: bottomCardPadding
+                        )
                     }
 
                     if overlay == .cachedUnreachable, let attempt {
                         RuntimeCachedPageTimeoutBanner(
                             instanceName: attempt.runtime.instance.name,
+                            bottomPadding: bottomCardPadding,
                             retry: { appModel.retryRuntimeCachedPage() }
                         )
                         .id(attempt.id)
@@ -717,6 +735,7 @@ private struct BrowserScreen: View {
                         // avibe.bot lists the instance offline; its last
                         // page stays, and connects by itself when it is back.
                         RuntimeCachedPageOfflineBanner(
+                            bottomPadding: bottomCardPadding,
                             retry: { appModel.retryOfflineCachedPage() },
                             switchInstance: { appModel.showInstances() }
                         )
@@ -802,6 +821,7 @@ private struct BrowserScreen: View {
                         } else {
                             RuntimeCachedPageTimeoutBanner(
                                 instanceName: instance.name,
+                                bottomPadding: bottomCardPadding,
                                 retry: { appModel.retryListenerRecovery() }
                             )
                         }
@@ -927,6 +947,7 @@ struct RuntimeProgressLine: View {
 /// line, and past the long-wait mark one row over the content (dismissable).
 struct CachedRuntimeOpenProgress: View {
     let attempt: RuntimeOpenAttempt
+    var bottomPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
     @State private var dismissedAttempt: Int?
 
     var body: some View {
@@ -936,6 +957,7 @@ struct CachedRuntimeOpenProgress: View {
                 RuntimeOpenSlowBanner(
                     showsLastContent: true,
                     isDatabaseMigrating: attempt.isDatabaseMigrating,
+                    bottomPadding: bottomPadding,
                     dismiss: { dismissedAttempt = attempt.id }
                 )
                 .transition(.opacity)
@@ -960,6 +982,7 @@ struct CachedRuntimeOpenProgress: View {
 /// row where the long-wait row sits, in its style, with Retry and Switch
 /// instance. It stays until the instance answers (the open is then done).
 struct RuntimeCachedPageOfflineBanner: View {
+    var bottomPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
     let retry: () -> Void
     let switchInstance: () -> Void
 
@@ -996,7 +1019,7 @@ struct RuntimeCachedPageOfflineBanner: View {
         )
         .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
         .padding(.horizontal, 16)
-        .padding(.bottom, AvibeStyle.bottomChromeHeight + 8)
+        .padding(.bottom, bottomPadding)
         .frame(maxHeight: .infinity, alignment: .bottom)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("runtime-cached-offline")
@@ -1029,6 +1052,7 @@ struct RuntimeCachedPageOfflineBanner: View {
 /// row says the instance is not reachable now, with Retry.
 struct RuntimeCachedPageTimeoutBanner: View {
     let instanceName: String
+    var bottomPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
     let retry: () -> Void
     @State private var dismissed = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1074,7 +1098,7 @@ struct RuntimeCachedPageTimeoutBanner: View {
         )
         .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
         .padding(.horizontal, 16)
-        .padding(.bottom, AvibeStyle.bottomChromeHeight + 8)
+        .padding(.bottom, bottomPadding)
         .frame(maxHeight: .infinity, alignment: .bottom)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("runtime-cached-timeout")
@@ -1137,6 +1161,7 @@ struct RuntimeOpenProgress: View {
 struct RuntimeOpenSlowBanner: View {
     let showsLastContent: Bool
     var isDatabaseMigrating: Bool = false
+    var bottomPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
     var cancel: (() -> Void)?
     var dismiss: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1177,7 +1202,7 @@ struct RuntimeOpenSlowBanner: View {
         )
         .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
         .padding(.horizontal, 16)
-        .padding(.bottom, AvibeStyle.bottomChromeHeight + 8)
+        .padding(.bottom, bottomPadding)
         .frame(maxHeight: .infinity, alignment: .bottom)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("runtime-open-slow")
