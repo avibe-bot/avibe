@@ -115,6 +115,7 @@ export function BotHoldActiveLayer({
       captureState={hold.captureState}
       starting={hold.micStarting}
       onCancel={hold.cancelSettling}
+      streamTidy={hold.streamingTidy}
       actions={
         phase === 'interrupted' && hold.canRetry ? (
           <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
