@@ -34,6 +34,25 @@ let fallbackReason: 'prf' | 'other' | null = null;
 // user cancel and switches to the browser on the first occurrence (see `immediateFallback`).
 let cancelsInARow = 0;
 const CANCELS_BEFORE_BROWSER = 2;
+// An app that serves the sandbox itself remembers, on this Mac, that a passkey step has worked in it.
+// That settles where the passkey is: a later refusal is no reason to go to the browser, which would load
+// the sandbox from the network. Someone whose passkey only the browser has never gets here and keeps
+// the offer, and so does a passkey without PRF.
+const WORKED_IN_APP_KEY = 'avibe.vault.passkeyWorkedInApp';
+function workedInApp(): boolean {
+  try {
+    return desktopVaultPages() !== null && window.localStorage.getItem(WORKED_IN_APP_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+function rememberWorkedInApp(): void {
+  try {
+    if (desktopVaultPages() !== null) window.localStorage.setItem(WORKED_IN_APP_KEY, '1');
+  } catch {
+    // Without storage the browser stays on offer, as before.
+  }
+}
 // The failure that moved the page, so only the attempt it ended says so (see `isVaultPasskeyFallback`).
 const movedBy = new WeakSet<object>();
 const listeners = new Set<() => void>();
@@ -110,10 +129,11 @@ export function recordVaultPasskeyOutcome(
   if (!canRunDesktopVaultPasskey() || fallbackReason) return false;
   if (error == null) {
     cancelsInARow = 0;
+    rememberWorkedInApp();
     return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
-  if (notWhereItRuns(code)) return false;
+  if (notWhereItRuns(code) || (code !== 'passkey_prf_unavailable' && workedInApp())) return false;
   if (!immediateFallback) {
     if (code === 'passkey_cancelled' || cancelMayBeFailure) {
       cancelsInARow += 1;
