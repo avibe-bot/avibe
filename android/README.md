@@ -30,7 +30,8 @@ this app's permission request counts as consent while the app switch is on.
 An inherited permission alone does not. On Android 12 or earlier the user can
 opt in from Settings or a dismissible, one-time Home card. No extra dialog is
 shown. The card offers only enable and dismiss. Turning off notifications or
-retiring the account stops push and queues remote cleanup. A prior yes belongs
+retiring the account stops push and queues remote cleanup, which deletes both
+the FCM token and its Firebase installation ID. A prior yes belongs
 to this phone. After signing in again, the app registers anew only if both the
 local switch and the system permission are still on. A refusal stays off.
 The app binds through the current account profile and uses the
