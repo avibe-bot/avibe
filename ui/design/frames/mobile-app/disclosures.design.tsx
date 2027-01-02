@@ -1,8 +1,8 @@
 // Proposed: two things the App says. Before an Avibe is opened: one native sheet says what he sends, who
 // passes it on and to which AI services by name, and asks for his yes (it comes only when a name stands
 // there to which he has not said yes on this phone). On the account page: one row 「Apple 健康」 with its
-// state; it opens the Apple Health sheet that ships, and a member of an Avibe meets the
-// same sheet with one sentence where the button stands. The sheets are native: kit/ios-consent-sheets.tsx
+// state; it opens the Apple Health sheet that ships, and a member of an Avibe, who cannot connect,
+// meets a sheet that says where the data would go, which kinds, and that one sentence. The sheets are native: kit/ios-consent-sheets.tsx
 // draws stand-ins; the pages under them and the account page are the shipped ones.
 // Both languages: `npm run design:shot -- mobile-app/disclosures --lang en`.
 import type { ReactNode } from 'react';
@@ -120,11 +120,11 @@ const designFrames = frames([
   frame('health-owner', 'App · 点那一行：现有的 Apple 健康页（主人，未连接）', () => (
     <AppleHealthSheet instance={personal.name} origin={personal.url} underneath={accountPage(off)} />
   )),
-  frame('health-member', 'App · 点那一行 · 成员：同一页，按钮的位置是一句话', () => (
+  frame('health-member', 'App · 点那一行 · 成员：同步到哪一台、哪几类数据、一句话、「好」', () => (
     <AppleHealthSheet instance={team.name} origin={team.url} member underneath={accountPage(off)} />
   )),
-  frame('health-member-plain', 'App · 点那一行 · 成员：三句话换成对成员也成立的说法', () => (
-    <AppleHealthSheet instance={team.name} origin={team.url} member plain underneath={accountPage(off)} />
+  frame('health-member-full', 'App · 点那一行 · 成员：同样的内容，整页高，那句话在页面中间', () => (
+    <AppleHealthSheet instance={team.name} origin={team.url} member full underneath={accountPage(off)} />
   )),
 ]);
 

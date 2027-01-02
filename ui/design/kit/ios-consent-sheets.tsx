@@ -124,56 +124,60 @@ export function AiServicesQuestion({
 }
 
 /** The Apple Health sheet (`HealthConsentView`), with the App's own words. `member`: somebody who uses
- *  an Avibe that is not his meets the same sheet, with one sentence where the button stands. */
+ *  an Avibe that is not his cannot connect, so his sheet says where the data would go, which kinds, and
+ *  that one sentence; nothing of what connecting does. `full` keeps that sheet at the full height. */
 export function AppleHealthSheet({
   instance,
   origin,
   member = false,
-  plain = false,
+  full = false,
   underneath,
 }: {
   instance: string;
   origin: string;
   member?: boolean;
-  /** The three sentences in words that are true for a member too: they say "this Avibe", not "your instance". */
-  plain?: boolean;
+  full?: boolean;
   underneath: ReactNode;
 }) {
   const t = useDraft();
-  const sentences = plain ? [
-    t(`连接后，这些数据会同步到 ${instance}。`, `Once connected, this data syncs to ${instance}.`),
-    t(
-      '这台 Avibe 上的 Agent 可以读取这些数据，使用它的其他人也可能通过 Agent 读到。',
-      'The Agents on this Avibe can read this data, and other people who use it may reach it through those Agents.',
-    ),
-    t(
-      'Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。',
-      'Agents may send this data to the AI model services they use, and it stays in the conversations that used it.',
-    ),
-  ] : [
-    t(`将这些数据同步到 ${instance}。`, `Sync this data to ${instance}.`),
-    t(
-      '你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。可随时断开并清空。',
-      'The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. You can disconnect and clear it at any time.',
-    ),
-    t(
-      '你的 Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。',
-      'Your Agents may send this data to the AI model services they use, and it stays in the conversations that used it.',
-    ),
-  ];
+  const target = (
+    <div className={cn(row, 'justify-between')}>
+      <span>{t('同步到', 'Sync to')}</span>
+      <span className="min-w-0 truncate text-muted">{instance}</span>
+    </div>
+  );
+  const kinds = (
+    <div className={row}>
+      <Heart aria-hidden className="size-5 shrink-0 text-primary-ink" />
+      {t('步数、活动、锻炼、睡眠和心率', 'Steps, activity, workouts, sleep, and heart rate')}
+    </div>
+  );
+  if (member) {
+    return (
+      <FormSheet
+        underneath={underneath}
+        title={t('连接 Apple 健康', 'Connect Apple Health')}
+        fit={!full}
+        bar={<span className="flex min-h-11 items-center justify-center text-[17px] text-primary-ink">{t('好', 'OK')}</span>}
+      >
+        <div className={cn(full && 'flex h-full flex-col')}>
+          <div className={cn(group, 'mt-2')}>
+            {target}
+            {kinds}
+          </div>
+          <p data-health-member="" className={cn('flex items-center justify-center px-4 text-center text-[17px] leading-[22px]', full ? 'flex-1' : 'pt-7 pb-3')}>
+            {t('只有这台 Avibe 的主人能连接。', 'Only the owner of this Avibe can connect.')}
+          </p>
+        </div>
+      </FormSheet>
+    );
+  }
   return (
     <FormSheet
       underneath={underneath}
       title={t('连接 Apple 健康', 'Connect Apple Health')}
       details
-      bar={member ? (
-        <>
-          <p data-health-member="" className="flex min-h-12 items-center justify-center text-center text-[17px] leading-[22px]">
-            {t('只有这台 Avibe 的主人能连接。', 'Only the owner of this Avibe can connect.')}
-          </p>
-          <span className={later}>{t('好', 'OK')}</span>
-        </>
-      ) : (
+      bar={(
         <>
           <span className={yes}>{t('允许并继续', 'Allow and Continue')}</span>
           <span className={later}>{t('暂不连接', 'Not Now')}</span>
@@ -181,17 +185,21 @@ export function AppleHealthSheet({
       )}
     >
       <div className={cn(group, 'mt-2')}>
-        <div className={cn(row, 'justify-between')}>
-          <span>{t('同步到', 'Sync to')}</span>
-          <span className="min-w-0 truncate text-muted">{instance}</span>
-        </div>
+        {target}
         <div className={cn(row, 'text-[13px] leading-[18px] text-muted')}>{origin}</div>
-        <div className={row}>
-          <Heart aria-hidden className="size-5 shrink-0 text-primary-ink" />
-          {t('步数、活动、锻炼、睡眠和心率', 'Steps, activity, workouts, sleep, and heart rate')}
-        </div>
+        {kinds}
       </div>
-      {sentences.map((sentence) => (
+      {[
+        t(`将这些数据同步到 ${instance}。`, `Sync this data to ${instance}.`),
+        t(
+          '你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。可随时断开并清空。',
+          'The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. You can disconnect and clear it at any time.',
+        ),
+        t(
+          '你的 Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。',
+          'Your Agents may send this data to the AI model services they use, and it stays in the conversations that used it.',
+        ),
+      ].map((sentence) => (
         <div key={sentence} className={cn(group, 'mt-5')}>
           <p className="px-4 py-2.5 text-[17px] leading-[22px]">{sentence}</p>
         </div>
