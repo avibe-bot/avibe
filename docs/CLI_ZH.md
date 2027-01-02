@@ -484,11 +484,12 @@ vibe start
 
 - `vibe archive restore <source>` 接受备份中的 `archive.sqlite`、每日备份的
   `<日期>.archive.sqlite` 或包含 `archive.sqlite` 的备份目录。命令会对
-  `vibe.sqlite` 中的全部有效指针做深度校验，先把旧的损坏文件完整留存，再仅替换
-  `archive.sqlite`——**不会改动 `vibe.sqlite` 或设备状态**。加 `--json` 返回结构化
-  结果（若所用旧备份缺少已真删代，会在 `uncleaned_purges` 中明示）。
+  `vibe.sqlite` 中的全部有效指针做深度校验，先把原有的 `archive.sqlite` 移入
+  `state/replaced-archive-<id>/` 完整留存，再仅替换 `archive.sqlite`——**不会改动
+  `vibe.sqlite` 或设备状态**。加 `--json` 返回结构化结果（若旧备份中没有某些已永久
+  删除的对话，会在 `uncleaned_purges` 中列出）。
 - `vibe archive rehydrate-all` 按各会话原有顺序把全部已归档旧对话迁回 `vibe.sqlite`，
-  保留之后新增的热消息，并将 `archive.sqlite` 原位留存。加 `--json` 查看按表统计行数。
+  保留之后新增的较新的消息，并将 `archive.sqlite` 原位留存。加 `--json` 查看按表统计行数。
 
 ### `vibe data skill-usage`
 

@@ -621,12 +621,12 @@ vibe start
 - `vibe archive restore <source>` accepts a backup `archive.sqlite`, a daily
   `<date>.archive.sqlite`, or a backup directory containing `archive.sqlite`. It
   deep-verifies the companion against every live pointer in `vibe.sqlite`,
-  preserves any displaced damaged file, and replaces only `archive.sqlite` —
-  never modifying `vibe.sqlite` or device state. Pass `--json` for the
-  structured envelope (including `uncleaned_purges` if an older backup lacked a
-  previously purged generation).
+  moves any existing `archive.sqlite` into `state/replaced-archive-<id>/`, and
+  replaces only `archive.sqlite` — never modifying `vibe.sqlite` or device
+  state. Pass `--json` for the structured envelope (including `uncleaned_purges`
+  if an older backup lacked any permanently deleted conversation).
 - `vibe archive rehydrate-all` returns every archived conversation back into
-  `vibe.sqlite` in per-conversation order while keeping newer hot messages and
+  `vibe.sqlite` in per-conversation order while keeping newer messages and
   leaving `archive.sqlite` in place. Pass `--json` for counts by table.
 
 ### `vibe data skill-usage`

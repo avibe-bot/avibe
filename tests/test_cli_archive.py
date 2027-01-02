@@ -73,11 +73,16 @@ def test_archive_cli_never_creates_missing_home_or_runs_migrations(
     assert not missing_home.exists()
     out = json.loads(capsys.readouterr().err)
     assert out["code"] == "archive_restore_refused"
+    assert "Archive restore refused" in out["error"]
 
     assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=True)) == 1
     assert not missing_home.exists()
     out2 = json.loads(capsys.readouterr().err)
     assert out2["code"] == "archive_restore_refused"
+    assert "Could not open this Avibe home or its database safely" in out2["error"]
+    assert "AVIBE_HOME" in out2["hint"]
+    assert "Archive restore refused" not in out2["error"]
+    assert "Pass the matching" not in out2["hint"]
 
 
 def test_archive_cli_restore_and_rehydrate_all_end_to_end(
@@ -140,16 +145,21 @@ def test_archive_cli_surfaces_uncleaned_purges_and_error_codes(
             "uncleaned_purges": ["gen_deleted_1", "gen_deleted_2"],
         },
     )
+    # Plain text mode surfaces uncleaned_purges in plain language.
     assert cli_archive.cmd_archive_restore(SimpleNamespace(source="/tmp/old.archive.sqlite", json=False)) == 0
     out = capsys.readouterr().out
     assert "Restored archive.sqlite for 2 archived conversations" in out
     assert "Live vibe.sqlite and device state were not modified." in out
     assert "Previous archive file preserved at /h/state/replaced-archive/archive.sqlite." in out
-    assert "2 previously purged generation(s)" in out
+    assert "2 permanently deleted conversation(s) are not in this older backup" in out
     assert "gen_deleted_1, gen_deleted_2" in out
 
-    # Verify every documented ArchiveMaintenanceError code formats cleanly with exit code 1.
-    for code in (
+    # JSON mode also includes non-empty uncleaned_purges verbatim.
+    assert cli_archive.cmd_archive_restore(SimpleNamespace(source="/tmp/old.archive.sqlite", json=True)) == 0
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["uncleaned_purges"] == ["gen_deleted_1", "gen_deleted_2"]
+
+    all_codes = (
         "service_running",
         "archive_busy",
         "insufficient_space",
@@ -157,23 +167,70 @@ def test_archive_cli_surfaces_uncleaned_purges_and_error_codes(
         "archive_restore_refused",
         "archive_schema_mismatch",
         "archive_cleanup_pending",
-    ):
+        "rowid_occupied",
+        "key_conflict",
+    )
+    for code in all_codes:
         monkeypatch.setattr(
             archive_restore,
             "restore",
             lambda _src, c=code: (_ for _ in ()).throw(archive_restore.ArchiveMaintenanceError(c)),
         )
         assert cli_archive.cmd_archive_restore(SimpleNamespace(source="/tmp/x.sqlite", json=True)) == 1
-        err_payload = json.loads(capsys.readouterr().err)
-        assert err_payload["code"] == code
-        assert err_payload["error"]
+        err_r = json.loads(capsys.readouterr().err)
+        assert err_r["code"] == code
+        assert "strict-slot mode" not in (err_r.get("hint") or "")
 
-    monkeypatch.setattr(
-        archive_maintenance,
-        "rehydrate_all",
-        lambda: (_ for _ in ()).throw(archive_restore.ArchiveMaintenanceError("archive_cleanup_pending")),
-    )
+        monkeypatch.setattr(
+            archive_maintenance,
+            "rehydrate_all",
+            lambda c=code: (_ for _ in ()).throw(archive_restore.ArchiveMaintenanceError(c)),
+        )
+        assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=True)) == 1
+        err_h = json.loads(capsys.readouterr().err)
+        assert err_h["code"] == code
+        # rehydrate-all must never falsely claim "Nothing was changed" or print restore-source copy.
+        assert "Nothing was changed" not in err_h["error"]
+        assert "Archive restore refused" not in err_h["error"]
+        assert "strict-slot mode" not in (err_h.get("hint") or "")
+        if code == "archive_schema_mismatch":
+            assert "start it once" in err_h["hint"] and "newer Avibe" in err_h["hint"]
+        if code == "archive_unavailable":
+            assert "vibe archive restore <backup>" in err_h["hint"]
+            assert "conversations already returned stay" in err_h["error"]
+        if code == "insufficient_space":
+            assert "conversations already returned stay" in err_h["error"]
+            assert "vibe archive rehydrate-all" in err_h["hint"]
+
+
+def test_archive_cli_rehydrate_all_partial_failure_does_not_claim_nothing_changed(
+    history: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from vibe import runtime
+
+    home = tmp_path / "partial_home"
+    state = home / "state"
+    state.mkdir(parents=True)
+    db_path = state / "vibe.sqlite"
+    shutil.copyfile(history, db_path)
+    freeze(db_path)
+    _bind_home(tmp_path, db_path, monkeypatch)
+    monkeypatch.setattr(runtime, "offline_maintenance", lambda: closing(SimpleNamespace(close=lambda: None)))
+
+    # Inject insufficient_space AFTER the first conversation has already committed to vibe.sqlite.
+    real_check = archive_maintenance.check_space
+    calls = 0
+
+    def fail_on_second(directory, size):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise archive_restore.ArchiveMaintenanceError("insufficient_space")
+        return real_check(directory, size)
+
+    monkeypatch.setattr(archive_maintenance, "check_space", fail_on_second)
     assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=True)) == 1
-    err_payload = json.loads(capsys.readouterr().err)
-    assert err_payload["code"] == "archive_cleanup_pending"
-    assert "rehydrate-all" in err_payload["hint"]
+    err = json.loads(capsys.readouterr().err)
+    assert err["code"] == "insufficient_space"
+    assert "Nothing was changed" not in err["error"]
+    assert "already returned stay" in err["error"]

@@ -19185,8 +19185,8 @@ def build_parser(*, account_browser: bool = False):
         description=(
             "Put back a verified archive.sqlite from a matching backup (a backup file, daily "
             "<date>.archive.sqlite, or backup directory) while leaving live vibe.sqlite and device "
-            "state completely untouched. Preserves any existing damaged archive.sqlite beside it. "
-            "Requires Avibe to be stopped (`vibe stop`)."
+            "state completely untouched. Moves any existing archive.sqlite into state/replaced-archive-<id>/ "
+            "before replacing it. Requires Avibe to be stopped (`vibe stop`)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe archive restore --help",
