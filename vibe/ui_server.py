@@ -12301,11 +12301,14 @@ def new_device_waits():
 
 
 def _passkey_place(config):
-    """Where his passkey for new devices is made and touched: a page at this Avibe's own address. None where there is no such way."""
+    """Where his passkey for new devices is made and touched: a page at this Avibe's own address. None where there is no such way, and for a
+    page at another name of it: a browser asks for no key there that counts here."""
     from storage.device_passkeys import place
 
     cloud = config.remote_access.vibe_cloud if config is not None else None
-    return place(cloud.public_url) if cloud and cloud.instance_kind != 'organization' else None
+    at = place(cloud.public_url) if cloud and cloud.instance_kind != 'organization' else None
+    elsewhere = at is not None and _is_remote_access_request(config) and _effective_normalized_host() != at.rp_id
+    return None if elsewhere else at
 
 
 def _passkey_answer():
@@ -12435,7 +12438,7 @@ def devices_passkeys():
         if asks:
             if do == passkeys.TOUCH and passkeys.standing(conn, binding, his, at)['state'] != 'stopped':
                 return jsonify({'error': 'no_passkeys_here'}), 409
-            question = {'do': do, 'n': passkeys.ask_him(conn, binding=binding, do=do, browser=here, now=now), 'user': passkeys.text(passkeys.holder(at))}
+            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now), 'user': passkeys.text(passkeys.holder(at))}
             # At the computer itself the page is not at this Avibe's address. The browser beside it goes there, with the question behind the `#`.
             return _passkeys_said({'question': question} if viewer[3] else {'go': f"{at.origin}/new-device/passkey#{'.'.join(question.values())}"})
         state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)

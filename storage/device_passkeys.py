@@ -13,7 +13,7 @@ import json
 import secrets
 from typing import Any, Mapping
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, device_guard, known_devices
@@ -27,7 +27,8 @@ from storage.vault_webauthn import (
 
 MOST_WRONG = 5
 ASK_SECONDS = 120
-# What a question in the settings is for; behind it stands who asked. A question of a waiting device stands under that device's key.
+MOST_OPEN = 8  # Questions about one matter at a time: a page asks anew every minute and a half, and there may be a few pages.
+# What a question in the settings is for. A question of a waiting device stands under that device's key.
 MAKE, TOUCH = "make", "touch"
 HOST = "host"  # Asked at this computer: the browser beside it brings the answer, from this Avibe's own address, where nobody need be signed in.
 _OFFERED = "new_device_passkey_offered"
@@ -79,7 +80,7 @@ def offer(conn, binding: str, subject: str) -> bool:
 
 
 def _drop_questions(conn, binding: str) -> None:
-    conn.execute(asks.delete().where(asks.c.binding == binding, or_(*(asks.c.about.startswith(f"{do}:", autoescape=True) for do in (MAKE, TOUCH)))))
+    conn.execute(asks.delete().where(asks.c.binding == binding, asks.c.about.in_((MAKE, TOUCH))))
 
 
 def stop(conn, row: Mapping[str, Any], now: int) -> None:
@@ -112,22 +113,21 @@ def way(conn, row: Mapping[str, Any], at: WebAuthnRpContext) -> str | None:
     """Whether the waiting page has this way: ``ask``, ``spent`` after too many wrong answers, or None. For the owner's own account only."""
     if row["standing"] != device_guard.WAITING or row["subject"] != device_guard.owner_of(conn) or not _counts(_his(conn, row["binding"], row["subject"]), at):
         return None
-    return "spent" if (conn.scalar(select(asks.c.wrong).where(asks.c.about == row["key"])) or 0) >= MOST_WRONG else "ask"
+    return "spent" if (conn.scalar(select(func.sum(asks.c.wrong)).where(asks.c.about == row["key"])) or 0) >= MOST_WRONG else "ask"
 
 
 def ask(conn, *, binding: str, about: str, browser: str, now: int) -> str:
-    """The bytes of a question good once and for two minutes. A new one ends the one before; the wrong answers go on being counted."""
+    """The bytes of a question good once and for two minutes. ``about``: a waiting request, or MAKE and TOUCH. ``browser``: who brings the answer.
+
+    Those that are over go, but for the wrong answers of a request that still waits: they go on being counted."""
     waits = select(known.c.key).where(known.c.standing == device_guard.WAITING)
-    conn.execute(asks.delete().where(asks.c.until <= now - 86400, asks.c.about.not_in(waits)))
+    conn.execute(asks.delete().where(asks.c.until <= now, or_(asks.c.wrong == 0, asks.c.about.not_in(waits))))
+    older = select(asks.c.key).where(asks.c.about == about, asks.c.browser == browser, asks.c.wrong == 0).order_by(asks.c.until.desc(), asks.c.key)
+    conn.execute(asks.delete().where(asks.c.key.in_(older.limit(-1).offset(MOST_OPEN - 1))))
     raw = secrets.token_bytes(32)
-    values = dict(binding=binding, challenge=challenge_hash(raw), browser=browser, until=now + ASK_SECONDS)
-    conn.execute(insert(asks).values(about=about, wrong=0, **values).on_conflict_do_update(index_elements=["about"], set_=values))
+    conn.execute(asks.insert().values(key=secrets.token_hex(16), about=about, binding=binding, challenge=challenge_hash(raw), browser=browser,
+                                      until=now + ASK_SECONDS, wrong=0))
     return text(raw)
-
-
-def ask_him(conn, *, binding: str, do: str, browser: str, now: int) -> str:
-    """In the settings. Each page that asks has its own question, so that two open pages do not take it from each other."""
-    return ask(conn, binding=binding, about=f"{do}:{browser}", browser=browser, now=now)
 
 
 def asked(conn, binding: str, credential: Any) -> Mapping[str, Any] | None:
@@ -144,10 +144,9 @@ def settle(conn, *, binding: str, subject: str, at: WebAuthnRpContext, browser: 
 
     ``made``, ``counts``: it lets in a new device from now on; ``late``: its question is gone, too old or was another's; ``wrong``."""
     question = asked(conn, binding, credential)
-    do = question["about"].partition(":")[0] if question else None
-    if question is None or question["browser"] != browser or do not in (MAKE, TOUCH):
+    if question is None or question["browser"] != browser or (do := question["about"]) not in (MAKE, TOUCH):
         return "late"
-    conn.execute(asks.delete().where(asks.c.about == question["about"]))
+    _spend(conn, question)
     if question["until"] <= now:
         return "late"
     if do == TOUCH:
@@ -181,21 +180,22 @@ def prove(conn, *, binding: str, at: WebAuthnRpContext, browser: str, credential
         return "late"
     about, key = row["key"], _his(conn, binding, row["subject"])
     if question["until"] <= now or (stands := way(conn, row, at)) is None and row["standing"] == device_guard.WAITING:
-        _spend(conn, about)
+        _spend(conn, question)
         return "late"
     if stands != "ask":
-        _spend(conn, about)
+        _spend(conn, question)
         return stands or device_guard.state_of(row, now)
     count = _touched(key, credential, question["challenge"], at)
-    _spend(conn, about, wrong=count is None)
+    _spend(conn, question, wrong=count is None)
     if count is None:
         return "spent" if way(conn, row, at) == "spent" else "again"
     conn.execute(keys.update().where(keys.c.key == key["key"]).values(sign_count=count, used_at=now))
     return device_guard.answer(conn, binding=binding, key=about, yes=True, by="passkey", device=None, actor="passkey", actor_subject=row["subject"], now=now)
 
 
-def _spend(conn, about: str, *, wrong: bool = False) -> None:
-    conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, wrong=asks.c.wrong + wrong))
+def _spend(conn, question: Mapping[str, Any], *, wrong: bool = False) -> None:
+    mine = asks.c.key == question["key"]
+    conn.execute(asks.update().where(mine).values(challenge=None, wrong=1) if wrong else asks.delete().where(mine))
 
 
 def _touched(key: Mapping[str, Any], credential: Any, challenge: str, at: WebAuthnRpContext) -> int | None:

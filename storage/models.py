@@ -2470,10 +2470,12 @@ remote_device_passkeys = Table(
     Column("stopped", String),  # The device whose sign-out stopped it. Null: it counts.
 )
 
-# One question each: a waiting request (its key), or one page of the settings. ``challenge``: what the touch has to sign, null once answered.
+# One row for each question, so that two open pages do not take it from each other. ``about``: the key of a waiting request, or what it is for in
+# the settings. ``challenge``: what the touch has to sign, null once a wrong answer came; such a row stays as long as the request.
 remote_device_passkey_asks = Table(
     "remote_device_passkey_asks", metadata,
-    Column("about", String, primary_key=True),
+    Column("key", String, primary_key=True),
+    Column("about", String, nullable=False),
     Column("binding", String, nullable=False),
     Column("challenge", String),
     Column("browser", String, nullable=False),

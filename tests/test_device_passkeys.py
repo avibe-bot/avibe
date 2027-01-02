@@ -41,7 +41,7 @@ def db(install, his):  # noqa: F811
             return self.settle(key.made(self.asks_him(passkeys.MAKE), **how))
 
         def asks_him(self, do, browser="his"):
-            return raw(self(passkeys.ask_him, do=do, browser=browser))
+            return raw(self(passkeys.ask, about=do, browser=browser))
 
         def settle(self, answer, browser="his", **how):
             return self(passkeys.settle, subject="owner", at=AT, browser=browser, credential=answer, **how)
@@ -159,14 +159,12 @@ def test_a_broken_making_makes_none(db, object_):
     assert db.settle(made) == "wrong" and db.standing() == {"state": "none"}
 
 
-def test_once_for_two_minutes_and_only_the_last_question(install, monkeypatch, db):  # noqa: F811
+def test_once_and_for_two_minutes(install, monkeypatch, db):  # noqa: F811
     key, now = new_key(), int(time.time())
     db.makes(key)
     knock(install, monkeypatch)
     about, browser = db.waits()
-    old = db.ask(about, browser)
     answer = key.touched(db.ask(about, browser))
-    assert db.prove(browser, key.touched(old)) == "late"
     assert db.prove(browser, answer, now=now + 130) == "late" and db.request(about) == "waiting"
     assert db.prove(browser, answer) == "late", "spent, also where it was late"
     answer = key.touched(db.ask(about, browser))
@@ -176,10 +174,24 @@ def test_once_for_two_minutes_and_only_the_last_question(install, monkeypatch, d
 
 
 def test_two_open_pages_do_not_take_the_question_from_each_other(db):
-    phone, desk = db.asks_him(passkeys.MAKE, "phone"), db.asks_him(passkeys.MAKE, "desk")
+    """Nor does one page, that asks anew while the browser beside it still has the one from before."""
+    phone, desk, beside = db.asks_him(passkeys.MAKE, "phone"), db.asks_him(passkeys.MAKE, "desk"), db.asks_him(passkeys.MAKE, "desk")
     assert db.settle(new_key().made(phone), "desk") == "late"
-    assert db.settle(new_key().made(desk), "desk") == db.settle(new_key().made(phone), "phone") == "made"
+    for asked, browser in ((desk, "desk"), (beside, "desk"), (phone, "phone")):
+        assert db.settle(new_key().made(asked), browser) == "made"
     assert len(rows(remote_device_passkeys)) == 1, "the later one took the place of the other"
+
+
+def test_who_asks_and_asks_has_few_open(install, monkeypatch, db):  # noqa: F811
+    knock(install, monkeypatch)
+    about, browser = db.waits()
+    db.makes(key := new_key())
+    first, *_, last = [db.ask(about, browser, now=int(time.time()) + each) for each in range(12)]
+    assert len(rows(asks)) == passkeys.MOST_OPEN
+    assert db.prove(browser, key.touched(first)) == "late" and db.prove(browser, key.touched(last)) == "yes"
+    db.asks_him(passkeys.MAKE)
+    db(passkeys.ask, about=passkeys.MAKE, browser="his", now=int(time.time()) + 200)
+    assert len(rows(asks)) == 1, "what is over goes"
 
 
 def test_a_no_wins(install, monkeypatch, db):  # noqa: F811
@@ -200,8 +212,8 @@ def test_five_wrong_ones_end_this_way_for_this_request(install, monkeypatch, db)
     assert [db.prove(browser, new_key().touched(db.ask(about, browser))) for _ in range(5)] == ["again"] * 4 + ["spent"]
     assert db.prove(browser, key.touched(db.ask(about, browser))) == "spent" and db.request(about) == "waiting"
     # Asking again later, or in the settings, forgets none of them.
-    db(passkeys.ask_him, do=passkeys.MAKE, browser="his", now=int(time.time()) + 99999)
-    assert next(each["wrong"] for each in rows(asks) if each["about"] == about) >= 5
+    db(passkeys.ask, about=passkeys.MAKE, browser="his", now=int(time.time()) + 80000)
+    assert sum(each["wrong"] for each in rows(asks) if each["about"] == about) == 5
 
 
 def test_a_counter_that_goes_back_is_a_copy(install, monkeypatch, db):  # noqa: F811
@@ -558,6 +570,19 @@ def test_not_for_an_organization(install, monkeypatch, his, here):  # noqa: F811
     install.save()
     assert post(person, "/api/devices/passkeys/ask", {"do": "make"}, HERE).status_code == 409 and read(person, HERE) == {"state": "off"}
     assert "passkey" not in stands(laptop) and post(laptop, "/auth/new-device/passkey/ask").get_json() == {"state": "none"}
+
+
+def test_a_page_at_another_name_of_this_avibe_offers_none(install, monkeypatch, his):  # noqa: F811
+    """The key has the public address for its name; a browser at another one would make one that does not count."""
+    monkeypatch.setattr(remote_access, "active_hostnames", lambda _config: ("alias.firm.example",))
+    makes(his, new_key())
+    laptop, alias = knock(install, monkeypatch), "https://alias.firm.example"
+    cookie = laptop._client.cookies.get("__Host-vibe_oauth_device")
+    there = new_browser()
+    there.set_cookie("__Host-vibe_oauth_device", cookie, domain="alias.firm.example")
+    said = there.get("/auth/new-device/wait", base_url=alias).get_json()
+    assert said["state"] == "waiting" and "passkey" not in said and stands(laptop)["passkey"] == "ask"
+    assert post(there, "/auth/new-device/passkey/ask", base=alias).get_json() == {"state": "none"}
 
 
 def test_no_other_address_is_lent_his_passkey(install, his):  # noqa: F811

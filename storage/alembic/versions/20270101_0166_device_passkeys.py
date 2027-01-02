@@ -34,7 +34,8 @@ def upgrade() -> None:
     op.create_index("ix_remote_device_passkeys_binding", "remote_device_passkeys", ["binding"], if_not_exists=True)
     op.create_table(
         "remote_device_passkey_asks",
-        sa.Column("about", sa.String(), primary_key=True),
+        sa.Column("key", sa.String(), primary_key=True),
+        sa.Column("about", sa.String(), nullable=False),
         sa.Column("binding", sa.String(), nullable=False),
         sa.Column("challenge", sa.String()),
         sa.Column("browser", sa.String(), nullable=False),
