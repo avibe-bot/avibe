@@ -6,8 +6,8 @@ Additive only: an older binary leaves both tables alone, and the switch means no
 from alembic import op
 import sqlalchemy as sa
 
-revision = "20270101_0166"
-down_revision = "20261231_0165"
+revision = "20270102_0170"
+down_revision = "20270102_0168"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"

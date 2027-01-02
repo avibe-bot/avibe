@@ -21,7 +21,7 @@ from vibe.authorization import AuthorizationContext
 
 
 def registry_of_today(engine=None):
-    """The home stands at the cut, and these units write through the registry of today: with what 0165 and 0166 add."""
+    """The home stands at the cut, and these units write through the registry of today: with what 0165 and 0170 add."""
     with (engine or get_cached_sqlite_engine()).begin() as conn:
         metadata.create_all(conn, tables=[remote_known_devices, remote_new_device_mails, remote_device_passkeys, remote_device_passkey_asks])
         if 'detail' not in {column['name'] for column in inspect(conn).get_columns('device_activity_events')}:
