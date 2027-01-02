@@ -46,6 +46,7 @@
 /scripts/release_asset_download.py @cyhhao
 /scripts/release_dependency_constraints.py @cyhhao
 /scripts/release_dist_manifest.py @cyhhao
+/scripts/release_list.py @cyhhao
 /scripts/release_mirror.py @cyhhao
 /scripts/release_package_version.py @cyhhao
 /scripts/release_workflow_artifacts.py @cyhhao
@@ -74,6 +75,7 @@
 /storage/__init__.py @cyhhao
 /storage/lock.py @cyhhao
 /vibe/__init__.py @cyhhao
+/vibe/release_dependencies.py @cyhhao
 
 # Runtime manifests, pins, and engine patches
 /vibe/model_hub_runtime/engine_channel_roots.json @cyhhao

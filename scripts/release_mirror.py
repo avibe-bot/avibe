@@ -70,7 +70,7 @@ RETIRED_KEY = "index/retired-asset-digests.json"
 # The signed Model Hub engine channel index shares the bucket. Its one writer is
 # scripts/model_hub_engine_channel.py; a copy made here, or a deletion, could
 # replace a newer signed index or drop a withdrawal, so this job never touches it.
-RESERVED_KEYS = frozenset({"index/model-hub-engine.json"})
+RESERVED_KEYS = frozenset({"index/model-hub-engine.json", "index/releases.signed.json"})
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 # The index and the ``latest/`` installers change bytes under one URL.
 MUTABLE_CACHE_CONTROL = "public, max-age=60"

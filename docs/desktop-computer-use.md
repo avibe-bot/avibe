@@ -248,12 +248,16 @@ checks: observe-first, exact window targets, target-scoped mutation locks, and
 native state/admission checks. Driver state is keyed by Avibe Session and
 survives Turn boundaries until the Session is ended or archived.
 
-On a Desktop with these tools, `observe session` reports the Session’s capture
-policy, effective scope, desktop capture authorization, and any escalation
-reason and detail. `desktop_unlocked` refers to capture authorization, not the
-host lock screen. `cursor theme` changes the Session’s overlay, not the
-real pointer, and whether the overlay is shown stays with the person. No new
-screen or input permission is requested.
+`observe session` reports whether window control and whole-desktop control are
+available right now and lists what is missing — the Computer Use or **Allow full
+desktop control** switch, which macOS permission (`accessibility` or
+`screen_recording`, read from the live driver's `health_report`), or a locked /
+unavailable console (`screen_locked` / `desktop_unavailable`). It queries the
+same admission gates that enforce real observation and input calls rather than
+forwarding the driver's deprecated legacy session-escalation fields.
+`cursor theme` changes the Session's overlay, not the real pointer, and whether
+the overlay is shown stays with the person. No new screen or input permission
+is requested.
 
 The Desktop shell enables these commands only when the Runtime it
 connects to advertises the `session-display-v1` profile; the Runtime bundled

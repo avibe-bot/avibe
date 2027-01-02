@@ -62,8 +62,10 @@ def _protected_store(selected: Path, target: os.stat_result | None, dir_fd: int 
     # For a missing file there is no inode to compare. Compare its name in its
     # actual parent directory (including when a symlink names the missing file).
     missing = selected.resolve() if target is None and dir_fd is None else selected
+    registry = paths.get_sqlite_state_path()
     databases: tuple[tuple[Store, Path], ...] = (
-        ('state', paths.get_sqlite_state_path()), ('device', paths.get_mobile_sqlite_path()),
+        ('state', registry), ('state', registry.resolve().with_name('archive.sqlite')),
+        ('device', paths.get_mobile_sqlite_path()),
     )
     for store, database in databases:
         # SQLite may open the resolved main file; reserve both families of side names.

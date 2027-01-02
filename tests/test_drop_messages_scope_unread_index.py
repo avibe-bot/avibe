@@ -19,7 +19,7 @@ pytestmark = pytest.mark.no_sqlite_template
 _PARENT = "20261220_0126"
 _REVISION = "20261220_0127"
 _RETIRED = "ix_messages_scope_unread"
-_KEEP = {"ix_messages_scope_created", "ix_messages_session_created", "ix_messages_platform_session_created_id"}
+_KEEP = {"ix_messages_scope_created", "ix_messages_session_created_id"}
 _INSERT = (
     "INSERT INTO messages (id, scope_id, session_id, platform, author, type, content_json, metadata_json, "
     "created_at, updated_at, read_at) VALUES (?, ?, ?, 'avibe', ?, ?, '{}', '{}', '1', '1', ?)"

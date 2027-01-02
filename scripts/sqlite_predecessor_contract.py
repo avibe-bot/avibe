@@ -77,6 +77,8 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261221_0135',  # Optional envelope class seeks; missing index hints retry unhinted.
     '20261228_0154',  # Optional index for the owner's list of letters; no required schema.
     '20261225_0146',  # Neither opener needs the optional proof table (unique within it) or the nullable session link.
+    # Strict left-prefix duplicate of ix_messages_session_created_id; v3.3.0/rc7/rc8 all use _id.
+    '20270102_0169',
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

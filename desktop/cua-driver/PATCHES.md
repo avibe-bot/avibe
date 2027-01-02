@@ -493,3 +493,26 @@ The driver accepts readable regular local files with no-follow component
 traversal and matching inode/device; hardlinks, network volumes and Finder aliases
 are refused. File visibility, names and shared directory modes impose no
 additional authorization rules.
+
+## Whole-desktop observation stability and macOS console lock checks
+
+- `0012-macos-desktop-observe-stability.patch` (applied after `0011` on macOS)
+  eliminates false `desktop_target_changed` failures on `get_avibe_desktop_state`
+  caused by macOS 26 WindowServer spawning or resizing `StatusIndicator` windows
+  (`bundle_id: None`, `layer >= 25`) during `SCScreenshotManager::capture_image`,
+  by menu-bar status windows (`layer == 25`, already excluded by
+  `set_include_menu_bar(false)`), and by title-only updates (including Avibe's
+  own blanked windows), while preserving all display, focus, geometry, stacking,
+  and `still_eligible` capture-blanking invariants. It also checks
+  `dialog_evidence::on_unlocked_console()` on desktop capture and input dispatch
+  (returning `desktop_unavailable` when locked) and retries transient mid-capture
+  changes up to 3 times inside `DesktopControl::observe` (reporting
+  `desktop_scene_unavailable`, never `desktop_target_changed`, if retries
+  exhaust).
+- `0013-windows-desktop-observe-stability.patch` (applied after `0010` on
+  Windows) ignores title-only window updates during desktop capture while
+  preserving exact display, focus, window-geometry/Z-order, and `still_eligible`
+  blanking invariants, and adds the same bounded 3-retry loop (re-checking the
+  ordinary-user token and desktop policy on every attempt) to
+  `DesktopControl::observe`.
+

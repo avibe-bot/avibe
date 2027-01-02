@@ -24,8 +24,13 @@ from datetime import date, datetime
 from pathlib import Path
 
 from config import paths
-from storage.backups import _clone_file
+from storage import archive_backup, session_archive
+from storage.backups import (
+    BackupCopySpaceUnavailableError, _clone_file, _fsync_directory, _fsync_file, _read_manifest,
+    _reserve_archive_pair, _write_backup_metadata,
+)
 from storage.lock import MigrationFileLock
+from storage.migration_space import MigrationSpaceCheckError
 from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
 
 logger = logging.getLogger(__name__)
@@ -83,8 +88,69 @@ def _copies(directory: Path) -> list[tuple[tuple[str, str], bool, Path]]:
     return sorted(found)
 
 
+def _receipt(target: Path) -> dict:
+    value = _read_manifest(target.with_suffix('.archive'), limit=1024) or {}
+    if value.get('archive_unavailable') is True:
+        return value
+    digest = value.get('archive_generations')
+    return value if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) else {}
+
+
+def _complete(target: Path) -> bool:
+    if not target.is_file() or target.is_symlink():
+        return False
+    companion = target.with_suffix('.archive.sqlite')
+    if not os.path.lexists(target.with_suffix('.archive')):
+        return not os.path.lexists(companion)
+    note = _receipt(target)
+    if note.get('archive_unavailable'):
+        return not os.path.lexists(companion)
+    return bool(note) and companion.is_file() and not companion.is_symlink()
+
+
 def has_copy_of(day: date) -> bool:
-    return (daily_backup_dir() / f"{day.isoformat()}.sqlite").is_file()
+    return _complete(daily_backup_dir() / f'{day.isoformat()}.sqlite')
+
+
+def _clone_pair(source: Path, target: Path) -> None:
+    # The public hot filename is the commit marker. A failed attempt must
+    # never be mistaken for today's copy by the program switch.
+    staged = target.with_name(f'.{target.name}.partial')
+    companion = target.with_suffix('.archive.sqlite')
+    note = target.with_suffix('.archive')
+    cold = companion.with_name(f'.{companion.name}.partial')
+    try:
+        binding = RegistryBinding(source)
+        with session_archive.pair_lock(binding.path):
+            binding.check()
+            clone_live_database(binding.path, staged)
+            _fsync_file(staged)
+            receipt = archive_backup.capture(binding.path, staged, cold, clone=_clone_file, daily=True)
+            binding.check()
+        if os.path.lexists(note) or os.path.lexists(companion):
+            raise DailyBackupError('Unidentified daily archive companion')
+        if receipt:
+            _write_backup_metadata(note, receipt)
+            if 'archive_generations' in receipt:
+                cold.replace(companion)
+        _fsync_directory(target.parent)
+        staged.replace(target)
+        _fsync_directory(target.parent)
+    except (OSError, sqlite3.Error, IncompatibleDatabaseRevisionError,
+            BackupCopySpaceUnavailableError, MigrationSpaceCheckError) as exc:
+        raise DailyBackupError(f'{type(exc).__name__}: {exc}') from exc
+    finally:
+        staged.unlink(missing_ok=True)
+        cold.unlink(missing_ok=True)
+
+
+def _drop(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    _fsync_directory(path.parent)
+    if note := _receipt(path):
+        if 'archive_generations' in note:
+            path.with_suffix('.archive.sqlite').unlink(missing_ok=True)
+        path.with_suffix('.archive').unlink(missing_ok=True)
 
 
 def clone_live_database(source: Path, target: Path) -> None:
@@ -140,11 +206,23 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
     with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
         for left in directory.glob(".*.partial*"):
             left.unlink(missing_ok=True)  # Of a copy that was cut off: it holds the blocks of a whole database.
-        if not target.exists():
+        for left in directory.glob('.*.archive.*'):
+            # mkstemp's private note, not a published archive or a user's unrelated file.
+            stem, _, suffix = left.name[1:].rpartition('.archive.')
+            if (_NAME_RE.fullmatch(stem + '.sqlite') and re.fullmatch(r'[A-Za-z0-9_]+', suffix)
+                    and not left.is_symlink() and left.is_file()):
+                left.unlink(missing_ok=True)
+        for note in directory.glob('*.archive'):
+            hot = note.with_suffix('.sqlite')
+            if _NAME_RE.fullmatch(hot.name) and not os.path.lexists(hot) and _receipt(hot):
+                _drop(hot)  # Interrupted before the hot filename was published, or during pruning.
+        if not os.path.lexists(target):
             prune()
             if not has_room():
                 raise DailyBackupError(f"less than {MIN_FREE_BYTES >> 30} GB of the disk are free")
-            clone_live_database(source or paths.get_sqlite_state_path(), target)
+            _clone_pair(source or paths.get_sqlite_state_path(), target)
+        elif not _complete(target):
+            raise DailyBackupError('Incomplete daily archive pair')
         prune(protect=target)
     return target
 
@@ -166,15 +244,30 @@ def keep_room() -> None:
 
 def prune(*, protect: Path | None = None) -> None:
     copies = _copies(daily_backup_dir())
+    # Daily and pre-change copies share a single history. Set aside its last
+    # complete pair before either quota and before the low-space loop.
+    if copies:
+        latest = protect or copies[-1][2]
+        degraded = _receipt(latest).get('archive_unavailable') is True
+        for item in reversed(copies):
+            path = item[2]
+            if 'archive_generations' in _receipt(path) and _complete(path):
+                try:
+                    if _reserve_archive_pair(path.with_suffix('.archive'), degraded=degraded):
+                        copies.remove(item)
+                except OSError:
+                    logger.warning('Deferring daily pruning: cannot confirm archive retention', exc_info=True)
+                    return
+                break
     daily = [path for _, is_daily, path in copies if is_daily]
     changes = [path for _, is_daily, path in copies if not is_daily]
     drop = [*daily[:-KEEP_DAYS], *changes[:-KEEP_CHANGES]]
     kept = [path for _, _, path in copies if path not in drop]
     for path in drop:
         if path != protect:
-            path.unlink(missing_ok=True)
+            _drop(path)
     while kept and shutil.disk_usage(kept[0].parent).free < (KEEP_FREE_BYTES if len(kept) > 1 else MIN_FREE_BYTES):
         oldest = kept.pop(0)
         if oldest != protect:
             logger.warning("Dropping the database copy %s: the disk is nearly full", oldest.name)
-            oldest.unlink(missing_ok=True)
+            _drop(oldest)

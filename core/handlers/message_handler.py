@@ -930,12 +930,13 @@ class MessageHandler(BaseHandler):
                 ):
                     bound_session_id = (context.platform_specific or {}).get("agent_session_id")
                     if bound_session_id:
-                        from core.message_mirror import link_inbound_message_session_async
+                        from core.message_mirror import link_inbound_message_session_async, scope_id_for_context
 
                         await link_inbound_message_session_async(
                             platform=context.platform,
                             native_message_id=context.message_id,
                             session_id=str(bound_session_id),
+                            scope_id=scope_id_for_context(context),
                         )
             except KeyError:
                 if request.failure_handled:

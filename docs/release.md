@@ -883,3 +883,25 @@ overwriting immutable bytes. It also keeps
 version-less links to the newest stable desktop installers, such as
 `https://dl.avibe.bot/latest/Avibe_aarch64-apple-darwin.dmg`. The contract and retention rules are in
 `docs/plans/release-download-mirror.md`.
+
+After every mirror run the same workflow signs `index/releases.signed.json`, the
+list that installed Avibes update from: the releases of `releases.json` whose
+core wheel the signer downloaded from the mirror and found to be the one GitHub
+published. Nobody starts it, and it is signed again whenever a release, its
+silence or a withdrawal changes. Before a release is published that reads a
+new form of this list, read the published one with that release's own code.
+
+- A release is listed only if its commit is on `master` and a release workflow
+  attached its wheel. Once signed, its digest never changes: the run stops.
+- To take a release back, once both reviewers of the release have agreed:
+  `gh workflow run release-mirror.yml --ref master -f withdraw=gh-vX.Y.ZrcN`.
+  Installed Avibes are then offered the newest release still listed. Nothing
+  can be added or pointed at by hand. Turn the GitHub release back into a draft
+  as well, so that it cannot be listed again; a stable also has to be yanked on
+  PyPI.
+- The signer reads the last list from its public address. If `publish-list`
+  ends with `would forget a withdrawal`, that address served an older list than
+  the mirror holds. Stop and ask whoever guards the signing keys; do not work
+  around it.
+- With each stable, raise `OLDEST_FIRST_INSTALL` in
+  `vibe/release_dependencies.py` and run `scripts/sync_install_dependencies.py`.

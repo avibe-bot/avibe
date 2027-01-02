@@ -419,7 +419,12 @@ def test_emit_person_topic_opened_line_queries_stay_indexed_with_historical_deli
 
         queries = [
             (
-                "ix_messages_session_created",
+                (
+                    "ix_messages_session_created_id",
+                    "ix_messages_mark_read",
+                    "ix_messages_session_type_created_id",
+                    "ix_messages_session_transcript_id",
+                ),
                 select(1).select_from(messages_table).where(messages_table.c.session_id == sid).limit(1),
             ),
             (
@@ -455,7 +460,8 @@ def test_emit_person_topic_opened_line_queries_stay_indexed_with_historical_deli
             compiled = stmt.compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True})
             details = [row[-1] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {compiled}").fetchall()]
             assert all("SCAN " not in d and "USE TEMP B-TREE" not in d for d in details), details
-            assert any(expected_index in d for d in details), (expected_index, details)
+            expected_names = (expected_index,) if isinstance(expected_index, str) else expected_index
+            assert any(name in d for d in details for name in expected_names), (expected_names, details)
 
         # Unrelated historical deliveries never block emitting the first-words opened line.
         emitted = emit_person_topic_opened_line(conn, sid, authorization_context=instance_owner_context())

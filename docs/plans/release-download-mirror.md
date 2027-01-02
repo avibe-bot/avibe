@@ -70,7 +70,10 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
   attachment`; their content type comes from the mirror's extension allowlist
   (otherwise `application/octet-stream`), not the GitHub upload headers.
 - `https://dl.avibe.bot/<root>index/releases.json` is the repository's release
-  index: `Cache-Control: public, max-age=60`.
+  index: `Cache-Control: public, max-age=60`. It is not signed; Avibe's own
+  releases are also in `index/releases.signed.json`, with the core wheels alone,
+  signed by the program layers' key as a document of its own kind. That list is
+  what an installed Avibe and the install scripts read (`scripts/release_list.py`).
 - `https://dl.avibe.bot/latest/Avibe_<target>.<ext>` is a stable download
   link for people, not clients:
   - Desktop installers: a copy of `Avibe_<version>_<target>.<ext>`
