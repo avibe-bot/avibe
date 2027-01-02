@@ -73,7 +73,9 @@ async def observe(native, width):
             if len(sent) == width:
                 ready.set()
             await release.wait()
+            delta = dict(type="response.output_text.delta", output_index=0, delta="done")
             if native:
+                yield json.dumps(dict(event=delta)).encode() + b"\n"
                 yield json.dumps(dict(event=response)).encode() + b"\n"
                 yield (
                     json.dumps(
@@ -86,6 +88,7 @@ async def observe(native, width):
                     + b"\n"
                 )
             else:
+                yield b"data: " + json.dumps(delta).encode() + b"\n\n"
                 yield b"data: " + json.dumps(response).encode() + b"\n\n"
 
     async def handle(packet):
