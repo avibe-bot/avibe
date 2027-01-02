@@ -26,6 +26,7 @@ import {
   ForgotPassword,
   PasskeySignIn,
   SecondFactor,
+  type SignInLegalLinks,
   SignInStart,
 } from './screens';
 import {
@@ -84,6 +85,8 @@ export type SignInFlowOptions<Session, Action extends string> = {
   onDifferentAccount: () => void;
   /** Opens avibe.bot's Account security page. */
   onOpenSecurity: () => void;
+  /** Terms of Use and Privacy Policy links below the first step's sign-in options. */
+  legal?: SignInLegalLinks;
   /** The shell's own step for an account that must turn two-step verification on first. */
   renderEnroll?: (step: SecondFactorSession) => ReactNode;
 };
@@ -100,6 +103,7 @@ export function useSignInFlow<Session, Action extends string>({
   onBeginSignIn,
   onDifferentAccount,
   onOpenSecurity,
+  legal,
   renderEnroll,
 }: SignInFlowOptions<Session, Action>) {
   const { beginOperation, busy, finishOperation, isOperationLocked, locked, ownsOperation } = owner;
@@ -547,6 +551,7 @@ export function useSignInFlow<Session, Action extends string>({
           onContinue={showEmail}
           onProvider={(provider) => void signInWithProvider(provider)}
           onPasskey={showPasskey}
+          legal={legal}
           waiting={busy === 'provider' && adapter.abortPending
             ? { onCancel: () => adapter.abortPending?.() }
             : null}

@@ -10110,7 +10110,8 @@
     },
     "provider": {
       "continueInBrowser": "Continue in your browser to finish signing in."
-    }
+    },
+    "legal": "By continuing you agree to the <terms>Terms of Use</terms> and the <privacy>Privacy Policy</privacy>."
   },
   "health": {
     "title": {

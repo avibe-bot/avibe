@@ -10110,7 +10110,8 @@
     },
     "provider": {
       "continueInBrowser": "请在浏览器中完成登录。"
-    }
+    },
+    "legal": "继续即表示你同意<terms>使用条款</terms>和<privacy>隐私政策</privacy>。"
   },
   "health": {
     "title": {
