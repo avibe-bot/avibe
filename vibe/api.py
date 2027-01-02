@@ -12631,8 +12631,17 @@ AVAULT_MAIL_MIN_VERSION = "0.1.21"
 AVAULT_MAIL_PIECES_MIN_VERSION = "0.1.22"
 # Source support is optional: older verified binaries still serve local Vault operations.
 AVAULT_SOURCE_MIN_VERSION = "0.1.23"
-AVAULT_VERSION = "0.1.23"
-# (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
+_AVAULT_RELEASE = "0.1.23"
+_AVAULT_WINDOWS_RELEASE = ""  # Only for a signing outage: one earlier release, both Windows archives below.
+
+
+def _avault_release_for(system: str) -> str:
+    return (_AVAULT_WINDOWS_RELEASE if system.lower() == "windows" else "") or _AVAULT_RELEASE
+
+
+# All capability floors, URLs, install paths and update checks use the host's actual pin.
+AVAULT_VERSION = _avault_release_for(platform.system())
+# (sha256, size) of each selected archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
     "linux-arm64": ("5143ed1a9d15107aac854c95a4ad62d7c8e17c7b5c42dd0328781a1714278c8e", 12431461),
@@ -13193,6 +13202,14 @@ def install_avault(force: bool = False) -> dict:
     the binary. An old process can still open its own sibling after an upgrade.
     """
     path, existing_version = _resolve_avault_uncached()
+    # A corrupt file at the Windows repair destination can force a reinstall
+    # even with a newer verified binary selected. Never activate the older pin.
+    if (
+        force and path and existing_version and AVAULT_VERSION == _AVAULT_WINDOWS_RELEASE
+        and _version_at_least(existing_version, AVAULT_VERSION)
+        and not _version_at_least(AVAULT_VERSION, existing_version)
+    ):
+        return {"ok": True, "changed": False, "path": path, "version": existing_version}
     if path and not force:
         return {
             "ok": True,
@@ -15801,7 +15818,10 @@ def dependencies_status(*, offline: bool = False, dependency_ids: list[str] | No
             "installed": av["installed"],
             "version": av.get("version"),
             "latest_version": AVAULT_VERSION,
-            "has_update": bool(av["installed"] and not _version_at_least(av.get("version"), AVAULT_VERSION)),
+            "has_update": bool(
+                av["installed"] and not _version_at_least(av.get("version"), AVAULT_VERSION)
+                and (AVAULT_VERSION != _AVAULT_WINDOWS_RELEASE or _managed_avault_release_satisfies_ready_minimum())
+            ),
             "status": av["status"],
             "authorization_required": bool(av["installed"]) and avault_authorization.authorization_required(),
         }

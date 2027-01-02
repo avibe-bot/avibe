@@ -527,6 +527,50 @@ def test_avault_target_detects_supported_platforms(monkeypatch, system, machine,
     assert api._avault_target() == (target, f"{system}-{machine}")
 
 
+@pytest.mark.parametrize("machine,target", [("AMD64", "windows-x64"), ("ARM64", "windows-arm64")])
+@pytest.mark.parametrize("existing", [False, True])
+def test_windows_release_is_installable_and_current_during_signing_outage(monkeypatch, machine, target, existing):
+    # A four-asset upstream release must neither strand a new home nor ask an
+    # existing one to install a version unavailable on this machine.
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    monkeypatch.setattr(api, "_AVAULT_WINDOWS_RELEASE", "0.1.22")
+    monkeypatch.setattr(api, "AVAULT_VERSION", api._avault_release_for(api.platform.system()))
+    monkeypatch.setattr(api, "_reset_avault_agent_after_binary_change", lambda **_: None)
+    monkeypatch.setattr(api, "_check_avault_keychain_authorization_after_upgrade", lambda: None)
+    binary = Path.home() / ".local" / "bin" / "avault-versions" / "0.1.22" / "avault.exe"
+    payload = b"earlier Windows build"
+    if existing:
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(payload)
+        api._persist_avault_cli_path(str(binary))
+    calls, _ = _installable_avault_release(monkeypatch, target=target, content=payload)
+    asset = f"v0.1.22/avault-0.1.22-{target}.tar.gz"
+    assert api.avault_download_url() == f"https://github.com/avibe-bot/avault/releases/download/{asset}"
+    result = api.refresh_avault_if_stale()
+    assert result["ok"] and result["version"] == "0.1.22" and result["changed"] is not existing
+    assert not api.refresh_avault_if_stale()["changed"]
+    assert Path(api._prepare_verified_avault_launch().exec_path).read_bytes() == payload
+    assert api._resolve_avault_cli_path() == str(binary.resolve())
+    (dep,) = api.dependencies_status(dependency_ids=["avault"])["deps"]
+    assert dep["installed"] and dep["status"] == "ready" and dep["latest_version"] == "0.1.22" and not dep["has_update"]
+
+    # Both a feature-specific requirement and a higher general floor must
+    # report the real gap, not suggest installing the other platforms' build.
+    with pytest.raises(api.AvaultPreHandoffError, match=r"managed avault install is pinned to 0\.1\.22"):
+        api._require_avault_fetch_surface("fetch", floor="0.1.23")
+    monkeypatch.setattr(api, "AVAULT_PROTECTED_RECORD_MIN_VERSION", "0.1.23")
+    stale = api.refresh_avault_if_stale()
+    assert not stale["ok"] and stale["status"] == "upgrade_required" and not stale["changed"]
+    (dep,) = api.dependencies_status(dependency_ids=["avault"])["deps"]
+    assert dep["status"] == "upgrade_required" and not dep["has_update"]
+    assert calls == ([] if existing else [f"https://dl.avibe.bot/avault/releases/{asset}"])
+    # Even a home below the available pin cannot be repaired to that floor.
+    monkeypatch.setattr(api, "avault_status", lambda: dict(installed=True, status="upgrade_required", version="0.1.21"))
+    (dep,) = api.dependencies_status(dependency_ids=["avault"])["deps"]
+    assert not dep["has_update"]
+
+
 def test_windows_candidate_paths_include_managed_exe(monkeypatch):
     candidates = api._windows_executable_candidates([api.Path.home() / ".local" / "bin" / "avault"])
 
