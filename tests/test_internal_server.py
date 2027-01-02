@@ -4524,7 +4524,9 @@ def test_hfr_482_per_run_task_delivers_two_fires_without_empty_sessions(
     dispatched = asyncio.Queue()
 
     async def _dispatch(_ctrl, ctx, text, **_kwargs):
-        dispatched.put_nowait((ctx.platform_specific["agent_session_id"], text))
+        accepted = asyncio.Event()
+        dispatched.put_nowait((ctx, text, accepted))
+        await accepted.wait()
         return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT)
 
     monkeypatch.setattr(session_turns, "dispatch_turn_with_outcome", _dispatch)
@@ -4545,13 +4547,18 @@ def test_hfr_482_per_run_task_delivers_two_fires_without_empty_sessions(
             await service._execute_claimed_request(claimed)
             saved_run = request_store.get_run(run.id)
             assert saved_run["delivery_id"], saved_run.get("error")
-            session_id, text = await asyncio.wait_for(dispatched.get(), timeout=3)
+            ctx, text, accepted = await asyncio.wait_for(dispatched.get(), timeout=3)
+            session_id = ctx.platform_specific['agent_session_id']
             assert text == prompt
             assert saved_run["session_id"] == session_id
             with engine.connect() as conn:
                 delivery = message_deliveries.get_delivery(conn, saved_run["delivery_id"])
                 assert delivery["session_id"] == session_id
                 assert message_deliveries.execution_delivery_payload(conn, delivery)["dispatch_text"] == prompt
+            # Check the dispatch payload before acceptance clears it. This
+            # double has no backend to publish the receipt for the next fire.
+            _bind_test_native_start(engine, ctx)
+            accepted.set()
             delivered.append(session_id)
         assert dispatched.empty()
         return delivered
