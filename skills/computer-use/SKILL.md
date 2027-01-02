@@ -146,10 +146,9 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
 ```
 
 Read coordinates from each display's PNG (`point`, or `drag` `from`/`to`).
-One frame, one input: observe before every action. `desktop_mode_disabled`
-means the switch is off. Before your first desktop action, read
-`references/desktop.md` here for shapes and refusals. Report refusals in plain
-words, not codes.
+One frame, one input: observe before each action. Run `vibe computer observe
+session` to see what is missing; ask for permissions only if it reports them
+missing. Read `references/desktop.md` first; report refusals in plain words.
 
 ## SDK cheat-sheet
 
@@ -314,10 +313,10 @@ monitors, and input methods may not work as expected on Windows.
 
 Use these only when the kernel is unavailable or to inspect one driver call.
 Each takes `--args-json OBJECT|@FILE`, repeatable `--arg NAME=VALUE`, and
-`--json`; the screenshot commands also take `--output PATH`. Element tokens
-come from this Turn's latest `observe window` of that window. `observe session`
-reports the caller's capture policy, not whether the screen is locked. Cursor
-commands concern the caller's overlay only; they do not move the real pointer.
+`--json`; screenshot commands also take `--output PATH`. Element tokens come
+from this Turn's latest `observe window`. `observe session` reports whether
+whole-desktop control is ready and what is missing (switch, macOS permission,
+or lock screen). Cursor commands affect the overlay only.
 
 ```text
 vibe computer observe session

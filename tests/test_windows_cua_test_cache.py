@@ -69,6 +69,7 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
     (patches_dir / "0002-windows-security-boundary.patch").write_text("patch2\n", encoding="utf-8")
     (patches_dir / "0007-windows-desktop-control.patch").write_text("patch7\n", encoding="utf-8")
     (patches_dir / "0010-windows-window-capture.patch").write_text("patch10\n", encoding="utf-8")
+    (patches_dir / "0013-windows-desktop-observe-stability.patch").write_text("patch13\n", encoding="utf-8")
     (patches_dir / "test-literal-report.patch").write_text("fixture patch\n", encoding="utf-8")
     dc_dir = repo / "desktop/cua-driver/desktop-control"
     dc_dir.mkdir(parents=True)
@@ -96,6 +97,7 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
         "    'patch_0002_sha256': '3' * 64,\n"
         "    'patch_0007_sha256': '4' * 64,\n"
         "    'patch_0010_sha256': '5' * 64,\n"
+        "    'patch_0013_sha256': '6' * 64,\n"
         "    'source_root': str(source_root),\n"
         "}, separators=(',', ':')))\n",
     )

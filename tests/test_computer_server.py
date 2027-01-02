@@ -173,6 +173,8 @@ class FakeUpstream:
         self.fail_transport = False
         self.fail_after_unblock = False
         self.close_calls = 0
+        self.tcc_accessibility: str | None = "pass"
+        self.tcc_screen_recording: str | None = "pass"
 
     async def request(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         assert method == "tools/call"
@@ -236,6 +238,27 @@ class FakeUpstream:
                 structured["elements"] = [
                     {"element_token": f"{session}-element-token"}
                 ]
+            if tool_name == "health_report":
+                checks = []
+                if self.tcc_accessibility is not None:
+                    checks.append({
+                        "name": "tcc_accessibility",
+                        "status": self.tcc_accessibility,
+                        "message": "Accessibility status.",
+                    })
+                if self.tcc_screen_recording is not None:
+                    checks.append({
+                        "name": "tcc_screen_recording",
+                        "status": self.tcc_screen_recording,
+                        "message": "Screen Recording status.",
+                    })
+                structured = {
+                    "schema_version": "1",
+                    "platform": "darwin",
+                    "driver_version": "0.31.0",
+                    "overall": "ok" if all(c["status"] == "pass" for c in checks) else "degraded",
+                    "checks": checks,
+                }
             return {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1063,7 +1086,9 @@ async def test_old_desktop_reports_when_service_owns_a_missing_tool(tmp_path: Pa
         upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
     )
 
-    older = await server.call_tool("get_session_state", {"session": "ses-old"})
+    older = await server.call_tool(
+        "set_agent_cursor_theme", {"session": "ses-old", "theme_id": "cua.default"}
+    )
     assert older["structuredContent"] == {
         "code": "desktop_older_than_service",
         "dispatched": False,
@@ -1086,7 +1111,11 @@ async def test_old_desktop_reports_when_service_owns_a_missing_tool(tmp_path: Pa
         status_reader=lambda: ComputerUseStatus("ready", None, current_state),
         upstream_factory=lambda _state: asyncio.sleep(0, result=FakeUpstream()),
     )
-    assert (await current.call_tool("get_session_state", {"session": "ses-current"})).get("isError") is not True
+    assert (
+        await current.call_tool(
+            "set_agent_cursor_theme", {"session": "ses-current", "theme_id": "cua.default"}
+        )
+    ).get("isError") is not True
     assert upstream.calls == []
 
 
@@ -1164,7 +1193,7 @@ async def test_live_server_follows_shipped_mac_snapshots_in_place(
         tmp_path, _MAC_LEGACY_29
     )
     menu = {"session": "ses-a", "pid": 41, "window_id": 9, "path": ["File"]}
-    display = {"session": "ses-a"}
+    display = {"session": "ses-a", "theme_id": "cua.default"}
 
     async def admits(tool: str, arguments: dict[str, Any], source: Path) -> None:
         before = len(_forwarded(upstreams))
@@ -1192,26 +1221,26 @@ async def test_live_server_follows_shipped_mac_snapshots_in_place(
 
     assert await listed() == _shipped_names(_MAC_LEGACY_29) == set(COMPUTER_USE_TOOL_NAMES)
     await refuses("invoke_menu", menu, "desktop_older_than_service")
-    await refuses("get_session_state", display, "desktop_older_than_service")
+    await refuses("set_agent_cursor_theme", display, "desktop_older_than_service")
     assert upstreams == []
 
     publish(_MAC_MENU_30)
     assert await listed() == _shipped_names(_MAC_MENU_30) == set(COMPUTER_USE_MACOS_TOOL_NAMES)
     await server.call_tool("get_window_state", {"session": "ses-a", "pid": 41, "window_id": 9})
     await admits("invoke_menu", menu, _MAC_MENU_30)
-    await refuses("get_session_state", display, "desktop_older_than_service")
+    await refuses("set_agent_cursor_theme", display, "desktop_older_than_service")
 
     publish(_MAC_CURRENT)
     assert await listed() == _shipped_names(_MAC_CURRENT)
     assert len(await listed()) == 32
-    await admits("get_session_state", display, _MAC_CURRENT)
+    await admits("set_agent_cursor_theme", display, _MAC_CURRENT)
 
     # Back to 29 while the dead proxy reconnects: the admitted 32-surface
     # attempt is retried and refused against 29, never sent to either proxy.
     upstreams[-1].alive = False
     on_connect.append(lambda: publish(_MAC_LEGACY_29))
     connected = len(upstreams)
-    await refuses("get_session_state", display, "desktop_older_than_service")
+    await refuses("set_agent_cursor_theme", display, "desktop_older_than_service")
     assert len(upstreams) == connected + 1 and upstreams[-1].calls == []
     assert await listed() == set(COMPUTER_USE_TOOL_NAMES)
     await server.call_tool("get_window_state", {"session": "ses-a", "pid": 41, "window_id": 9})
@@ -1242,12 +1271,15 @@ async def test_live_server_follows_shipped_windows_snapshots_without_menu(
         assert "invoke_menu" not in await listed()
         assert await code("invoke_menu", menu) == "unknown_tool"
         current = source is _WIN_CURRENT
-        assert (await code("get_session_state", {"session": "ses-w"}) == "desktop_older_than_service") is not current
+        assert (
+            await code("set_agent_cursor_theme", {"session": "ses-w", "theme_id": "cua.default"})
+            == "desktop_older_than_service"
+        ) is not current
         assert (await code("list_apps", {"session": "ses-w"})) is None
     assert len(await listed()) == 31
     assert all(call[1] != "invoke_menu" for call in _forwarded(upstreams))
-    assert [call[1] for call in _forwarded(upstreams) if call[1] == "get_session_state"] == [
-        "get_session_state", "get_session_state",
+    assert [call[1] for call in _forwarded(upstreams) if call[1] == "set_agent_cursor_theme"] == [
+        "set_agent_cursor_theme", "set_agent_cursor_theme",
     ]
 
 
@@ -1399,7 +1431,7 @@ async def test_session_display_argument_allowlist_covers_mcp_and_direct_calls(
     )
     assert legacy.get("isError") is not True
     assert [params["name"] for _method, params in upstream.calls] == [
-        "start_session", "set_agent_cursor_theme", "get_session_state", "list_apps",
+        "start_session", "set_agent_cursor_theme", "health_report", "list_apps",
     ]
     assert upstream.calls[-1][1]["arguments"]["include_background"] is True
 
@@ -4411,3 +4443,181 @@ async def test_released_runtime_cannot_pin_a_provisional_pair_while_the_shell_se
     assert {tool["name"] for tool in await ComputerUseServer(state_path=settled_path).tools()} == set(
         COMPUTER_USE_MACOS_TOOL_NAMES
     )
+
+
+_LEGACY_SESSION_FIELDS = frozenset({
+    "desktop_capture_authorized",
+    "desktop_unlocked",
+    "capture_scope",
+    "effective_scope",
+    "escalation_reason",
+    "escalation_detail",
+})
+
+
+@pytest.mark.asyncio
+async def test_observe_session_macos_reports_single_truth_without_driver_escalation_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    macos_menu_host,
+) -> None:
+    state_path, state = _state(
+        tmp_path,
+        snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json"),
+    )
+    upstream = FakeUpstream()
+    current_status = ComputerUseStatus("ready", None, state)
+    switch_on = True
+    console = "unlocked"
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: switch_on)
+    monkeypatch.setattr(computer_server, "desktop_control_disabled_reason", lambda: "full_desktop_switch")
+    monkeypatch.setattr(computer_server, "macos_console_state", lambda: console)
+
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: current_status,
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+
+    # 1. Fully ready: switch ON, both macOS TCC grants passing, console unlocked.
+    ready = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    assert ready.get("isError") is not True
+    sc = ready["structuredContent"]
+    assert sc == {
+        "session": "ses-mac",
+        "platform": "macos",
+        "computer_use": "ready",
+        "window_control_available": True,
+        "whole_desktop_available": True,
+        "whole_desktop_switch": "on",
+        "screen_unlocked": True,
+        "permissions": {"accessibility": True, "screen_recording": True},
+        "missing": [],
+    }
+    assert _LEGACY_SESSION_FIELDS.isdisjoint(sc)
+    assert "available now" in ready["content"][0]["text"]
+    assert [p["name"] for _, p in upstream.calls] == ["health_report"]
+
+    # 2. Switch OFF while ready: window control still available, whole desktop blocked only by switch.
+    switch_on = False
+    off_switch = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = off_switch["structuredContent"]
+    assert sc["window_control_available"] is True
+    assert sc["whole_desktop_available"] is False
+    assert sc["whole_desktop_switch"] == "off"
+    assert sc["permissions"] == {"accessibility": True, "screen_recording": True}
+    assert sc["missing"] == ["full_desktop_switch"]
+    assert _LEGACY_SESSION_FIELDS.isdisjoint(sc)
+
+    # 3. Live driver health_report shows Screen Recording revoked.
+    switch_on = True
+    upstream.tcc_screen_recording = "fail"
+    revoked_sr = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = revoked_sr["structuredContent"]
+    assert sc["window_control_available"] is False
+    assert sc["whole_desktop_available"] is False
+    assert sc["permissions"] == {"accessibility": True, "screen_recording": False}
+    assert sc["missing"] == ["screen_recording"]
+
+    # 4. Screen locked on macOS blocks both observe session AND real whole-desktop calls.
+    upstream.tcc_screen_recording = "pass"
+    console = "locked"
+    locked = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = locked["structuredContent"]
+    assert sc["screen_unlocked"] is False
+    assert sc["window_control_available"] is False
+    assert sc["whole_desktop_available"] is False
+    assert sc["missing"] == ["screen_locked"]
+    locked_observe = await server.call_tool("get_avibe_desktop_state", {"session": "ses-mac"})
+    assert locked_observe["isError"] is True
+    assert locked_observe["structuredContent"]["code"] == "desktop_unavailable"
+
+    # 5. Computer Use off or needs_permission reports exact missing item without false permissions.
+    console = "unlocked"
+    upstream_calls_before = len(upstream.calls)
+    current_status = ComputerUseStatus("off", "toggle_off", state)
+    turned_off = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = turned_off["structuredContent"]
+    assert sc["computer_use"] == "off"
+    assert sc["window_control_available"] is False
+    assert sc["whole_desktop_available"] is False
+    assert sc["permissions"] == {"accessibility": None, "screen_recording": None}
+    assert sc["missing"] == ["computer_use_switch"]
+    assert len(upstream.calls) == upstream_calls_before
+
+    current_status = ComputerUseStatus("needs_permission", "accessibility", state)
+    needs_ax = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = needs_ax["structuredContent"]
+    assert sc["permissions"] == {"accessibility": False, "screen_recording": None}
+    assert sc["missing"] == ["accessibility"]
+
+    current_status = ComputerUseStatus("needs_permission", "screen_recording", state)
+    needs_sr = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = needs_sr["structuredContent"]
+    assert sc["permissions"] == {"accessibility": True, "screen_recording": False}
+    assert sc["missing"] == ["screen_recording"]
+
+
+@pytest.mark.asyncio
+async def test_observe_session_windows_omits_permissions_and_reports_lock_elevation_and_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(computer_server, "_windows_host", lambda: True)
+    state_path, state = _state(
+        tmp_path,
+        snapshot_source=Path("desktop/cua-driver/desktop-control/tools-windows-v0.31.0.json"),
+    )
+    upstream = FakeUpstream()
+    current_status = ComputerUseStatus("ready", None, state)
+    switch_on = True
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: switch_on)
+    monkeypatch.setattr(computer_server, "desktop_control_disabled_reason", lambda: "full_desktop_switch")
+    monkeypatch.setattr(computer_server, "windows_console_state", lambda: "unlocked")
+
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: current_status,
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+
+    # 1. Windows ready + switch ON: available now, no permissions object, no upstream call needed.
+    ready = await server.call_tool("get_session_state", {"session": "ses-win"})
+    sc = ready["structuredContent"]
+    assert sc == {
+        "session": "ses-win",
+        "platform": "windows",
+        "computer_use": "ready",
+        "window_control_available": True,
+        "whole_desktop_available": True,
+        "whole_desktop_switch": "on",
+        "screen_unlocked": True,
+        "missing": [],
+    }
+    assert "permissions" not in sc
+    assert _LEGACY_SESSION_FIELDS.isdisjoint(sc)
+    assert upstream.calls == []
+
+    # 2. Switch OFF.
+    switch_on = False
+    off_switch = await server.call_tool("get_session_state", {"session": "ses-win"})
+    sc = off_switch["structuredContent"]
+    assert sc["window_control_available"] is True
+    assert sc["whole_desktop_available"] is False
+    assert sc["missing"] == ["full_desktop_switch"]
+
+    # 3. Windows session locked / disconnected / elevated runtime.
+    switch_on = True
+    for reason, expected_missing, expected_unlocked in (
+        ("session_locked", ["screen_locked"], False),
+        ("session_unavailable", ["desktop_unavailable"], False),
+        ("elevated_runtime", ["administrator_runtime_refused"], None),
+    ):
+        current_status = ComputerUseStatus("unavailable", reason, state)
+        result = await server.call_tool("get_session_state", {"session": "ses-win"})
+        sc = result["structuredContent"]
+        assert "permissions" not in sc
+        assert sc["window_control_available"] is False
+        assert sc["whole_desktop_available"] is False
+        assert sc["screen_unlocked"] is expected_unlocked
+        assert sc["missing"] == expected_missing

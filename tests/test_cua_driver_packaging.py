@@ -264,7 +264,8 @@ def test_windows_preparation_uses_full_patch_without_macos_signing(
     output = _SCRIPT["prepare"](target, source_archive=tmp_path / "source.tar.gz", output_dir=tmp_path / "binaries")
     assert output.name == "cua-driver-x86_64-pc-windows-msvc.exe"
     assert events == [
-        "full-patch", "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
+        "full-patch", "full-patch", "full-patch", "full-patch", "full-patch",
+        "build", "windows-contract", "windows-desktop-contract",
     ]
     provenance_path = output.with_name(output.name + ".provenance.json")
     provenance = desktop_release.driver_provenance(target, output, provenance_path, packaged_driver=output)
@@ -282,11 +283,11 @@ def test_windows_preparation_uses_full_patch_without_macos_signing(
         verify_windows_contract=False,
     )
     assert deferred.name == "cua-driver-x86_64-pc-windows-msvc.exe"
-    assert events[-5:] == ["full-patch", "full-patch", "full-patch", "full-patch", "build"]
+    assert events[-6:] == ["full-patch", "full-patch", "full-patch", "full-patch", "full-patch", "build"]
     assert _SCRIPT["prepare"](target, output_dir=output.parent, reuse=True) == output
     assert events == [
-        "full-patch", "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
-        "full-patch", "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
+        "full-patch", "full-patch", "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
+        "full-patch", "full-patch", "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
     ]
     output.write_bytes(b"wrong executable")
     _SCRIPT["prepare"](target, source_archive=tmp_path / "source.tar.gz", output_dir=output.parent, reuse=True)
@@ -404,9 +405,10 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
     hit_test_patch = "patches/0008-macos-desktop-hit-test.patch"
     typing_patch = "patches/0009-macos-desktop-typing.patch"
     picker_patch = "patches/0011-macos-select-file.patch"
+    observe_stability_patch = "patches/0012-macos-desktop-observe-stability.patch"
     assert [entry["file"] for entry in macos_chain] == [
         driver["patch"]["file"], desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch,
-        typing_patch, picker_patch,
+        typing_patch, picker_patch, observe_stability_patch,
     ]
     assert {desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch, typing_patch, picker_patch}.isdisjoint(
         entry["file"] for entry in windows_chain
@@ -428,11 +430,13 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
 
     win_desktop_patch = "patches/0007-windows-desktop-control.patch"
     win_capture_patch = "patches/0010-windows-window-capture.patch"
+    win_observe_stability_patch = "patches/0013-windows-desktop-observe-stability.patch"
     assert [entry["file"] for entry in windows_chain] == [
         driver["patch"]["file"],
         driver["windows"]["patch"]["file"],
         win_desktop_patch,
         win_capture_patch,
+        win_observe_stability_patch,
     ]
     assert {win_desktop_patch, win_capture_patch}.isdisjoint(entry["file"] for entry in macos_chain)
     win_snapshot = json.loads((base / driver["windows"]["tool_snapshot"]).read_text())

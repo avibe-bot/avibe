@@ -113,9 +113,9 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
 
     tests, production = [read(r / 'provenance.json') for r in roots]
     shared = ('schema_version', 'avibe_head', 'source_commit', 'source_archive', 'source_archive_sha256',
-              'patch_0001', 'patch_0002', 'patch_0007', 'patch_0010', 'desktop_control_profile', 'ordinary_profile')
+              'patch_0001', 'patch_0002', 'patch_0007', 'patch_0010', 'patch_0013', 'desktop_control_profile', 'ordinary_profile')
     require(all(tests[k] == production[k] for k in shared), 'Native source or ordinary-user profile differs')
-    require(tests['expected_test_count'] == 33 and production['expected_test_count'] == 0
+    require(tests['expected_test_count'] == 35 and production['expected_test_count'] == 0
             and production['test_binaries'] == [] and len(tests['test_binaries']) == 2, 'Invalid native test counts')
     require(not list(release.glob('junit-*.xml')) and not (debug / 'production').exists()
             and not (debug / 'logs/refusal-transport').exists(), 'Evidence supplied by the wrong leg')
@@ -139,6 +139,7 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
     dc_wire = release / 'production/desktop-control-wire.raw.json'
     patch_0007_sha = capture.get('patch_0007_sha256')
     patch_0010_sha = capture.get('patch_0010_sha256')
+    patch_0013_sha = capture.get('patch_0013_sha256')
     dc_policy_sha = capture.get('desktop_control_policy_sha256')
     dc_snapshot_sha = capture.get('desktop_control_snapshot_sha256')
     dc_wire_sha = capture.get('desktop_control_wire_sha256')
@@ -147,6 +148,8 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
         and patch_0007_sha == production['patch_0007'].get('sha256')
         and is_sha256(patch_0010_sha)
         and patch_0010_sha == production['patch_0010'].get('sha256')
+        and is_sha256(patch_0013_sha)
+        and patch_0013_sha == production['patch_0013'].get('sha256')
         and capture.get('desktop_control_wire_verified') is True
         and is_sha256(dc_policy_sha)
         and dc_policy_sha == dc_profile.get('policy_sha256')

@@ -556,9 +556,13 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     windows_desktop_driver = (
         repo_root / "desktop/cua-driver/patches/0007-windows-desktop-control.patch"
     ).read_text()
-    macos_driver = (
-        repo_root / "desktop/cua-driver/patches/0003-macos-desktop-control.patch"
-    ).read_text()
+    macos_driver = "\n".join(
+        (repo_root / path).read_text()
+        for path in (
+            "desktop/cua-driver/patches/0003-macos-desktop-control.patch",
+            "desktop/cua-driver/patches/0012-macos-desktop-observe-stability.patch",
+        )
+    )
     service_sources = "\n".join(
         (repo_root / path).read_text()
         for path in (
@@ -569,6 +573,7 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     desktop_codes = {
         "desktop_mode_disabled",
         "desktop_scene_unavailable",
+        "desktop_unavailable",
         "desktop_target_changed",
         "desktop_target_unverified",
         "desktop_audit_unavailable",
@@ -577,7 +582,6 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     windows_codes = {
         "protected_window",
         "unverified_window",
-        "desktop_unavailable",
         "administrator_runtime_refused",
     }
 
@@ -592,11 +596,10 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
         assert code in windows_security_driver
         assert code in _COMPUTER_ERROR_I18N_KEYS
 
-    for code in ("desktop_mode_disabled", "desktop_scene_unavailable"):
+    for code in ("desktop_mode_disabled", "desktop_scene_unavailable", "desktop_unavailable"):
         assert f"`{code}`" in skill
     assert "desktop_drag_unsupported" not in skill
     assert desktop_codes.isdisjoint(windows_codes)
-    assert "desktop_unavailable" not in macos_driver
     assert "desktop_scene_unavailable" not in windows_security_driver
     for locale in ("en", "zh"):
         catalog = json.loads((repo_root / f"vibe/i18n/{locale}.json").read_text())
@@ -1069,25 +1072,15 @@ async def test_session_commands_bind_only_public_settings_to_the_admitted_sessio
     from tests.test_computer_server import FakeUpstream, _state
 
     sessions = ("ses-one", "ses-two")
-    states = {
-        sid: {
-            "session": sid, "capture_scope": "auto", "effective_scope": "window",
-            "desktop_capture_authorized": False, "desktop_unlocked": False,
-            "escalation_reason": None, "escalation_detail": None,
-        }
-        for sid in sessions
-    }
-    states[sessions[1]].update(capture_scope="window")
+    monkeypatch.setattr("core.computer_server._windows_host", lambda: False)
+    monkeypatch.setattr("core.computer_server.desktop_control_enabled", lambda: True)
+    monkeypatch.setattr("core.computer_server.macos_console_state", lambda: "unlocked")
 
-    class Driver(FakeUpstream):
-        async def request(self, method, params):
-            reply = await super().request(method, params)
-            if params["name"] == "get_session_state":
-                reply["result"] = _structured(states[params["arguments"]["session"]])
-            return reply
-
-    driver = Driver()
-    state_path, state = _state(tmp_path)
+    driver = FakeUpstream()
+    state_path, state = _state(
+        tmp_path,
+        snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json"),
+    )
     computer = ComputerUseServer(
         state_path=state_path,
         status_reader=lambda: ComputerUseStatus("ready", None, state),
@@ -1121,11 +1114,35 @@ async def test_session_commands_bind_only_public_settings_to_the_admitted_sessio
             for sid, theme_id in zip(sessions, ("cua.default", "ses-two-theme")):
                 monkeypatch.setenv("AVIBE_SESSION_ID", sid)
                 status, body = await invoke("observe", "session")
-                assert status == 0 and body["result"]["structuredContent"] == states[sid]
+                assert status == 0
+                observed = body["result"]["structuredContent"]
+                assert observed == {
+                    "session": sid,
+                    "platform": "macos",
+                    "computer_use": "ready",
+                    "window_control_available": True,
+                    "whole_desktop_available": True,
+                    "whole_desktop_switch": "on",
+                    "screen_unlocked": True,
+                    "permissions": {
+                        "accessibility": True,
+                        "screen_recording": True,
+                    },
+                    "missing": [],
+                }
+                for legacy_field in (
+                    "desktop_capture_authorized",
+                    "desktop_unlocked",
+                    "capture_scope",
+                    "effective_scope",
+                    "escalation_reason",
+                    "escalation_detail",
+                ):
+                    assert legacy_field not in observed
                 assert (await invoke("cursor", "theme", "--arg", f"theme_id={sid}-theme"))[0] == 0
                 expected.extend([
+                    ("health_report", {"include": ["tcc_accessibility", "tcc_screen_recording"]}),
                     ("start_session", {"session": sid}),
-                    ("get_session_state", {"session": sid}),
                     ("set_agent_cursor_theme", {"session": sid, "theme_id": f"{sid}-theme"}),
                 ])
 
@@ -1199,6 +1216,10 @@ async def test_shipped_snapshots_keep_an_existing_command_and_gate_the_new_one(
     from tests.test_computer_server import FakeUpstream, _state
 
     _pair_instance()  # Test-owned config and SQLite pairing; use real CLI authority resolution.
+    monkeypatch.setattr(
+        "core.computer_server._windows_host",
+        lambda: filename.startswith("tools-windows"),
+    )
     snapshot_source = Path("desktop/cua-driver") / snapshot_dir / filename
     driver = FakeUpstream()
     driver.blocked_tools = set()
@@ -1250,21 +1271,45 @@ async def test_shipped_snapshots_keep_an_existing_command_and_gate_the_new_one(
             assert body["tool"] == "list_apps"
             assert body["result"]["structuredContent"]["tool"] == "list_apps"
 
-            expected_calls = ["start_session", "list_apps"]
+            expected_calls = [
+                {"name": "start_session", "arguments": {"session": "ses_cli_caller"}},
+                {"name": "list_apps", "arguments": {"session": "ses_cli_caller"}},
+            ]
+            status, body = await asyncio.to_thread(
+                run,
+                ["computer", "cursor", "theme", "--arg", "theme_id=cua.default"],
+            )
+            if has_session_state:
+                assert status == 0
+                assert body["tool"] == "set_agent_cursor_theme"
+                expected_calls.append(
+                    {
+                        "name": "set_agent_cursor_theme",
+                        "arguments": {"session": "ses_cli_caller", "theme_id": "cua.default"},
+                    }
+                )
+            else:
+                assert status == 1
+                assert body["result"]["structuredContent"]["code"] == "desktop_older_than_service"
+
             status, body = await asyncio.to_thread(
                 run,
                 ["computer", "observe", "session"],
             )
-            if has_session_state:
-                assert status == 0
-                assert body["tool"] == "get_session_state"
-                expected_calls.append("get_session_state")
-            else:
-                assert status == 1
-                assert body["result"]["structuredContent"]["code"] == "desktop_older_than_service"
-            assert [params for _method, params in driver.calls] == [
-                {"name": name, "arguments": {"session": "ses_cli_caller"}} for name in expected_calls
-            ]
+            assert status == 0
+            assert body["tool"] == "get_session_state"
+            observed = body["result"]["structuredContent"]
+            assert observed["session"] == "ses_cli_caller"
+            assert "desktop_app_update_required" in observed["missing"]
+            assert observed["whole_desktop_available"] is False
+            if not filename.startswith("tools-windows"):
+                expected_calls.append(
+                    {
+                        "name": "health_report",
+                        "arguments": {"include": ["tcc_accessibility", "tcc_screen_recording"]},
+                    }
+                )
+            assert [params for _method, params in driver.calls] == expected_calls
         finally:
             server.should_exit = True
             await serving
@@ -1750,3 +1795,38 @@ def test_args_json_error_hints_windows_shell_quoting_only_on_windows(
         assert other_exc.value.key == "computer.cli.error.argsJsonObject"
         assert "Windows" not in i18n_t(other_exc.value.key, "en")
         assert "Windows" not in i18n_t(other_exc.value.key, "zh")
+
+
+def test_format_human_result_renders_observe_session_summary_and_json() -> None:
+    from core import computer_cli
+
+    rendered = computer_cli.format_human_result(
+        "get_session_state",
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Window control is available; whole desktop observation and input are not available. "
+                        "Missing: Allow full desktop control is off in Avibe Settings -> Computer Use."
+                    ),
+                }
+            ],
+            "structuredContent": {
+                "session": "ses-1",
+                "platform": "macos",
+                "computer_use": "ready",
+                "window_control_available": True,
+                "whole_desktop_available": False,
+                "whole_desktop_switch": "off",
+                "screen_unlocked": True,
+                "permissions": {"accessibility": True, "screen_recording": True},
+                "missing": ["full_desktop_switch"],
+            },
+        },
+        translate=lambda key, **kw: i18n_t(key, "en", **kw),
+    )
+    assert "Allow full desktop control is off" in rendered
+    assert '"whole_desktop_available": false' in rendered
+    assert "desktop_capture_authorized" not in rendered
+    assert "desktop_unlocked" not in rendered
