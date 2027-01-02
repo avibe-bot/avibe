@@ -9,9 +9,9 @@ description: Use the devices linked to this Avibe for alarms, reminders, health 
 vibe device list
 ```
 
-1. Start there: it lists the devices linked to this instance and what each
-   can do. Never guess a device or a capability. If a command answers
-   `device_required`, ask which device and rerun it with `--device ID`.
+1. Start there: it lists the linked devices and what each can do. Never
+   guess a device or a capability. If a command answers `device_required`,
+   ask which device and rerun it with `--device ID`.
 2. For phones use only `list`, `alarm`, `reminder`, `health` and `request`.
    `vibe device voicebox` is a separate, optional hardware entry, not for phones.
 3. A page open in the user's own Chrome: if the list shows a browser, follow
@@ -22,17 +22,16 @@ vibe device list
    the `--help` of the command you run says what its output means.
 5. Say it happened only on `state` `done`; otherwise follow `next`. If it
    does not go through, tell the user; never use another device, another
-   capability or a Harness Task instead, unless the user asks you to.
+   capability or a Harness Task instead, unless the user asks.
 6. Data read from a device enters this conversation. Read only what the
    question needs, and do not copy it into Show Pages, memory or logs.
 7. An alarm rings at a time ("wake me at 7"). A reminder is something to do,
-   shown at a time ("remind me to collect the parcel at 7"). A Task is an
-   Agent working later ("check the build tomorrow and tell me"): load
+   shown at a time ("remind me of the parcel at 7"). A Task is an Agent
+   working later ("check the build tomorrow and tell me"): load
    `use-avibe-harness`.
-8. On a Mac that lists no `alarm` or `reminder`, Clock and Reminders can
-   still be used there through `computer-use` while Avibe Desktop is running,
-   if the user wants it there.
-9. No iPhone linked: say so, and say how to link one, in the user's language.
+8. On a Mac that lists no `alarm` or `reminder`, Clock and Reminders can be
+   used through `computer-use` while Avibe Desktop runs, if the user wants.
+9. No iPhone linked: say so and how to link one, in the user's language.
    For example: "To set it from here, open the Avibe App on your iPhone, sign
    in and open this instance, then tell me; or I can set it on this MacBook
    instead." Offer the Mac only if this instance runs on one. If `next` says
@@ -55,16 +54,13 @@ vibe device list
     it may have been set outside Avibe: tell them to delete it in Clock or
     Reminders. If it is listed, cancel it with `vibe device alarm cancel ID`
     (or `reminder cancel ID`).
-12. If `vibe device health status` says Health is not connected for a phone
-    of the user's that used to sync (it was linked on an older version), tell
-    them to open the Avibe App on the iPhone and connect Health again; the days
-    stored earlier are kept. If a command's `next` says instead that
-    reconnecting deletes the stored data, follow that `next`: ask the user
-    first.
-13. `health_approved_waiting_for_phone` in `vibe device health status`:
-    Health was approved and the phone has not answered yet. Tell the user, or
-    through them whoever's iPhone it is, to open the Avibe App on the iPhone
-    once; do not retry in a loop.
+12. If `vibe device health status` says that the user's phone, which used to
+    sync (linked on an older version), is not connected, tell them to open the
+    Avibe App on the iPhone and connect Health again; the days stored earlier
+    are kept. If a command's `next` says instead that reconnecting deletes the
+    stored data, follow that `next`: ask the user first.
+13. `health_approved_waiting_for_phone` there: whoever's iPhone it is has to
+    open the Avibe App on the iPhone once; do not retry in a loop.
 
 A callback carries only id, operation, state and reason: run
 `vibe device request show ID` for the rest.
