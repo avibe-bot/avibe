@@ -76,6 +76,7 @@ UI_PYTHON_CONTRACT_PREFIXES = (
 DESKTOP_PYTHON_CONTRACT_FILES = frozenset({
     'desktop/src-tauri/tauri.conf.json',
     'desktop/src-tauri/src/lib.rs',
+    'desktop/src-tauri/src/login_launch.rs',
     'desktop/src-tauri/src/main.rs',
     'desktop/src-tauri/src/updater.rs',
     'desktop/src-tauri/src/vault_page.rs',
