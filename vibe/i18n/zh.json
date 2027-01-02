@@ -213,13 +213,19 @@
     "signedIn": "一台新设备登录了",
     "line": "{device}，{country}，{time}",
     "linePlain": "{device}，{time}",
-    "unknown": "未知设备"
+    "unknown": "未知设备",
+    "passkeyMade": "创建了一把确认新设备的通行密钥",
+    "host": "运行 Avibe 的电脑"
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
   },
   "storage": {
+    "archiveUnavailable": {
+      "one": "这段旧对话现在读不到：存放它的文件不见了或者坏了。可以请伙伴从备份里找回来。",
+      "many": "有 {count} 段旧对话现在读不到：存放它们的文件不见了或者坏了。可以请伙伴从备份里找回来。"
+    },
     "update": {
       "serviceUpdatePending": "Avibe 服务还在运行旧版本，这条命令没有执行；服务重启后即可使用。如果你是 Agent，不要自行重启 Avibe：稍后再试，或告诉用户。",
       "insufficientSpaceUnchanged": "磁盘空间不够，更新没有开始，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",

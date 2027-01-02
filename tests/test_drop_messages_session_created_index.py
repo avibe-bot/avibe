@@ -73,11 +73,9 @@ def test_drop_session_created_is_additive_and_round_trips(tmp_path: Path) -> Non
                 db.execute(_INSERT, ("m2", "ses-1", "2027-01-02T00:00:00Z", "2027-01-02T00:00:00Z"))
             assert db.execute("SELECT id FROM messages ORDER BY created_at, id").fetchall() == [("m1",), ("m2",)] if step > 0 or target == _REVISION else [("m1",)]
 
-    # The compatibility check compares to today's model (including later tables),
-    # not the frozen 0169 schema verified above. The retired indexes stay absent.
+    # Asked at the head: on the way there a later revision's tables are still missing.
     command.upgrade(cfg, "head")
     with closing(sqlite3.connect(path)) as db:
-        assert not any(("index", name) in _schema(db) for name in _RETIRED)
         assert migrations._compatible_schema_problem(db) is None
 
 

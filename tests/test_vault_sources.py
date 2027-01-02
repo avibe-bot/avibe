@@ -139,22 +139,28 @@ def _spent(engine, sid=SID):
 
 def test_source_schema_roundtrip_keeps_local_records(tmp_path):
     path = tmp_path / "upgrade.sqlite"
-    migrations.run_migrations(path, revision="20270102_0169")
+    parent, revision = "20270102_0170", "20270102_0171"
+    migrations.run_migrations(path, revision=parent)
     cfg = migrations.alembic_config(path)
     engine = create_sqlite_engine(path)
+    previous = set(inspect(engine).get_table_names())
+    added = {"vault_sources", "vault_source_vaults", "vault_source_requests"}
+    assert added.isdisjoint(previous)
     with engine.begin() as conn:
         vs.create_secret(conn, name="LOCAL", sealed=LOCAL)
-    for target in ("20270102_0171", "20270102_0169", "20270102_0171"):
-        down = target.endswith("0169")
+    for target in (revision, parent, revision):
+        down = target == parent
         (command.downgrade if down else command.upgrade)(cfg, target)
-        assert inspect(engine).has_table("vault_sources") is not down
+        assert set(inspect(engine).get_table_names()) == (previous if down else previous | added)
         with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == [target]
             assert vs.get_envelope(conn, "LOCAL") == LOCAL
     with engine.begin() as conn:
         conn.execute(vault_sources.insert().values(source_id=SID, connected_by="", connected_at=1, last_look=1))
     with pytest.raises(RuntimeError, match="Disconnect"):
-        command.downgrade(cfg, "20270102_0169")
+        command.downgrade(cfg, parent)
     with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == [revision]
         assert conn.scalar(select(vault_sources.c.source_id)) == SID
         assert vs.get_envelope(conn, "LOCAL") == LOCAL
     engine.dispose()

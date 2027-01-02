@@ -42,6 +42,11 @@ async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monke
     from tests import test_device_session_e2e as fixture
 
     runtime = device_runtime
+    # These answers must be spoken as results at any hour. By day a result of more than 12 Chinese
+    # characters is announced by a notice instead, and the host's zone decides what "day" is: on a
+    # UTC runner two of the three cases changed their road at 08:00. No daytime, so no such hour.
+    quiet = runtime.controller.config.runtime
+    quiet.voice_hardware_quiet_start = quiet.voice_hardware_quiet_end = "00:00"
     monkeypatch.setattr(fixture, "QUESTION", question)
     with BotService() as bots:
         bots.store.update("main", model="test-model", reasoning_effort="high")

@@ -343,6 +343,10 @@ def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):
         # Delivery or Turn table rows for every other-backend input.
         assert "COVERING INDEX ix_message_deliveries_message (message_id=?)" in plan, plan
         assert "COVERING INDEX ix_message_deliveries_recovery_owner (state=? AND session_id=? AND turn_id=?)" in plan, plan
+        # Even the sparse fallback must not hydrate a whole historical Turn per
+        # other-backend input. Seek its exact key on the covering owner index.
+        assert "ix_session_turns_recovery_owner (backend=? AND state=? AND session_id=? AND id=?)" in plan, plan
+        assert "sqlite_autoindex_session_turns_" not in plan, plan
         assert "SCAN messages" not in plan and "SCAN message_deliveries" not in plan, plan
 
 
@@ -418,6 +422,20 @@ def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine, s
         with recovery_engine.begin() as conn:
             late = ["d996", "d997", "d998", "d999"]
             conn.execute(messages.update().where(messages.c.id.in_(late)).values(context_seq=None))
+        assert _agent(recovery_engine)._sessions_with_unconsumed_inputs() == [_SESSION]
+        # The same Session can instead have a long unconsumed history, all
+        # from a different backend. Cross the old 128-owner cliff in both
+        # directions without changing the Message or Delivery keys.
+        with recovery_engine.begin() as conn:
+            conn.execute(session_turns.update().where(
+                session_turns.c.id.in_([f"t{i}" for i in range(900, 1500)])
+            ).values(backend="claude"))
+            conn.execute(messages.update().where(
+                messages.c.id.in_([f"d{i}" for i in range(900, 1500)])
+            ).values(context_seq=None))
+        assert _agent(recovery_engine)._sessions_with_unconsumed_inputs() == []
+        with recovery_engine.begin() as conn:
+            conn.execute(messages.update().where(messages.c.id == "d1999").values(context_seq=None))
         assert _agent(recovery_engine)._sessions_with_unconsumed_inputs() == [_SESSION]
 
 

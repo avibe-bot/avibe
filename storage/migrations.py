@@ -287,6 +287,7 @@ HEAD_TABLES = (
         "session_matters", "session_waits", "matter_news",
         "task_clock",
         "remote_known_devices", "remote_new_device_mails",
+        "remote_device_passkeys", "remote_device_passkey_asks",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {

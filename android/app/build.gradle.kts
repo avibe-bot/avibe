@@ -12,8 +12,8 @@ android {
         // Development build floor. Support is determined separately by the device matrix.
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         buildConfigField("boolean", "LOCAL_FIXTURE", "false")
         // Iroh supports the four Android ABIs below; JNA's legacy ABIs are not usable by it.
         ndk.abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
@@ -48,6 +48,8 @@ dependencies {
     implementation("com.google.firebase:firebase-messaging:24.1.2") {
         exclude(group = "com.google.firebase", module = "firebase-measurement-connector")
     }
+    // Already part of messaging; named here to delete the installation ID together with the token.
+    implementation("com.google.firebase:firebase-installations:17.2.0")
     // HttpURLConnection cannot send the relay's provider PATCH.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.12.1")

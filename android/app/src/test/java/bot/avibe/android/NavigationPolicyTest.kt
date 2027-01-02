@@ -63,6 +63,17 @@ class NavigationPolicyTest {
     }
 
     @Test
+    fun `terms and privacy leave the sign-in page standing`() {
+        for (url in listOf("https://avibe.bot/terms", "https://avibe.bot/privacy", "https://avibe.bot/privacy/?lang=zh#contact")) {
+            assertEquals(url, Destination.EXTERNAL, policy.destination(url))
+            assertFalse(url, policy.isEmbedded(url))
+        }
+        for (url in listOf("https://avibe.bot/login", "https://avibe.bot/login?next=/terms", "https://avibe.bot/terms/accept",
+            "https://auth.avibe.bot/terms")) assertEquals(url, Destination.AUTHENTICATION, policy.destination(url))
+        assertEquals(Destination.INSTANCE, policy.destination("https://instance.avibe.bot/terms"))
+    }
+
+    @Test
     fun `direct transport is limited to workbench documents and retires for login`() {
         val origin = requireNotNull(WebOrigin.configured("https://instance.example"))
         val policy = NavigationPolicy(origin)

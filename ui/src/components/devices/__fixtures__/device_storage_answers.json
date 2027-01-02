@@ -135,7 +135,8 @@
         "unattributed": [],
         "device_storage": {
           "state": "waiting",
-          "next": "Restart Avibe once to use phone features."
+          "next": "Restart Avibe once to use phone features.",
+          "key": "device.storageWaiting"
         },
         "device_clear_action": null,
         "health_history": null,
@@ -174,7 +175,8 @@
         "unattributed": [],
         "device_storage": {
           "state": "waiting",
-          "next": "重启一次 Avibe，手机功能就能用了。"
+          "next": "重启一次 Avibe，手机功能就能用了。",
+          "key": "device.storageWaiting"
         },
         "device_clear_action": null,
         "health_history": null,
@@ -201,7 +203,8 @@
       ],
       "device_storage": {
         "state": "waiting",
-        "next": "Restart Avibe once to use phone features."
+        "next": "Restart Avibe once to use phone features.",
+        "key": "device.storageWaiting"
       }
     },
     "status": {
@@ -209,7 +212,8 @@
       "running": true,
       "device_storage": {
         "state": "waiting",
-        "next": "Restart Avibe once to use phone features."
+        "next": "Restart Avibe once to use phone features.",
+        "key": "device.storageWaiting"
       }
     }
   },

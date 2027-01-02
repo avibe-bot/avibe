@@ -21,6 +21,7 @@ from storage.models import MESSAGE_TURN_ID_SQL, messages
 from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
 from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view, tool_results_view
+from storage import archive_query, session_archive
 from storage.query_policy import SCHEMA_PRAGMAS
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 
@@ -504,8 +505,9 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         # takes them; they must exist before query_only and the authorizer forbid it.
         # Pin the presence check, membership lookups and results to one WAL snapshot.
         conn.execute('BEGIN')
-        recall = Recall(conn, conversation=conversation)
-        if recall.mask is None and _messages_by_time(statement):
+        cold = archive_query.prepare(conn, statement)
+        recall = Recall(conn, conversation=conversation, archive=cold)
+        if not cold and recall.mask is None and _messages_by_time(statement):
             conn.execute("CREATE TEMP VIEW messages AS SELECT m.* FROM "
                          f"({_each_session(recall.private('sessions_there_are'))}) s CROSS JOIN main.messages m ON m.session_id IS s.id")
         blobs_available = conn.execute(
@@ -519,7 +521,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                     returned=recall.mask is not None,
                     asked=_asked_ids(statement),
                     by_words=_looks_for_words(statement) and _words_are_ready(conn),
-                    by_time=recall.private("sessions_there_are") if _looks_for_a_time(statement) else None,
+                    by_time=recall.private("sessions_there_are") if not cold and _looks_for_a_time(statement) else None,
                 )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
@@ -530,7 +532,6 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             elif not blobs_available and name == "tool_results":
                 select = tool_results_view(blobs_available=False)
             recall.view(name, select)
-        conn.execute("PRAGMA query_only = ON")
         note, if_none = _where_words_stand(conn, statement)
 
         def authorize(action, arg1, arg2, db_name, source):
@@ -547,6 +548,15 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                 denials.append((action, arg1))
             return verdict
 
+        if cold:
+            # Prepare without executing. SQLite, rather than a table-name regex,
+            # discovers every dependency through views, aliases and subqueries.
+            conn.set_authorizer(authorize)
+            if not re.match(r'EXPLAIN\b', statement, re.IGNORECASE):
+                conn.execute('EXPLAIN ' + statement).close()
+            conn.set_authorizer(None)
+            cold.populate(returned=recall.mask is not None)
+        conn.execute('PRAGMA query_only=ON')
         conn.set_authorizer(authorize)
         conn.set_progress_handler(progress, 1000)
         cursor = conn.execute(statement)
@@ -564,6 +574,12 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         rows = [dict(row) for row in raw_rows]
         page = page_result_from_limit_plus_one(rows, page_request)
         return QueryResult(columns=columns, rows=page.items, pagination=page, note=note or (None if rows else if_none))
+    except session_archive.ArchiveUnavailable as exc:
+        error = ReadOnlyQueryError(exc.code, code=exc.code)
+        error.session_id = exc.session_id
+        error.affected_session_ids = exc.affected_session_ids
+        error.recovery_action = exc.recovery_action
+        raise error from exc
     # Multiple statements raise Warning on 3.10, ProgrammingError on 3.11+.
     except (sqlite3.DatabaseError, sqlite3.Warning) as exc:
         message = str(exc)

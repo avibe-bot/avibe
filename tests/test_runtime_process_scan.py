@@ -26,6 +26,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.ready_child import SLEEPER_ARGS, ready_child
 from vibe import runtime
 from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV
@@ -84,6 +85,47 @@ def test_the_service_scan_starts_no_external_process_per_scanned_process(monkeyp
     assert launched == [], (
         f"the scan started {len(launched)} external process(es) for {len(processes)} scanned processes: {launched[:2]}"
     )
+
+
+def test_scan_only_probes_possible_service_entries(tmp_path, monkeypatch):
+    entry = tmp_path / 'a project' / 'main.py'
+    entry.parent.mkdir()
+    entry.touch()
+    checked, leaders, directories, installs = [], [], [], []
+    dead, live = fake_pid(6), fake_pid(7)
+
+    def process(pid, *args):
+        return SimpleNamespace(
+            info={'pid': pid, 'cmdline': list(args) or None},
+            cwd=lambda: directories.append(pid) or str(tmp_path),
+            environ=lambda: {'AVIBE_HOME': str(tmp_path)},
+        )
+
+    relative = 'a project/main.py'
+    processes = [
+        process(fake_pid(1)),
+        process(fake_pid(2), 'editor', relative),
+        process(fake_pid(3), 'python', '-m', 'tool', relative),
+        process(fake_pid(4), 'python', '-c', 'print(1)', relative),
+        process(fake_pid(5), 'systemd-run', '--scope', '--', 'python', relative),
+        process(dead, 'python', relative),
+        process(live, 'python', '-B', relative),
+    ]
+    monkeypatch.setattr(runtime.psutil, 'process_iter', lambda attrs: processes)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: checked.append(pid) or pid != dead)
+    monkeypatch.setattr(runtime, '_process_is_service_session_leader', lambda pid: leaders.append(pid) or False)
+    monkeypatch.setattr(runtime, 'get_service_main_path', lambda: installs.append(entry) or entry)
+    monkeypatch.setattr(runtime, 'service_lock_held_by', lambda pid: False)
+    monkeypatch.setattr(runtime.paths, 'get_vibe_remote_dir', lambda: tmp_path)
+
+    assert runtime.extra_service_process_pids() == [live]
+    assert checked == [dead, live]
+    assert leaders == directories == [live]
+    assert installs == [entry]
+    # The next walk must still see a new occupant, even at the same PID.
+    processes[-1] = process(live, 'editor', relative)
+    assert runtime.extra_service_process_pids() == []
+    assert checked == [dead, live, dead]
 
 
 @pytest.mark.parametrize('entry', ['main.py', 'vibe/service_main.py'])

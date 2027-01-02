@@ -2188,6 +2188,21 @@ scenarios:
       the one handed to avibe.bot for the mail. Only avibe.bot's answers and the notice itself are fixtures.
     supporting_tests:
       - tests/test_known_devices.py
+  - id: AUTH-SETUP-973
+    name: The owner's own passkey lets in a new device, and stops when a device is lost
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_new_device_passkey_scenario.py::test_his_passkey_lets_a_new_device_in_and_ends_with_a_lost_one
+    reason: >-
+      The browsers go through the real routes over the real store: a passkey asked for at this computer and made at this Avibe's
+      own address, a new device let in by it, that device signed out from elsewhere, the passkey touched again and taken away.
+      Every signature is a real one, by a key of software; a real browser's own keys are used in
+      ui/e2e/main-flow-smoke/new-device-passkey.spec.ts.
+    supporting_tests:
+      - tests/test_device_passkeys.py
   - id: AUTH-SETUP-974
     name: Signing out in the page leads nobody back in, here or with the same sign-in at avibe.bot
     status: covered

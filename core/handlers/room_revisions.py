@@ -92,9 +92,13 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             WHERE number=? AND receiver_session_id=? AND sender_session_id=? AND held_state='room' ''',
             (address.answers, sid, bot_sid)).scalar_one_or_none()
     else:
-        sid = conn.exec_driver_sql('SELECT session_id FROM messages WHERE id=?', (mid,)).scalar()
+        from storage.archive_reads import projection
+        with projection(conn, ids=[mid]):
+            sid = conn.exec_driver_sql('SELECT session_id FROM messages WHERE id=?', (mid,)).scalar()
     if not mid or (sid != bot_sid and (not is_partner_topic(sid) or revisions.author_session(conn, sid) != bot_sid)):
         return _refused('not_yours', ref=ref)
+    from storage.archive_writes import rehydrate
+    rehydrate(conn, sid)
     target = revisions.display_target(conn, sid, mid)
     if not target or target.type != 'result':
         return _refused('not_yours', ref=ref)

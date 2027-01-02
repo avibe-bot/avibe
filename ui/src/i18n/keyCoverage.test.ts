@@ -963,6 +963,8 @@ const NON_KEY_LITERALS = [
   'device.linkChallenge',
   'device.linkRedeem',
   'device.openRequest',
+  // Server-side `vibe/i18n` wire key on `device_storage` / `/api/version` `hint`, not a UI i18n key.
+  'device.storageWaiting',
   'direct.handover',
   'direct.measure',
   'direct.preference',

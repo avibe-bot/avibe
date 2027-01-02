@@ -1248,6 +1248,7 @@ def save_config(
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
     _pairing_prepared: dict | None = None,
+    _pairing_handover: str | None = None,
     _capture_base: list | None = None,
     user_context: Any = None,
 ) -> V2Config:
@@ -1416,6 +1417,8 @@ def save_config(
         # Preserve it across a full-form save, including a future explicit off.
         cloud = config.remote_access.vibe_cloud
         previous_cloud = base_config.remote_access.vibe_cloud if base_config is not None else type(cloud)()
+        # Only pairing publication can issue an order. Never take it from a settings payload.
+        cloud._health_handover = _pairing_handover or previous_cloud._health_handover
         for key, marker in (("direct", "direct_choice"), ("public_relay_trial", "public_relay_choice")):
             if getattr(cloud, key) == getattr(previous_cloud, key):
                 setattr(cloud, marker, getattr(previous_cloud, marker))

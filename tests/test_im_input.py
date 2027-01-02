@@ -288,6 +288,18 @@ async def test_native_agent_header_uses_admission_not_later_settings(managers, m
     with engine.begin() as conn:
         _bind(conn, platform, "U", "admin")
     ctx = MessageContext("U", "C", platform, message_id="7", platform_specific={"is_dm": dm})
+    # The writer reservation, native archive lookup and commit must land together off-loop.
+    import threading
+    from storage import messages_service
+
+    writers = []
+    lookup = messages_service.native_message_exists
+
+    def probe(*args, **kwargs):
+        writers.append(threading.get_ident())
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(messages_service, 'native_message_exists', probe)
     # Ordinary IM admission has independent display and dispatch copies, unlike a Bot room.
     raw, expected = ("hello\ud83d", "hello�") if dm else ("hello", "hello")
     await handler._admit_human_delivery(
@@ -295,6 +307,7 @@ async def test_native_agent_header_uses_admission_not_later_settings(managers, m
         session_key="test", agent_name="codex", session_anchor="base", working_path=".", vibe_agent=None,
         explicit_subagent=None, downloaded_attachment_paths=[], admission_context={},
     )
+    assert writers and threading.get_ident() not in writers
     with engine.begin() as conn:
         name = conn.scalar(select(scopes.c.display_name).where(scopes.c.id == f"{platform}::user::U"))
         assert name == ("Pat" if dm else None)

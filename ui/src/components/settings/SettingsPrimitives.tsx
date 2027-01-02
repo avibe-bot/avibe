@@ -6,6 +6,9 @@ import { Switch } from '../ui/switch';
 
 type SettingsPanelProps = {
   title?: React.ReactNode;
+  headingId?: string;
+  headingRef?: React.Ref<HTMLHeadingElement>;
+  headingTabIndex?: number;
   description?: React.ReactNode;
   /** When true on the `panel` variant, `title` and `actions` share one row and `description` spans the full panel width directly below them. */
   descriptionFullWidth?: boolean;
@@ -26,6 +29,9 @@ type SettingsPanelProps = {
 // header padding [16, 20] with bottom border, rows padding [12, 20].
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   title,
+  headingId,
+  headingRef,
+  headingTabIndex,
   description,
   descriptionFullWidth = false,
   actions,
@@ -33,12 +39,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   className,
   variant = 'panel',
 }) => {
+  const headingClassName = clsx(
+    'text-[14px] font-semibold text-foreground',
+    descriptionFullWidth && variant === 'panel' && 'min-w-0',
+    headingTabIndex !== undefined && 'rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
+  );
   const header = (title || description || actions) && (
     variant === 'panel' && descriptionFullWidth ? (
       <div className="flex flex-col gap-1 border-b border-border px-5 py-4">
         {(title || actions) && (
           <div className="flex items-center justify-between gap-4">
-            {title && <h2 className="min-w-0 text-[14px] font-semibold text-foreground">{title}</h2>}
+            {title && (
+              <h2 id={headingId} ref={headingRef} tabIndex={headingTabIndex} className={headingClassName}>
+                {title}
+              </h2>
+            )}
             {actions && <div className="shrink-0">{actions}</div>}
           </div>
         )}
@@ -60,7 +75,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         )}
       >
         <div className="flex min-w-0 flex-col gap-1">
-          {title && <h2 className="text-[14px] font-semibold text-foreground">{title}</h2>}
+          {title && (
+            <h2 id={headingId} ref={headingRef} tabIndex={headingTabIndex} className={headingClassName}>
+              {title}
+            </h2>
+          )}
           {description && (
             <p className="max-w-2xl text-[12px] leading-relaxed text-muted">{description}</p>
           )}

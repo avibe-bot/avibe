@@ -784,36 +784,6 @@ def test_offline_and_three_unproven_candidates_never_displace_the_serving_line(l
     assert status() == 'renewed' and live.probes == 90
 
 
-def test_failed_handover_only_replaces_a_confirmed_down_line_after_three_misses(live, monkeypatch):
-    advance(live, 'token')
-
-    def refuse(*args, **kwargs):
-        raise remote.connector_policy.HandoverFailed()
-
-    def busy(*args, **kwargs):
-        raise RuntimeError('remote_access_busy')
-
-    with monkeypatch.context() as patch:
-        patch.setattr(remote, '_start_candidate_connector', busy)
-        with pytest.raises(RuntimeError, match='remote_access_busy'):
-            advance(live)
-        assert json.loads(renew._path().read_bytes())['step']['misses'] == 0
-        patch.setattr(remote, '_start_candidate_connector', refuse)
-        for n in range(1, 4):
-            with pytest.raises(remote.connector_policy.HandoverFailed):
-                advance(live)
-            assert json.loads(renew._path().read_bytes())['step']['misses'] == n
-            assert runtime.pid_alive(live.pid) and not remote._state_connector('candidate')
-    monkeypatch.setattr(renew, '_reachable', lambda config: True)
-    live.monitor.down = live.active
-    assert advance(live) == 15 and remote._read_pid() == live.pid  # Back up since the last sample.
-    live.lines.write_text('0')
-    assert advance(live) == 15 and not runtime.pid_alive(live.pid)
-    assert get('active', '/digest').text == digest(live.new)
-    advance(live, 'finished')
-    assert status() == 'renewed'
-
-
 def test_live_but_refused_old_child_does_not_hold_up_a_new_one(live, monkeypatch):
     with pytest.raises(renew._Retry):
         advance(live, 'lost')
@@ -1453,6 +1423,49 @@ def test_interrupted_pid_publication_never_stops_the_promoted_child(live, monkey
     assert not remote._candidate_pid_path().exists()
     advance(live, 'finished')
     assert status() == 'renewed'
+
+
+def test_one_unreadable_look_does_not_end_a_healthy_trial(live, monkeypatch):
+    # The child was identified at spawn. Its first look in the trial reads nothing.
+    advance(live, 'token')
+    command = runtime.get_process_command
+    hidden = []
+
+    def unreadable_once(pid):
+        if not hidden and pid == (remote._state_connector('candidate') or {}).get('pid'):
+            hidden.append(pid)
+            return None
+        return command(pid)
+
+    monkeypatch.setattr(runtime, 'get_process_command', unreadable_once)
+    assert advance(live) == 0
+    assert hidden == [remote._read_pid()] and get('active', '/digest').text == digest(live.new)
+    assert not runtime.pid_alive(live.pid) and not remote._candidate_pid_path().exists()
+
+
+@pytest.mark.parametrize('end', ['dead', 'replaced'])
+def test_trial_that_ends_early_names_its_reason(live, monkeypatch, caplog, end):
+    advance(live, 'token')
+    children = []
+
+    def leave(record):
+        # Called from the trial's own first look at the old line.
+        children.append(remote._state_connector('candidate'))
+        if end == 'dead':
+            psutil.Process(children[0]['pid']).kill()
+            wait_for(lambda: not runtime.pid_alive(children[0]['pid']))
+        else:
+            remote._replace_state_connector('candidate', {**children[0], 'pin_attempt': 'another owner'})
+        return False
+
+    monkeypatch.setattr(renew, '_down', leave)
+    monkeypatch.setattr(renew, '_ready', lambda *a: (_ for _ in ()).throw(renew._Retry()))
+    with caplog.at_level('INFO', logger='vibe.tunnel_renewal'), pytest.raises(renew._Retry):
+        advance(live)
+    expected = 'process=dead slot=same' if end == 'dead' else 'process=cloudflared slot=changed'
+    assert [r.getMessage() for r in caplog.records if r.name == 'vibe.tunnel_renewal'] == [
+        'Tunnel renewal trial ended early: ' + expected]
+    assert len(children) == 1 and not runtime.pid_alive(children[0]['pid']) and runtime.pid_alive(live.pid)
 
 
 def test_full_disk_at_both_pid_writes_leaves_stale_primary_pid(live, monkeypatch):

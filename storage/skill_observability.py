@@ -240,6 +240,8 @@ def record(
         )
         if session is None:
             raise ObservationError("session_missing")
+        from storage.archive_writes import rehydrate
+        rehydrate(conn, session['id'], reserved=True)
         platform = (
             conn.execute(select(scopes.c.platform).where(scopes.c.id == session["scope_id"])).scalar_one_or_none()
             or "unknown"

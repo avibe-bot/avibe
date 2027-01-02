@@ -57,6 +57,16 @@ async def land_step(step: Awaitable[_T], *, on_cancel: Callable[[], None] | None
     return future, cancelled
 
 
+async def store_step(operation: Awaitable[_T]) -> _T:
+    """Join a formerly synchronous step and keep its caller's next cancellation point."""
+    step, cancelled = await land_step(operation)
+    if cancelled:
+        if step_failed(step):
+            answer_caught_cancellation(step)
+        rearm_caught_cancellation()
+    return step.result()
+
+
 def step_failed(step: asyncio.Future[Any]) -> bool:
     return step.cancelled() or step.exception() is not None
 
