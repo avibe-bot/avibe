@@ -1,0 +1,10 @@
+## Membership checks on retained Health
+
+The service calls `storage.device_health_access.reserve(revision=None)` on a periodic worker, not on startup or a request. An empty result means do nothing. Otherwise verify `batch.instance`, `batch.binding` and `batch.pairing_epoch` still identify the credentials, ask for `batch.subs`, and pass only a successful, authenticated response to `apply(batch, response)`. Repeat until nothing is due. The caller owns the network and routes `reconcile_owner` to the existing owner check. Do not infer a refusal from a missing endpoint, transport failure, or HTTP error.
+
+* Keep a registry index for members with consent or retained history. No Health file open for discovery; owner-only homes have no targets. Queue oldest due first in groups of at most 20, on a newer revision or after an hour even at the same revision. The persisted reservation is a throttle, never an authorization change.
+* Bind the answer to the still-current instance owner, pairing and single-use question. Reject a stale answer or revision. When consent is replaced, or the account clears its own data, the old question no longer applies. One subject cannot authorize a deletion for another.
+* A proved `none` or `viewer` closes only this series. `member` opens it again, with the same consent and days. A viewer grant interrupts the period of absence. Unknown answers are not evidence either way. Only a fresh `none` asked at least seven days after the first uninterrupted `none` may commit the ordinary personal clear. There is no deadline-only eraser. The owner is never a member-deletion target.
+* Keep self stop and clear usable while closed. Do not alter schedules, whole-store reset or handover. No new connect permission or cloud client here.
+
+Checks use isolated enrollments, clock control and direct response bodies to distinguish closure from erasure, and a changed revision from an actual new eligibility decision. Include delayed and duplicate answers, replacement and explicit clear, viewer interruption, same-revision expiry, malformed responses, due ordering across restart, and the untouched neighboring series.

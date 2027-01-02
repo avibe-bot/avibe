@@ -61,6 +61,49 @@ def test_only_a_fresh_proven_none_after_seven_days_erases_one_series(family):
     assert access.reserve(2) is None
 
 
+def test_membership_poll_uses_the_registry_only_and_rejects_unproved_answers(family, monkeypatch):
+    # No phone, config mutation or private I/O is a prerequisite for a due
+    # check. Query ordering alone cannot validate the issuer revision or sub.
+    store, member, _, clock = family
+    from vibe import remote_access
+    with monkeypatch.context() as patch:
+        patch.setattr(access.retire, 'paired', lambda *a: pytest.fail('opened private file'))
+        pending = access.reserve()
+        assert pending.instance == member.ctx.instance_id
+        assert access.reserve() is None
+        assert access.apply(pending, {'authorization_revision': 1, 'members': [
+            {'sub': 'owner', 'access': 'none'}]}) == {'member': 'ignored'}
+        assert answer(pending, 'unknown') == 'ignored'
+        assert answer(pending, 'none') == 'ignored'
+        clock.now += 3600
+        patch.setattr(remote_access, '_load_authorization_revision_snapshot', lambda cfg: (3, clock.now))
+        assert answer(access.reserve(1), 'none', 2) == 'ignored'
+        assert answer(access.reserve(3), 'owner', 3) == 'reconcile_owner'
+    assert count(_asks(member)) == 222 and retained(store, 'owner')
+
+
+def test_oldest_due_first_across_batches_and_dropped_answers(family):
+    # Scheduler-only boundary: seed just index entries, never private grants
+    # or readings. One family cannot show starvation at the batch cutoff.
+    _, member, _, clock = family
+    from core.handlers import devices
+    from storage import device_health_source as sources
+    with access.retire.writer() as reg:
+        owner = access.retire.observed_owner(reg, devices._scope(access.V2Config.load()))
+        grant = sources.current(reg, owner, clock.now, member.ctx.subject).grant
+        from dataclasses import replace
+        for i in range(20):
+            access.track(reg, replace(grant, account=f'sibling-{i}'))
+    first = access.reserve(1)
+    clock.now += 1
+    second = access.reserve(1)
+    assert len(first.subs) == 20 and len(second.subs) == 1
+    assert not set(first.subs).intersection(second.subs) and access.reserve(1) is None
+    assert access.reserve(2).subs == first.subs
+    assert access.reserve(2).subs == second.subs
+    assert access.reserve(2) is None
+
+
 def test_late_refusal_does_not_hit_rejoin_or_new_consent(family):
     # Revision alone cannot order permission changes or discriminate a
     # replacement enrollment from the one for which the question was asked.

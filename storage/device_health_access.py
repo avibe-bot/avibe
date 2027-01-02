@@ -7,6 +7,7 @@ way a departure becomes an erase is a second, fresh, proved answer.
 from dataclasses import dataclass
 import json
 import math
+import re
 import secrets
 import time
 
@@ -47,7 +48,8 @@ def track(reg, grant, *, publishing=False):
         return
     owner = sources.grant_owner(grant)
     k = key(owner, grant.account)
-    if not publishing and reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (k,)).first():
+    if not publishing and reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key IN (?,?)',
+            (k, sources.person_key(sources.CLEAR_PERSON, owner, grant.account))).first():
         return
     # A new consent is not the incarnation that a previous question covered.
     sources._set_meta(reg, k, dict(sub=grant.account, asked=None, ticket=None, revision=None,
@@ -55,7 +57,7 @@ def track(reg, grant, *, publishing=False):
 
 
 def _revision(n):
-    return type(n) is int and 0 <= n < 1 << 63
+    return type(n) is int and 0 <= n < 1 << 53
 
 
 def _stamp(n):
@@ -70,7 +72,8 @@ def _decode(owner, k, raw):
                 and type(row['closed']) is bool and _stamp(row['asked']) and _stamp(row['first_none'])
                 and (row['first_none'] is None or row['closed'])
                 and (row['revision'] is None or _revision(row['revision']))
-                and (row['ticket'] is None or sources.registry.usable_epoch(row['ticket']))):
+                and (row['ticket'] is None or sources.registry.usable_epoch(row['ticket'])
+                     and row['asked'] is not None and row['revision'] is not None)):
             return row
     except (TypeError, KeyError, ValueError, RecursionError):
         pass
@@ -106,6 +109,12 @@ def reserve(revision=None):
     """Return up to 20 oldest due subjects. The caller asks outside all locks."""
     if revision is not None and not _revision(revision):
         return None
+    # No enrollment index: no config resolution, writer or private-store visit.
+    from storage.db import get_cached_sqlite_engine
+    with get_cached_sqlite_engine().connect() as reg:
+        if not reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key>=? AND key<? LIMIT 1',
+                                   (PREFIX, PREFIX + '\uffff')).first():
+            return None
     with retire.writer() as reg:
         owner = _current(reg, V2Config.load())
         if not owner:
@@ -118,6 +127,10 @@ def reserve(revision=None):
                 row = _decode(owner, k, raw)
             except MobileError:
                 continue  # no damaged record can authorize destruction or starve a sibling
+            # A local historical ID outside the issuer's wire grammar must
+            # not poison the entire batch. Its days are never erased here.
+            if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}', row['sub']):
+                continue
             last = row['asked']
             if (last is None or not 0 <= now - last < INTERVAL or
                     revision is not None and (row['revision'] is None or revision > row['revision'])):
@@ -162,16 +175,22 @@ def apply(batch, response):
         if (floor and revision < floor[0]) or not 0 <= suspend_elapsed() - batch._started < 180:
             return results
         now = time.time()
+        # An unexpected owner is a question for owner reconciliation, not
+        # authority to consume a sibling's days under the old observation.
+        contrary = any(m['access'] == 'owner' for m in members)
         for answer in members:
             sub, role = answer['sub'], answer['access']
-            row = _state(reg, owner, sub)
+            try:
+                row = _state(reg, owner, sub)
+            except MobileError:
+                continue
             if not row or row['ticket'] != batch._ticket or revision < row['revision']:
                 continue
             row.update(ticket=None, revision=revision)
             if role == 'owner':
                 row['first_none'] = None
                 results[sub] = 'reconcile_owner'
-            elif role != 'unknown':
+            elif role != 'unknown' and not contrary:
                 row['closed'] = role != 'member'
                 results[sub] = 'closed' if row['closed'] else 'open'
                 if role != 'none':
