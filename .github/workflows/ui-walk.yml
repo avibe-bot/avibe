@@ -1,4 +1,4 @@
-name: 3.3.1rc8 UI walk
+name: 3.3.1rc8 UI walk, c and h red on purpose
 on:
   push:
     branches: [scratch/rc3108-ui-walk]
@@ -16,8 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'f', hold_engine: '0' }
-          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'f', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'c,h', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'c,h', hold_engine: '0' }
+          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'h', hold_engine: '0' }
+          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'h', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0

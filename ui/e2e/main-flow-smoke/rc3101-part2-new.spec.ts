@@ -209,6 +209,11 @@ async function clearComposer(page: Page): Promise<void> {
   await page.waitForTimeout(150);
 }
 
+/** The line of the page, a toast too, that shows a name of the program instead of a sentence. */
+const rawWordOnPage = (page: Page): Promise<string | null> => page.evaluate(() => (
+  document.body.innerText.split('\n').find((line) => /service_unavailable|HTTP \d{3}|\[object Object\]|Load failed|Failed to fetch/.test(line)) ?? null
+));
+
 async function typeAndSend(page: Page, text: string): Promise<void> {
   const ed = page.locator('textarea, [contenteditable="true"]').first();
   await expect(ed).toBeVisible({ timeout: 20_000 });
@@ -818,7 +823,10 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       steps.intercepted503 = true;
 
       const endWindow1 = ts503 + 10_000;
+      const rawWords: string[] = [];
       while (Date.now() < endWindow1) {
+        const raw = await rawWordOnPage(page);
+        if (raw && !rawWords.includes(raw)) rawWords.push(raw);
         const s = await countVisibleSpokenOccurrences(spokenToken);
         if (s.count > maxAfter503) maxAfter503 = s.count;
         if (s.count > 1) spikesAfter503.push({ tOffsetMs: Date.now() - ts503, count: s.count, items: s.items });
@@ -829,6 +837,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       steps.window1 = { maxAfter503, finalAfter503, spikesAfter503: spikesAfter503.slice(0, 5) };
       expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503.slice(0, 3))})`).toBeLessThanOrEqual(1);
       expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
+      // #7754 (after 3.3.1rc8): the card says it, and the page never the name the program has for it.
+      expect(rawWords, '[C_7754_RAW_CODE] what stood on the page after the 503').toEqual([]);
 
       // c1 Window 2: click Send (icon button with aria-label="发送"/"Send") on kept voice card & poll every 100ms until the Turn is completely over!
       const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: /P2_(?:PARTNER_)?REPLY::/ }).count();
@@ -1335,4 +1345,87 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       }
     });
   }
+
+  // ==========================================================================
+  // CASE h (#7754, #7758): a typed message refused while he types the next one
+  // ==========================================================================
+  test('h (#7758): a message refused after the next was begun comes back under it, and is said in words', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('h'), 'P2_ONLY excludes h');
+    test.setTimeout(120_000);
+    const rec: Record<string, unknown> = { case: 'h', ok: false };
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light', engine });
+    const page = await ctx.newPage();
+    trackPageErrors(page, pageErrors, engine);
+    const first = `P2_H_FIRST_${engine.toUpperCase()}_${device.toUpperCase()}`;
+    const second = `P2_H_SECOND_${engine.toUpperCase()}_${device.toUpperCase()}`;
+    const rows = (needle: string) => ctrlGet<{ count: number }>(
+      ready.control_url,
+      `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(needle)}`,
+    );
+    let refused = 0;
+    let refuse: () => void = () => {};
+    const now = new Promise<void>((resolve) => { refuse = resolve; });
+    try {
+      await page.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await clearComposer(page);
+      await page.route(`**/api/sessions/${ready.seed.ordinary_chat_id}/messages`, async (route) => {
+        if (route.request().method() !== 'POST' || refused > 0) return route.fallback();
+        refused += 1;
+        await now;
+        return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'service_unavailable' }) });
+      });
+      const box = page.locator('textarea, [contenteditable="true"]').first();
+      const sendButton = page.getByRole('button', { name: /^(发送|排队发送|Send|Queue message|Queue)$/ }).locator('visible=true').last();
+      await box.click();
+      await page.keyboard.type(first);
+      await expect(sendButton).toBeEnabled({ timeout: 8_000 });
+      await sendButton.click();
+      await expect.poll(() => refused, { message: 'the first message is on its way' }).toBe(1);
+      await box.click();
+      await page.keyboard.type(second);
+      await expect.poll(() => readComposerText(page)).toContain(second);
+      expect(await readComposerText(page), 'the box holds the next one alone').not.toContain(first);
+      await shot(page, outDir, 'h1-next-begun');
+
+      refuse();
+      const raw: string[] = [];
+      const said: string[] = [];
+      const until = Date.now() + 8_000;
+      while (Date.now() < until) {
+        const line = await rawWordOnPage(page);
+        if (line && !raw.includes(line)) raw.push(line);
+        for (const text of await page.locator('[role="alert"]').allInnerTexts()) if (text.trim() && !said.includes(text.trim())) said.push(text.trim());
+        await page.waitForTimeout(100);
+      }
+      const words = await readComposerText(page);
+      await shot(page, outDir, 'h2-refused');
+      Object.assign(rec, { raw, said, words });
+      // Each by itself, so that a build with one of the two faults names it.
+      expect.soft(raw, '[H_7754_RAW_CODE] what stood on the page after the 503').toEqual([]);
+      expect.soft(said.join(' '), '[H_7754_WORDS] what the band says').toContain('发送失败，草稿已保留，可重试。');
+      expect.soft(words, '[H_7758_LOST] the refused message is in the box again').toContain(first);
+      expect(words.indexOf(second), '[H_7758_ORDER] under the one begun since').toBeLessThan(words.indexOf(first));
+      expect((await rows(first)).count, 'the instance never had it').toBe(0);
+
+      // Both go as one, once.
+      await sendButton.click();
+      await expect.poll(async () => (await rows(first)).count, { timeout: 15_000, message: 'sent again, it arrives' }).toBe(1);
+      expect((await rows(second)).count).toBe(1);
+      await expect.poll(() => readComposerText(page), { timeout: 8_000 }).not.toContain(first);
+      await page.waitForTimeout(3_000);
+      expect(await readComposerText(page), 'and does not come back once more').not.toContain(first);
+      await shot(page, outDir, 'h3-sent');
+      expect(pageErrors, `pageErrors in h: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = test.info().errors.length === 0;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      refuse();
+      await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
+      await writeCaseReport(outDir, 'h', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
 });
