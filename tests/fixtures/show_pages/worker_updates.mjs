@@ -33,7 +33,31 @@ async function reachesB(context, phase) {
   const page = await freshLoad(context, probe, 404)
   assert.ok((await observations()).some(([path, , status]) => path === probe && status === 404))
   assert.equal(await page.evaluate(() => localStorage.getItem("profile")), "A")
-  assert.equal(await page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())), false)
+  // A browser started again on its profile can still list the registration
+  // for a moment after B has answered (seen once in WebKit). Wait as the first
+  // phase does; one that stays is a failure, printed with what it still holds.
+  const listed = () => page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.getRegistration()
+    const state = worker => worker ? [worker.scriptURL, worker.state] : null
+    return registration && {
+      active: state(registration.active), waiting: state(registration.waiting),
+      installing: state(registration.installing), controlled: !!navigator.serviceWorker.controller,
+    }
+  })
+  let still = await listed()
+  for (let i = 0; i < 100 && still; i++) {
+    await sleep(100)
+    still = await listed()
+  }
+  if (still) {
+    const updated = await page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.getRegistration()
+      return registration ? registration.update().then(() => "checked", error => String(error)) : "gone"
+    })
+    await sleep(1000)
+    console.error(phase, "registration still listed after 10 s", still, "update:", updated, "then:", await listed())
+  }
+  assert.equal(still, null)
   console.log(phase, "registration gone, B received", probe)
   await page.close()
 }
