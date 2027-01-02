@@ -25,15 +25,26 @@ def keyboard_top(height):
     return int(found[0]) if found else height
 
 
+def reach(words, edge):
+    """Scrolls until the thing stands wholly above the edge, as a person would, and presses it."""
+    for _ in range(6):
+        node = w.find(words); place = list(map(int, re.findall(r"\d+", node["bounds"]))) if node else None
+        print(f"  [{NAME}] visible down to {edge}, {words!r} at {place}", flush=True)
+        if place and place[3] <= edge and place[3] - place[1] > 40: w.press(node); return True
+        w.adb("shell", "input", "swipe", str(WIDTH // 2), str(int(edge * .8)), str(WIDTH // 2), str(int(edge * .35)), "300"); time.sleep(1.5)
+    return False
+
+
 def typed(name):
     w.adb("shell", "pm", "clear", w.PACKAGE); w.start()
-    w.press(w.first_page()); w.press(w.wait("", 30, "x", "EditText")); w.write("normal@example.test"); time.sleep(1)
+    w.first_page(); reach("Continue with email", HEIGHT - 60); w.press(w.wait("", 30, "x", "EditText")); w.write("normal@example.test"); time.sleep(1)
     assert "mInputShown=true" in w.adb("shell", "dumpsys", "input_method"), "no keyboard"
     shot(name + "-1-typed")
 
 
 for name, size, density in (("usual", (1080, 2400), 420), ("small", (720, 1280), 320)):
     w.adb("shell", "wm", "size", "{}x{}".format(*size)); w.adb("shell", "wm", "density", str(density)); time.sleep(4)
+    NAME, (WIDTH, HEIGHT) = name, size
     for way in ("arrow", "scroll"):
         try:
             typed(f"{name}-{way}"); before, top = server(), keyboard_top(size[1])
@@ -41,12 +52,7 @@ for name, size, density in (("usual", (1080, 2400), 420), ("small", (720, 1280),
                 # The round key at the lower right of the keyboard.
                 w.adb("shell", "input", "tap", str(int(size[0] * .92)), str(int(top + (size[1] - top) * .745)))
             else:
-                for _ in range(4):
-                    button = w.find("^Send verification code$")
-                    place = list(map(int, re.findall(r"\d+", button["bounds"]))) if button else None
-                    print(f"  [{name}] keyboard from {top}, button {place}", flush=True)
-                    if place and place[3] <= top and place[3] - place[1] > 40: w.press(button); break
-                    w.adb("shell", "input", "swipe", str(size[0] // 2), str(int(top * .8)), str(size[0] // 2), str(int(top * .35)), "300"); time.sleep(1.5)
+                reach("^Send verification code$", top)
             time.sleep(2); shot(f"{name}-{way}-2-after"); time.sleep(6); came = server() - before
         except Exception as error:  # noqa: BLE001
             came = 0; print(f"  {error!r}")

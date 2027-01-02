@@ -57,7 +57,7 @@ if WHICH == "repaired":
     step("open the current one", lambda: w.open_avibe(w.CURRENT, "the current Avibe"))
     step("turn notifications on; the limit stands there, for no relay answers here", w.turned_on)
     step("closed by the system", w.closed_by_the_system)
-    w.adb("shell", stdin=f"cmd notification post -t Partner walk 'PUSHWALK 10 {int(time.time())}'\n")
+    w.adb("shell", stdin=f"su 2000 cmd notification post -t Partner walk 'PUSHWALK 10 {int(time.time())}'\n"); time.sleep(3)
     step("press a notification in the shade", lambda: w.tap(10))
     step("to the older one", lambda: (w.start(), w.switch_to(w.OLDER, "the older Avibe")))
     step("closed by the system, older", w.closed_by_the_system)

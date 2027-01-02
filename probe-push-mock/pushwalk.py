@@ -153,22 +153,31 @@ def sign_in(address: str) -> None:
 
 def open_avibe(name: str, what: str) -> None:
     press(wait(re.escape(name), 60, what))
-    wait("current instance|^Inbox$", 90, "the Avibe, opened")
+    wait(re.escape(name) + ", current instance", 90, "the Avibe, opened")
     time.sleep(8)
 
 
+def in_front() -> bool:
+    return bool(re.search(rf"ResumedActivity.*{re.escape(PACKAGE)}", adb("shell", "dumpsys", "activity", "activities")))
+
+
 def switch_to(name: str, what: str) -> None:
-    """The name at the top stands on the main pages only; the App may come back in a conversation or in the settings."""
-    time.sleep(5)
+    """The name at the top stands on the main pages only; the App may come back in a conversation or in the settings.
+    Back is pressed only when neither the name nor the list shows up, for from the list it leaves the App."""
     for _ in range(5):
-        if node := find(r"current instance\. Switch instance"):
-            press(node)
-            break
-        if find("^Add an instance$"):
-            break
-        adb("shell", "input", "keyevent", "KEYCODE_BACK")
-        time.sleep(3)
-    open_avibe(name, what)
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            if node := find(r"current instance\. Switch instance|Add an instance"):
+                if "Add an instance" not in f"{node.get('text')}{node.get('content-desc')}":
+                    press(node)
+                    time.sleep(2)
+                return open_avibe(name, what)
+            time.sleep(1)
+        if in_front():
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        else:
+            start()
+    raise Stop("neither the name at the top nor the list", about=what)
 
 
 def notification_settings() -> None:

@@ -28,7 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: card, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
+          - { leg: repaired, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
+          - { leg: keyboard, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
     env:
       OLD_VERSION: ${{ matrix.old }}
       OLD_CODE: ${{ matrix.code }}
@@ -349,7 +350,7 @@ jobs:
           NEW_APK="$new_apk" \
           CA_CERT_PATH="$tls/ca.pem" \
           HTTPS_PORT="18443" \
-            python3 -u probe-push-mock/${{ matrix.leg == 'card' && 'logincard.py' || matrix.leg == 'keyboard' && 'keyboard.py' || 'mock.py repaired' }}
+            bash -c 'adb install -r "$NEW_APK" && exec python3 -u probe-push-mock/${{ matrix.leg == 'card' && 'logincard.py' || matrix.leg == 'keyboard' && 'keyboard.py' || 'mock.py repaired' }}'
 
       - name: Upload walk evidence
         if: always()
