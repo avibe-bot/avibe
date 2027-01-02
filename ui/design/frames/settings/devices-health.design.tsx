@@ -47,7 +47,7 @@ const quiet: Device = {
 
 /** What Max himself sees: only his own devices, his iPhone with the same line and, in its detail, his own two ways out. */
 const maxsOwn: Device = {
-  ...max, group: 'mine', person: undefined, self: true,
+  ...max, group: 'mine', person: undefined, self: true, lastActiveAt: undefined,
   functions: max.functions.map((each) => (each.kind === 'computerUse' ? each : { ...each, canChange: each.kind === 'health' || each.on })),
 };
 
