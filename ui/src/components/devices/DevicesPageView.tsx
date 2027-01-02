@@ -646,13 +646,14 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
   const signedIn = unrecognized(device) && device.signedInAt ? signedInText(t, device.signedInAt, i18n.language) : null;
   const second = joinParts(t, [device.person, client, signedIn, device.pushOnly ? t('devices.list.pushOnly') : offered.join(t('devices.listSeparator'))]);
   // Where it is now: the path of a connection observed right now, or when it was last here. The
-  // computer the page is open on says nothing: the page being open is the fact.
+  // computer the page is open on says nothing: the page being open is the fact. Nor does an iPhone that
+  // syncs Health: it has been heard from, whenever its App was last opened (the detail says that).
   const where = device.self && !device.online?.path ? null : device.online ? (
     <>
       <StatusDot tone="running" />
       <span className="text-foreground">{connectionText(t, device.online, false)}</span>
     </>
-  ) : device.lastActiveAt ? <span>{deviceTime(device.lastActiveAt, t, i18n.language, 'ago')}</span> : null;
+  ) : device.lastActiveAt && !health ? <span>{deviceTime(device.lastActiveAt, t, i18n.language, 'ago')}</span> : null;
   // Signed in, not let in. The row says so in the place where others say where they are.
   if (device.waiting) {
     const from = device.record ? recordFrom(t, i18n.language, device.record) : null;
@@ -690,10 +691,9 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
           {device.kind === 'host' && <Badge variant="secondary">{t('devices.list.runsAvibe')}</Badge>}
         </div>
         <div className="mt-0.5 text-[11px] leading-relaxed text-muted md:truncate">{second}</div>
-        {/* ui/design: settings/devices-health/owner-phone. On a phone it stands where the last visit stood: an
-            iPhone that syncs has been heard from, whenever its App was last opened (the detail says that). */}
+        {/* ui/design: settings/devices-health/owner-phone */}
         {health && <div data-device-health="" className="mt-0.5 text-[11px] leading-relaxed text-foreground">{health}</div>}
-        {where && (!health || device.online) && <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted md:hidden">{where}</div>}
+        {where && <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted md:hidden">{where}</div>}
       </div>
       {where && <div className="hidden shrink-0 items-center gap-1.5 text-[12px] text-muted md:flex">{where}</div>}
       <ChevronRight className="size-4 shrink-0 text-muted" />

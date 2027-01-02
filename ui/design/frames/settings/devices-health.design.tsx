@@ -28,12 +28,12 @@ const his: Device = {
     { kind: 'schedule', on: true, canChange: true },
   ],
 };
-/** He connected once and hardly opens the App. */
+/** He connected once, hardly opens the App, and never allowed notifications. */
 const max: Device = {
   id: 'max', group: 'others', kind: 'iphone', name: 'iPhone 13', account: 'max@example.com', person: 'max@example.com',
   client: { kind: 'app', version: '3.3.2', platform: 'iOS 26.1' }, signedInAt: ago(12 * DAY), lastActiveAt: ago(9 * DAY),
   functions: [
-    { kind: 'notifications', on: true, canChange: false },
+    { kind: 'notifications', on: false, canChange: false },
     { kind: 'health', on: true, canChange: false, data: ['steps', 'sleep', 'heart_rate'], syncedAt: ago(73) },
   ],
 };
