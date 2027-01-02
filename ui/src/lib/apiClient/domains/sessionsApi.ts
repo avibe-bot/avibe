@@ -32,8 +32,12 @@ import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import {
   canSendWorkForOrigin,
+  ensureConfirmedHomeIdentity,
   getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
   isOriginMismatchRejection,
+  isRemoteHostContext,
   originHeadersFor,
   quarantineRefusedWork,
   type HomeIdentity,
@@ -125,12 +129,19 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     createSession: async (
       payload: WorkbenchSessionCreate,
-      options?: { quiet?: boolean; origin?: HomeIdentity | null },
+      options?: { quiet?: boolean; origin?: HomeIdentity | null; pendingId?: string },
     ): Promise<WorkbenchSession> => {
+      if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
+        await ensureConfirmedHomeIdentity();
+      }
       const origin = options?.origin !== undefined ? options.origin : getConfirmedHomeIdentity();
-      const qKey = origin ? `create-session:${origin.homeMark}:${origin.principal}` : undefined;
+      // Scope any permanent creation quarantine to the individual pending item,
+      // never a shared identity-wide key that would block future new chats.
+      const qKey = options?.pendingId
+        ? `create-session:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${options.pendingId}`
+        : undefined;
       if (!canSendWorkForOrigin(origin, qKey)) {
-        throw new ApiError('Session identity not confirmed', 409, 'origin_mismatch');
+        throw new ApiError('Session identity not confirmed', 409, 'origin_revalidation_paused');
       }
       if (payload.reuse_empty) {
         const excluded = new Set<string>(payload.exclude_session_ids ?? []);
@@ -497,6 +508,9 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       },
       options?: { origin?: HomeIdentity | null },
     ): Promise<WorkbenchMessage> => {
+      if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
+        await ensureConfirmedHomeIdentity();
+      }
       const origin = options?.origin !== undefined ? options.origin : getConfirmedHomeIdentity();
       const clientId = typeof payload.metadata?.client_message_id === 'string'
         ? payload.metadata.client_message_id
@@ -505,7 +519,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         ? `msg:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${sessionId}:${clientId}`
         : undefined;
       if (!canSendWorkForOrigin(origin, qKey)) {
-        throw new ApiError('Session identity not confirmed', 409, 'origin_mismatch');
+        throw new ApiError('Session identity not confirmed', 409, 'origin_revalidation_paused');
       }
       try {
         return await postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {

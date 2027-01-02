@@ -176,12 +176,15 @@ export class SessionDraftPersistence {
     // send-blocked until live confirmation) or omit originOverride so writeScope
     // blocks persisting an unmarked record.
     const hasExistingLegacyRecord = Boolean((current && current.origin === null) || (cached && originOfDraftRecord(cached) === null));
-    const entryOrigin: HomeIdentity | null | undefined =
-      current?.origin
-      ?? originOfDraftRecord(cached)
-      ?? confirmedOrigin
-      ?? displayOrigin
-      ?? (hasExistingLegacyRecord || !isRemoteHostContext() ? null : undefined);
+    const entryOrigin: HomeIdentity | null | undefined = hasExistingLegacyRecord
+      ? null
+      : (
+        current?.origin
+        ?? originOfDraftRecord(cached)
+        ?? confirmedOrigin
+        ?? displayOrigin
+        ?? (!isRemoteHostContext() ? null : undefined)
+      );
     const resolvesConflict = Boolean(current?.conflict && current.text !== text);
     const baseUpdatedAt = resolvesConflict && this.serverVersions.has(sessionId)
       ? this.serverVersions.get(sessionId)!

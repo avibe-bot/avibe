@@ -575,6 +575,7 @@ const requestVoiceServer = async (
         bodyFor: formFor,
         signal: timeout.signal,
         onAttempt: handleCloudAttempt,
+        originGuard: () => canSendWorkForOrigin(origin, voiceQKey),
       });
       const payload = await responsePayload(response);
       requestSettled = true;
@@ -764,6 +765,7 @@ const requestVoiceServer = async (
           bodyFor: formFor,
           signal: cloudController.signal,
           onAttempt: handleCloudAttempt,
+          originGuard: () => canSendWorkForOrigin(origin, voiceQKey),
         });
         return await responsePayload(response);
       })().then(

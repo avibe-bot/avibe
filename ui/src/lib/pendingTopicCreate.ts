@@ -609,7 +609,10 @@ function runCreate(
   }
   const payload = buildPayload(entry.partner, entry.projectId);
   const promise = api
-    .createSession(payload, { quiet: true, ...(entry.origin ? { origin: entry.origin } : {}) } as { quiet?: boolean })
+    .createSession(
+      payload,
+      { quiet: true, pendingId: entry.id, ...(entry.origin ? { origin: entry.origin } : {}) } as { quiet?: boolean },
+    )
     .then((session) => {
       if (entry.epoch !== readerEpoch) {
         return null;

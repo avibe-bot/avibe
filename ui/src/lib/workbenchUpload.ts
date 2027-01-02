@@ -2,8 +2,12 @@ import type { TranslationKey } from '@/i18n/types';
 import { apiFetch } from './apiFetch';
 import {
   canSendWorkForOrigin,
+  ensureConfirmedHomeIdentity,
   getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
   isOriginMismatchRejection,
+  isRemoteHostContext,
   originHeadersFor,
   quarantineRefusedWork,
   type HomeIdentity,
@@ -65,6 +69,9 @@ export async function uploadWorkbenchAttachment(
   if (file.size === 0) throw new WorkbenchUploadError('empty_file', 'File is empty', 400);
   if (file.size > MAX_WORKBENCH_ATTACHMENT_BYTES) {
     throw new WorkbenchUploadError('too_large', 'File exceeds the attachment size limit', 413);
+  }
+  if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
+    await ensureConfirmedHomeIdentity();
   }
   const effectiveOrigin = origin !== undefined ? origin : getConfirmedHomeIdentity();
   const qKey = `attachment:${effectiveOrigin ? `${effectiveOrigin.homeMark}:${effectiveOrigin.principal}` : 'unmarked'}:${sessionId}:${uploadId}`;

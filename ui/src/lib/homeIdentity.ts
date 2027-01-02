@@ -40,15 +40,8 @@ const OWNER_SEP = '\u0000';
  */
 export type UnmarkedWorkDisposition = 'legacy-passthrough' | 'quarantine';
 
-let unmarkedPolicyOverride: UnmarkedWorkDisposition | null = null;
-
 export function unmarkedWorkDisposition(): UnmarkedWorkDisposition {
-  return unmarkedPolicyOverride ?? 'legacy-passthrough';
-}
-
-/** Test-only hook to verify both unmarked policies without rewriting stores. */
-export function setUnmarkedWorkDispositionForTests(next: UnmarkedWorkDisposition | null): void {
-  unmarkedPolicyOverride = next;
+  return 'legacy-passthrough';
 }
 
 /**
@@ -321,20 +314,39 @@ export function quarantineRefusedWork(key: string): void {
   quarantinedWorkKeys.add(key);
 }
 
+// Single-flight live /api/session revalidator registered by workbenchEvents so
+// explicit user actions (Send, New Chat, Upload) during a brief reload/resume
+// revalidation wait for live confirmation instead of failing spuriously.
+let sessionRevalidator: (() => Promise<HomeIdentity | null>) | null = null;
+let pendingRevalidation: Promise<HomeIdentity | null> | null = null;
+
+export function registerLiveSessionRevalidator(
+  fn: (() => Promise<HomeIdentity | null>) | null,
+): void {
+  sessionRevalidator = fn;
+}
+
+export async function ensureConfirmedHomeIdentity(): Promise<HomeIdentity | null> {
+  if (documentHomeMismatched) return null;
+  if (liveSessionConfirmed || !isRemoteHostContext()) return confirmedIdentity;
+  if (!sessionRevalidator) return null;
+  if (!pendingRevalidation) {
+    pendingRevalidation = sessionRevalidator()
+      .catch(() => null)
+      .finally(() => {
+        pendingRevalidation = null;
+      });
+  }
+  await pendingRevalidation;
+  return documentHomeMismatched ? null : confirmedIdentity;
+}
+
 export function isWorkQuarantinedInHome(key: string): boolean {
   if (!key) return false;
   if (confirmedIdentity && quarantinedForHomeMark !== null && confirmedIdentity.homeMark !== quarantinedForHomeMark) {
     return false;
   }
   return quarantinedWorkKeys.has(key);
-}
-
-export function clearQuarantinedWorkForTests(): void {
-  quarantinedForHomeMark = null;
-  quarantinedWorkKeys.clear();
-  observedRemoteSession = false;
-  boundRemoteHomeMark = null;
-  documentHomeMismatched = false;
 }
 
 // Capture-phase invalidation on remote tab resume / network reconnect so no

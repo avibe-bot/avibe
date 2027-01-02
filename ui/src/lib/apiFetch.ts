@@ -3,6 +3,8 @@ import { appLanguageFor, LANGUAGE_CHOICE_KEY, type AppLanguage } from '../i18n/o
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
 import {
   canSendWorkForOrigin,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
   ORIGIN_INSTANCE_HEADER,
   ORIGIN_PRINCIPAL_HEADER,
 } from './homeIdentity';
@@ -314,18 +316,26 @@ function originGateRefusal(method: string, requestPath: string, headers: Headers
       || !originPrincipal
       || !canSendWorkForOrigin({ homeMark: originInstance, principal: originPrincipal })
     ) {
-      return new Response(JSON.stringify({ ok: false, code: 'origin_mismatch' }), {
-        status: 409,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      // Distinguish a transient local revalidation pause (resuming tab waiting
+      // on live /api/session) from an actual home/person mismatch so callers
+      // never permanently quarantine work on a transient pause.
+      const transientPause =
+        Boolean(originInstance && originPrincipal)
+        && !isLiveSessionConfirmed()
+        && !isDocumentHomeMismatched();
+      return new Response(
+        JSON.stringify({ ok: false, code: transientPause ? 'origin_revalidation_paused' : 'origin_mismatch' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      );
     }
     return null;
   }
   if (isPendingWorkMutation(method, requestPath) && !canSendWorkForOrigin(null)) {
-    return new Response(JSON.stringify({ ok: false, code: 'origin_mismatch' }), {
-      status: 409,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const transientPause = !isLiveSessionConfirmed() && !isDocumentHomeMismatched();
+    return new Response(
+      JSON.stringify({ ok: false, code: transientPause ? 'origin_revalidation_paused' : 'origin_mismatch' }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    );
   }
   return null;
 }

@@ -9,11 +9,13 @@ import {
 } from '../deviceLinkState';
 import {
   getConfirmedHomeIdentity,
+  homeIdentityFromSession,
   invalidateConfirmedHomeIdentity,
   isLiveSessionConfirmed,
   isRemoteHostContext,
   LOCAL_HOME_MARK,
   recordLiveAuthSession,
+  registerLiveSessionRevalidator,
   subscribeConfirmedHomeIdentity,
 } from '../homeIdentity';
 import { invalidateInFlightGets } from '../inFlightGets';
@@ -776,11 +778,17 @@ export function createWorkbenchEventsController(
         syncSessionDrafts();
       }
     });
+    registerLiveSessionRevalidator(() =>
+      readAuthSession({ quiet: true })
+        .then((session) => homeIdentityFromSession(session))
+        .catch(() => null),
+    );
     if (document.visibilityState === 'visible' && (!isRemoteHostContext() || isLiveSessionConfirmed())) {
       syncSessionDrafts();
     }
 
     return () => {
+      registerLiveSessionRevalidator(null);
       window.removeEventListener('storage', onStorageAccessDigest);
       stopConfirmedSync();
       stopReactivation();
