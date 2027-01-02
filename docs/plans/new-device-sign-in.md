@@ -143,7 +143,7 @@ avibe.bot has no part in it.
   a phone was lost reaches that phone too while it is still in the same account of its store. A page at this address, a shared
   Show Page too, can ask for the touch like the waiting page; it gets a question only in a browser that itself waits or is in as the owner.
 - **Not there**: for an organisation, in a page saved to the home screen, in the Desktop app's window to another computer's Avibe, and in the iPhone
-  app until it names the capability `homePasskey`, and there only for an address under avibe.bot. There the row says how it stands, without a button.
+  app until it names the capability `homePasskey`, and there only for an address under avibe.bot. There the row says that it can be done in a browser.
 
 ## Going back to an older version
 

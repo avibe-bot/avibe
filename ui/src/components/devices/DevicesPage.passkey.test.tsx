@@ -125,11 +125,15 @@ it('at the computer itself opens the browser beside it, and sees it made there',
   expect(await screen.findByText(/^1Password/)).toBeTruthy();
 });
 
-it('shows no button where a passkey cannot be asked for, and does not use up the one question after the switch', async () => {
+it('says where it can be done in a place that cannot ask for it, and does not use up the one question after the switch', async () => {
   here.able = false;
   await mount();
-  await waitFor(() => expect(row()?.textContent).toBe('通行密钥未创建'));
+  await waitFor(() => expect(row()?.textContent).toBe('通行密钥未创建 · 在浏览器里创建'));
+  expect(row()!.querySelector('button')).toBeNull();
   expect(devicesApi.askPasskey).not.toHaveBeenCalled();
+  home.key = { ...KEPT, state: 'stopped', stopped: 'iPhone 17 Pro' };
+  act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
+  await waitFor(() => expect(row()?.textContent).toMatch(/删除在浏览器里启用$/));
   fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
   await waitFor(() => expect(devicesApi.setGuard).toHaveBeenCalledWith(false, false));
 });
@@ -137,7 +141,7 @@ it('shows no button where a passkey cannot be asked for, and does not use up the
 it('says which device stopped it, and one touch of the same key ends that', async () => {
   home.key = { ...KEPT, state: 'stopped', stopped: 'iPhone 17 Pro' };
   await mount();
-  await waitFor(() => expect(row()?.textContent).toContain('退出「iPhone 17 Pro」以后停用了。'));
+  await waitFor(() => expect(row()?.textContent).toContain('退出「iPhone 17 Pro」以后停用了。那台要是丢了，删除这一把，再创建新的。'));
   expect(document.body.textContent).toContain('只能在运行 Avibe 的电脑上确认新设备。');
   await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledExactlyOnceWith('touch'));
   fireEvent.click(button(/^启用$/));
@@ -169,7 +173,7 @@ it('asks for it in the lines after the switch, in one place, and the row keeps t
   home.on = false;
   await mount();
   fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
-  await waitFor(() => expect(lines()?.textContent).toContain('手边没有其他设备时，可以用通行密钥确认新设备。'));
+  await waitFor(() => expect(lines()?.textContent).toContain('其他设备都用不了时，可以用通行密钥确认新设备。'));
   expect(devicesApi.setGuard).toHaveBeenCalledWith(true, true);
   expect(row(), 'asked in one place').toBeNull();
   touch.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));

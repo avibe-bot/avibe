@@ -110,12 +110,22 @@ it('beside the computer: one button makes it, and the question leaves the addres
   expect(screen.getByText('max-app.avibe.bot')).toBeTruthy();
   expect(screen.getAllByRole('button')).toHaveLength(1);
   fireEvent.click(screen.getByRole('button', { name: '创建通行密钥' }));
-  expect((await screen.findByRole('heading', { name: '好了' }))).toBeTruthy();
+  expect((await screen.findByRole('heading', { name: '通行密钥已创建' }))).toBeTruthy();
   const asked = create.mock.calls[0][0].publicKey;
   expect(asked).toMatchObject({ rp: { id: 'max-app.avibe.bot' }, attestation: 'none', authenticatorSelection: { residentKey: 'required', userVerification: 'required' } });
   expect([[...asked.challenge], [...asked.user.id], asked.user.name]).toEqual([[251, 255], [7, 8, 9], '确认新设备 · max-app.avibe.bot']);
   expect(sent()).toEqual({ answer: { rawId: 'AQI', type: 'public-key', response: { clientDataJSON: 'Aw', attestationObject: 'BA', transports: ['internal'] } } });
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('beside the computer: the one that was stopped is touched, not made', async () => {
+  home.says = 'counts';
+  opened('#touch.-_8.BwgJ');
+  render(<NewDevicePasskeyPage />);
+  fireEvent.click(screen.getByRole('button', { name: '启用通行密钥' }));
+  expect(await screen.findByRole('heading', { name: '通行密钥已启用' })).toBeTruthy();
+  expect(create).not.toHaveBeenCalled();
+  expect(get).toHaveBeenCalledTimes(1);
 });
 
 it('beside the computer: broken off he presses again, and too late it says where to ask anew', async () => {
@@ -126,12 +136,12 @@ it('beside the computer: broken off he presses again, and too late it says where
   fireEvent.click(screen.getByRole('button'));
   expect((await screen.findByRole('alert')).textContent).toBe('没有完成，请再试一次。');
   fireEvent.click(screen.getByRole('button'));
-  expect(await screen.findByRole('heading', { name: '这一页已经过期' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
 });
 
 it.each(['', '#', '#make', '#drop.a.b', '#make..'])('beside the computer: without a question there is nothing to press (%s)', (hash) => {
   opened(hash);
   render(<NewDevicePasskeyPage />);
-  expect(screen.getByRole('heading', { name: '这一页已经过期' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
   expect(screen.queryByRole('button')).toBeNull();
 });
