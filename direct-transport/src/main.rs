@@ -497,11 +497,11 @@ enum FirstPacket {
 /// the relay has checked the sender's key, and a packet is taken only from the
 /// relay this sidecar was given and only for a key that is admitted now. So it
 /// is not asked to come again, which would cost one more round trip through
-/// the relay; every other relay source gets no answer at all. Neither does the
-/// relay arrival that is taken for the copy of a first packet whose sender has
-/// just connected by an address (`ExpectedCopies`: one per such handshake; a
-/// real dial taken for it passes at its first retransmission). The relay's word
-/// for the sender is used for this choice and for accounting only: the
+/// the relay; every other relay source gets no answer at all. Neither does a
+/// relay arrival while a copy of that key's first packet is expected, because
+/// the key has just connected by an address (`ExpectedCopies`; an estimate,
+/// which can also hold back a real dial for up to three seconds). The relay's
+/// word for the sender is used for this choice and for accounting only: the
 /// handshake itself proves the key.
 fn first_packet(
     validated: bool,
