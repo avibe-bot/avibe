@@ -8,7 +8,6 @@ import errno
 import ipaddress
 import json
 import logging
-import math
 import os
 import socket
 import sys
@@ -190,21 +189,6 @@ def _unread(sock) -> int:
     return int.from_bytes(fcntl.ioctl(sock.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
 
 
-def _mac_start(receipt):
-    # Only a canonical Darwin process_start_token can supersede the older
-    # wall-clock hint. Other platforms and damaged records keep that hint.
-    if sys.platform != 'darwin' or not isinstance(receipt, dict):
-        return None
-    token = receipt.get('start')
-    if not isinstance(token, str):
-        return None
-    try:
-        start = float(token)
-    except ValueError:
-        return None
-    return start if math.isfinite(start) and start > 0 and repr(start) == token else None
-
-
 def _generation(errors, *, settings=True):
     try:
         state = json.loads(remote_access._state_path().read_bytes())
@@ -224,7 +208,7 @@ def _generation(errors, *, settings=True):
                 pid = int(stream.read())
                 if pid <= 0:
                     raise ValueError
-                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns, ())
+                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns)
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -234,14 +218,11 @@ def _generation(errors, *, settings=True):
             continue
         pid = record.get('pid')
         if type(pid) is int and pid > 0:
-            times, stamp, tokens = hints.get(pid, ((), None, ()))
+            times, stamp = hints.get(pid, ((), None))
             started = record.get('started_at')
-            token = _mac_start(record.get('network_policy'))
-            if token is not None:
-                tokens += (token,)
-            elif type(started) in (int, float):
+            if type(started) in (int, float):
                 times += (started,)
-            hints[pid] = (times, stamp, tokens)
+            hints[pid] = (times, stamp)
     try:
         configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path if settings else None
     except FileNotFoundError:
@@ -450,7 +431,7 @@ class _Connectors:
         for pid, hint in hints.items():
             if self._retry_at is None and previous.get(pid) == hint and old_files == files:
                 continue
-            starts, _, tokens = hint
+            starts, _ = hint
             try:
                 process = _process(pid)
                 if process in self._retired:
@@ -707,16 +688,6 @@ def _probe(scope) -> bool:
     path = scope.get('path')
     return (scope.get('type') == 'http' and scope.get('method') == 'GET' and path in ('/health', '/ready')
             and scope.get('raw_path', path.encode()) == path.encode())
-
-
-def accepted_peer(scope, rows, port: int) -> bool:
-    """Strict evidence for one specific process, not the local admission decision."""
-    sock = scope['state'][_KEY].sock
-    peer, listener = _endpoint(sock.getpeername()), _endpoint(sock.getsockname())
-    return (listener[1] == port and scope.get('type') in ('http', 'websocket')
-            and any(row.status == psutil.CONN_ESTABLISHED and row.raddr
-                    and _endpoint(row.laddr) == peer and _endpoint(row.raddr) == listener for row in rows)
-            and _connected(sock))
 
 
 async def _inspect(scope) -> _Origin:

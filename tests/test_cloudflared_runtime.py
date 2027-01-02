@@ -137,9 +137,6 @@ def remote_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     config = _config()
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
-    # These install and restart tests run shell scripts, not native stock
-    # images. Use the same ordinary launch path for the stand-ins on every OS.
-    monkeypatch.setattr(remote_access.connector_policy, "managed_macos", lambda config, binary: False)
     monkeypatch.setattr(remote_access, "_PREFERRED_PROTOCOL", None)
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
 
