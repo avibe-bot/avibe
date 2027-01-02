@@ -71,6 +71,7 @@ async def _post_turn(service, model: str, *, requests: int = 1):
 TEAM = "src_quota0001"
 BACKUP = "src_backup001"
 RESET_RECEIVED = _received()
+LEAST = "two minutes from now"  # Named and already over: it is asked again after the least wait, and the chat says so.
 
 
 # (outcomes, two hops, expected facts as (source, reset seconds after receipt | None, streamed, output) or None,
@@ -83,7 +84,7 @@ ATTEMPT_CASES = {
     ),
     "expired_usage_cap_reset": (
         [_quota(TEAM, error_code="usage_limit_reached", response_received_at=_received(2), quota_reset_advice="3600")],
-        False, (TEAM, None, False, False), True,
+        False, (TEAM, LEAST, False, False), True,
     ),
     "claude_cap_header_reset": (
         [replace(
@@ -155,9 +156,13 @@ async def test_a_quota_cut_names_the_hop_whose_own_verdict_ended_the_turn(tmp_pa
         assert facts is not None
         assert (facts.cause, facts.backend, facts.requested_model) == ("quota_exhausted", "codex", models["codex"])
         assert (facts.source_id, facts.source_label) == (source_id, "Team" if source_id == TEAM else "Backup")
-        assert facts.reset_at == (
-            RESET_RECEIVED + timedelta(seconds=reset_seconds) if reset_seconds is not None else None
-        )
+        if reset_seconds is LEAST:
+            assert facts.reset_at is not None
+            assert 110 < (facts.reset_at - datetime.now(timezone.utc)).total_seconds() <= 121
+        else:
+            assert facts.reset_at == (
+                RESET_RECEIVED + timedelta(seconds=reset_seconds) if reset_seconds is not None else None
+            )
         assert (facts.stream_started, facts.model_output_possible) == (streamed, output)
         if streamed:
             assert projection.quota_notice is None  # A streamed cut carries no quota copy.
