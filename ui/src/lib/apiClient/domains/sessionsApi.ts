@@ -30,6 +30,14 @@ import type { Passage } from '../../letters';
 import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
+import {
+  canSendWorkForOrigin,
+  getConfirmedHomeIdentity,
+  isOriginMismatchRejection,
+  originHeadersFor,
+  quarantineRefusedWork,
+  type HomeIdentity,
+} from '../../homeIdentity';
 import type {
   AnswerEndTopicResult,
   ArchivePreview,
@@ -115,10 +123,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    createSession: (
+    createSession: async (
       payload: WorkbenchSessionCreate,
-      options?: { quiet?: boolean },
+      options?: { quiet?: boolean; origin?: HomeIdentity | null },
     ): Promise<WorkbenchSession> => {
+      const origin = options?.origin !== undefined ? options.origin : getConfirmedHomeIdentity();
+      const qKey = origin ? `create-session:${origin.homeMark}:${origin.principal}` : undefined;
+      if (!canSendWorkForOrigin(origin, qKey)) {
+        throw new ApiError('Session identity not confirmed', 409, 'origin_mismatch');
+      }
       if (payload.reuse_empty) {
         const excluded = new Set<string>(payload.exclude_session_ids ?? []);
         const addIfReal = (sid: string) => {
@@ -132,7 +145,17 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
         }
       }
-      return postJson('/api/sessions', payload, options);
+      try {
+        return await postJson('/api/sessions', payload, {
+          quiet: options?.quiet,
+          headers: originHeadersFor(origin),
+        });
+      } catch (error) {
+        if (error instanceof ApiError && isOriginMismatchRejection(error.status, error.code) && qKey) {
+          quarantineRefusedWork(qKey);
+        }
+        throw error;
+      }
     },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
@@ -462,7 +485,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         { quiet: true, signal: opts?.signal },
       );
     },
-    sendSessionMessage: (
+    sendSessionMessage: async (
       sessionId: string,
       payload: {
         text?: string;
@@ -472,8 +495,29 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         author_name?: string;
         retry_for?: string;
       },
-    ): Promise<WorkbenchMessage> =>
-      postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload),
+      options?: { origin?: HomeIdentity | null },
+    ): Promise<WorkbenchMessage> => {
+      const origin = options?.origin !== undefined ? options.origin : getConfirmedHomeIdentity();
+      const clientId = typeof payload.metadata?.client_message_id === 'string'
+        ? payload.metadata.client_message_id
+        : '';
+      const qKey = clientId
+        ? `msg:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${sessionId}:${clientId}`
+        : undefined;
+      if (!canSendWorkForOrigin(origin, qKey)) {
+        throw new ApiError('Session identity not confirmed', 409, 'origin_mismatch');
+      }
+      try {
+        return await postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
+          headers: originHeadersFor(origin),
+        });
+      } catch (error) {
+        if (error instanceof ApiError && isOriginMismatchRejection(error.status, error.code) && qKey) {
+          quarantineRefusedWork(qKey);
+        }
+        throw error;
+      }
+    },
     markSessionRead: (
       sessionId: string,
       untilMessageId?: string,

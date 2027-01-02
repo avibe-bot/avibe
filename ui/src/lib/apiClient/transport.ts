@@ -113,7 +113,12 @@ export type ApiTransport = {
   postJson: <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
+    opts?: {
+      handleError?: boolean;
+      quiet?: boolean;
+      expectedCodes?: readonly string[];
+      headers?: Record<string, string>;
+    },
   ) => Promise<T>;
   deleteJson: <T = ApiJsonPayload>(
     path: string,
@@ -461,13 +466,18 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const postJson = async <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
+    opts?: {
+      handleError?: boolean;
+      quiet?: boolean;
+      expectedCodes?: readonly string[];
+      headers?: Record<string, string>;
+    },
   ): Promise<T> => {
     const { payloadJson } = await requestJson<T>(
       path,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(opts?.headers ?? {}) },
         body: JSON.stringify(payload),
       },
       path,

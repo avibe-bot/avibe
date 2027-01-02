@@ -1,3 +1,10 @@
+import {
+  canSendWorkForOrigin,
+  isOriginMismatchRejection,
+  originHeadersFor,
+  quarantineRefusedWork,
+  type HomeIdentity,
+} from './homeIdentity';
 import { apiFetch } from './apiFetch';
 import { blobToBase64 } from './blobToBase64';
 import {
@@ -102,6 +109,8 @@ export type VoiceTranscriptionDependencies = {
   durationMs?: number;
   attemptCount?: number;
   dictationId?: string;
+  /** Originating home+person stored on a kept voice take (null for unmarked legacy/local takes). */
+  origin?: HomeIdentity | null;
   telemetry?: (event: VoiceTelemetryEvent) => void;
   /** The conversation this dictation is spoken into, sent with every segment (each is recognized
    *  on its own). Pass one `resolveVoiceContext` promise per dictation, so it settles once. */
@@ -357,7 +366,15 @@ const transcribeLocally = async (
   localFetch: VoiceFetch,
   signal: AbortSignal,
   metadata?: VoiceRequestMetadata,
+  origin?: HomeIdentity | null,
 ): Promise<VoiceServerResponse> => {
+  const effectiveOrigin = origin === undefined ? null : origin;
+  const qKey = metadata?.dictationId
+    ? `voice:${effectiveOrigin ? `${effectiveOrigin.homeMark}:${effectiveOrigin.principal}` : 'unmarked'}:${metadata.dictationId}`
+    : undefined;
+  if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
+    throw new VoiceTranscriptionError('cancelled');
+  }
   try {
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
@@ -366,9 +383,15 @@ const transcribeLocally = async (
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
     }
+    if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
+      throw new VoiceTranscriptionError('cancelled');
+    }
     const response = await localFetch('/api/asr/transcribe', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...originHeadersFor(effectiveOrigin),
+      },
       body: JSON.stringify({
         ...(blob
           ? {
@@ -395,10 +418,21 @@ const transcribeLocally = async (
       }),
       signal,
     });
-    if (response.status === 403 && typeof window !== 'undefined') {
-      const body = (await response.clone().json().catch(() => null)) as { error?: unknown } | null;
+    if (response.status === 403 || response.status === 409) {
+      const body = (await response.clone().json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
+      const code = typeof body?.code === 'string'
+        ? body.code
+        : typeof body?.error === 'string'
+          ? body.error
+          : null;
+      if (isOriginMismatchRejection(response.status, code)) {
+        if (qKey) quarantineRefusedWork(qKey);
+        throw new VoiceTranscriptionError('cancelled', { status: response.status });
+      }
       // This account has not allowed voice input (any more): read the answer again.
-      if (body?.error === 'voice_consent_required') window.dispatchEvent(new Event(VOICE_CONSENT_REQUIRED_EVENT));
+      if (response.status === 403 && typeof window !== 'undefined' && body?.error === 'voice_consent_required') {
+        window.dispatchEvent(new Event(VOICE_CONSENT_REQUIRED_EVENT));
+      }
     }
     return await responsePayload(response);
   } catch (error) {
@@ -414,6 +448,13 @@ const requestVoiceServer = async (
   // Every take, a retry or a kept one included, is sent only while this account allows voice
   // input (lib/voiceConsent): a yes taken back here or on another device stops it.
   if (!voiceSendAllowed()) throw new VoiceTranscriptionError('unavailable');
+  const origin = dependencies.origin === undefined ? null : dependencies.origin;
+  const voiceQKey = (metadata?.dictationId ?? dependencies.dictationId)
+    ? `voice:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${metadata?.dictationId ?? dependencies.dictationId}`
+    : undefined;
+  if (!canSendWorkForOrigin(origin, voiceQKey)) {
+    throw new VoiceTranscriptionError('cancelled');
+  }
   const cloudFetch = dependencies.cloudFetch ?? avibeFetch;
   const localFetch = dependencies.localFetch ?? apiFetch;
   const timeoutMs = dependencies.timeoutMs ?? (
@@ -558,7 +599,7 @@ const requestVoiceServer = async (
         );
         const localStartedAt = Date.now();
         try {
-          const payload = await transcribeLocally(blob, localFetch, timeout.signal);
+          const payload = await transcribeLocally(blob, localFetch, timeout.signal, undefined, origin);
           requestSettled = true;
           report('local', 'response', 'success', localStartedAt);
           return payload;
@@ -662,7 +703,7 @@ const requestVoiceServer = async (
         if (settled || localStarted) return;
         localStarted = true;
         localStartedAt = Date.now();
-        void transcribeLocally(blob, localFetch, localController.signal, metadata).then(
+        void transcribeLocally(blob, localFetch, localController.signal, metadata, origin).then(
           (payload) => {
             if (settled) return;
             settled = true;

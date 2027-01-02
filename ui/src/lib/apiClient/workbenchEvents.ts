@@ -7,6 +7,15 @@ import {
   refreshBrowserRestartHintFromVersion,
   shouldReprobeDeviceChannelOnStreamReconnect,
 } from '../deviceLinkState';
+import {
+  getConfirmedHomeIdentity,
+  invalidateConfirmedHomeIdentity,
+  isLiveSessionConfirmed,
+  isRemoteHostContext,
+  LOCAL_HOME_MARK,
+  recordLiveAuthSession,
+  subscribeConfirmedHomeIdentity,
+} from '../homeIdentity';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
 import { liveStreamVia, setLiveStreamVia } from '../liveStreamVia';
@@ -147,6 +156,7 @@ export function createWorkbenchEventsController(
       })
       : await transport.getJson('/api/session');
     const session = normalizeSessionInfo(payload);
+    recordLiveAuthSession(session);
     if (quiet) {
       const shown = getShownExperiments();
       if (
@@ -727,7 +737,21 @@ export function createWorkbenchEventsController(
         && (awaySince === null || awaySince < wakeBurstState.announcedAt);
       if (sameWakeBurst) return;
       wakeWorkbenchEvents(awaySince);
-      syncSessionDrafts();
+      const current = getConfirmedHomeIdentity();
+      if (!isRemoteHostContext() || (current && current.homeMark === LOCAL_HOME_MARK)) {
+        syncSessionDrafts();
+        return;
+      }
+      // Remote or unconfirmed session: revalidate live /api/session before any
+      // queued draft PUT may leave the browser.
+      invalidateConfirmedHomeIdentity();
+      void readAuthSession({ quiet: true })
+        .then(() => {
+          if (document.visibilityState === 'visible' && isLiveSessionConfirmed()) {
+            syncSessionDrafts();
+          }
+        })
+        .catch(() => undefined);
     };
     const wakeFromNetwork = () => wakeIfVisible(null);
     const clearWakeProofOnHide = () => {
@@ -747,10 +771,18 @@ export function createWorkbenchEventsController(
     const stopDirectBaseline = subscribeNativeDirectBaseline(() => {
       if (nativeDirectBaselineState() === 'ready') ensureWorkbenchEventSource();
     });
-    if (document.visibilityState === 'visible') syncSessionDrafts();
+    const stopConfirmedSync = subscribeConfirmedHomeIdentity(() => {
+      if (document.visibilityState === 'visible' && isLiveSessionConfirmed()) {
+        syncSessionDrafts();
+      }
+    });
+    if (document.visibilityState === 'visible' && (!isRemoteHostContext() || isLiveSessionConfirmed())) {
+      syncSessionDrafts();
+    }
 
     return () => {
       window.removeEventListener('storage', onStorageAccessDigest);
+      stopConfirmedSync();
       stopReactivation();
       stopAndroidRouteReady();
       stopDirectClosures();

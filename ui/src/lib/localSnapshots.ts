@@ -15,6 +15,11 @@
 // IndexedDB is per origin, and every Avibe instance has its own origin, so
 // records of different instances never meet.
 
+import {
+  invalidateConfirmedHomeIdentity,
+  parseOwnerKey,
+  unmarkedWorkDisposition,
+} from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
 import { bumpSignOutGeneration, readSignOutGeneration } from './signOutGeneration';
 
@@ -124,20 +129,36 @@ export function subscribeLocalSnapshotPrincipal(listener: (next: string | null) 
   };
 }
 
+function isStaleKeyForOwner(key: IDBValidKey, owner: string): boolean {
+  if (typeof key !== 'string') return true;
+  const nl = key.indexOf('\n');
+  if (nl <= 0) return true;
+  const recordOwner = key.slice(0, nl);
+  if (recordOwner === owner) return false;
+  const currentParsed = parseOwnerKey(owner);
+  const recordParsed = parseOwnerKey(recordOwner);
+  if (currentParsed) {
+    // Delete only another person's records inside THIS SAME home; never delete
+    // another home's records or unmarked pre-update records.
+    return recordParsed !== null && recordParsed.homeMark === currentParsed.homeMark;
+  }
+  // Bare/local owner: never touch another remote home's marked records.
+  return recordParsed === null;
+}
+
 async function deleteOtherPrincipals(owner: string): Promise<void> {
-  const prefix = `${owner}\n`;
   // Fast path on cold boot: scan only keys in a readonly transaction so we
   // never deserialize multi-MB snapshot blobs or take a readwrite lock unless
   // another principal's records are actually present.
   const staleKeys = await withStore('readonly', async (store) => {
     const keys = await settle(store.getAllKeys());
-    return keys.filter((key) => typeof key !== 'string' || !key.startsWith(prefix));
+    return keys.filter((key) => isStaleKeyForOwner(key, owner));
   });
   if (!staleKeys || staleKeys.length === 0) return;
   await withStore('readwrite', async (store) => {
     const keys = await settle(store.getAllKeys());
     for (const key of keys) {
-      if (typeof key !== 'string' || !key.startsWith(prefix)) store.delete(key);
+      if (isStaleKeyForOwner(key, owner)) store.delete(key);
     }
   });
 }
@@ -152,13 +173,20 @@ export async function readLocalSnapshot<T>(
   const owner = principal;
   if (!owner) return null;
   const epoch = clearEpoch;
-  const record = await withStore('readonly', (store) =>
-    settle(store.get(recordId(owner, key)) as IDBRequest<StoredRecord | undefined>),
-  );
+  const parsedOwner = parseOwnerKey(owner);
+  const legacyOwner = parsedOwner && unmarkedWorkDisposition() === 'legacy-passthrough'
+    ? parsedOwner.principal
+    : null;
+  const record = await withStore('readonly', async (store) => {
+    const exact = await settle(store.get(recordId(owner, key)) as IDBRequest<StoredRecord | undefined>);
+    if (exact || !legacyOwner) return exact;
+    return settle(store.get(recordId(legacyOwner, key)) as IDBRequest<StoredRecord | undefined>);
+  });
   // The principal may have changed while the read was in flight, and a clear
   // that began meanwhile voids what the read found.
   if (!record || owner !== principal || epoch !== clearEpoch) return null;
-  if (record.principal !== owner || record.schema !== schema) return null;
+  const ownerMatches = record.principal === owner || (legacyOwner !== null && record.principal === legacyOwner);
+  if (!ownerMatches || record.schema !== schema) return null;
   try {
     return parse(record.value);
   } catch {
@@ -179,15 +207,28 @@ export async function readLocalSnapshotsWithPrefix<T>(
   const owner = principal;
   if (!owner) return found;
   const epoch = clearEpoch;
+  const parsedOwner = parseOwnerKey(owner);
+  const legacyOwner = parsedOwner && unmarkedWorkDisposition() === 'legacy-passthrough'
+    ? parsedOwner.principal
+    : null;
   const idPrefix = recordId(owner, prefix);
+  const legacyIdPrefix = legacyOwner ? recordId(legacyOwner, prefix) : null;
   const records = await withStore('readonly', async (store) => {
     const ids = await settle(store.getAllKeys());
-    const matching = ids.filter((id): id is string => typeof id === 'string' && id.startsWith(idPrefix));
+    const matching = ids.filter(
+      (id): id is string =>
+        typeof id === 'string' && (id.startsWith(idPrefix) || (legacyIdPrefix !== null && id.startsWith(legacyIdPrefix))),
+    );
     return Promise.all(matching.map((id) => settle(store.get(id) as IDBRequest<StoredRecord | undefined>)));
   });
   if (!records || owner !== principal || epoch !== clearEpoch) return found;
-  for (const record of records) {
-    if (!record || record.principal !== owner || record.schema !== schema) continue;
+  // Pass 1: legacy unmarked fallback (only when policy allows), Pass 2: marked records win.
+  const ordered = [
+    ...records.filter((r) => r && legacyOwner !== null && r.principal === legacyOwner),
+    ...records.filter((r) => r && r.principal === owner),
+  ];
+  for (const record of ordered) {
+    if (!record || record.schema !== schema) continue;
     try {
       const value = parse(record.value);
       if (value !== null) found.set(record.key, value);
@@ -221,6 +262,7 @@ export async function writeLocalSnapshot(key: string, schema: number, value: unk
 export async function forgetLocalSnapshots(): Promise<void> {
   // Every tab's pending writes were captured under the old generation.
   bumpSignOutGeneration();
+  invalidateConfirmedHomeIdentity();
   setLocalSnapshotPrincipal(null);
   for (const listener of [...forgetListeners]) {
     try {

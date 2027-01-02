@@ -17,6 +17,15 @@ import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate, Workbenc
 import { ApiError } from '@/lib/apiClient/transport';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
 import {
+  canSendWorkForOrigin,
+  getConfirmedHomeIdentity,
+  isRemoteHostContext,
+  LOCAL_HOME_MARK,
+  parseOwnerKey,
+  unmarkedWorkDisposition,
+  type HomeIdentity,
+} from '@/lib/homeIdentity';
+import {
   getLocalSnapshotPrincipal,
   subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
@@ -30,20 +39,34 @@ import { uploadWorkbenchAttachment } from '@/lib/workbenchUpload';
 const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
 const LEGACY_UNCERTAIN_KEY_PREFIX = 'avibe:new-topic-uncertain:v1:';
+const MARKED_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v2:';
+const MARKED_UNCERTAIN_KEY_PREFIX = 'avibe:new-topic-uncertain:v2:';
 const LEGACY_ADDRESSEE_MARK = '::with:';
 
-function scopeKeyFor(partner: string | null, projectId: string | null): string {
+function activeRemoteScope(): HomeIdentity | null {
+  const confirmed = getConfirmedHomeIdentity();
+  if (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK) return confirmed;
+  const display = parseOwnerKey(getLocalSnapshotPrincipal());
+  if (display && display.homeMark !== LOCAL_HOME_MARK) return display;
+  return null;
+}
+
+function scopeKeyFor(partner: string | null, projectId: string | null, scope: HomeIdentity | null): string {
   const who = projectId === null ? partner : `${partner ?? ''}@${projectId}`;
-  const principal = getLocalSnapshotPrincipal() ?? '__anon__';
+  const principal = scope
+    ? `${encodeURIComponent(scope.homeMark)}:${encodeURIComponent(scope.principal)}`
+    : (parseOwnerKey(getLocalSnapshotPrincipal())?.principal ?? getLocalSnapshotPrincipal() ?? '__anon__');
   return who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
 }
 
-function draftStorageKeyFor(partner: string | null, projectId: string | null): string {
-  return `${LEGACY_DRAFT_KEY_PREFIX}${scopeKeyFor(partner, projectId)}`;
+function draftStorageKeyFor(partner: string | null, projectId: string | null, scope: HomeIdentity | null): string {
+  const prefix = scope ? MARKED_DRAFT_KEY_PREFIX : LEGACY_DRAFT_KEY_PREFIX;
+  return `${prefix}${scopeKeyFor(partner, projectId, scope)}`;
 }
 
-function uncertainStorageKeyFor(partner: string | null, projectId: string | null): string {
-  return `${LEGACY_UNCERTAIN_KEY_PREFIX}${scopeKeyFor(partner, projectId)}`;
+function uncertainStorageKeyFor(partner: string | null, projectId: string | null, scope: HomeIdentity | null): string {
+  const prefix = scope ? MARKED_UNCERTAIN_KEY_PREFIX : LEGACY_UNCERTAIN_KEY_PREFIX;
+  return `${prefix}${scopeKeyFor(partner, projectId, scope)}`;
 }
 
 export interface PendingLegacyUncertain {
@@ -51,19 +74,21 @@ export interface PendingLegacyUncertain {
   error: string;
 }
 
-/**
- * Reads persisted uncertain-send state left by the retired NewTopicPage
- * (`avibe:new-topic-uncertain:v1:<principal>[::with:<addressee>]`) so a user who
- * upgraded after an uncertain first send can inspect the original session and never
- * accidentally resend duplicate words into a new topic.
- */
 function readLegacyNewTopicUncertain(
   partner: string | null,
   projectId: string | null,
 ): PendingLegacyUncertain | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const raw = window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId));
+    const remoteScope = activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext()) return null;
+    const raw =
+      (remoteScope ? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, remoteScope)) : null)
+      ?? (
+        !remoteScope || unmarkedWorkDisposition() === 'legacy-passthrough'
+          ? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, null))
+          : null
+      );
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingLegacyUncertain>;
     if (typeof parsed.sessionId === 'string' && parsed.sessionId.length > 0 && typeof parsed.error === 'string') {
@@ -78,26 +103,36 @@ function readLegacyNewTopicUncertain(
 function clearLegacyNewTopicUncertain(partner: string | null, projectId: string | null): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId));
+      const remoteScope = activeRemoteScope();
+      if (remoteScope) {
+        window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, remoteScope));
+        if (unmarkedWorkDisposition() === 'legacy-passthrough') {
+          window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, null));
+        }
+      } else {
+        window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, null));
+      }
     }
   } catch {
     // Ignore restricted/private storage errors.
   }
 }
 
-/**
- * Reads unsent drafts left in sessionStorage by the retired NewTopicPage
- * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), or persisted when a failed
- * pending creation was left before retrying. Never deletes on read so reloading mid-POST or
- * after failure keeps the durable copy until adoption transfers it into the real session.
- */
 function readLegacyNewTopicDraft(
   partner: string | null,
   projectId: string | null,
 ): string | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const saved = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId));
+    const remoteScope = activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext()) return null;
+    const saved =
+      (remoteScope ? window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, remoteScope)) : null)
+      ?? (
+        !remoteScope || unmarkedWorkDisposition() === 'legacy-passthrough'
+          ? window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null))
+          : null
+      );
     if (typeof saved === 'string' && saved.length > 0) {
       return saved;
     }
@@ -110,7 +145,9 @@ function readLegacyNewTopicDraft(
 function savePendingDraftForRecovery(partner: string | null, projectId: string | null, text: string): void {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return;
-    const key = draftStorageKeyFor(partner, projectId);
+    const remoteScope = activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext()) return;
+    const key = draftStorageKeyFor(partner, projectId, remoteScope);
     if (!text.trim()) {
       window.sessionStorage.removeItem(key);
     } else {
@@ -124,7 +161,15 @@ function savePendingDraftForRecovery(partner: string | null, projectId: string |
 function clearPendingDraftRecovery(partner: string | null, projectId: string | null): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId));
+      const remoteScope = activeRemoteScope();
+      if (remoteScope) {
+        window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
+        if (unmarkedWorkDisposition() === 'legacy-passthrough') {
+          window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
+        }
+      } else {
+        window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
+      }
     }
   } catch {
     // Ignore restricted/private storage errors.
@@ -142,6 +187,8 @@ export interface PendingTopicEntry {
   id: string;
   /** Sign-out / principal-switch epoch at creation; late callbacks from an older epoch are ignored. */
   epoch: number;
+  /** Originating home+person captured at creation; checked before creating/uploading. */
+  origin: HomeIdentity | null;
   partner: string | null;
   projectId: string | null;
   initialDraft: string | null;
@@ -202,7 +249,12 @@ function clearStoredDraftKeys(filter?: (key: string) => boolean): void {
       const key = window.sessionStorage.key(i);
       if (
         key
-        && (key.startsWith(LEGACY_DRAFT_KEY_PREFIX) || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX))
+        && (
+          key.startsWith(LEGACY_DRAFT_KEY_PREFIX)
+          || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
+          || key.startsWith(MARKED_DRAFT_KEY_PREFIX)
+          || key.startsWith(MARKED_UNCERTAIN_KEY_PREFIX)
+        )
         && (!filter || filter(key))
       ) {
         toRemove.push(key);
@@ -220,13 +272,47 @@ function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string
   adoptedKeyBySessionId.clear();
   adoptedSessionBySessionId.clear();
   if (clearAllKeys) {
-    clearStoredDraftKeys();
+    const active = activeRemoteScope();
+    if (active) {
+      const seg = `${encodeURIComponent(active.homeMark)}:${encodeURIComponent(active.principal)}`;
+      clearStoredDraftKeys((key) => {
+        if (key.startsWith(MARKED_DRAFT_KEY_PREFIX)) {
+          const rest = key.slice(MARKED_DRAFT_KEY_PREFIX.length);
+          return rest === seg || rest.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
+        }
+        if (key.startsWith(MARKED_UNCERTAIN_KEY_PREFIX)) {
+          const rest = key.slice(MARKED_UNCERTAIN_KEY_PREFIX.length);
+          return rest === seg || rest.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
+        }
+        return unmarkedWorkDisposition() === 'legacy-passthrough';
+      });
+    } else {
+      clearStoredDraftKeys((key) => key.startsWith(LEGACY_DRAFT_KEY_PREFIX) || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX));
+    }
   } else if (previousPrincipal) {
+    const parsedPrev = parseOwnerKey(previousPrincipal);
+    const currentParsed = parseOwnerKey(getLocalSnapshotPrincipal());
+    // Never delete another home's stored pending-topic recovery keys on home switch.
+    if (parsedPrev && currentParsed && parsedPrev.homeMark !== currentParsed.homeMark) {
+      notify();
+      return;
+    }
+    const seg = parsedPrev
+      ? `${encodeURIComponent(parsedPrev.homeMark)}:${encodeURIComponent(parsedPrev.principal)}`
+      : previousPrincipal;
     clearStoredDraftKeys((key) => {
-      const scope = key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
-        ? key.slice(LEGACY_UNCERTAIN_KEY_PREFIX.length)
-        : key.slice(LEGACY_DRAFT_KEY_PREFIX.length);
-      return scope === previousPrincipal || scope.startsWith(`${previousPrincipal}${LEGACY_ADDRESSEE_MARK}`);
+      const prefix = key.startsWith(MARKED_UNCERTAIN_KEY_PREFIX)
+        ? MARKED_UNCERTAIN_KEY_PREFIX
+        : key.startsWith(MARKED_DRAFT_KEY_PREFIX)
+          ? MARKED_DRAFT_KEY_PREFIX
+          : key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
+            ? LEGACY_UNCERTAIN_KEY_PREFIX
+            : LEGACY_DRAFT_KEY_PREFIX;
+      if (parsedPrev && (prefix === LEGACY_DRAFT_KEY_PREFIX || prefix === LEGACY_UNCERTAIN_KEY_PREFIX)) {
+        return false;
+      }
+      const scope = key.slice(prefix.length);
+      return scope === seg || scope.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
     });
   }
   notify();
@@ -474,7 +560,12 @@ function persistAbandonedEdits(entry: PendingTopicEntry, session: WorkbenchSessi
         const file = files[idx];
         if (readerEpoch !== startEpoch) return;
         try {
-          const json = await uploadWorkbenchAttachment(session.id, file, `abandoned-${entry.id}-${idx}`);
+          const json = await uploadWorkbenchAttachment(
+            session.id,
+            file,
+            `abandoned-${entry.id}-${idx}`,
+            entry.origin,
+          );
           if (readerEpoch !== startEpoch) return;
           uploaded.push({
             token: json.token,
@@ -507,9 +598,16 @@ function runCreate(
   api: PendingCreateApi,
   fallbackError: string,
 ): Promise<WorkbenchSession | null> {
+  if (!canSendWorkForOrigin(entry.origin)) {
+    entry.status = 'failed';
+    entry.error = fallbackError;
+    entry.promise = Promise.resolve(null);
+    notify();
+    return entry.promise;
+  }
   const payload = buildPayload(entry.partner, entry.projectId);
   const promise = api
-    .createSession(payload, { quiet: true })
+    .createSession(payload, { quiet: true, ...(entry.origin ? { origin: entry.origin } : {}) } as { quiet?: boolean })
     .then((session) => {
       if (entry.epoch !== readerEpoch) {
         return null;
@@ -572,6 +670,7 @@ export function startPendingTopicCreate({
   const entry: PendingTopicEntry = {
     id,
     epoch: readerEpoch,
+    origin: getConfirmedHomeIdentity(),
     partner,
     projectId,
     initialDraft: seededDraft,

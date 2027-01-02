@@ -1,11 +1,18 @@
 import { desktopVoiceLock } from './desktopVoiceLock';
+import { canSendWorkForOrigin } from './homeIdentity';
 import {
   finalizeVoiceDictation,
   VOICE_SETTLE_RETRY_WINDOW_MS,
   VoiceTranscriptionError,
   type VoiceTranscriptionSegment,
 } from './voiceTranscription';
-import { claimVoiceTake, readVoiceTakeAudio, updateVoiceTake, type VoiceTake } from './voiceTakeStore';
+import {
+  claimVoiceTake,
+  readVoiceTakeAudio,
+  updateVoiceTake,
+  voiceTakeQuarantineKey,
+  type VoiceTake,
+} from './voiceTakeStore';
 
 // Transcribing a take kept on the device (lib/voiceTakeStore) that no surface holds in memory:
 // after a reload, or after the surface it was spoken on went away. Its stored audio is sent
@@ -77,19 +84,29 @@ export const keptVoiceTakeHasAudio = (take: Pick<VoiceTake, 'segments'>): boolea
  */
 export function retryKeptVoiceTake(take: VoiceTake): Promise<string> {
   if (!desktopVoiceLock.allowed()) return Promise.reject(new VoiceTranscriptionError('cancelled'));
+  const takeOrigin = take.origin ?? null;
+  const qKey = voiceTakeQuarantineKey(take.id, takeOrigin);
+  if (!canSendWorkForOrigin(takeOrigin, qKey)) {
+    return Promise.reject(new VoiceTranscriptionError('cancelled'));
+  }
   const token = desktopVoiceLock.token();
   const existing = running.get(take.id);
   if (existing) return existing;
   const read = take.revision ?? 0;
   const run = (async () => {
     const claimed = await claimVoiceTake(take.id, async () => {
-      if (!desktopVoiceLock.current(token)) throw new VoiceTranscriptionError('cancelled');
+      if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin, qKey)) {
+        throw new VoiceTranscriptionError('cancelled');
+      }
       const { segments, truncated } = keptVoiceSegments(take, await readVoiceTakeAudio(take.id));
-      if (!desktopVoiceLock.current(token)) throw new VoiceTranscriptionError('cancelled');
+      if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin, qKey)) {
+        throw new VoiceTranscriptionError('cancelled');
+      }
       if (!segments.some((segment) => segment.blob)) throw new VoiceTranscriptionError('failed');
       try {
         const result = await finalizeVoiceDictation(segments, { dictationId: take.id, before: '', after: '' }, {
           retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+          origin: takeOrigin,
         });
         await updateVoiceTake({ ...take, status: 'transcribed', text: result.text, truncated, updatedAt: Date.now() }, undefined, read);
         return result.text;

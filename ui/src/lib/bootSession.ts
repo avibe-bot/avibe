@@ -1,3 +1,4 @@
+import { LOCAL_HOME_MARK, readDocumentHomeMark, unmarkedWorkDisposition } from './homeIdentity';
 import { getSafeLocalStorage } from './safeStorage';
 import { normalizeSessionInfo, type SessionInfo } from './sessionInfo';
 
@@ -36,7 +37,13 @@ export const BOOT_SESSION_HARD_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 // ``generation`` is the one the producing check captured. A record whose
 // generation is no longer current was voided after (or while) it was written:
 // another tab can forget between this tab's generation check and its write.
-type BootSessionRecord = { version: 2; savedAt: number; generation: number; session: unknown };
+// ``version: 3`` carries the home's fixed-label digest (``homeMark``) so a
+// document from another Avibe (or without a home mark) vetoes showing before
+// first paint. ``version: 2`` is an unmarked pre-update record governed by
+// ``unmarkedWorkDisposition()``.
+type BootSessionRecord =
+  | { version: 3; savedAt: number; generation: number; homeMark: string; session: unknown }
+  | { version: 2; savedAt: number; generation: number; session: unknown };
 
 // Set when sign-out begins. A guard check that started before it may still
 // answer ``ready`` while the logout request is out; it must not re-record the
@@ -46,21 +53,43 @@ let recordingBlocked = false;
 const isReadyOutcome = (session: SessionInfo): boolean =>
   !session.remote || (session.authenticated && session.authorization_state === 'current');
 
-/** The last confirmed outcome, or null when there is none, it is too old, or it
- *  does not describe a reader the guard would let in. */
+/** The last confirmed outcome, or null when there is none, it is too old, it
+ *  belongs to another home (vetoed by the served document's ``avibe-home-mark``
+ *  meta tag), or it does not describe a reader the guard would let in.
+ *
+ *  EARLY VETO ONLY: a matching document mark narrows what may be shown while
+ *  ``/api/session`` is in flight; it never proves who is signed in and never
+ *  authorizes sending any pending work. */
 export function readBootSession(now = Date.now()): SessionInfo | null {
   const store = getSafeLocalStorage();
   if (!store) return null;
   try {
     const raw = store.getItem(BOOT_SESSION_KEY);
     if (!raw) return null;
-    const record = JSON.parse(raw) as Partial<BootSessionRecord>;
-    if (record.version !== 2 || typeof record.savedAt !== 'number') return null;
+    const record = JSON.parse(raw) as Partial<BootSessionRecord> & { homeMark?: unknown };
+    if ((record.version !== 3 && record.version !== 2) || typeof record.savedAt !== 'number') return null;
     if (record.generation !== bootSessionGeneration()) return null;
     const age = now - record.savedAt;
     if (!(age >= 0 && age < BOOT_SESSION_HARD_MAX_AGE_MS)) return null;
     const session = normalizeSessionInfo(record.session);
     if (!isReadyOutcome(session)) return null;
+
+    const docMark = readDocumentHomeMark();
+    if (record.version === 3) {
+      if (typeof record.homeMark !== 'string' || !record.homeMark) return null;
+      if (session.remote) {
+        // Remote showing before live /api/session requires the served document's
+        // home mark AND the boot record's person to match; missing/mismatched mark -> show nothing.
+        if (!session.authenticated || session.authorization_state !== 'current') return null;
+        if (!docMark || docMark !== record.homeMark) return null;
+        if (session.home_mark !== docMark || !session.author_id) return null;
+      } else if (docMark && docMark !== LOCAL_HOME_MARK) {
+        return null;
+      }
+    } else if (session.remote && unmarkedWorkDisposition() !== 'legacy-passthrough') {
+      return null;
+    }
+
     // A remote session is replayed only until its credential expires, and only
     // the server knows that: without a reported ``session_expires_at`` (an
     // instance from before it) nothing bounds the cookie's remaining life, so
@@ -101,7 +130,12 @@ export function recordBootSession(
   if (!store || recordingBlocked || !isReadyOutcome(session)) return;
   if (generation !== bootSessionGeneration()) return;
   try {
-    const record: BootSessionRecord = { version: 2, savedAt: now, generation, session };
+    const mark = !session.remote
+      ? (session.author_id === 'local' ? (session.home_mark || LOCAL_HOME_MARK) : null)
+      : (session.authenticated && session.authorization_state === 'current' ? (session.home_mark ?? null) : null);
+    const record: BootSessionRecord = mark
+      ? { version: 3, savedAt: now, generation, homeMark: mark, session }
+      : { version: 2, savedAt: now, generation, session };
     store.setItem(BOOT_SESSION_KEY, JSON.stringify(record));
   } catch {
     // Best-effort: without it the next cold start simply waits for the server.

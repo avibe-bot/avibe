@@ -236,6 +236,7 @@ ALWAYS_COVERED_PR_SPECS = frozenset({
 UI_BROWSER_CHECKS_SPECS = frozenset({
     ("workbench-general", "version-update-check.spec.ts"),
     ("workbench-general", "unacknowledged-send.spec.ts"),
+    ("workbench-general", "home-bound-pending-work.spec.ts"),
     ("citations", "citations-egress.spec.ts"),
     ("badge-triggers", "update-popover.spec.ts"),
     ("vault-integrity", "integrity.spec.ts"),

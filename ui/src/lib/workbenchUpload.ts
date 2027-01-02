@@ -1,5 +1,13 @@
 import type { TranslationKey } from '@/i18n/types';
 import { apiFetch } from './apiFetch';
+import {
+  canSendWorkForOrigin,
+  getConfirmedHomeIdentity,
+  isOriginMismatchRejection,
+  originHeadersFor,
+  quarantineRefusedWork,
+  type HomeIdentity,
+} from './homeIdentity';
 
 // Product safety limit, enforced again by core/workbench_media.py. This is an
 // Avibe attachment policy, not an upstream proxy limit.
@@ -52,10 +60,16 @@ export async function uploadWorkbenchAttachment(
   sessionId: string,
   file: File,
   uploadId: string,
+  origin?: HomeIdentity | null,
 ): Promise<WorkbenchUploadResult> {
   if (file.size === 0) throw new WorkbenchUploadError('empty_file', 'File is empty', 400);
   if (file.size > MAX_WORKBENCH_ATTACHMENT_BYTES) {
     throw new WorkbenchUploadError('too_large', 'File exceeds the attachment size limit', 413);
+  }
+  const effectiveOrigin = origin !== undefined ? origin : getConfirmedHomeIdentity();
+  const qKey = `attachment:${effectiveOrigin ? `${effectiveOrigin.homeMark}:${effectiveOrigin.principal}` : 'unmarked'}:${sessionId}:${uploadId}`;
+  if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
+    throw new WorkbenchUploadError('upload_failed', 'Session identity not confirmed for upload', 409);
   }
 
   const form = new FormData();
@@ -66,6 +80,7 @@ export async function uploadWorkbenchAttachment(
   try {
     response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: 'POST',
+      headers: originHeadersFor(effectiveOrigin),
       body: form,
     });
   } catch (error) {
@@ -73,6 +88,20 @@ export async function uploadWorkbenchAttachment(
       'network_error',
       error instanceof Error ? error.message : 'Network request failed',
     );
+  }
+  if (response.status === 403 || response.status === 409) {
+    const body = (await response.clone().json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
+    const code = typeof body?.code === 'string'
+      ? body.code
+      : typeof body?.error === 'string'
+        ? body.error
+        : typeof (body?.error as { code?: unknown } | undefined)?.code === 'string'
+          ? String((body?.error as { code?: unknown }).code)
+          : null;
+    if (isOriginMismatchRejection(response.status, code)) {
+      quarantineRefusedWork(qKey);
+      throw new WorkbenchUploadError('upload_failed', 'Origin mismatch', response.status);
+    }
   }
 
   let payload: (WorkbenchUploadResult & ErrorPayload) | null;

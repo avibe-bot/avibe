@@ -1,4 +1,13 @@
 import { apiFetch } from '../apiFetch';
+import {
+  canSendWorkForOrigin,
+  isOriginMismatchRejection,
+  originHeadersFor,
+  quarantineRefusedWork,
+  sameHomeIdentity,
+  subscribeConfirmedHomeIdentity,
+  type HomeIdentity,
+} from '../homeIdentity';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
@@ -7,6 +16,7 @@ import { passages } from '../passages';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
 import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
+  draftQuarantineKey,
   SessionDraftPersistence,
   type SessionDraftSaveResult,
   type SessionDraftServerState,
@@ -88,6 +98,12 @@ export function createSessionDraftsController(transport: ApiTransport) {
     sessionId: string,
     draft: SessionDraftWrite,
   ): Promise<SessionDraftSaveResult> => {
+    const origin = draft.origin ?? null;
+    const qKey = draftQuarantineKey(sessionId, origin);
+    // Final recheck immediately before the request body leaves the browser.
+    if (!canSendWorkForOrigin(origin, qKey)) {
+      return { ok: false };
+    }
     const controller = new AbortController();
     let timedOut = false;
     const { text, quote } = splitDraft(draft.text);
@@ -101,13 +117,25 @@ export function createSessionDraftsController(transport: ApiTransport) {
         `/api/sessions/${encodeURIComponent(sessionId)}/draft`,
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...originHeadersFor(origin),
+          },
           body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote, ...(inside.length ? { passages: inside } : {}) }),
           signal: controller.signal,
         },
         `/api/sessions/${sessionId}/draft`,
         { handleError: false },
       );
+      const rejectCode = typeof payloadJson?.code === 'string'
+        ? payloadJson.code
+        : typeof payloadJson?.error === 'string'
+          ? payloadJson.error
+          : null;
+      if (isOriginMismatchRejection(res.status, rejectCode)) {
+        quarantineRefusedWork(qKey);
+        return { ok: false, originMismatch: true };
+      }
       const hasServerDraft = payloadJson?.draft && typeof payloadJson.draft === 'object';
       const server = sessionDraftServerState(payloadJson?.draft);
       passages.read(sessionId, payloadJson?.draft?.passages);
@@ -206,6 +234,14 @@ export function createSessionDraftsController(transport: ApiTransport) {
         .finally(() => { checking = false; });
     };
     recheckSealedReader = recheckReader;
+    let lastConfirmed: HomeIdentity | null = null;
+    const stopConfirmed = subscribeConfirmedHomeIdentity((next) => {
+      if (next && lastConfirmed && !sameHomeIdentity(next, lastConfirmed)) {
+        // Switched to another home or person: drop in-memory drafts without deleting storage.
+        sessionDraftPersistence.dropInMemoryForIdentityChange();
+      }
+      if (next) lastConfirmed = next;
+    });
     const stopForget = subscribeLocalSnapshotForget(discardDrafts);
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
       if (!next) return;
@@ -223,6 +259,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
     const stopReactivation = onPageReactivated(() => recheckReader());
     window.addEventListener('storage', onStorage);
     return () => {
+      stopConfirmed();
       stopForget();
       stopPrincipal();
       stopReactivation();

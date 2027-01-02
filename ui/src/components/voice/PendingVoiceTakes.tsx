@@ -9,8 +9,13 @@ import {
   landVoiceTake,
   setVoiceTakeClientMessageId,
   voiceTakeDurationMs,
+  voiceTakeQuarantineKey,
   type VoiceTake,
 } from '@/lib/voiceTakeStore';
+import {
+  canSendWorkForOrigin,
+  subscribeConfirmedHomeIdentity,
+} from '@/lib/homeIdentity';
 import { consumeCertainSendRefusal } from '@/lib/voiceSendIdentity';
 import { clientMessageMetadata, newClientMessageId } from '../workbench/usePendingSends';
 import {
@@ -146,6 +151,8 @@ function useAutoRetry(takes: VoiceTake[], onFailed: (id: string) => void) {
       if (knownVoiceConsent() !== 'granted') return;
       for (const take of takes) {
         if (take.status === 'transcribed' || isRetryingVoiceTake(take.id) || !keptVoiceTakeHasAudio(take)) continue;
+        const takeOrigin = take.origin ?? null;
+        if (!canSendWorkForOrigin(takeOrigin, voiceTakeQuarantineKey(take.id, takeOrigin))) continue;
         if (only && !only(take)) continue;
         // An online/visible attempt also satisfies the initial attempt. Otherwise
         // a render with the old pending row can start it again as that run ends.
@@ -163,9 +170,13 @@ function useAutoRetry(takes: VoiceTake[], onFailed: (id: string) => void) {
     const onVisible = () => {
       if (document.visibilityState === 'visible') retryAll.current();
     };
+    const stopConfirmed = subscribeConfirmedHomeIdentity((next) => {
+      if (next && document.visibilityState === 'visible') retryAll.current();
+    });
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      stopConfirmed();
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
     };

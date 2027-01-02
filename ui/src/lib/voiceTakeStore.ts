@@ -25,6 +25,11 @@
 // The interface is deliberately narrow (save, read, delete, subscribe) so the module can move
 // under the local store (lib/localStore) without changing its callers.
 
+import {
+  parseOwnerKey,
+  unmarkedWorkDisposition,
+  type HomeIdentity,
+} from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
 import {
   getLocalSnapshotPrincipal,
@@ -81,6 +86,8 @@ export type VoiceTake = {
   /** How many times its record was written; set by the store. A writer that is not the take's
    *  keeper (a retry from another surface) updates only the revision it read. */
   revision?: number;
+  /** Originating home+person read from this take's stored owner key, or null for an unmarked legacy/local take. */
+  origin?: HomeIdentity | null;
 };
 
 type StoredTake = VoiceTake & { principal: string; generation: number };
@@ -183,9 +190,27 @@ function deleteTakeIn(takes: IDBObjectStore, segments: IDBObjectStore, id: strin
 }
 
 /** Whether a stored take may be read or written by the current reader. */
-const owned = (record: StoredTake | undefined, owner: string): record is StoredTake => (
-  record !== undefined && record.principal === owner && record.generation === readGeneration()
-);
+function owned(record: StoredTake | undefined, owner: string): record is StoredTake {
+  if (record === undefined || record.generation !== readGeneration()) return false;
+  if (record.principal === owner) return true;
+  if (unmarkedWorkDisposition() === 'legacy-passthrough') {
+    const parsedOwner = parseOwnerKey(owner);
+    if (parsedOwner && !parseOwnerKey(record.principal) && record.principal === parsedOwner.principal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hydrateVoiceTake(record: StoredTake): VoiceTake {
+  const { principal, generation: _generation, ...rest } = record;
+  return { ...rest, origin: parseOwnerKey(principal) };
+}
+
+export function voiceTakeQuarantineKey(takeId: string, origin: HomeIdentity | null | undefined): string {
+  const scope = origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked';
+  return `voice:${scope}:${takeId}`;
+}
 
 /** Who may write, and under which sign-out generation: a writer holds this from when its take
  *  begins, and every write it makes must still match it. */
@@ -223,8 +248,11 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
         deleteTakeIn(takes, segments, old.id);
       }
     }
+    const { origin: _origin, ...cleanTake } = take;
     const existing = all.find((record) => record.id === take.id);
-    takes.put({ ...take, principal: owner, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
+    // Preserve an existing unmarked take's principal rather than relabelling it.
+    const storedPrincipal = existing ? existing.principal : owner;
+    takes.put({ ...cleanTake, principal: storedPrincipal, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
     return true;
   });
   if (saved) {
@@ -246,7 +274,9 @@ export async function updateVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | 
     if (!owned(record, owner)) return false;
     const revision = record.revision ?? 0;
     if (ifRevision !== undefined && revision !== ifRevision) return false;
-    takes.put({ ...take, principal: owner, generation: record.generation, revision: revision + 1 } satisfies StoredTake);
+    const { origin: _origin, ...cleanTake } = take;
+    // Keep the take's original stored principal/homeMark (never relabel unmarked takes).
+    takes.put({ ...cleanTake, principal: record.principal, generation: record.generation, revision: revision + 1 } satisfies StoredTake);
     return true;
   });
   if (updated) notify();
@@ -292,7 +322,7 @@ export async function readVoiceTakesOrNull(target?: string): Promise<VoiceTake[]
   return records
     .filter((record) => owned(record, owner) && (target === undefined || record.target === target))
     .sort((left, right) => left.createdAt - right.createdAt)
-    .map(({ principal: _principal, generation: _generation, ...take }) => take);
+    .map(hydrateVoiceTake);
 }
 
 /** The reader's kept takes, oldest first; only those for `target` when it is given. */
@@ -364,8 +394,7 @@ export async function landVoiceTake(
       const stored = await withStores('readonly', async (takes) => {
         const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
         if (!owned(record, owner)) return null;
-        const { principal: _principal, generation: _generation, ...take } = record;
-        return take;
+        return hydrateVoiceTake(record);
       });
       // Checked again right before the words go anywhere: the reader may have changed meanwhile.
       if (!stored || !stillReading(owner, generation) || !(await land(stored))) return false;
@@ -601,8 +630,21 @@ function watchReader(): void {
     // A reader named (again): writes are allowed under the generation of now.
     principalGeneration = readGeneration();
     // Readers that read while the reader was unknown found nothing: they read again.
+    // Delete ONLY another person's takes inside THIS SAME home; never delete another
+    // home's takes or unmarked pre-update takes.
+    const nextParsed = parseOwnerKey(next);
     void signedOut
-      .then(() => deleteWhere((record) => record.principal === next))
+      .then(() =>
+        deleteWhere((record) => {
+          if (record.principal === next) return true;
+          const recParsed = parseOwnerKey(record.principal);
+          if (nextParsed) {
+            return recParsed === null || recParsed.homeMark !== nextParsed.homeMark;
+          }
+          // Bare/local owner: keep any marked remote home's takes untouched.
+          return recParsed !== null;
+        }),
+      )
       .finally(notify);
   });
   window.addEventListener('storage', (event) => {

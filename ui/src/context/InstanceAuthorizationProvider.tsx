@@ -10,6 +10,12 @@ import {
   OWNER_INSTANCE_CAPABILITIES,
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
+import {
+  invalidateConfirmedHomeIdentity,
+  LOCAL_HOME_MARK,
+  ownerKeyOf,
+  recordLiveAuthSession,
+} from '../lib/homeIdentity';
 import { setShownExperiments } from '../lib/experimentsChanged';
 import { setVoiceReader } from '../lib/voiceConsent';
 
@@ -24,13 +30,16 @@ export const InstanceAuthorizationProvider = ({
 }) => {
   const value = useMemo<InstanceAuthorizationValue>(() => {
     if (!session.remote) {
+      const localPrincipal = session.author_id ?? null;
       return {
         remote: false,
         instanceKind: session.instance_kind,
         instanceRole: session.instance_role ?? 'owner',
         capabilities: session.capabilities ?? OWNER_INSTANCE_CAPABILITIES,
         ownsInstance: true,
-        readerPrincipal: session.author_id ?? null,
+        readerPrincipal: localPrincipal,
+        // Setup LAN origins have author_id === null and are never treated as "local".
+        homeMark: localPrincipal === 'local' ? (session.home_mark || LOCAL_HOME_MARK) : null,
         provisional,
         reviseLatest: session.revise_latest === true,
         letters: session.letters === true,
@@ -42,6 +51,7 @@ export const InstanceAuthorizationProvider = ({
         instanceKind: null,
         instanceRole: null,
         capabilities: DENIED_INSTANCE_CAPABILITIES,
+        homeMark: null,
         reviseLatest: false,
         letters: false,
       };
@@ -53,19 +63,35 @@ export const InstanceAuthorizationProvider = ({
       capabilities: session.capabilities,
       ownsInstance: session.owns_instance,
       readerPrincipal: session.author_id ?? null,
+      homeMark: session.home_mark ?? null,
       provisional,
       reviseLatest: session.revise_latest === true,
       letters: session.letters === true,
     };
   }, [provisional, session]);
 
-  // Local snapshots are stored per reader, so they follow the same answer: known
-  // while this boundary is mounted with a principal, unknown otherwise.
+  // Local snapshots, local store, and voice takes are scoped by BOTH homeMark
+  // and principal when homeMark is known (``hm1.<...>\0remote:<sub>``).
   const principal = value.readerPrincipal ?? null;
+  const homeMark = value.homeMark ?? null;
+  const storageOwner = principal && homeMark && homeMark !== LOCAL_HOME_MARK
+    ? ownerKeyOf({ homeMark, principal })
+    : principal;
   useEffect(() => {
-    setLocalSnapshotPrincipal(principal);
+    setLocalSnapshotPrincipal(storageOwner);
     return () => setLocalSnapshotPrincipal(null);
-  }, [principal]);
+  }, [storageOwner]);
+
+  // SENDING identity: confirmed ONLY when this session came from a live
+  // current /api/session (provisional === false), NEVER from a boot record.
+  useEffect(() => {
+    if (provisional) {
+      invalidateConfirmedHomeIdentity();
+      return;
+    }
+    recordLiveAuthSession(session);
+    return () => invalidateConfirmedHomeIdentity();
+  }, [provisional, session]);
 
   // After the reader is known: a new one has the answer about voice of its own.
   const mayChat = value.capabilities.can_chat;

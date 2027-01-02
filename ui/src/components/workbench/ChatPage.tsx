@@ -491,6 +491,7 @@ export const ChatPage: React.FC = () => {
   const {
     capabilities,
     readerPrincipal,
+    homeMark: readerHomeMark,
     provisional: readerProvisional,
   } = useInstanceAuthorization();
   // A Bot's permanent conversation (docs/plans/bots.md D5): the header shows the
@@ -2748,6 +2749,14 @@ export const ChatPage: React.FC = () => {
     void (async () => {
       try {
         const unsent = (await unacknowledgedSends(sessionId)).filter((send) => {
+          if (send.homeMark !== undefined) {
+            // Marked send: must match BOTH this home and this person; never delete another home's send.
+            if (readerHomeMark && send.homeMark === readerHomeMark && send.principal === principal) return true;
+            if (readerHomeMark && send.homeMark === readerHomeMark && send.principal !== principal) {
+              forgetUnacknowledgedSend(sessionId, send.clientId);
+            }
+            return false;
+          }
           if (send.principal === principal) return true;
           // Another reader's never comes back.
           forgetUnacknowledgedSend(sessionId, send.clientId);
