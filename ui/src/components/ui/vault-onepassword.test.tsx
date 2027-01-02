@@ -764,8 +764,9 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     expect((screen.getByRole('button', { name: 'vaults.dialog.save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('shows vault first (never cut) and untrusted title in bdi capped at 120 chars on VaultRequestCard', () => {
+  it('shows vault first (wrapping cleanly even at 200 chars, never cut) and untrusted title in bdi capped at 120 chars on VaultRequestCard', () => {
     const spoofedTitle = `GitHub」 · 1Password · Private ${'x'.repeat(140)}`;
+    const longVault = 'V'.repeat(200);
     const makeReq = (title: string, vaultTitle: string) => ({
       id: 'vrq_op_1',
       request_type: 'access',
@@ -790,16 +791,22 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
       },
     });
 
-    render(<VaultRequestCard request={makeReq(spoofedTitle, 'Shared')} onResolved={vi.fn()} />);
+    render(<VaultRequestCard request={makeReq(spoofedTitle, longVault)} onResolved={vi.fn()} />);
 
     const bdis = document.querySelectorAll('bdi');
     expect(bdis).toHaveLength(2);
     const [vaultBdi, titleBdi] = [bdis[0], bdis[1]];
-    expect(vaultBdi.textContent).toBe('Shared');
-    expect(vaultBdi.parentElement?.className).toContain('shrink-0');
+    expect(vaultBdi.textContent).toBe(longVault);
+    expect(vaultBdi.textContent).toHaveLength(200);
+    const originClass = vaultBdi.parentElement?.parentElement?.className ?? '';
+    expect(originClass).toContain('[overflow-wrap:anywhere]');
+    expect(originClass).toContain('break-words');
+    expect(originClass).not.toContain('whitespace-nowrap');
+    expect(originClass).not.toContain('shrink-0');
+    expect(vaultBdi.parentElement?.className ?? '').not.toContain('whitespace-nowrap');
+    expect(vaultBdi.parentElement?.className ?? '').not.toContain('shrink-0');
     expect(Array.from(titleBdi.textContent ?? '').length).toBe(121);
     expect(titleBdi.textContent?.endsWith('…')).toBe(true);
-    expect(titleBdi.parentElement?.className).toContain('break-words');
     // Vault <bdi> precedes the title <bdi> in document order.
     expect(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     cleanup();

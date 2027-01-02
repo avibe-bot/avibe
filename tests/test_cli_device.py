@@ -394,6 +394,43 @@ def test_device_list_says_what_each_device_needs(monkeypatch, capsys):
     assert "installs the Avibe App" in body["next"]
 
 
+def test_asking_for_a_tab_leads_an_agent_from_the_request_to_the_page(monkeypatch, capsys):
+    """A request ends with the Turn that made it: an Agent that is not told so asks, stops, and has withdrawn its own request."""
+    from core.mobile_health_contract import MobileError
+    from vibe import internal_client
+
+    request_id, hold_id = "bhreq_" + "1" * 32, "hold_1"
+    answers = [{"request_id": request_id, "expires_at": 9}, *[{"request_id": request_id, "code": "pending", "expires_at": 9}] * 2,
+               {"request_id": request_id, "code": "accepted", "hold_id": hold_id}, {"request_id": request_id, "code": "pending", "expires_at": 9},
+               MobileError("browser_offline", 409)]
+    asked = []
+
+    async def controller(operation, data):
+        asked.append((operation, data["verb"], data["target"]))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(internal_client, "browser_channel_request", controller)
+    monkeypatch.setattr(cli_device, "_TAB_WAIT_STEP", 0.0)
+
+    def tab(line):
+        code = cli_device.cmd_device(cli.build_parser(account_browser=True).parse_args(["device", "tab", *line.split()]))
+        out = capsys.readouterr()
+        return code, json.loads(out.out or out.err)
+
+    code, body = tab("request browser_1")
+    assert code == 0 and "Hand over this tab" in body["next"] and "in this same Turn" in body["next"]
+    assert f"vibe device tab status {request_id} --wait 60" in body["next"]
+    code, body = tab(f"status {request_id} --wait 60")
+    assert (code, body["code"]) == (0, "accepted") and f"vibe device tab snapshot {hold_id}" in body["next"]
+    assert asked[1:] == [("agent", "status", request_id)] * 3, "it waited for the answer"
+    assert tab(f"status {request_id}")[1]["code"] == "pending" and len(asked) == 5
+    code, body = tab("request browser_1")
+    assert (code, body["code"]) == (1, "browser_offline") and "Ask the user to open it" in body["next"]
+
+
 @pytest.mark.parametrize("argv", [["schedule", "create"], ["schedule"], ["mobile", "health", "read"], ["mobile"]])
 def test_the_old_commands_are_unknown(argv):
     """Nothing is designed for the old entries: the parser does not know them."""

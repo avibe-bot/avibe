@@ -24,7 +24,7 @@ from core.native_dispatch_phase import (
     mark_prewrite_recovery_required,
     prewrite_failure_evidence,
 )
-from storage.agent_session_rows import is_bot_session, is_bot_session_id
+from storage.agent_session_rows import is_bot_session
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
 
@@ -157,7 +157,6 @@ def _dispatcher_owns_failed_start(context: Any, request: Any) -> bool:
         and spec.get("source_kind") == "agent"
         and sender and sender == spec.get("callback_session_id")
         and target and target != sender
-        and not is_bot_session_id(target)
         and backend_dispatch_attempted(source) is False
     )
 
@@ -373,6 +372,8 @@ def terminal_backend_failure_output(
         # The failure-delivery contract is already carried through immediate,
         # deferred, and late-attached Run settlement. Keep its snapshot there.
         existing_notification["local_error_detail"] = local_detail
+        if metadata.get('error_kind'):
+            existing_notification['error_kind'] = metadata['error_kind']
     identity = str(existing_notification.get("failure_id") or "").strip()
     if not identity:
         identity = _failure_identity(context, request, failure_id)
@@ -414,6 +415,7 @@ async def emit_replayed_backend_failure(
     turn_id: str | None = None,
     workspace_creator_session_id: str | None = None,
     local_error_detail: str | None = None,
+    error_kind: str | None = None,
     display_text: str | None = None,
     delivery: DeliveryEvidence | None = None,
 ) -> None:
@@ -475,6 +477,7 @@ async def emit_replayed_backend_failure(
                 "replayed": True,
                 **({"workspace_creator_session_id": workspace_creator_session_id} if workspace_creator_session_id is not None else {}),
                 **({"local_error_detail": local_error_detail} if local_error_detail else {}),
+                **({'error_kind': error_kind} if error_kind else {}),
             },
         ),
     )

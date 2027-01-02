@@ -203,7 +203,7 @@ Decided by the owner on 2026-12-10, after the tunnel review: the extension dials
 - A failed check never falls back to an unencrypted or unpinned connection: that instance shows as not connected. A key rotation or an instance transfer goes through the signed list, never through a downgrade.
 - The edge still sees metadata (that a connection exists, when, and how much).
 
-The user-facing sentence, in `popup/connect`: "Page content is encrypted so that only this browser and the instance you hand a tab to can see it." / 「页面内容加密传输，只有这个浏览器和你交出标签页的那个实例能看到。」 It promises page content only, toward the one instance a tab was handed to at that time. It does not suggest that other connected instances share it, and it makes no promise about what that instance's later chats or models do with it.
+The user-facing sentence, in `popup/connect`: "Page content is encrypted on its way to the instance. What the Agent reads there can go to the AI model service it uses." / 「页面内容会加密传到你交出标签页的那个实例。Agent 读到的内容，可能会发给它用的 AI 模型服务。」 It promises the way, not what happens to the text afterwards; other connected instances do not get it.
 
 
 The extension is built with WXT and React (owner, 2026-12-14), which does not change any of the Chrome behaviour measured here: the debugging bar, the group rule and the install dialog are Chrome's, not the build tool's.

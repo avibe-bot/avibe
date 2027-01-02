@@ -17,6 +17,7 @@ TEXT = {
         "at the terminal, so it runs by hand only: not from an Agent, a Task, a script or a pipe. An SSH session works."
     ),
     "not_interactive": "vibe remote allow asks its question at the terminal, so it runs by hand only. Run it yourself in a terminal; an SSH session works.",
+    "unknown_terminal": "Open a new terminal window and run it there.",
     "not_bound": "Remote access is not set up on this computer, so no device can be waiting.",
     "off": "New devices do not need your confirmation: the switch under Settings > Devices is off.",
     "none": "No device is waiting.",
@@ -65,7 +66,8 @@ def run() -> int:
     try:
         by_hand = _interactive() and not agent_at_terminal()
     except CallerGone:
-        by_hand = False
+        print(TEXT["unknown_terminal"], file=sys.stderr)
+        return 1
     if not by_hand:
         print(TEXT["not_interactive"], file=sys.stderr)
         return 1

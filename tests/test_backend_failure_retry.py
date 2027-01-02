@@ -586,20 +586,23 @@ def test_a_turn_waiting_for_its_steer_keeps_its_running_command_for_the_rerun(
     async def startup():
         assert await cut.manager.controller.vibey_recovery.start() == []
         await cut.manager.recover_durable_delivery_state(service_restart=True)
-        assert cut.starts == [] and lost and jobs.watches == {}
+        assert lost and jobs.watches == {}
         if then == "stopped":
+            # Only the unread follow-up starts. Never resume the stopped command.
+            await hang_guard.until(lambda: cut.starts, 'the late personal steer to run on its own')
             assert cut.session_id not in cut.manager._restart_recovery_retries
             with cut.engine.connect() as conn:
                 turn = message_deliveries.get_turn(conn, cut.turn_id)
             assert (turn["state"], turn["terminal_evidence_kind"]) == ("terminal", "restart_runtime_missing")
             assert jobs.killed == ["job_1"] and len(_notices(cut.engine, cut.session_id)) == 1
             return
+        assert cut.starts == []
         _wake_restart_recovery_retry(cut.manager, cut.session_id)
         await hang_guard.until(lambda: cut.starts, "restart recovery retry to rerun the Turn")
 
     asyncio.run(startup())
     if then == "stopped":
-        assert cut.starts == [] and jobs.watches == {}
+        assert cut.starts == [(cut.session_id, steer['dispatch_text'])] and jobs.watches == {}
         return
 
     assert cut.starts == [(cut.session_id, "")]

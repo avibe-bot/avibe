@@ -26,6 +26,17 @@ def _no_session_of_another_case():
     responses_native._parents.clear()
 
 
+def _why(caplog):
+    """Why the Source rests, as the log says it: our own labels alone."""
+    return [record.getMessage().partition("reason=")[2].join(("reason=", "")) for record in caplog.records
+            if "sends whole conversations" in record.getMessage()]
+
+
+@pytest.fixture(autouse=True)
+def _gateway_log(caplog):
+    caplog.set_level("INFO", logger="core.handlers.model_hub.native_gateway")
+
+
 @pytest.mark.asyncio
 async def test_adapter_uses_only_committed_parent_across_real_turn_admissions(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch, mode="consumer") as hub:
@@ -404,7 +415,7 @@ async def test_unproven_first_route_replays_only_a_proved_unwritten_full_seed(en
 
 @pytest.mark.parametrize("mode", ["drop", "embedded", "changed_epoch", "-2-unknown", "wrong-event", "extra",
                                   "free-text", "bad-status", "bool-status", "unknown-code", "extended-refusal"])
-async def test_an_answer_that_was_lost_is_asked_for_again_over_http(engine, tmp_path, monkeypatch, mode):
+async def test_an_answer_that_was_lost_is_asked_for_again_over_http(engine, tmp_path, monkeypatch, caplog, mode):
     """As after a dropped HTTP stream: one more request, whole and ordinary, never a second one on this road."""
     from core.handlers.model_hub.adapter import RawOutcomeKind
     from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
@@ -456,6 +467,7 @@ async def test_an_answer_that_was_lost_is_asked_for_again_over_http(engine, tmp_
         assert obs.attempts[0]["engine_create_bytes"] is None
         assert obs.attempts[0]["outcome"] == "unknown"
         assert 'turn_unknown' not in hub.gateway._native.launches
+    assert _why(caplog) == ["reason=unknown why=" + ("closed" if mode == "drop" else "unreadable")] and "untrusted" not in caplog.text
 
 
 @pytest.mark.parametrize(('status', 'code', 'message', 'health'), [
@@ -465,7 +477,7 @@ async def test_an_answer_that_was_lost_is_asked_for_again_over_http(engine, tmp_
     (0, 'incomplete', 'Upstream response incomplete.', None),
 ])
 async def test_received_native_error_keeps_the_text_and_settles_only_future_requests(
-    engine, tmp_path, monkeypatch, status, code, message, health,
+    engine, tmp_path, monkeypatch, caplog, status, code, message, health,
 ):
     async def peer(sock, event):
         for provider in (
@@ -498,6 +510,7 @@ async def test_received_native_error_keeps_the_text_and_settles_only_future_requ
         assert len(hub.frames) == len(obs.attempts) == 1 and not req.successful_wires
         assert obs.attempts[0]['outcome'] == 'upstream_error' and obs.attempts[0]['engine_create_bytes'] is None
         assert 'turn_received' not in hub.gateway._native.launches
+        assert _why(caplog) == [f'reason=provider_error why={code}:{status}'] and 'partial answer' not in caplog.text
         assert not hub.gateway._native.pool._entries and hub.service.adapter._transports_idle.is_set()
         assert hub.service._source(hub.service.store.load(), req.endpoint.source_id).state_for(req.endpoint.model_id).status == (health or prior_health)
         if health:

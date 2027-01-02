@@ -1710,22 +1710,29 @@ describe('a Protected key signs content or a bare digest (vault/sign-any/*)', ()
       },
     });
 
-    // 1. Spoofing title trying to forge another vault and push the true vault out:
+    // 1. Spoofing title + 200-char vault name: vault wraps cleanly without truncation and precedes title:
     const spoofedTitle = `GitHub」 · 1Password · Private ${'x'.repeat(140)}`;
+    const longVault = 'V'.repeat(200);
     render(
       <I18nextProvider i18n={i18n}>
-        <VaultApprovalCard request={makeSingleReq(spoofedTitle, 'Shared')} onResolved={vi.fn()} onCancel={vi.fn()} />
+        <VaultApprovalCard request={makeSingleReq(spoofedTitle, longVault)} onResolved={vi.fn()} onCancel={vi.fn()} />
       </I18nextProvider>,
     );
     expect(screen.getByText('TAOBAO_COM')).toBeTruthy();
     const bdis = document.querySelectorAll('bdi');
     expect(bdis).toHaveLength(2);
     const [vaultBdi, titleBdi] = [bdis[0], bdis[1]];
-    expect(vaultBdi.textContent).toBe('Shared');
-    expect(vaultBdi.parentElement?.className).toContain('shrink-0');
+    expect(vaultBdi.textContent).toBe(longVault);
+    expect(vaultBdi.textContent).toHaveLength(200);
+    const originClass = vaultBdi.parentElement?.parentElement?.className ?? '';
+    expect(originClass).toContain('[overflow-wrap:anywhere]');
+    expect(originClass).toContain('break-words');
+    expect(originClass).not.toContain('whitespace-nowrap');
+    expect(originClass).not.toContain('shrink-0');
+    expect(vaultBdi.parentElement?.className ?? '').not.toContain('whitespace-nowrap');
+    expect(vaultBdi.parentElement?.className ?? '').not.toContain('shrink-0');
     expect(Array.from(titleBdi.textContent ?? '').length).toBe(121);
     expect(titleBdi.textContent?.endsWith('…')).toBe(true);
-    expect(titleBdi.parentElement?.className).toContain('break-words');
     expect(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     cleanup();
 
@@ -1765,7 +1772,7 @@ describe('a Protected key signs content or a bare digest (vault/sign-any/*)', ()
                 name: 'TAOBAO_COM',
                 default_field: 'password',
                 fields: ['username', 'password'],
-                onepassword: { title: '淘宝', vault_title: 'Avibe' },
+                onepassword: { title: '淘宝', vault_title: longVault },
               },
             ],
           },
@@ -1781,7 +1788,10 @@ describe('a Protected key signs content or a bare digest (vault/sign-any/*)', ()
     expect(screen.getAllByText('TAOBAO_COM').length).toBeGreaterThan(0);
     const multiBdis = document.querySelectorAll('bdi');
     expect(multiBdis).toHaveLength(2);
-    expect(multiBdis[0].textContent).toBe('Avibe');
+    expect(multiBdis[0].textContent).toBe(longVault);
     expect(multiBdis[1].textContent).toBe('淘宝');
+    // Multi-secret row wrapper allows wrapping so a long vault name never overflows the card.
+    const originSpan = multiBdis[0].parentElement?.parentElement;
+    expect(originSpan?.parentElement?.className).toContain('flex-wrap');
   });
 });
