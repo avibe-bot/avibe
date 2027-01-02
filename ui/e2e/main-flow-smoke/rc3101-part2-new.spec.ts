@@ -1538,12 +1538,13 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const ctx = await makeContext(browser, device, { theme: 'light', engine });
     const page = await ctx.newPage();
     const chat = `/chat/${ready.seed.ordinary_chat_id}`;
-    const seen: { at: string; notice: string | null; status: string | null; typing: boolean }[] = [];
+    const seen: { at: string; notice: string | null; status: string | null; typing: boolean; top: number }[] = [];
     const look = async (at: string) => {
       seen.push({ at, ...(await page.evaluate(() => ({
         notice: [...document.querySelectorAll('main [role="status"], main [role="alert"]')].map((e) => (e as HTMLElement).innerText.trim()).filter(Boolean).join(' | ') || null,
         status: (document.querySelector('[data-sidebar-status-row]') as HTMLElement | null)?.innerText ?? null,
         typing: Boolean(document.querySelector('[contenteditable="true"]')),
+        top: Math.round([...document.querySelectorAll('main [data-message-id]')].at(-1)?.getBoundingClientRect().top ?? -1),
       }))) });
     };
     const go = (to: string) => page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, to);
@@ -1558,14 +1559,16 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await ctx.setOffline(true);
       for (const s of [5, 15, 45]) { await page.waitForTimeout((s === 5 ? 5 : s === 15 ? 10 : 30) * 1_000); await look(`away ${s} s`); }
       await shot(page, outDir, 'p1-open-chat-away-45s');
+      await ctx.setOffline(false);
+      for (const n of [4, 12, 20]) { await page.waitForTimeout(n === 4 ? 4_000 : 8_000); await look(`back ${n} s`); }
+      await shot(page, outDir, 'p2-back');
+      await ctx.setOffline(true);
       await go('/inbox');
       await page.waitForTimeout(1_500);
       await go(chat);
-      await page.waitForTimeout(4_000);
+      await page.waitForTimeout(14_000);
       await look('opened while away');
-      await shot(page, outDir, 'p2-opened-while-away');
-      await ctx.setOffline(false);
-      for (let k = 0; k < 20; k += 1) { await page.waitForTimeout(1_000); if (k % 4 === 3) await look(`back ${k + 1} s`); }
+      await shot(page, outDir, 'p3-opened-while-away');
     } finally {
       await writeCaseReport(outDir, 'p', { case: 'p', ok: true, seen });
       await ctx.close().catch(() => {});

@@ -1,4 +1,4 @@
-name: 3.3.1rc10 UI walk
+name: "UI walk, the quiet line of an open chat"
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -17,20 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: FTM-Cr-Desktop, kind: ftm, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: FTM-WK-Desktop, kind: ftm, browser: webkit, device: desktop, only: '', hold_engine: '1' }
-          - { label: FTM-Cr-Phone, kind: ftm, browser: chromium, device: phone, only: '', hold_engine: '0' }
-          - { label: FTM-WK-Phone, kind: ftm, browser: webkit, device: phone, only: '', hold_engine: '0' }
-          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a,b,b4,c,d,e,f,h,i', hold_engine: '0' }
-          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a,b,b4,c,d,e,f,h,i', hold_engine: '0' }
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a,b,b4,d,e,f,h,i', hold_engine: '0' }
-          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a,b,b4,d,e,f,h,i', hold_engine: '0' }
-          - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
-          - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: Todo-WK, kind: todo, browser: webkit, device: desktop, only: '', hold_engine: '0' }
-          - { label: FirstHold-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'g', hold_engine: '0' }
-          - { label: FirstHold-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'g', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'p', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'p', hold_engine: '0' }
+          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'p', hold_engine: '0' }
+          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'p', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -50,6 +40,16 @@ jobs:
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 20eec02cc933bc8cb7b80b01d65c69d5cff0e31b
+          path: my-pages
+      - name: The pages of the PR over the wheel's
+        run: |
+          set -euo pipefail
+          cd my-pages/ui && npm ci --no-audit --no-fund && npm run build
+          D="$(cd /tmp && "$AVIBE_RC9_PYTHON" -c 'import vibe,os;print(os.path.dirname(vibe.__file__))')/ui/dist"
+          test -f "$D/index.html"; rm -rf "$D"; cp -R dist "$D"
       - name: Playwright
         working-directory: ui
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}
