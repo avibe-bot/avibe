@@ -70,6 +70,8 @@ _POSIX_STRIPPED_ENV_EXACT = frozenset({
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: OrderedDict[tuple[Any, ...], "VerifiedAvaultBinary"] = OrderedDict()
 _STAGE_THREAD_LOCK = threading.Lock()
+# One active generation, guarded by _staging_lock. Never used for the CLI.
+_LAST_WINDOWS_HELPER: tuple[Any, ...] | None = None
 _DIGEST_TABLE_LOCK = threading.Lock()
 _DIGEST_TABLE_CACHE: "_DigestTable | None" = None
 
@@ -971,12 +973,28 @@ def _validate_trusted_dir_chain(path: Path) -> bool:
         return False
 
 
+def _windows_helper_stamp(fd: int, path: Path, pin: str, info: os.stat_result) -> tuple[Any, ...] | None:
+    from core.agent_core.tools.windows_files import change_time_ns
+
+    # Windows st_ctime can be birth time; even a write restoring mtime must
+    # invalidate the remembered hash. Without that information, hash normally.
+    try:
+        changed = change_time_ns(fd)
+    except OSError:
+        return None
+    if not info.st_ino or changed <= 0:
+        return None
+    return (path, pin, *_stat_identity(info), changed)
+
+
 def _verify_private_executable_file_strict_stat(
     path: Path,
     *,
     expected_sha256: str,
     expected_size: int,
+    windows_helper: bool = False,
 ) -> os.stat_result | None:
+    global _LAST_WINDOWS_HELPER
     try:
         st_l = path.lstat()
     except OSError:
@@ -1004,32 +1022,30 @@ def _verify_private_executable_file_strict_stat(
                 return None
         if pre_st.st_size != expected_size:
             return None
-        digest = _hash_open_fd_bounded(fd, expected_size)
+        # Only staging the inert Windows sibling can reuse a read. avault
+        # independently verifies its full pin under the launch lock every time.
+        stamp = _windows_helper_stamp(fd, path, expected_sha256, pre_st) if windows_helper else None
+        if stamp is None or stamp != _LAST_WINDOWS_HELPER:
+            if _hash_open_fd_bounded(fd, expected_size) != expected_sha256:
+                return None
         post_st = os.fstat(fd)
         if _stat_identity(post_st) != _stat_identity(pre_st):
             return None
-        if digest != expected_sha256:
+        if stamp is not None and _windows_helper_stamp(fd, path, expected_sha256, post_st) != stamp:
             return None
         # Confirm the path entry still points to the exact verified FD without symlinks.
         end_l = path.lstat()
         if not stat.S_ISREG(end_l.st_mode) or path.is_symlink() or _stat_identity(end_l) != _stat_identity(post_st):
             return None
+        if windows_helper:
+            if not _windows_helper_layout(path, end_l):
+                return None
+            _LAST_WINDOWS_HELPER = stamp
         return post_st
     except (OSError, AvaultVerificationError):
         return None
     finally:
         os.close(fd)
-
-
-def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str, expected_size: int) -> bool:
-    return (
-        _verify_private_executable_file_strict_stat(
-            path,
-            expected_sha256=expected_sha256,
-            expected_size=expected_size,
-        )
-        is not None
-    )
 
 
 OP_HELPER_NAME = re.compile(r"avault-op-[0-9a-f]{12}")
@@ -1424,9 +1440,9 @@ def stage_windows_source_helper(launch: VerifiedAvaultLaunch, *, name: str, sha2
                     tmp.chmod(stat.S_IWRITE)
                     tmp.unlink()
         info = target.lstat()
-        if not _windows_helper_layout(target, info) or not _validate_private_executable_file_strict(
-            target, expected_sha256=sha256, expected_size=info.st_size,
-        ):
+        if not _windows_helper_layout(target, info) or _verify_private_executable_file_strict_stat(
+            target, expected_sha256=sha256, expected_size=info.st_size, windows_helper=True,
+        ) is None:
             raise AvaultStagingError("unverified Windows helper")
         return target
 

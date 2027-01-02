@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+import errno
 from functools import lru_cache
 import json
 import os
@@ -68,11 +69,23 @@ def pipe() -> tuple[BinaryIO, BinaryIO]:
     return os.fdopen(read, "rb", buffering=0), os.fdopen(write, "wb", buffering=0)
 
 
-def _spawn(pair: Pair, *, run: bool, inherited: dict[str, BinaryIO]) -> subprocess.Popen:
+def _command_stream(fd: int) -> int:
+    # A detached caller can lack any of the three standard streams.
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        if exc.errno != errno.EBADF and getattr(exc, "winerror", None) != 6:  # ERROR_INVALID_HANDLE
+            raise
+        return subprocess.DEVNULL
+    return fd
+
+
+def _spawn(pair: Pair, *, stdio: tuple[int, int, int] | None, inherited: dict[str, BinaryIO]) -> subprocess.Popen:
     import msvcrt
     from vibe import api
 
     launch = pair.launch
+    run = stdio is not None
     env = api._avault_subprocess_env(launch.exec_path, deliver_run=run, path_anchor=launch.resolved_source_path)
     startup = subprocess.STARTUPINFO()
     args = [launch.exec_path, "source", "exchange"]
@@ -90,10 +103,10 @@ def _spawn(pair: Pair, *, run: bool, inherited: dict[str, BinaryIO]) -> subproce
             startup.lpAttributeList = {"handle_list": handles}
         # Specify the three descriptors explicitly: with all three set to None,
         # Popen would not add the caller's redirected streams to the handle list.
+        stdin, stdout, stderr = stdio or (subprocess.PIPE, subprocess.PIPE, subprocess.DEVNULL)
         return subprocess.Popen(
             args, env=env, close_fds=True, startupinfo=startup,
-            stdin=0 if run else subprocess.PIPE, stdout=1 if run else subprocess.PIPE,
-            stderr=2 if run else subprocess.DEVNULL, cwd=None if run else launch.exec_dir,
+            stdin=stdin, stdout=stdout, stderr=stderr, cwd=None if run else launch.exec_dir,
             **({} if run else isolated_subprocess_kwargs(console=False)),
         )
     finally:
@@ -116,7 +129,10 @@ def exchange(pair: Pair, payload: dict, *, lifetime: BinaryIO | None = None, onc
     try:
         with ExitStack() as stack:
             inherited = {"AVAULT_OP_LIFETIME": lifetime} if lifetime is not None else {}
+            stdio = None
             if run:
+                # Snapshot before either private pipe can reuse a closed slot.
+                stdio = (_command_stream(0), _command_stream(1), _command_stream(2))
                 request, send = pipe()
                 stack.enter_context(request)
                 stack.enter_context(send)
@@ -124,7 +140,7 @@ def exchange(pair: Pair, payload: dict, *, lifetime: BinaryIO | None = None, onc
                 stack.enter_context(reader)
                 stack.enter_context(writer)
                 inherited = {"AVAULT_SOURCE_REQUEST": request, "AVAULT_SOURCE_RESULT": writer}
-            process = _spawn(pair, run=run, inherited=inherited)
+            process = _spawn(pair, stdio=stdio, inherited=inherited)
             try:
                 if run:
                     # Read concurrently even during the request write. Neither

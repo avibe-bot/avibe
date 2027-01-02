@@ -43,8 +43,9 @@ class HelperProcess:
             # an unrelated process. Query and wait on this handle, never reopen.
             path = ctypes.create_unicode_buffer(32768)
             size = wintypes.DWORD(len(path))
+            # Mapped drives can give the same file two different Win32 names.
             if (not self._api.QueryFullProcessImageNameW(self._handle, 0, path, ctypes.byref(size))
-                    or os.path.normcase(path.value) != os.path.normcase(str(image)) or self.exited()):
+                    or not os.path.samefile(path.value, image) or self.exited()):
                 raise OSError("helper identity unavailable")
         except BaseException:
             self.close()

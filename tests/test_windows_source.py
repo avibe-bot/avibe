@@ -56,9 +56,11 @@ def test_windows_capability_remembers_no_helper_only_for_that_binary(monkeypatch
     assert probe.call_count == 3
 
 
-def test_windows_run_spawn_refusal_closes_both_pipes_without_retry(monkeypatch):
+@pytest.mark.parametrize("missing", [(), (0,), (1,), (2,), (0, 1, 2)])
+def test_windows_run_spawn_refusal_closes_both_pipes_without_retry(monkeypatch, missing):
     # The installed test exercises normal delivery. A refusal during CreateProcess
     # must neither leak an inheritable endpoint nor retry on the old stdin wire.
+    import errno
     import sys
     from types import SimpleNamespace
 
@@ -73,21 +75,29 @@ def test_windows_run_spawn_refusal_closes_both_pipes_without_retry(monkeypatch):
         endpoints.extend(pair)
         return pair
 
+    def stream_stat(fd):
+        # A private pipe could already occupy this slot after the first pipe().
+        if not endpoints and fd in missing:
+            raise OSError(errno.EBADF, "no stream")
+        return object()
+
     refused = Mock(side_effect=OSError())
     handles = Mock()
+    monkeypatch.setattr(wire, "os", SimpleNamespace(**{**vars(os), "fstat": stream_stat,
+                                                       "set_handle_inheritable": handles}))
     monkeypatch.setattr(wire, "pipe", observed_pipe)
     monkeypatch.setattr(api, "_avault_subprocess_env", lambda *a, **kw: {})
     monkeypatch.setattr(wire.subprocess, "STARTUPINFO", SimpleNamespace, raising=False)
     monkeypatch.setattr(wire.subprocess, "Popen", refused)
     monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
-    monkeypatch.setattr(os, "set_handle_inheritable", handles, raising=False)
     launch = SimpleNamespace(exec_path="avault.exe", resolved_source_path="avault.exe")
     with pytest.raises(SourceError):
         wire.exchange(SimpleNamespace(launch=launch), {"type": "deliver.run"})
     refused.assert_called_once()
     args, options = refused.call_args
     assert args[0] == ["avault.exe", "source", "exchange", "--run-stdio"]
-    assert [options[k] for k in ("stdin", "stdout", "stderr")] == [0, 1, 2]
+    for fd, key in enumerate(("stdin", "stdout", "stderr")):
+        assert options[key] == (wire.subprocess.DEVNULL if fd in missing else fd)
     inherited = options["startupinfo"].lpAttributeList["handle_list"]
     assert len(set(inherited)) == 2 and options["close_fds"]
     assert options["env"] == {"AVAULT_SOURCE_REQUEST": str(inherited[0]), "AVAULT_SOURCE_RESULT": str(inherited[1])}
@@ -95,23 +105,32 @@ def test_windows_run_spawn_refusal_closes_both_pipes_without_retry(monkeypatch):
     assert len(endpoints) == 4 and all(f.closed for f in endpoints)
 
 
-@pytest.mark.parametrize("identity", ["different", "unreadable", "gone", "expected"])
+@pytest.mark.parametrize("identity", ["different", "unreadable", "gone", "missing", "alias", "expected"])
 def test_observe_only_the_reported_image_through_the_open_handle(monkeypatch, tmp_path, identity):
     # A launcher relinquishes its process handle before returning the PID.
     # Neither a recycled PID nor failed observation can turn into permission to kill.
     kernel = Mock(spec=["OpenProcess", "QueryFullProcessImageNameW", "WaitForSingleObject", "CloseHandle"])
     kernel.OpenProcess.return_value = 456
     image = tmp_path / "avault-op-0123456789ab.exe"
+    actual = image
+    if identity != "missing":
+        image.write_bytes(b"synthetic")
+    if identity == "different":
+        actual = image.with_name("other.exe")
+        actual.write_bytes(image.read_bytes())
+    elif identity == "alias":
+        actual = image.with_name("alias.exe")
+        os.link(image, actual)
 
     def query(handle, flags, path, size):
         assert handle == 456
-        path.value = str(image.with_name("other.exe") if identity == "different" else image)
+        path.value = str(actual)
         return identity != "unreadable"
 
     kernel.QueryFullProcessImageNameW.side_effect = query
     kernel.WaitForSingleObject.return_value = 0 if identity == "gone" else 258
     monkeypatch.setattr(observer, "_kernel", lambda: kernel)
-    if identity == "expected":
+    if identity in ("expected", "alias"):
         process = observer.HelperProcess(123, image)
         assert not process.exited()
         kernel.WaitForSingleObject.return_value = 0
@@ -175,9 +194,13 @@ def test_windows_native_stage_checks_full_hash_and_never_replaces_a_running_gene
     assert not (Path(launch.exec_dir) / name).exists()
     staged = av.stage_windows_source_helper(launch, name=name, sha256=pin)
     assert staged.read_bytes() == expected and not staged.stat().st_mode & stat.S_IWRITE
+    hashes = Mock(wraps=av._hash_open_fd_bounded)
+    monkeypatch.setattr(av, "_hash_open_fd_bounded", hashes)
     with staged.open("rb") as running:
         source.write_bytes(b"replacement")
         assert av.stage_windows_source_helper(launch, name=name, sha256=pin) == staged
+        # Still hash the CLI; do not reread the unchanged helper under the lock.
+        assert [call.args[1] for call in hashes.call_args_list] == [len(content)]
         assert running.read() == expected
         with pytest.raises(av.AvaultStagingError):
             av.stage_windows_source_helper(launch, name=name, sha256=wrong)
@@ -186,13 +209,32 @@ def test_windows_native_stage_checks_full_hash_and_never_replaces_a_running_gene
     with pytest.raises(av.AvaultStagingError):
         av.stage_windows_source_helper(launch, name=name, sha256=pin)
     extra.unlink()
+    stamp = staged.stat().st_mtime_ns
     staged.chmod(stat.S_IWRITE)
     with pytest.raises(av.AvaultStagingError):
         av.stage_windows_source_helper(launch, name=name, sha256=pin)
+    staged.write_bytes(b"x" * len(expected))
+    os.utime(staged, ns=(stamp, stamp))
+    staged.chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(av.AvaultStagingError):
+            av.stage_windows_source_helper(launch, name=name, sha256=pin)
+    finally:
+        staged.chmod(stat.S_IWRITE)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process identity")
 def test_windows_native_reject_live_unrelated_pid(tmp_path: Path):
-    # The test runner is a real live process with a different executable.
+    import sys
+
+    # QueryFullProcessImageNameW returns the ordinary path, not the extended one.
+    alias = Path("\\\\?\\" + str(Path(sys._base_executable).resolve()))
+    process = observer.HelperProcess(os.getpid(), alias)
+    try:
+        assert not process.exited()
+    finally:
+        process.close()
+    other = tmp_path / "avault-op-0123456789ab.exe"
+    other.touch()
     with pytest.raises(OSError, match="identity unavailable"):
-        observer.HelperProcess(os.getpid(), tmp_path / "avault-op-0123456789ab.exe")
+        observer.HelperProcess(os.getpid(), other)
