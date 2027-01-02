@@ -1997,6 +1997,20 @@ def _stronger_terminal_status(current: Any, incoming: Any) -> str:
 _SETTLED_AT = func.coalesce(agent_runs.c.completed_at, agent_runs.c.created_at)
 
 
+def _run_metadata_object():
+    raw = agent_runs.c.metadata_json
+    valid = case((func.json_valid(raw), raw), else_="{}")
+    return case((func.json_type(valid) == "object", raw), else_="{}")
+
+
+def _set_run_metadata(document, fields: dict[str, Any]):
+    """Shallow dict.update on the current row, including explicit JSON nulls."""
+    args = []
+    for key, value in fields.items():
+        args.extend(("$." + _json_dumps(key), func.json(_json_dumps(value))))
+    return func.json_set(document, *args) if args else document
+
+
 def _status_query_values(status: str) -> list[str]:
     normalized = normalize_run_status(status)
     values = [raw for raw, public in RUN_STATUS_ALIASES.items() if public == normalized]
@@ -4716,38 +4730,25 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         re-stamping one would hand startup recovery a pid that has since been
         recycled.
 
-        Read-modify-write of ``metadata_json`` inside one transaction: the column is
-        a whole-blob JSON document, so a bare UPDATE of the key would drop whatever
-        the enqueue and the notice machinery put there.
+        A bare SELECT reserves nothing. Apply only these fields to the document
+        SQLite sees when the UPDATE takes the writer, not an earlier copy.
         """
-
-        now = _utc_now_iso()
+        stmt = update(agent_runs).where(
+            agent_runs.c.id == run_id, agent_runs.c.status.in_(_status_query_values("running")),
+        )
+        document = _run_metadata_object()
+        fields = {}
+        if value is None:
+            path = "$." + _json_dumps(key)
+            # json_type distinguishes a present JSON null from an absent key.
+            stmt = stmt.where(func.json_type(document, path).is_not(None))
+            document = func.json_remove(document, path)
+        else:
+            fields[key] = value
+        fields.update(also_set or {})
+        stmt = stmt.values(metadata_json=_set_run_metadata(document, fields), updated_at=_utc_now_iso())
         with self.engine.begin() as conn:
-            row = conn.execute(
-                select(agent_runs)
-                .where(agent_runs.c.id == run_id)
-                .where(agent_runs.c.status.in_(_status_query_values("running")))
-                .limit(1)
-            ).mappings().first()
-            if not row:
-                return False
-            metadata = _json_loads(row["metadata_json"], {})
-            if not isinstance(metadata, dict):
-                metadata = {}
-            if value is None:
-                if key not in metadata:
-                    return False
-                metadata.pop(key, None)
-            else:
-                metadata[key] = dict(value)
-            metadata.update(also_set or {})
-            result = conn.execute(
-                update(agent_runs)
-                .where(agent_runs.c.id == run_id)
-                .where(agent_runs.c.status.in_(_status_query_values("running")))
-                .values(metadata_json=_json_dumps(metadata), updated_at=now)
-            )
-            return bool(result.rowcount)
+            return bool(conn.execute(stmt).rowcount)
 
     def record_command_worker(
         self,
@@ -4872,10 +4873,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if cancel_requested_at is not None:
             values["cancel_requested_at"] = cancel_requested_at
         if metadata is not None:
-            existing = self.get_run(run_id) or {}
-            merged = dict(existing.get("metadata") or {})
-            merged.update(metadata)
-            values["metadata_json"] = _json_dumps(merged)
+            values["metadata_json"] = _set_run_metadata(_run_metadata_object(), metadata)
         if callback_status is not None:
             values["callback_status"] = callback_status
         if callback_error is not None:
@@ -5232,10 +5230,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             "updated_at": now,
         }
         if metadata is not None:
-            existing = self.get_run(run_id) or {}
-            merged = dict(existing.get("metadata") or {})
-            merged.update(metadata)
-            values["metadata_json"] = _json_dumps(merged)
+            values["metadata_json"] = _set_run_metadata(_run_metadata_object(), metadata)
         row_to_publish = None
         with self.engine.begin() as conn:
             result = conn.execute(
@@ -6721,6 +6716,19 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     .values(**values)
                 )
                 if not transition.rowcount:
+                    # The attempted UPDATE now holds the writer. Revisit only
+                    # changed documents for this same claim: a new worker must
+                    # survive, but unrelated metadata must not strand the run.
+                    current = conn.execute(select(agent_runs).where(
+                        agent_runs.c.id == run_id,
+                        agent_runs.c.status.in_(_status_query_values("running")),
+                        agent_runs.c.delivery_id.is_(None),
+                        agent_runs.c.pid == row["pid"],
+                        agent_runs.c.started_at.is_(row["started_at"]),
+                        agent_runs.c.metadata_json.is_not(row["metadata_json"]),
+                    )).mappings().first()
+                    if current is not None:
+                        rows.append(current)
                     continue
                 terminal_ids.append(run_id)
 
