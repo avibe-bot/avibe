@@ -40,3 +40,7 @@ producer, or a retry widening its deletion to a sibling or successor.
 
 The ordered member-access decision and its seven-day retention rule stand in
 `storage/device_health_access.py`.
+
+Health is available only on personal Avibes, where changing owners requires a new
+binding; before allowing an in-place transfer, add recovery for a transfer first
+observed outside a Health sweep, since a later observation cannot settle it.
