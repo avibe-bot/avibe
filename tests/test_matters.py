@@ -261,6 +261,42 @@ async def test_a_question_covers_every_wait_then_standing_but_not_the_next_one(h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('already_asked', [False, True])
+async def test_rewording_a_wait_neither_postpones_nor_rearms_its_question(h, monkeypatch, already_asked):
+    from core.handlers import matter_news
+
+    now = NOW
+    monkeypatch.setattr(matter_news, 'datetime', SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat))
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    if already_asked:
+        now += timedelta(minutes=30)
+        assert [sid for sid, _, _ in await told(h)] == [LEAD]
+        with h.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
+    for i in range(2 if already_asked else 5):
+        now += timedelta(minutes=5)
+        slip(h, DESIGN, f'edit{i}', now, next={'cards': {'message': f'revised {i}'}})
+        assert not await told(h)
+    now += timedelta(minutes=60 if already_asked else 5)
+    assert [sid for sid, _, _ in await told(h)] == ([] if already_asked else [LEAD])
+
+
+@pytest.mark.asyncio
+async def test_changing_the_matter_without_new_words_starts_a_new_wait(h):
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing', 'rc37': 'starting'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    now = datetime.now(timezone.utc)
+    slip(h, DESIGN, 'change', now, next={'cards': {'after': 'sesA/rc37'}})
+    assert not await told(h)
+    with h.engine.connect() as conn:
+        [row] = matters.waits(conn, DESIGN)
+        assert datetime.fromisoformat(row['written_at']) == NOW
+
+
+@pytest.mark.asyncio
 async def test_a_fresh_wait_cannot_inherit_an_old_rest_or_a_pending_question(h):
     busy(h, LEAD, False)
     hold(h, LEAD, {'rc36': 'signing'})

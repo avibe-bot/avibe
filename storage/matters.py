@@ -308,21 +308,21 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
         raise NotKept("it has no message")
     if len(message) > LONGEST_MESSAGE:
         raise NotKept(f"its message is longer than {LONGEST_MESSAGE} characters")
-    whose_words, written_at = _json(authority), now.isoformat(timespec="milliseconds")
+    whose_words = _json(authority)
+    written_at = waiting_since = now.isoformat(timespec="milliseconds")
     if old and "message" not in plan:  # The words stay whose they were, or they would come back with somebody else's rights.
         if not (_same_person(old["authority_json"], whose_words) and bool(old["stranger"]) == stranger):
             raise NotKept("somebody else spoke when you wrote its message; write the message again too")
+        written_at = old["written_at"]
     if old is None and len(waits(conn, session_id)) >= MOST:
         raise NotKept(f"you wait for {MOST} things already; drop one with null")
     if "after" in plan or old is None:
         target = _target(conn, session_id, plan.get("after"))
     else:
         target = {column: old[column] for column in ("address", "on_session", "on_key", "on_number")}
-    # Repeating the very same wait is not another arrival. Retargeting it is, even with the old message.
-    if old and target["on_key"] and target["on_session"] == old["on_session"] and target["on_key"] == old["on_key"] and message == old["message"]:
-        written_at = old["written_at"]
-    elif old and not target["on_key"] and "message" not in plan:
-        written_at = old["written_at"]  # A wait for a person's answer keeps the date of its own words.
+    # New words have their own date, but are not a new arrival at the same matter.
+    if old and target["on_key"] and target["on_session"] == old["on_session"] and target["on_key"] == old["on_key"]:
+        waiting_since = old["waiting_since"] or old["written_at"]
     over = conn.execute(sql("SELECT * FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NOT NULL"),
                         {"sid": target["on_session"], "key": target["on_key"]}).mappings().first() if target["on_session"] else None
     struck = conn.execute(sql(  # Nothing more comes of it, and it would end every wait on it at once, again and again.
@@ -342,10 +342,10 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
                     {"sid": session_id, "circle": CIRCLE, **target}).first() and _ring(conn, {"session_id": session_id, "key": key, **target}):
         raise NotKept(f"{target['address']} waits for you, as you were told; go on yourself, or write to it")
     conn.execute(sql(
-        "INSERT OR REPLACE INTO session_waits(session_id, key, name, message, address, on_session, on_key, on_number, written_at, authority_json, stranger) "
-        "VALUES (:sid, :key, :name, :message, :address, :on_session, :on_key, :on_number, :at, :authority, :stranger)"),
+        "INSERT OR REPLACE INTO session_waits(session_id, key, name, message, address, on_session, on_key, on_number, written_at, waiting_since, authority_json, stranger) "
+        "VALUES (:sid, :key, :name, :message, :address, :on_session, :on_key, :on_number, :at, :since, :authority, :stranger)"),
         {"sid": session_id, "key": key, "name": old["name"] if old else shown, "message": message, **target,
-         "at": written_at, "authority": whose_words, "stranger": int(stranger)})
+         "at": written_at, "since": waiting_since, "authority": whose_words, "stranger": int(stranger)})
     if over:  # It ended while this was being written: it comes back at once.
         mine = conn.execute(sql("SELECT * FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": key}).mappings().one()
         _it_ended(conn, mine, over, now.isoformat(timespec="milliseconds"))
@@ -593,9 +593,10 @@ def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> No
 
 #: One question covers all waits then standing. Start at the oldest uncovered wait or the maker's last words, whichever
 #: came later. Look only at the last ten terminal Turns, by the Session's index, not a scan of its history by terminal_at.
-_UNASKED = f"{STANDS} AND (m.asked_at IS NULL OR w.written_at > m.asked_at)"
+_SINCE = "coalesce(w.waiting_since, w.written_at)"  # Earlier versions recorded only the date of the words.
+_UNASKED = f"{STANDS} AND (m.asked_at IS NULL OR {_SINCE} > m.asked_at)"
 SOMEBODY_WAITS = (
-    "WITH standing AS (SELECT w.on_session AS session_id, w.on_key AS key, m.set_at, m.set_turn, min(w.written_at) AS waiting_since "
+    f"WITH standing AS (SELECT w.on_session AS session_id, w.on_key AS key, m.set_at, m.set_turn, min({_SINCE}) AS waiting_since "
     "FROM session_waits w CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key "
     f"WHERE w.on_session IS NOT NULL AND m.ended IS NULL AND {_UNASKED} GROUP BY w.on_session, w.on_key) "
     "SELECT s.*, (SELECT count(*) FROM (SELECT id, terminal_at FROM session_turns t WHERE t.session_id = s.session_id "
@@ -759,7 +760,7 @@ def ask(conn: Connection, session_id: str, key: str, now: datetime, *, seen: str
     row = conn.execute(sql(
         "UPDATE session_matters AS m SET asked_at = :at WHERE session_id = :sid AND key = :key AND ended IS NULL "
         "AND set_at = coalesce(:seen, set_at) AND EXISTS (SELECT 1 FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key "
-        f"AND {_UNASKED} AND (:since IS NULL OR w.written_at <= :since)) RETURNING *"),
+        f"AND {_UNASKED} AND (:since IS NULL OR {_SINCE} <= :since)) RETURNING *"),
         {"at": now.isoformat(timespec="milliseconds"), "sid": session_id, "key": key, "seen": seen, "since": waiting_since}).mappings().first()
     if row is None:
         return False
