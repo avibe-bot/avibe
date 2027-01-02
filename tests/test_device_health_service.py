@@ -559,7 +559,9 @@ def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(start
         assert endorse() and proof._slot()['health'] is None
         diagnostic = {'code':'health_approved_waiting_for_phone'}
         asked, grants = issuer_calls(monkeypatch), grant_rows()
-        assert devices.health_status(ctx) == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
+        waiting = devices.health_status(ctx)
+        assert waiting.pop('person')['self']
+        assert waiting == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
         feature = listed()
         assert feature['diagnostic'] == diagnostic and 'data' not in feature and 'syncedAt' not in feature
         assert private_state() == before and not asked and grant_rows() == grants

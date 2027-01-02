@@ -325,10 +325,13 @@ def _paired_status(ctx, expected, opener, person=None):
         source = retire.paired(reg, opener)
         store = source.existing_store()
         account = persons.resolve(reg, owner, ctx, person, legacy=_legacy(reg, owner, store, source) if person else None)
+        who = persons.label(reg, owner, account, schedule.acting_subject(ctx.authority, owner))
         src = sources.current(reg, owner, now, account)
         if src.prior_mobile and proof._pending(reg, src.prior_mobile):
             raise unavailable()
         empty = {'read_allowed': True, 'connected': False, 'metrics': {}}
+        if person is not None:
+            empty['person'] = who
         if not src.grant and account != owner.subject:
             return empty
         marker = schedule._incarnation(reg)
@@ -343,7 +346,7 @@ def _paired_status(ctx, expected, opener, person=None):
             if src.grant:
                 selected = Selection.published(source, reg, {'published_identity': src.grant.identity})
                 if selected.awaiting_application(db):
-                    return {'read_allowed': False, 'sync_state': 'unknown',
+                    return {'read_allowed': False, 'sync_state': 'unknown', 'person': who,
                             'diagnostic': {'code': APPROVED_WAITING_FOR_PHONE}}
             else:
                 if src.legacy:
@@ -362,7 +365,6 @@ def _paired_status(ctx, expected, opener, person=None):
                 result['device'].update(id=src.grant.device, name=src.link['display_name'] or 'iPhone')
             elif src.legacy:
                 result['device']['id'] = src.legacy['device']
-            who = persons.label(reg, owner, account, schedule.acting_subject(ctx.authority, owner))
             return {'read_allowed': True, 'person': who, **result}
 
 

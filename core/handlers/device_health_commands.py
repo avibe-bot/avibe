@@ -34,7 +34,11 @@ def create_command(receipt, ctx, operation, args, device, until, *, reuse_open=F
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
             else:
-                account = health.persons.resolve(reg, owner, ctx, args.get('person'), refresh=True)
+                legacy = None
+                if args.get('person') is not None and ctx.open_source is not None:
+                    source = health.retire.paired(reg, ctx.open_source)
+                    legacy = health._legacy(reg, owner, source.existing_store(), source)
+                account = health.persons.resolve(reg, owner, ctx, args.get('person'), refresh=True, legacy=legacy)
                 selected = health.sources.current(reg,owner,now,account).link
                 if selected is None or selected['subject'] != schedule.acting_subject(ctx.authority, owner):
                     raise MobileError('not_connected', 409)

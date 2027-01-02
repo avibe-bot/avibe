@@ -140,11 +140,23 @@ def finish(expected, *, open_source):
         source = retire.paired(reg, open_source)
         store = retire._verified_store(intent['file'], intent['queue'], source)
         for slot_key, blob in list(sources.publications(reg)):
-            slot = json.loads(blob)
-            if (_mine(sources.published_grant(slot), intent) if slot['kind'] == 'grant' else not account):
+            try:
+                slot = json.loads(blob)
+                if slot['kind'] == 'grant':
+                    g = sources.published_grant(slot)
+                    mine = _mine(g, intent) and slot_key in (sources.grant_key(g), sources._slot_key(sources.grant_owner(g)))
+                else:
+                    mine = not account and slot['kind'] in ('legacy', 'ended_legacy') and slot_key.startswith(sources.SLOT_PREFIX)
+            except retire._DESCRIPTOR_ERRORS:
+                continue  # Neither a veto nor evidence for deleting another person's publication.
+            if mine:
                 reg.execute(state_meta.delete().where(state_meta.c.key == slot_key))
         for cleanup, blob in reg.execute(select(state_meta.c.key, state_meta.c.value_json).where(retire._cleanup_scope())).all():
-            if _mine(data.Grant(**json.loads(blob)), intent):
+            try:
+                g = sources.published_grant(dict(grant=json.loads(blob), replay=None))
+            except retire._DESCRIPTOR_ERRORS:
+                continue
+            if cleanup == retire._CLEANUP + g.id and _mine(g, intent):
                 reg.execute(state_meta.delete().where(state_meta.c.key == cleanup))
         with store.transaction() as db:
             _purge(db, store, intent)

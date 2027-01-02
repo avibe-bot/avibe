@@ -31,6 +31,12 @@ def test_two_people_keep_independent_grants_and_read_only_the_selected_days(phon
     mine = connect(owner, invocation(), ['steps'])
     claim, _, theirs = member.setup(['steps'])
     assert 'replaces_device_name' not in claim['args']
+    # The registry publishes consent before the phone's first upload.
+    # A named status must still tell the agent whose phone has to wake up.
+    pending, = [p for p in devices.health_people(invocation())['people'] if not p['self']]
+    status = devices.health_status(invocation(), person=pending['id'])
+    assert status['diagnostic']['code'] == 'health_approved_waiting_for_phone'
+    assert status['person'] == {k: pending[k] for k in ('id', 'name', 'self')}
     member.upload(theirs, 1, ['steps'])
     send_count(owner, mine, 111)
     send_count(member, theirs, 222)
@@ -178,7 +184,16 @@ def test_replacement_and_interrupted_clear_leave_the_other_person_unchanged(phon
         with pytest.raises(MobileError, match='private_storage_unavailable'):
             devices.erase_health(ctx)
     assert retained(store, mine) and retained(store, other) == before
+    # An unrelated broken descriptor cannot own this person's clear or make
+    # recovery fail after it has committed the fence. Don't delete it by guess.
+    from storage import device_health_retirement as retire, device_health_source as sources
+    broken = [sources.MEMBER_PREFIX + 'bad', retire._CLEANUP + 'bad']
+    with retire.writer() as reg:
+        for k in broken:
+            reg.exec_driver_sql("INSERT INTO state_meta(key,value_json,updated_at) VALUES(?, '{', 'bad')", (k,))
     recover_paired(None)
+    with retire.writer() as reg:
+        assert all(retire.pending_withdrawal(reg, k) == '{' for k in broken)
     assert not retained(store, mine) and retained(store, other) == before
     with store.transaction(read_only=True) as db:
         for table in ('devices', 'metric_sync', 'health_days', 'health_history', 'health_history_gaps', 'accesses'):
