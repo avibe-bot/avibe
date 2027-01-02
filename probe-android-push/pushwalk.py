@@ -301,12 +301,19 @@ def sign_out() -> None:
 
 
 def bound(home: str, signal: str, what: str) -> str:
-    """One Avibe is bound with its own key and can be reached. Its name on avibe.bot."""
+    """One Avibe is bound with its own key, under the name sealed with it, and can be reached. Else the walk ends here,
+    before another key is asked for. Its name on avibe.bot."""
     question = Pairing(home)
     ready(signal, "for the key of this Avibe")
     name, key = pairing(question)
-    check(partner.bind(home, key), "bound to avibe.bot", about=what)
-    check(partner.reachable(home), "can be reached through avibe.bot", about=what)
+    if not partner.bind(home, key):
+        raise Stop("it was not bound to avibe.bot", about=what)
+    if not partner.is_called(home, name):
+        raise Stop("it is bound under another name than the sealed one, or that is not known", about=what)
+    check(True, "bound to avibe.bot under the sealed name", about=what)
+    if not partner.reachable(home):
+        raise Stop("it cannot be reached through avibe.bot", about=what)
+    check(True, "can be reached through avibe.bot", about=what)
     return name
 
 

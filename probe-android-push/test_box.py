@@ -21,7 +21,7 @@ def seal(text):
 class Clock:
     now = 0.0
     def monotonic(self): return self.now
-    def sleep(self, seconds): self.now += seconds
+    def sleep(self, seconds): self.now += 60 * seconds  # Some tries until the limit are as good as hundreds.
     def strftime(self, *_): return "00:00:00"
     def gmtime(self): return None
 
@@ -80,16 +80,37 @@ def wants(which="walnut", before="old"):
 
 
 KEY = "vrp_" + "a" * 32
-pair = lambda **more: seal(box.json.dumps({"name": "walnut01", "key": KEY} | more))  # noqa: E731
-world({"77-pair-walnut.b64": pair()}); case("the sealed key is read, with its name", ends(lambda: box.pairing(wants())) == ("took", ("walnut01", KEY)))
-world({"77-pair-walnut.b64": pair()}); case("the key of one Avibe is not taken for the other", ends(lambda: box.pairing(wants("hazel")))[0] == "stop")
-world({"76-pair-walnut.b64": pair()}); case("the key of another run is not taken", ends(lambda: box.pairing(wants()))[0] == "stop")
-world({"77-pair-walnut.b64": pair()}, head="old"); case("a key from before the question does not count", ends(lambda: box.pairing(wants()))[0] == "stop")
+FIELDS = {"run": "77", "attempt": "1", "scene": "walnut", "after": "old", "name": "walnut01", "key": KEY}
+pair = lambda **more: seal(box.json.dumps(FIELDS | more))  # noqa: E731
+def gets(which="walnut", **more): return ends(lambda: box.pairing(wants(which, **more)))
+def refused(what, text, which="walnut"): world({f"77-pair-{which}.b64": text}); case(what, gets(which)[0] == "stop")
+world({"77-pair-walnut.b64": pair()}); case("the sealed key is read, with its name", gets() == ("took", ("walnut01", KEY)))
+world({"77-pair-hazel.b64": pair(scene="hazel", name="h01")}); case("and hazel's, with its own", gets("hazel") == ("took", ("h01", KEY)))
+world({"77-pair-walnut.b64": pair()}); case("the file of one Avibe is not read for the other", gets("hazel")[0] == "stop")
+refused("walnut's answer under hazel's name", pair(), "hazel")
+refused("hazel's answer under walnut's name", pair(scene="hazel"))
+refused("the answer to an earlier question, laid again", pair(after="older"))
+refused("an answer that names the new head, not the one before it", pair(after="new"))
+refused("the answer for another run under this run's name", pair(run="76"))
+refused("the answer for another attempt", pair(attempt="2"))
+refused("an attempt that is a number", pair(attempt=1))
+for name in FIELDS:
+    refused(f"without the field {name}", seal(box.json.dumps({k: v for k, v in FIELDS.items() if k != name})))
+    refused(f"the field {name} twice", seal(box.json.dumps(FIELDS)[:-1] + f', "{name}": {box.json.dumps(FIELDS[name])}' + "}"))
+refused("one field more", pair(more="x"))
+refused("no object", seal("[]"))
+world({"76-pair-walnut.b64": pair()}); case("the file of another run is not read", gets()[0] == "stop")
+world({"77-pair-walnut.b64": pair()}, head="old"); case("a key from before the question does not count", gets()[0] == "stop")
 world({"77-pair-walnut.b64": pair()}); case("an unknown box before the question: no key is asked for", ends(lambda: wants(before=None))[0] == "stop")
-world({"77-pair-walnut.b64": pair()}, slow=1201); case("a key that is read after the limit is not used", ends(lambda: box.pairing(wants()))[0] == "stop")
+world({"77-pair-walnut.b64": pair()}, slow=1201); case("a key that is read after the limit is not used", gets()[0] == "stop")
 world({"77-pair-walnut.b64": pair()}); once = wants(); first = ends(lambda: box.pairing(once)); case("one question has one key", first[0] == "took" and ends(lambda: box.pairing(once))[0] == "stop")
 wants(); case("an Avibe asks for its key once", ends(lambda: box.Pairing("walnut"))[0] == "stop")
-for bad in (dict(key="vrp_a b"), dict(key="sk-" + "a" * 32), dict(name="a; reboot"), dict(more="x")):
-    world({"77-pair-walnut.b64": pair(**bad)}); case(f"a key file of another form ({next(iter(bad))})", ends(lambda: box.pairing(wants()))[0] == "stop")
+case("no third Avibe", ends(lambda: wants("other"))[0] == "stop")
+for size, good in ((7, False), (8, True), (64, True), (65, False)):
+    world({"77-pair-walnut.b64": pair(key="vrp_" + "k" * size)}); case(f"a key with {size} characters is {'taken' if good else 'refused'}", (gets()[0] == "took") == good)
+for bad in (dict(key="vrp_aaaaaaaa b"), dict(key=KEY + "\n"), dict(key="sk-" + "a" * 32), dict(key=5), dict(name="a; reboot"), dict(name="Walnut"), dict(name="ab"), dict(name=None)):
+    refused(f"another form: {bad}"[:40].replace("\n", " "), pair(**bad))
+longest = FIELDS | dict(run="1" * 15, after="f" * 40, name="n" * 40, key="vrp_" + "k" * 64)
+case("the longest text fits into the seal", len(box.json.dumps(longest, separators=(",", ":"))) <= 318 and bool(seal(box.json.dumps(longest, separators=(",", ":")))))
 subprocess.run(["rm", "-rf", home])
 sys.exit(0 if all(cases) else 1)

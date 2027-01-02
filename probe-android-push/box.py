@@ -108,13 +108,20 @@ def code(request: Request) -> str:
     raise Stop("no sealed code came in 20 minutes")
 
 
+def once(pairs: list[tuple[str, object]]) -> dict:
+    """A field that stands twice has no meaning."""
+    if len(told := dict(pairs)) != len(pairs):
+        raise ValueError
+    return told
+
+
 class Pairing:
     """One question for the key that binds one Avibe of this run, asked once. Like a code: the head before it, and a limit."""
     asked: set[str] = set()
 
     def __init__(self, which: str):
-        if which in Pairing.asked:
-            raise Stop("this Avibe has asked for its key already")
+        if which not in ("walnut", "hazel") or which in Pairing.asked:
+            raise Stop("no such Avibe, or it has asked for its key already")
         self.before = box_head()
         if self.before is None:
             raise Stop("the box cannot be read, so no key is asked for")
@@ -123,17 +130,20 @@ class Pairing:
 
 
 def pairing(question: Pairing) -> tuple[str, str]:
-    """The Avibe's name on avibe.bot and its key, sealed for this run alone. avibe.bot takes a key once, and for a short while."""
+    """The Avibe's name on avibe.bot and its key. The seal itself says to which question it belongs: this run, this Avibe, and
+    the head on which the box stood when it was asked. Under another name, or laid again, it is no answer."""
     if question.used:
         raise Stop("this question has had its answer")
+    belongs = {"run": RUN, "attempt": "1", "scene": question.which, "after": question.before}
     while time.monotonic() < question.end:
         try:
             if (head := box_head()) and head != question.before:
-                told = json.loads(opened(f"{RUN}-pair-{question.which}.b64", head))
-                if (set(told) == {"name", "key"} and re.fullmatch(r"[a-z0-9]{3,40}", told["name"])
-                        and re.fullmatch(r"vrp_[A-Za-z0-9_-]{16,120}", told["key"]) and time.monotonic() < question.end):
+                told = json.loads(opened(f"{RUN}-pair-{question.which}.b64", head), object_pairs_hook=once)
+                name, key = told.pop("name"), told.pop("key")
+                if (told == belongs and re.fullmatch(r"[a-z0-9]{3,40}", name) and re.fullmatch(r"vrp_[A-Za-z0-9_-]{8,64}", key)
+                        and time.monotonic() < question.end):
                     question.used = True
-                    return told["name"], told["key"]
+                    return name, key
         except Exception:  # noqa: BLE001
             pass
         time.sleep(5)

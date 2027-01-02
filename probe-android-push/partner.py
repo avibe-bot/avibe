@@ -4,14 +4,14 @@
 Each has its own home, program and port; nothing updates itself. Their partner has a made-up model (stub.py) that says
 only what this file gives it. As steps of the workflow, before any secret is there:
   partner.py install | start | try
-and after everything, however it ended:
+and after everything, however it ended, as root:
   partner.py end      both ended, their homes deleted; red unless both are known to be gone
+All they start lives in one fence, a control group of the kernel: who is born in it stays in it, also when it detaches.
 pushwalk.py uses the functions. From the binding on nothing of a program's output is printed anywhere."""
 import hashlib
 import json
 import os
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +21,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 ROOT = Path(os.environ["RUNNER_TEMP"]) / "homes"
+FENCE, PROC = Path("/sys/fs/cgroup/pushwalk/homes"), Path("/proc")
 HOMES = {
     "walnut": dict(tag="gh-v3.3.1rc11", wheel="avibe_os-3.3.1rc11-py3-none-any.whl", port=15123, model=18080,
                    sha="bbcf0155085c839a4e67cefac8caf200edac6f931c8899206e34d159eaaac7e1"),
@@ -45,8 +46,16 @@ def env(home: str) -> dict[str, str]:
     return {**kept, "HOME": str(here / "user"), "AVIBE_HOME": str(here / "avibe"), "PATH": f"{here}/venv/bin:{os.environ['PATH']}"}
 
 
+def enter() -> None:
+    """Between fork and exec: the child goes into the fence itself. If it cannot, the program is not started at all."""
+    gate = os.open(FENCE / "cgroup.procs", os.O_WRONLY)
+    os.write(gate, b"0")
+    os.close(gate)
+
+
 def run(home: str, *args: str, stdin: str | None = None, timeout: int = 240) -> subprocess.CompletedProcess:
-    return subprocess.run([str(ROOT / home / "venv/bin" / args[0]), *args[1:]], env=env(home), input=stdin, text=True, capture_output=True, timeout=timeout)
+    return subprocess.run([str(ROOT / home / "venv/bin" / args[0]), *args[1:]], env=env(home), input=stdin, text=True, capture_output=True, timeout=timeout,
+                          preexec_fn=enter)
 
 
 def rows(home: str, query: str, *values: object) -> list[tuple]:
@@ -74,7 +83,7 @@ def install() -> None:
 def start() -> None:
     for home, facts in HOMES.items():
         subprocess.Popen([sys.executable, str(Path(__file__).parent / "stub.py"), str(facts["model"]), str(ROOT / home / "next"), str(ROOT / home / "stub.log")],
-                         env=env(home), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         env=env(home), start_new_session=True, preexec_fn=enter, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         run(home, "vibe", "start", timeout=300).check_returncode()
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
         base = f"http://127.0.0.1:{facts['port']}"
@@ -117,8 +126,7 @@ def attempt() -> None:
             raise SystemExit(1)
         # Without a key and without a terminal: the command must ask standard input and end there, before it calls anybody.
         asked = json.loads(run(home, "vibe", "remote", "pair", "--json", stdin="", timeout=60).stdout)
-        told = json.loads(run(home, "vibe", "remote", "status", "--json").stdout)
-        if asked.get("error") != "missing_pairing_key" or told.get("paired") is not False:
+        if asked.get("error") != "missing_pairing_key" or status(home).get("paired") is not False:
             raise SystemExit(f"{home} does not take its key from standard input, or is bound already")
         print(f"{home}: takes its key from standard input, and is bound to nobody", flush=True)
 
@@ -163,14 +171,24 @@ def bind(home: str, key: str) -> bool:
     return run(home, "vibe", "remote", "pair", "--json", stdin=key + "\n", timeout=300).returncode == 0
 
 
+def status(home: str) -> dict:
+    try:
+        return json.loads(run(home, "vibe", "remote", "status", "--json").stdout)
+    except ValueError:
+        return {}
+
+
+def is_called(home: str, name: str) -> bool:
+    """It is bound, and as the very Avibe whose name lay sealed beside the key."""
+    told = status(home)
+    return told.get("paired") is True and told.get("public_url") == f"https://{name}-app.avibe.bot"
+
+
 def reachable(home: str, seconds: int = 180) -> bool:
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        try:
-            if json.loads(run(home, "vibe", "remote", "status", "--json").stdout).get("tunnel_connected") is True:
-                return True
-        except ValueError:
-            pass
+        if status(home).get("tunnel_connected") is True:
+            return True
         time.sleep(4)
     return False
 
@@ -189,44 +207,62 @@ def went_out(home: str) -> int:
 
 
 # --- the end -------------------------------------------------------------------------------------------------------
-def living() -> list[int]:
-    """Every process that carries the homes' folder in its command, its surroundings or its working directory. Only such a one
-    is ever ended: of a process that cannot be read wholly, its command alone decides, which everybody can read."""
-    found, mark = [], str(ROOT).encode()
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+def closed() -> bool:
+    """The kernel takes a fence away only when nobody is in it, also nobody in a fence made inside it. Then nobody can enter any more."""
+    try:
+        for place, _, _ in os.walk(FENCE, topdown=False):
+            os.rmdir(place)
+    except OSError:
+        return False
+    return not FENCE.exists()
+
+
+def below(place: str) -> bool:
+    path = Path(place.removesuffix(" (deleted)"))
+    return path == ROOT or ROOT in path.parents
+
+
+def outside() -> int:
+    """How many processes of this machine have their home, their work or their program in the homes' folder. Asked when the
+    fence is gone, so each of them got out of it. They are only counted: nobody is ever signalled by a number. Needs root,
+    which can read every process; whatever cannot be read all the same is raised, for then it is not known."""
+    found = 0
+    for entry in PROC.iterdir():
+        if not entry.name.isdigit():
             continue
-        told = b""
-        for read in (lambda: (entry / "cmdline").read_bytes(), lambda: (entry / "environ").read_bytes(), lambda: os.readlink(entry / "cwd").encode()):
-            try:
-                told += read()
-            except OSError:  # Ended meanwhile, or not ours to read.
-                pass
         try:
-            ended = (entry / "stat").read_text().rpartition(")")[2].split()[0] == "Z"
-        except OSError:
+            if (entry / "stat").read_text().rpartition(")")[2].split()[0] in "ZX":
+                continue
+            places = [line.partition(b"=")[2].decode(errors="replace") for line in (entry / "environ").read_bytes().split(b"\0")
+                      if line.startswith((b"HOME=", b"AVIBE_HOME="))]
+            for link in ("cwd", "exe"):
+                try:
+                    places.append(os.readlink(entry / link))
+                except FileNotFoundError:  # A thread of the kernel has no program.
+                    pass
+        except (FileNotFoundError, ProcessLookupError):  # Ended meanwhile.
             continue
-        if mark in told and not ended:
-            found.append(int(entry.name))
+        found += any(map(below, places))
     return found
 
 
-def end() -> None:
-    for which in (signal.SIGTERM, signal.SIGKILL):
-        for _ in range(10):
-            there = living()
-            if not there:
-                break
-            for process in there:
-                try:
-                    os.kill(process, which)
-                except ProcessLookupError:
-                    pass
-            time.sleep(1)
-    shutil.rmtree(ROOT, ignore_errors=True)
-    left = living()
-    if left or ROOT.exists():
-        raise SystemExit(f"the homes are NOT gone: {len(left)} processes, folder there: {ROOT.exists()}")
+def end(patience: float = 30) -> None:
+    """Everything in the fence is ended by the kernel in one stroke. The folder goes only when nobody is left, else it stays as evidence."""
+    if not FENCE.exists():
+        if ROOT.exists():
+            raise SystemExit("there are homes without a fence, so it is not known who runs in them")
+        return print("nothing was started", flush=True)
+    until = time.monotonic() + patience
+    (FENCE / "cgroup.kill").write_text("1")
+    while not closed():
+        if time.monotonic() > until:
+            raise SystemExit("somebody is still in the fence; the homes are NOT deleted")
+        time.sleep(0.5)
+    if left := outside():
+        raise SystemExit(f"{left} processes of the homes are outside the fence; the homes are NOT deleted")
+    shutil.rmtree(ROOT)
+    if ROOT.exists() or FENCE.exists() or outside():
+        raise SystemExit("after the deletion something of the homes is there again")
     print("both homes have ended and are deleted", flush=True)
 
 

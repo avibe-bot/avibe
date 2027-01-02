@@ -38,7 +38,9 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: The boundary of the codes, tried with made-up things
-        run: python3 walk/probe-android-push/test_box.py && python3 walk/probe-android-push/test_rows.py && bash walk/probe-android-push/test_worker.sh
+        run: |
+          python3 walk/probe-android-push/test_box.py && python3 walk/probe-android-push/test_rows.py && bash walk/probe-android-push/test_worker.sh
+          sudo python3 walk/probe-android-push/test_partner.py
       - name: Build the App as it is released, under a throwaway key
         working-directory: app
         run: |
@@ -65,8 +67,14 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
+      - name: A fence of the kernel around all that the two Avibes start
+        run: |
+          # "homes" is theirs, "phone" holds whoever starts them: a process may pass only between fences below one of its own.
+          F=/sys/fs/cgroup/pushwalk; sudo mkdir "$F" "$F/homes" "$F/phone"
+          sudo chown "$(id -u)" "$F" "$F/cgroup.procs" "$F/homes" "$F/homes/cgroup.procs" "$F/phone" "$F/phone/cgroup.procs"
       - name: Two Avibes beside the phone, each in a home of its own, and a try of what their partners say
         run: |
+          echo $$ | sudo tee /sys/fs/cgroup/pushwalk/phone/cgroup.procs > /dev/null
           python3 walk/probe-android-push/partner.py install
           python3 walk/probe-android-push/partner.py start
           python3 walk/probe-android-push/partner.py try
@@ -112,6 +120,7 @@ jobs:
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH" WALK_KEY="$RUNNER_TEMP/walk.pem" WALK_SIGNALS="$RUNNER_TEMP/signals"
           mkdir -p "$WALK_SIGNALS" "$RUNNER_TEMP/pictures"
+          echo $$ | sudo tee /sys/fs/cgroup/pushwalk/phone/cgroup.procs > /dev/null
           bash walk/probe-android-push/worker.sh start python3 -u walk/probe-android-push/pushwalk.py "$WALK_MODE"
       - name: The address is there
         if: env.WALK_MODE != 'first'
@@ -136,7 +145,7 @@ jobs:
         run: bash walk/probe-android-push/worker.sh end
       - name: Nothing of the two Avibes stays, however it ended
         if: always()
-        run: python3 walk/probe-android-push/partner.py end
+        run: sudo RUNNER_TEMP="$RUNNER_TEMP" python3 walk/probe-android-push/partner.py end
       - name: Pictures, of a dry run only, which knows no account
         if: always() && (env.WALK_MODE == 'dry' || env.WALK_MODE == 'first')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
