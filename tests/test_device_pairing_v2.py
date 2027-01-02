@@ -28,8 +28,33 @@ def plugin(monkeypatch):
 @pytest.fixture
 def short_root():
     # AF_UNIX paths on macOS have a 104-byte limit.
-    with tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp") as root:
-        yield Path(root)
+    import errno
+
+    directory = tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp")
+    root = Path(directory.name)
+    try:
+        with directory:
+            yield root
+    except OSError as error:
+        if error.errno == errno.ENOTEMPTY:
+            try:
+                print("PAIRING-TEARDOWN", root)
+                for path in root.iterdir():
+                    try:
+                        stat = path.lstat()
+                        print("leftover", path.name, stat.st_size, stat.st_mtime_ns)
+                    except OSError as missing:
+                        print("leftover", path.name, missing.errno)
+                # Linux proof runner only. Never print arguments, credentials or file contents.
+                for proc in Path("/proc").glob("[0-9]*"):
+                    try:
+                        if os.fsencode(root) in (proc / "cmdline").read_bytes():
+                            print("matching process", proc.name, (proc / "comm").read_text().strip())
+                    except OSError:
+                        continue
+            except OSError as diagnostic:
+                print("diagnostic failed", diagnostic.errno)
+        raise
 
 
 class Device:

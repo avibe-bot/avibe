@@ -756,6 +756,46 @@ async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_no
     release_error = asyncio.Event()
     model_inputs, transcriptions = [], []
 
+    # Proof only: reverse provider arrival and completion, not the sentence FIFO.
+    import math
+    import struct
+    from avibe_device.codec import Codec
+    from core.handlers import device_voice
+
+    answer_ready = asyncio.Event()
+    cloud = device_voice.cloud_audio
+    tones = {"我问问 Vibey。": 400, FIRST: 800, notice: 1200}
+    decoder = Codec()
+    wire = []
+
+    async def reversed_cloud(config, action, value, **options):
+        if action == "speech" and value == "我问问 Vibey。":
+            await answer_ready.wait()
+        result = await cloud(config, action, value, **options)
+        if action == "speech" and value == FIRST:
+            answer_ready.set()
+        return result
+
+    async def speech(request):
+        text = (await request.json())["text"]
+        response = await Replay.speech(replay, request)
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            wav.writeframes(struct.pack("<2880h", *(int(6000 * math.sin(2 * math.pi * tones[text] * i / 24000))
+                                                    for i in range(2880))))
+        response.body = out.getvalue()
+        return response
+
+    def observe(packet):
+        pcm = struct.unpack("<960h", decoder.decode(packet))[320:]
+        # Forty ms clear of any transition or encoder delay. Count cycles.
+        hz = 25 * sum(a < 0 <= b for a, b in zip(pcm, pcm[1:]))
+        wire.append(hz)
+
+    replay.speech = speech
+    monkeypatch.setattr(device_voice, "cloud_audio", reversed_cloud)
+
     async def model(request):
         model_inputs.append(await request.json())
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -794,7 +834,9 @@ async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_no
                 if prefix:
                     packets = 2 * len(prefix) - 1
                     for _ in range(packets):
-                        assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY
+                        packet = await ws.receive(timeout=5)
+                        assert packet.type == aiohttp.WSMsgType.BINARY
+                        observe(packet.data)
                     release_error.set()
                 while True:
                     frame = await ws.receive(timeout=5)
@@ -802,12 +844,12 @@ async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_no
                         assert frame.type == aiohttp.WSMsgType.TEXT, "Speech closed before the interruption notice"
                         assert json.loads(frame.data) == {**start, "state": "stop"}
                         break
+                    observe(frame.data)
                     packets += 1
                 assert packets == 2 * (len(prefix) + 1)
                 await ws.send_json({**start, "type": "playback", "state": "drained",
                                     "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
                 assert (await ws.receive_json(timeout=5))["type"] == "listen"
-                assert replay.synthesis == [*prefix, notice]
                 assert len(model_inputs) == replay.commits == 1
                 assert len(transcriptions) == (1 if route == "early_error" else 0)
                 turn = next(fields for action, fields in runtime.records if action == "turn")
@@ -816,6 +858,11 @@ async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_no
                 assert record["status"] == "refused" and record["vibey_output"] is None
                 if prefix:
                     assert record["playback_status"] == "drained"
+                    assert record["confirmed_spoken_text"] == "".join(prefix)
+                expected = [tones[text] for text in [*prefix, notice] for _ in range(2)]
+                print("PREFIX-DIAG", replay.synthesis, "wire-Hz", wire, "receipt", record["confirmed_spoken_text"])
+                assert wire == pytest.approx(expected, abs=75)
+                assert replay.synthesis == [*prefix, notice]
             finally:
                 release_error.set()
                 await ws.close()
