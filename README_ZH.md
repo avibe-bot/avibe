@@ -169,7 +169,7 @@ macOS 可以直接用上面的命令安装同一个 `vibe` 命令行。Windows �
 irm https://avibe.bot/install.ps1 | iex
 ```
 
-这两个系统上，我们都更推荐桌面 App。在 Windows 上尤其如此：用命令行安装的话，歪比暂时还运行不了命令。
+这两个系统上，我们都更推荐桌面 App。
 </details>
 
 ## 还有这些

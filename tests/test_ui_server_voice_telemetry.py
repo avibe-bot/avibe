@@ -708,7 +708,11 @@ def test_voice_telemetry_accepts_realtime_handshake_and_hedge_fields(caplog):
                 "entry": "hold",
                 "realtime": False,
                 "firstPreviewMs": 2861,
+                "legacyFirstPreviewMs": 2650,
+                "firstSpeechMs": 420,
                 "stopToFinalMs": 10400,
+                "asrFinishMs": 240,
+                "cleanupMs": 480,
                 "tokenMs": 14,
                 "wsOpenMs": 420,
                 "readyMs": 310,
@@ -721,6 +725,11 @@ def test_voice_telemetry_accepts_realtime_handshake_and_hedge_fields(caplog):
     _record, metric = _logged_metric(caplog)
     assert metric["mintMs"] == 14
     assert "tokenMs" not in metric
+    assert metric["firstPreviewMs"] == 2861
+    assert metric["legacyFirstPreviewMs"] == 2650
+    assert metric["firstSpeechMs"] == 420
+    assert metric["asrFinishMs"] == 240
+    assert metric["cleanupMs"] == 480
     assert metric["wsOpenMs"] == 420
     assert metric["readyMs"] == 310
     assert metric["realtimeHedged"] is True
@@ -732,6 +741,10 @@ def test_voice_telemetry_rejects_malformed_handshake_and_hedge_fields():
     for key, value in (
         ("tokenMs", -1),
         ("mintMs", -1),
+        ("legacyFirstPreviewMs", -1),
+        ("firstSpeechMs", True),
+        ("asrFinishMs", -1),
+        ("cleanupMs", "480"),
         ("wsOpenMs", True),
         ("readyMs", "310"),
         ("realtimeHedged", "yes"),

@@ -387,7 +387,7 @@ class ContextHost(Protocol):
         came from anything else (a Watch, a Task, another Session, a callback) is absent (section 7, the memo)."""
         ...
 
-    def skill_contents(self, session_id: str, names: Sequence[str]) -> Mapping[str, tuple[str, str]]:
+    def skill_contents(self, session_id: str, names: Sequence[str], *, cwd: str | None) -> Mapping[str, tuple[str, str]]:
         """Each of ``names`` as the Session would load it now, by name: its revision and its text as its load prints
         it; one that no longer resolves is absent (section 7). Called off the event loop, once per checkpoint."""
         ...

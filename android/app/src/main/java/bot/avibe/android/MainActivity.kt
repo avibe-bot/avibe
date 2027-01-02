@@ -4,17 +4,26 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.content.res.Resources
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -64,11 +73,17 @@ open class MainActivity : Activity() {
     private val webViewSupportNoticeKey by lazy {
         webViewNoticeKey(webViewUserAgent())
     }
-    private val initialPageColor get() = getColor(R.color.page_background)
+    @Suppress("DEPRECATION") // The compatibility Workbench writes the choice in its own process; the launcher has to read it anew.
+    private val appearance get() = getSharedPreferences("appearance", MODE_PRIVATE or MODE_MULTI_PROCESS)
+    private var chosenTheme = ChosenTheme.SYSTEM
+    /** For every view and colour of the App's own: this Activity in the chosen theme. */
+    private var themed: Context = this
+    private val initialPageColor get() = themed.getColor(R.color.page_background)
 
     @Suppress("DEPRECATION") // Android 14 and earlier need explicit status bar transparency.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        readChosenTheme()
         root = FrameLayout(this)
         if (isolatedProcess && savedInstanceState == null && intent.action == UnreadNotifications.OPEN_REPLY) {
             // The notification refers to a live Workbench in this process. If
@@ -102,29 +117,25 @@ open class MainActivity : Activity() {
             }
         }
         setContentView(windowContent)
-        if (Build.VERSION.SDK_INT >= 30) {
-            val light = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
-            val navigation = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (light) navigation else 0, navigation)
-        }
+        showThemeOnWindow()
         setStatusBarBackdrop(initialPageColor)
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
         directFixture = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra("fixture_picker", false)
         if (this is CompatibilityActivity && !CompatibilityWebView.prepare(this, intent.getStringExtra(COMPATIBILITY_SCOPE))) {
-            showAccountUnavailable()
+            showCouldNotOpen()
             return
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
         // Asking for the version starts Chromium, so only the process that needs it anyway asks. WebViews with profiles are newer.
         if (isolatedProcess && webViewCannotSignIn(webViewUserAgent())) {
-            showAccountUnavailable()
+            showWebViewTooOld()
             return
         }
         if (!directFixture && !isolatedProcess) {
             if (!prepareLauncherStorage()) {
-                showAccountUnavailable()
+                showStorageUnavailable()
                 return
             }
             if (webFeatures.storage == AccountStorage.PROCESS) {
@@ -143,6 +154,34 @@ open class MainActivity : Activity() {
             returnAccount = savedInstanceState?.getString(STATE_ACCOUNT)
             showOnboarding(restore = true)
         }
+    }
+
+    private fun readChosenTheme() {
+        chosenTheme = ChosenTheme.of(appearance.getString(CHOSEN_THEME, null))
+        themed = chosenTheme.wrap(this)
+    }
+
+    private fun showThemeOnWindow() {
+        window.setBackgroundDrawable(ColorDrawable(initialPageColor))
+        if (Build.VERSION.SDK_INT >= 30) {
+            val light = themed.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
+            val navigation = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (light) navigation else 0, navigation)
+        }
+    }
+
+    /** The Workbench says which theme was chosen in it; kept for the next start, which begins before any page is there. */
+    private fun useTheme(chosen: ChosenTheme) {
+        if (chosen == chosenTheme) return
+        chosenTheme = chosen
+        themed = chosen.wrap(this)
+        appearance.edit().putString(CHOSEN_THEME, chosen.value).apply()
+        if (Build.VERSION.SDK_INT >= 31) splashScreen.setSplashScreenTheme(when (chosen) {
+            ChosenTheme.SYSTEM -> Resources.ID_NULL
+            ChosenTheme.LIGHT -> R.style.AvibeTheme_Light
+            ChosenTheme.DARK -> R.style.AvibeTheme_Dark
+        })
+        showThemeOnWindow()
     }
 
     @Suppress("DEPRECATION") // Status bar color and icon flags remain the API 26–29 path.
@@ -325,9 +364,13 @@ open class MainActivity : Activity() {
         if (requestCode == COMPATIBILITY_ACTIVITY) {
             waitingForCompatibility = false
             if (resultCode == RESULT_FIRST_USER) {
+                // The choice may have changed in the other process while this Activity stood behind it.
+                readChosenTheme()
+                showThemeOnWindow()
+                setStatusBarBackdrop(initialPageColor)
                 CompatibilityWebView.afterProcessExit(this) { ready ->
                     if (!isDestroyed && !isFinishing) {
-                        if (ready) launchCompatibility() else showAccountUnavailable()
+                        if (ready) launchCompatibility() else showCouldNotOpen()
                     }
                 }
             } else finish()
@@ -416,8 +459,37 @@ open class MainActivity : Activity() {
 
     private fun webViewUserAgent() = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
 
-    private fun showAccountUnavailable() {
-        screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+    private fun showCouldNotOpen() {
+        screen(R.string.app_name).addView(body(getString(R.string.could_not_open)))
+    }
+
+    /** Only a missing WebView feature is mended by an update; saving or switching the storage is not. */
+    private fun showStorageUnavailable() {
+        if (webFeatures.storage == AccountStorage.UNAVAILABLE) showWebViewTooOld() else showCouldNotOpen()
+    }
+
+    private fun showWebViewTooOld() {
+        val content = screen(R.string.app_name)
+        content.addView(body(getString(R.string.account_webview_required)))
+        webViewStorePage()?.let { page ->
+            content.addView(
+                primaryButton(R.string.update_webview) { runCatching { startActivity(page) } },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
+            )
+        }
+    }
+
+    /**
+     * Google Play's page of the component that is this phone's WebView, often Chrome. Null unless Google Play came with
+     * the phone: any other store that takes the link may offer something else (Honor's shows eight other apps, ticked,
+     * and "install"), and an installed stand-in for Google Play, such as microG's, hands the link on to that store.
+     */
+    private fun webViewStorePage(): Intent? {
+        val provider = WebViewCompat.getCurrentWebViewPackage(this)?.packageName ?: return null
+        val page = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).setPackage("com.android.vending")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val store = packageManager.resolveActivity(page, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.applicationInfo
+        return page.takeIf { store != null && store.flags and ApplicationInfo.FLAG_SYSTEM != 0 }
     }
 
     internal fun closeAccountForRestart() {
@@ -438,7 +510,7 @@ open class MainActivity : Activity() {
         }
         val expectedStorage = if (isolatedProcess) AccountStorage.PROCESS else AccountStorage.PROFILE
         if (webFeatures.storage != expectedStorage || (isolatedProcess && CompatibilityWebView.retired)) {
-            showAccountUnavailable()
+            showStorageUnavailable()
             return
         }
         val session = account ?: MobileAccountSession.get(this, isolatedProcess).also { account = it }
@@ -482,6 +554,7 @@ open class MainActivity : Activity() {
             leaveOnboarding = ::finish,
             showInstances = { showOnboarding("instances") },
             onStatusBarColor = ::setStatusBarBackdrop,
+            theme = chosenTheme,
         )
         onboarding = browser
         root.addView(browser.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -493,6 +566,10 @@ open class MainActivity : Activity() {
         onboarding = null
         root.removeView(browser.view)
         browser.close()
+        if (isDestroyed || isFinishing) return browser.destroy()
+        // Its last picture stands until the next frame, which opening an instance can hold up. A view destroyed
+        // before that turns white there, whatever the theme. The posted step runs after that frame is drawn.
+        Choreographer.getInstance().postFrameCallback { Handler(Looper.getMainLooper()).post(browser::destroy) }
     }
 
     private fun showAccountFromRuntime(fragment: String): Boolean {
@@ -522,7 +599,7 @@ open class MainActivity : Activity() {
         }
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
         val compatibilityChrome = selected != null && (isolatedProcess || !webFeatures.documentStart)
-        val loading = if (compatibilityChrome) WorkbenchLoading(this) else null
+        val loading = if (compatibilityChrome) WorkbenchLoading(themed) else null
         val avatar = if (compatibilityChrome) compatibilityAvatar(selected?.accountInitial) else null
         var brandHeaderVisible = false
         var webAccountActionAvailable = false
@@ -574,7 +651,9 @@ open class MainActivity : Activity() {
             },
             compatibility = compatibilityChrome,
             onStatusBarColor = { color -> if (onboarding == null) setStatusBarBackdrop(color) },
+            onTheme = ::useTheme,
         )
+        browser.view.setBackgroundColor(initialPageColor)
         if (compatibilityChrome) {
             // On the compatibility path, hardware composition can retain stale
             // tiles after a Workbench frame changes. Keep this fallback local to
@@ -585,11 +664,11 @@ open class MainActivity : Activity() {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         addWebViewSupportNotice(column)
         if (!browser.bridgeInstalled && !compatibilityChrome) {
-            column.addView(Button(this).apply {
+            column.addView(Button(themed).apply {
                 text = getString(R.string.browser_mode, provider.versionName ?: getString(R.string.unknown_version))
                 isAllCaps = false
                 setOnClickListener {
-                    AlertDialog.Builder(this@MainActivity).setMessage(R.string.browser_mode_details)
+                    AlertDialog.Builder(themed).setMessage(R.string.browser_mode_details)
                         .setPositiveButton(android.R.string.ok, null).show()
                 }
             })
@@ -633,7 +712,7 @@ open class MainActivity : Activity() {
             setBackgroundColor(initialPageColor)
             setPadding(dp(16), dp(4), dp(16), dp(4))
         }
-        notice.addView(TextView(this).apply {
+        notice.addView(TextView(themed).apply {
             setText(R.string.webview_support_notice_message)
             textSize = 14f
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -650,7 +729,7 @@ open class MainActivity : Activity() {
         val avatar = if (initial == null) {
             ImageButton(this).apply { setImageResource(R.drawable.account_avatar) }
         } else {
-            Button(this).apply {
+            Button(themed).apply {
                 text = initial
                 gravity = Gravity.CENTER
                 textSize = 11f
@@ -756,7 +835,7 @@ open class MainActivity : Activity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(36), dp(24), dp(24))
-            addView(TextView(this@MainActivity).apply {
+            addView(TextView(themed).apply {
                 setText(title)
                 textSize = 30f
                 typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
@@ -773,16 +852,29 @@ open class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
     }
 
-    private fun body(label: String) = TextView(this).apply {
+    private fun body(label: String) = TextView(themed).apply {
         text = label
         textSize = 16f
         setPadding(0, 0, 0, dp(16))
     }
 
-    private fun button(label: Int, action: () -> Unit) = Button(this).apply {
+    private fun button(label: Int, action: () -> Unit) = Button(themed).apply {
         setText(label)
         isAllCaps = false
         setOnClickListener { action() }
+    }
+
+    private fun primaryButton(label: Int, action: () -> Unit) = button(label, action).apply {
+        textSize = 16f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        minHeight = dp(48)
+        setTextColor(themed.getColor(R.color.primary_foreground))
+        stateListAnimator = null
+        val shape = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(themed.getColor(R.color.primary))
+        }
+        background = RippleDrawable(ColorStateList.valueOf(0x33000000), shape, null)
     }
 
     private fun toast(text: Int) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
@@ -790,6 +882,7 @@ open class MainActivity : Activity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private companion object {
+        const val CHOSEN_THEME = "chosen_theme"
         const val FORCE_COMPATIBILITY = "fixture_compatibility"
         const val COMPATIBILITY_ACTIVITY = 46
         const val COMPATIBILITY_SCOPE = "compatibility_scope"

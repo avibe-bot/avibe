@@ -1166,6 +1166,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._latest_source_attempt_generation: dict[str, int] = {}
         self._model_attempts: dict[tuple[str, str], tuple[int, tuple]] = {}
         self._source_fences: dict[str, int] = {}
+        # Refusals of older attempts are void: a newer one was answered, a pause was lifted, or the key is a new one.
+        self._model_fences: dict[tuple[str, str], int] = {}
         self._latest_manual_test: dict[str, int] = {}
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
@@ -1755,6 +1757,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if source is not None:
             self._source_attempt_identities[source_id] = source_identity(source)
             if model_id is not None:
+                before = self._model_attempts.get((source_id, model_id))
+                if before is not None and before[1] != source_identity(source):
+                    self._model_fences[source_id, model_id] = generation
                 self._model_attempts[source_id, model_id] = generation, source_identity(source)
         return generation
 
@@ -1784,6 +1789,22 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 return "stale_generation"
             identity = self._source_attempt_identities.get(source.id, source_identity(source))
         return None if identity == source_identity(source) else "source_changed"
+
+    def _refusal_counts(self, source: ModelHubSourceConfig, generation: int, model_id: str) -> bool:
+        """Whether an attempt may put its Source to rest although a newer one is out.
+
+        A newer attempt outranks it by its answer, not by being sent. Dropped, the older refusal leaves no rest, so its
+        chat asks again at once and is the newest itself: two chats whose refusals cross would go on like that.
+        """
+        attempt = self._model_attempts.get((source.id, model_id))
+        return (
+            source.supply_channel == "hub"  # Nobody here asks again for a program on its own sign-in.
+            and attempt is not None and attempt[1] == source_identity(source)
+            and generation >= self._source_fences.get(source.id, generation)
+            and generation >= self._model_fences.get((source.id, model_id), generation)
+            # Whoever tries it at the end of a rest, or asks for a person, is about to say how it stands.
+            and not self.recovery.on_trial(source.id, model_id)
+        )
 
     def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str | None], SourceRecoveryAnnotation]:
         """Read live health once; preview/guard drafts cannot mutate its owner."""
@@ -8689,6 +8710,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         target = target_model_id or model_id
         observed_at = None
         self.balance.served(source_id)
+        if tested_source is None and generation is not None:
+            self._model_fences[source_id, target] = max(generation, self._model_fences.get((source_id, target), generation))
         if tested_source is None and generation is not None and not self.recovery.has_pending_state(source_id, target):
             # A probe may yield. Never let its latency qualify an observation
             # for a newer hold, and check live and persisted health after it.
@@ -8876,7 +8899,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 current = self._source(config, source.id)
             except ModelHubError:
                 return event_reason, False
-            if not self._settlement_current(current, generation, target):
+            if not self._settlement_current(current, generation, target) and not (
+                settlement_rule.status == "cooldown" and self._refusal_counts(current, generation, target)
+            ):
                 return event_reason, False
             if current.state.status in {"needs_action", "error"} or not source_settlement_allowed(
                 current.state_for(target).status, event_reason,

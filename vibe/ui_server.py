@@ -12661,7 +12661,8 @@ def _cloud_token_response(result: dict[str, Any]):
 def remote_access_logout():
     from storage import device_proofs
     from vibe import remote_access
-    from vibe.account_session_revoke import credential_scope
+    from vibe.account_session_revoke import credential_scope, way_out
+    from vibe.system_secrets import request_credentials
 
     config = _load_remote_access_config()
     # Desktop can retire an obsolete path without the user signing out.
@@ -12686,6 +12687,8 @@ def remote_access_logout():
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
+    go = None
+    ended = []
     body = request.json if isinstance(request.json, dict) else {}
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
@@ -12693,10 +12696,14 @@ def remote_access_logout():
         # Asked for by the person in the page: who opens this browser next is not in with one press. An app
         # that only ends its own session here says nothing of the account.
         account = not keep and body.get("account") is True
+        # A sign-in at avibe.bot that this Avibe cannot name ends by way of the browser itself, where that can go there.
+        passes = account and body.get("goes_on") is True and not remote_access.account_sign_in_is_known(identity)
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
             identity, logout=not keep, account=account, proof=proof,
-            proof_generation=credential_scope(config)[1] if account else None,
+            proof_generation=credential_scope(config)[1] if account else None, on_ended=lambda: ended.append(True),
         )
+        if passes and ended and revocation_recorded and (credentials := request_credentials(config.remote_access.vibe_cloud)):
+            go = way_out(credentials, _effective_request_host())
     elif proof:
         device_proofs.forget_cookie(proof)
     if signed_in:
@@ -12718,7 +12725,7 @@ def remote_access_logout():
     # The cookie is cleared either way; a sign-out that could not be recorded
     # says so, because a copy of the cookie would still be accepted.
     if revocation_recorded:
-        response = jsonify({"ok": True, **({"health_cleanup_pending": True} if deferred else {})})
+        response = jsonify({"ok": True, **({"health_cleanup_pending": True} if deferred else {}), **({"go": go} if go else {})})
     else:
         response = jsonify({"ok": False, "error": "remote_logout_unavailable"})
         response.status_code = 503
@@ -16747,7 +16754,7 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     """
     from core import reactions
     from core.reaction_emojis import known
-    from storage import message_reactions, messages_service
+    from storage import message_reactions, message_todos, messages_service
     from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
     from storage.background import run_update_event_transaction
     from storage.topic_list import put_away
@@ -16795,8 +16802,9 @@ async def sessions_message_reaction(session_id: str, message_id: str):
                 return None
             else:
                 changed = reactions.put_on_words(conn, where, session_id, target, who, emoji, words["text"], words["nth"], speaker=speaker)
+            listed = bool(changed) and message_todos.open_on(conn, message_id)
         with engine.connect() as conn:
-            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed, reactions.at_hand(conn, who)
+            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed, listed, reactions.at_hand(conn, who)
 
     try:
         done = await asyncio.to_thread(put)
@@ -16808,13 +16816,15 @@ async def sessions_message_reaction(session_id: str, message_id: str):
         return _coded_error_response("message_changed", "This message has just changed.", 409)
     if done is None or done[0] is None:
         return _coded_error_response("not_found", "There is no such message in this chat.", 404)
-    row, changed, at_hand = done
+    row, changed, listed, at_hand = done
     if changed is None:
         return _coded_error_response("words_not_found", "These words do not stand in the message.", 409)
     if changed:
         _reaction_teller.wake()
         try:
             broker.publish("message.updated", row)
+            if listed:  # It is a reply to a to-do, or was one.
+                message_todos.publish(engine, session_id)
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
     return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "marks": row.get("marks") or [],

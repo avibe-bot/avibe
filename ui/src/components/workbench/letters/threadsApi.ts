@@ -55,7 +55,7 @@ export type OpenThread = { available: true; thread: MailThread } | { available: 
 const BOXES: ReadonlySet<unknown> = new Set<MailBox>(['all', 'strangers', 'junk']);
 const KINDS: ReadonlySet<unknown> = new Set<MailParty['kind']>(['friend', 'person', 'stranger', 'address']);
 
-const ASKS_WHY = ['stranger', 'automatic', 'complained'] as const;
+const ASKS_WHY = ['stranger', 'automatic', 'one_automatic', 'complained'] as const;
 
 /** A state of a version this one does not know is said to be unknown, never as gone out. */
 const sendState = (raw: unknown): SendState => (typeof raw === 'string' && Object.hasOwn(SEND_STATE_KEYS, raw) ? (raw as SendState) : 'uncertain');

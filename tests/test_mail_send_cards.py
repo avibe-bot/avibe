@@ -267,16 +267,6 @@ def test_what_was_taken_back_leaves_no_gap_in_a_matter(out, come):
     assert [letter["id"] for letter in _open(out.homes, ours, alone="1")["letters"]] == [theirs, ours]  # Asked for by itself, with what it answered.
 
 
-def test_an_answer_to_a_machine_asks_though_he_stands_in_contacts(out, cards):
-    out.post(auto=True, **{"from": LI})
-    out.shell("Two", "inbox", "read")
-    out.send(to=f"{LI}/{_number(out.homes, _last(out.homes).id)}", subject=None)
-    letter = next(letter for letter in _open(out.homes, cards[0][1])["letters"] if letter["id"] == cards[0][1])
-    assert (letter["asksWhy"], letter["first"]) == ("automatic", False)
-    _ask(out, cards[0][1])
-    assert len(out.relay.amazon) == 1
-
-
 def test_after_a_complaint_he_sees_each_one(out, cards):
     with out.homes.use("Two").engine.begin() as conn:
         mail_sending.remember(conn, (mail._now() + timedelta(days=30)).isoformat(), 0)
@@ -477,7 +467,7 @@ def test_a_mail_that_came_says_how_it_can_be_answered(out, cards, come):
     come(1, subject="From Li"), come(2, sender=WU, subject="From Wu"), out.post(auto=True, message_id="<3@m.example>", subject="Away", **{"from": LI})
     said = _read_all(out)
     assert not [part for part in said.values() if "No answer can go out" in part]
-    assert {name: "Your user sees the answer first and presses Send, or does not." in part for name, part in said.items()} == {"From Li": False, "From Wu": True, "Away": True}
+    assert {name: "Your user sees the answer first and presses Send, or does not." in part for name, part in said.items()} == {"From Li": False, "From Wu": True, "Away": False}
     address = said["From Wu"].split("`vibe send ")[1].split("`")[0]  # Just as it stands there.
     assert out.send(to=address, subject=None)[0] == 0 and len(cards) == 1
 

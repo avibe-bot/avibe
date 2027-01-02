@@ -23,6 +23,7 @@ import { installPageFetchCounting } from '@/lib/pageConnections';
 import { keepInboxTab } from '@/lib/inboxFilterMemory';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { loadDeferredParts } from '@/components/deferredParts';
+import { LazyAppsLauncher, LazyDesktopAccountRow, LazySidebarResizer, LazyVersionBadge, LazyWorkbenchSidebar } from '@/routePages';
 
 installFixedClock();
 installDesignNetwork();
@@ -139,6 +140,12 @@ async function boot() {
   };
   // Frames draw shared components outside the app's routes; the app loads these with the chat page.
   await loadDeferredParts();
+  // AppShell loads its desktop column as chunks of their own, which the app starts with its entry. A frame is ready
+  // when fonts and reads have settled, and neither waits for a chunk: without this a frame that draws the shell at
+  // desktop width was shot now and then before its sidebar was there.
+  await Promise.all(
+    [LazyWorkbenchSidebar, LazySidebarResizer, LazyAppsLauncher, LazyVersionBadge, LazyDesktopAccountRow].map((part) => part.preload().catch(() => undefined)),
+  );
   document.body.dataset.designStage = 'render';
   createRoot(document.getElementById('root')!).render(
     <StrictMode>

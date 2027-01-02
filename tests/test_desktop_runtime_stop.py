@@ -26,6 +26,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -256,6 +258,96 @@ def test_service_shutdown_reaps_only_its_real_desktop_ui_child(spawn, monkeypatc
 
     owned.wait(timeout=10)
     assert _alive(foreign)
+
+
+# Stands for the resident avault agent: it owns its socket and ends once that is gone.
+AVAULT_AGENT = """
+import os, socket, subprocess, sys
+path = sys.argv[sys.argv.index("--socket") + 1]
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(path)
+listener.listen(4)
+listener.settimeout(0.05)
+if "--runs-a-command" in sys.argv:
+    subprocess.Popen(["/bin/sleep", "120"])
+print("ready", flush=True)
+while os.path.lexists(path):
+    try:
+        listener.accept()[0].close()
+    except TimeoutError:
+        pass
+"""
+
+
+@pytest.fixture
+def avault_agent(monkeypatch):
+    from vibe import avault_agent as module
+
+    # A Unix socket path has to be short.
+    home = Path(tempfile.mkdtemp(prefix="avault-stop-", dir="/tmp"))
+    socket_path = home / "avault.sock"
+    (home / "agent").write_text(AVAULT_AGENT, encoding="utf-8")
+    monkeypatch.setattr(module, "default_agent_socket_path", lambda: socket_path)
+    # The image is this interpreter; command line, account and socket owner are checked for real.
+    monkeypatch.setattr(module, "_proc_image_matches_avault", lambda *_args, **_kwargs: True)
+    children: list[subprocess.Popen] = []
+
+    def start(*args: str) -> subprocess.Popen:
+        child = subprocess.Popen(
+            [str(home / "avault"), "agent", "--socket", str(socket_path), *args],
+            executable=sys.executable,
+            cwd=home,
+            # Called by another name, the interpreter does not find its own library.
+            env={**_child_env(RUNTIME_ID), "PYTHONHOME": sys.base_prefix},
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        register_owned_process(child, founded_group=True)
+        children.append(child)
+        assert child.stdout.readline() == "ready\n"
+        return child
+
+    yield SimpleNamespace(start=start, module=module, socket_path=socket_path)
+    for child in children:
+        reap_child(child, close_stdin=False, grace=0.0, kill_wait=10.0, founded_group=True)
+    shutil.rmtree(home)
+
+
+@pytest.mark.parametrize("stop", [{"expect_runtime_id": RUNTIME_ID}, {}], ids=["scoped", "full"])
+def test_a_stop_ends_the_resident_avault_agent_without_a_signal(spawn, stop_env, avault_agent, monkeypatch, stop):
+    # Whoever runs the tests may be an Agent of a desktop-managed Avibe, which refuses a plain stop.
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    if stop:
+        spawn(RUNTIME_ID)
+    agent = avault_agent.start()
+
+    assert cli.cmd_stop(**stop) == 0
+
+    assert agent.wait(timeout=10) == 0
+    assert not _signalled(stop_env, agent)
+    assert not avault_agent.socket_path.exists()
+
+
+@pytest.mark.parametrize("agent_that", ["runs a command", "is not the verified program", "is in use", "serves the next service"])
+def test_a_stop_leaves_the_avault_agent_that(spawn, stop_env, avault_agent, monkeypatch, agent_that):
+    service = spawn(RUNTIME_ID)
+    agent = avault_agent.start(*(["--runs-a-command"] if agent_that == "runs a command" else []))
+    if agent_that == "is not the verified program":
+        monkeypatch.setattr(avault_agent.module, "_proc_image_matches_avault", lambda *_args, **_kwargs: False)
+    held = {
+        "is in use": avault_agent.module.AvaultAgentManager().lifecycle_lock(),
+        "serves the next service": _service_lock_held_for(None),
+    }.get(agent_that, contextlib.nullcontext())
+
+    with held:
+        assert cli.cmd_stop(expect_runtime_id=RUNTIME_ID) == 0
+
+    service.wait(timeout=10)
+    time.sleep(0.3)
+    assert _alive(agent)
+    assert avault_agent.socket_path.exists()
 
 
 def test_the_service_ui_installer_and_opencode_carrying_the_id_are_all_stopped(spawn, stop_env, bundle):

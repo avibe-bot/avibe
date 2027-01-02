@@ -111,7 +111,7 @@ class _ImageSizeHost:
     def user_messages(self, row_ids) -> dict[str, str]:
         return {}
 
-    def skill_contents(self, session_id: str, names) -> dict[str, tuple[str, str]]:
+    def skill_contents(self, session_id: str, names, *, cwd) -> dict[str, tuple[str, str]]:
         return {}
 
     def image_sizes(self, tokens) -> dict[str, int]:
@@ -133,7 +133,7 @@ class _LegacyHost:
     def user_messages(self, row_ids) -> dict[str, str]:
         return {}
 
-    def skill_contents(self, session_id: str, names) -> dict[str, tuple[str, str]]:
+    def skill_contents(self, session_id: str, names, *, cwd) -> dict[str, tuple[str, str]]:
         return {}
 
 

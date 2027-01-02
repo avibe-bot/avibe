@@ -5287,6 +5287,8 @@
     "inbox": {
       "title": "收件箱",
       "headerCount": "{{unread}} 条未读 · {{total}} 条全部",
+      "headerCountTodos_one": "{{unread}} 条未读 · {{total}} 条全部 · {{count}} 件待办",
+      "headerCountTodos_other": "{{unread}} 条未读 · {{total}} 条全部 · {{count}} 件待办",
       "markAllRead": "全部已读",
       "allMarkedRead": "已全部标为已读",
       "firstLetterTitle": "{{address}} 第一次写信给{{name}}",
@@ -5340,7 +5342,9 @@
       "pendingRequestCount_one": "{{count}} 个待处理请求",
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
-      "navQuiet": "收件箱：有未读，通知已关闭"
+      "navQuiet": "收件箱：有未读，通知已关闭",
+      "navTodos_one": "收件箱，{{count}} 件待办",
+      "navTodos_other": "收件箱，{{count}} 件待办"
     },
     "notifications": {
       "title": "通知",
@@ -11479,7 +11483,8 @@
         "why": {
           "stranger": "它不在通讯录里，先给你看一眼。",
           "strangerFirst": "这个地址不在通讯录里，以前也没有通过信。",
-          "automatic": "这是给一封自动邮件的回信。",
+          "automatic": "你们俩已经自动来回 6 次了，要不要接着回？",
+          "oneAutomatic": "这是给一封自动邮件的回信。",
           "complained": "有人举报过这台 Avibe 的信，30 天内每封都先给你看。"
         },
         "lookalike": "很像通讯录里的{{name}}（{{address}}），但这是另一个地址。",

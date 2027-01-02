@@ -470,6 +470,10 @@ class RecoveryPolicy:
         state = self._sources.get((source_id, model_id))
         return state is not None and state.brief and state.eligible_at > self.monotonic()
 
+    def on_trial(self, source_id: str, model_id: str) -> bool:
+        state = self._sources.get((source_id, model_id))
+        return state is not None and state.owner is not None
+
     def questioned(self, source_id: str, model_id: str) -> bool:
         state = self._sources.get((source_id, model_id))
         return state is not None and state.owner is not None and state.owner == state.asked_generation
@@ -587,7 +591,8 @@ class RecoveryPolicy:
         state = self._state(source, model_id)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
             return state.retry_at, False
-        failures = state.failures + 1 if state is not None else 1
+        # Refused while it rests is refused together with the one that began the rest: one step, not two.
+        failures = max(1, state.failures + (state.eligible_at <= self.monotonic())) if state is not None else 1
         question = state is not None and state.asked_generation == generation
         refusals = self._refusals(state)
         early = question and state is not None and state.eligible_at > self.monotonic()
@@ -611,6 +616,12 @@ class RecoveryPolicy:
             if (observation := self._cooldown_observation(source, model_id)) is not None:
                 self._retired_cooldowns[source.id, model_id] = observation
         elif state is not None:
+            if mono < state.eligible_at and eligible_at <= state.eligible_at:
+                # Refused together with the one that began this rest, and it asks for no longer one. What the rest
+                # knows stays: a bare 429 must not wipe out the time another answer has named.
+                state.refused_at, state.failed_generation = turn_clock(), generation
+                self.notify()
+                return state.retry_at, False
             eligible_at = max(eligible_at, state.eligible_at)
             deadline = max(deadline, state.retry_at, now + timedelta(seconds=eligible_at - mono))
         if reason != "quota_exhausted":

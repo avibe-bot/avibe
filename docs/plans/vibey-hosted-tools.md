@@ -323,8 +323,14 @@ The evidence store, its record and its owner are the capability model's §3. v2 
     the function, and the turn's own Source runs it first while "prefer the model's own search" is on, as an
     Antigravity Source does (§6), but with the turn's own model where the Source lists it: the light model brought an
     older version home as the newest in three of six searches, the turn's model in none of six. The same provider and
-    key, and the result stays in the conversation.
-    A search that fails or brings no text goes to the next one in the order at once. A Source that refuses the request
+    key, and the result stays in the conversation. It needs none of the light models that make a Source a searcher for
+    others; one turned off as a searcher is not asked.
+    Gemini at an address that is no vendor's own searches apart as well: a relay served `googleSearch` alone and dropped
+    it without a word beside functions, which every chat has, and three of three chats told people that they could not
+    search (2027-01-02, with a real relay). A refusal there changes nothing for the next turn, because searching by
+    itself is what does not work.
+    A search that fails or brings no text goes to the next one in the order at once. If none of the others
+    answers either, the chat gets what the first one that searched had: its addresses, or that nothing was returned. A Source that refuses the request
     itself (400, 404, 405, 422) searches as before from the next turn on, until Avibe restarts; a chat already open
     does so too (`searches_itself` on its hop), at the price of one uncached request. On a ChatGPT
     subscription this was walked through a relay whose accounts are subscriptions, and not yet through our own engine
