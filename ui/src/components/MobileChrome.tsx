@@ -26,10 +26,13 @@ export type ShellNavItem = {
   icon: React.ComponentType<{ className?: string }>;
   match?: (pathname: string) => boolean;
   badge?: number;
+  /** Things that wait to be done, shown quietly where `badge` shows nothing. */
+  todo?: number;
   onClick?: () => void;
 };
 
 export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
+  const { t } = useTranslation();
   const location = useLocation();
   const active = item.match ? item.match(location.pathname) : location.pathname === item.to;
   const Icon = item.icon;
@@ -50,6 +53,16 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
         {item.badge ? (
           <span className="absolute -right-2 -top-1.5 min-w-[14px] rounded-full bg-mint px-1 text-center font-mono text-[9px] font-bold leading-[14px] text-primary-foreground">
             {badgeLabel(item.badge)}
+          </span>
+        ) : item.todo ? (
+          // The unread pill's shape and place without its colour; a screen reader hears what the number counts.
+          // ui/design: inbox/todo-count/phone-todos
+          <span
+            data-nav-todo-count=""
+            className="absolute -right-2 -top-1.5 min-w-[14px] rounded-full border border-muted/60 bg-chrome px-1 text-center font-mono text-[9px] font-bold leading-[12px] text-foreground"
+          >
+            <span aria-hidden="true">{badgeLabel(item.todo)}</span>
+            <span className="sr-only">{t('todo.waitingCount', { count: item.todo })}</span>
           </span>
         ) : null}
       </span>

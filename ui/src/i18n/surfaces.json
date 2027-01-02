@@ -1825,6 +1825,8 @@
     "workbench.sessionsLoadMore",
     "workbench.nav",
     "workbench.search.entry",
+    "workbench.inbox.headerCountTodos_one",
+    "workbench.inbox.headerCountTodos_other",
     "workbench.inbox.viewAll",
     "workbench.inbox.empty",
     "workbench.inbox.moreUnreadInFull",
@@ -1835,6 +1837,8 @@
     "workbench.inbox.pendingRequestCount_other",
     "workbench.inbox.navUnreadAndRequests",
     "workbench.inbox.navQuiet",
+    "workbench.inbox.navTodos_one",
+    "workbench.inbox.navTodos_other",
     "workbench.notifications.back"
   ],
   "hosted": [

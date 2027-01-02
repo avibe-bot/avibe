@@ -16,6 +16,9 @@ import { ApiError } from '../lib/apiClient/transport';
 import { consumeCertainSendRefusal } from '../lib/voiceSendIdentity';
 import { noteVoiceStatus } from '../lib/voiceConsent';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
+import { INERT_TODOS_CONTEXT, TodosContext } from './workbench/todo/TodosContext';
+import { TodoStore } from './workbench/todo/todoStore';
+import type { TodoItem } from '../lib/apiClient/types';
 import { noteAppVoice } from '../lib/appVoice';
 
 const api = vi.hoisted(() => ({ sendSessionMessage: vi.fn(), listSessionMessages: vi.fn() }));
@@ -428,5 +431,39 @@ describe('WorkbenchMobileTabBar', () => {
       hold.options!.send('Duplicate retired center send', { input: 'voice', client_message_id: 'cid-tab-409-dup' }),
     ).resolves.toBe(true);
     expect(consumeCertainSendRefusal('cid-tab-409-dup')).toBe(false);
+  });
+
+  // ui/design: inbox/todo-count/phone-*
+  it('shows the open to-dos quietly on the Inbox tab, only while nothing is unread', () => {
+    const store = new TodoStore();
+    const open = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `t${i}`, kind: 'message', answered_at: null }) as unknown as TodoItem);
+    store.seed({ todos: open(6), todosStatus: 'loaded', todosLoadedOnce: true });
+    const bar = (state: Partial<InboxState>, capabilities = capabilitiesFor('owner')) => (
+      <TodosContext.Provider value={{ ...INERT_TODOS_CONTEXT, store }}>
+        <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: null, instanceRole: null, capabilities }}>
+          <BotsContext.Provider value={bots({})}>
+            <WorkbenchInboxContext.Provider value={{ unreadBySession: {}, unreadLoaded: true, badgeTotal: 0, totalUnread: 0, ...state } as unknown as InboxState}>
+              <MemoryRouter><WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} barHidden={false} /></MemoryRouter>
+            </WorkbenchInboxContext.Provider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </TodosContext.Provider>
+    );
+    const quiet = () => document.querySelector('[data-nav-todo-count]')?.textContent ?? null;
+    const tab = () => screen.getByRole('link', { name: /nav\.inbox/ });
+    const view = render(bar({}));
+    expect(quiet()).toBe('6todo.waitingCount:{"count":6}');
+    act(() => store.seed({ todos: open(120) }));
+    expect(quiet()).toMatch(/^99\+/);
+
+    view.rerender(bar({ badgeTotal: 3, totalUnread: 3 }));
+    expect([quiet(), tab().textContent]).toEqual([null, '3nav.inbox']);
+    // Unread only in a kind whose notifications are off: nothing here, as before.
+    view.rerender(bar({ totalUnread: 3 }));
+    expect([quiet(), tab().textContent]).toEqual([null, 'nav.inbox']);
+    view.rerender(bar({ unreadLoaded: false }));
+    expect(quiet()).toBeNull();
+    view.rerender(bar({}, capabilitiesFor('viewer')));
+    expect(quiet()).toBeNull();
   });
 });

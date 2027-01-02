@@ -5287,6 +5287,8 @@
     "inbox": {
       "title": "Inbox",
       "headerCount": "{{unread}} unread · {{total}} total",
+      "headerCountTodos_one": "{{unread}} unread · {{total}} total · {{count}} to-do",
+      "headerCountTodos_other": "{{unread}} unread · {{total}} total · {{count}} to-dos",
       "markAllRead": "Mark all read",
       "allMarkedRead": "All marked read",
       "firstLetterTitle": "{{address}} wrote to {{name}} for the first time",
@@ -5340,7 +5342,9 @@
       "pendingRequestCount_one": "{{count}} pending request",
       "pendingRequestCount_other": "{{count}} pending requests",
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
-      "navQuiet": "Inbox, unread with notifications off"
+      "navQuiet": "Inbox, unread with notifications off",
+      "navTodos_one": "Inbox, {{count}} to-do",
+      "navTodos_other": "Inbox, {{count}} to-dos"
     },
     "notifications": {
       "title": "Notifications",
@@ -11766,6 +11770,8 @@
     "tab": "To-do",
     "empty": "All done.",
     "unreadWaiting": "All caught up. These are still waiting.",
+    "waitingCount_one": "{{count}} to-do",
+    "waitingCount_other": "{{count}} to-dos",
     "urgent": "Urgent",
     "later": "No rush",
     "plain": "Normal",

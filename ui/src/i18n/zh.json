@@ -5287,6 +5287,8 @@
     "inbox": {
       "title": "收件箱",
       "headerCount": "{{unread}} 条未读 · {{total}} 条全部",
+      "headerCountTodos_one": "{{unread}} 条未读 · {{total}} 条全部 · {{count}} 件待办",
+      "headerCountTodos_other": "{{unread}} 条未读 · {{total}} 条全部 · {{count}} 件待办",
       "markAllRead": "全部已读",
       "allMarkedRead": "已全部标为已读",
       "firstLetterTitle": "{{address}} 第一次写信给{{name}}",
@@ -5340,7 +5342,9 @@
       "pendingRequestCount_one": "{{count}} 个待处理请求",
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
-      "navQuiet": "收件箱：有未读，通知已关闭"
+      "navQuiet": "收件箱：有未读，通知已关闭",
+      "navTodos_one": "收件箱，{{count}} 件待办",
+      "navTodos_other": "收件箱，{{count}} 件待办"
     },
     "notifications": {
       "title": "通知",
@@ -11766,6 +11770,8 @@
     "tab": "待办",
     "empty": "都办完了。",
     "unreadWaiting": "都看完了，还有这些在等你",
+    "waitingCount_one": "{{count}} 件待办",
+    "waitingCount_other": "{{count}} 件待办",
     "urgent": "急",
     "later": "不急",
     "plain": "平常",
