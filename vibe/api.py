@@ -3232,6 +3232,8 @@ def _source_helper_name(exec_path: str) -> str | None:
 @lru_cache(maxsize=16)
 def _source_installation(path: str, mtime: int, size: int, inode: int):
     launch = _prepare_verified_avault_launch()
+    if not _version_at_least(launch.version, AVAULT_SOURCE_MIN_VERSION):
+        return launch, None
     return launch, _source_helper_name(launch.exec_path)
 
 
@@ -12627,16 +12629,18 @@ AVAULT_KEY_UPGRADE_MIN_VERSION = "0.1.19"
 AVAULT_MAIL_MIN_VERSION = "0.1.21"
 # Only binary attachment pipes require the newer release (vibe.mail_pieces).
 AVAULT_MAIL_PIECES_MIN_VERSION = "0.1.22"
-AVAULT_VERSION = "0.1.22"
+# Source support is optional: older verified binaries still serve local Vault operations.
+AVAULT_SOURCE_MIN_VERSION = "0.1.23"
+AVAULT_VERSION = "0.1.23"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("5d6bf56a7a6538c65aadbea1001aa9f79df0222a1ecb25bf2d5a06872377e474", 3540028),
-    "linux-x64": ("a7193cc3691974848b9f259692d449c042f950f17aad9c28cc8f0ad9971f2d55", 3936063),
-    "macos-arm64": ("ac8f2fa8a32dbb609f767d41272b5497a976cb3947d034bf625e5e8a4afa4dcc", 1785457),
-    "macos-x64": ("badec885cd281ec535eb44d514ffdd46bbb6a2866e1fe9313872b26c1db27904", 1967430),
-    "windows-arm64": ("156289c3162f9e26395d77e7208ee9e853f0d637963458e6ba98e292ca7e7350", 1551155),
-    "windows-x64": ("95add3071e2c65899691fdaa2caecf638a026dbfd33837e3c9b66321ce24c811", 1678475),
+    "linux-arm64": ("5143ed1a9d15107aac854c95a4ad62d7c8e17c7b5c42dd0328781a1714278c8e", 12431461),
+    "linux-x64": ("1d0781ae30cd52383517009846a04c673ceba5fe7d3789ea13d18bf7d30fe5c2", 13361489),
+    "macos-arm64": ("ea1e256d046b6c49b184a2e92fc4c2a2f0539e7d318b60b3848b33e0cf6c09cb", 10784551),
+    "macos-x64": ("c0880194e889c2597de81d95a80c4a9ae7d2e6612d1cd36bfd7817dbcd4deb44", 11682832),
+    "windows-arm64": ("cddd63b30841e8b861d01adfac02a5beba23f2a977c6a3e500e6de342320096f", 1569884),
+    "windows-x64": ("0aa5d2be1b5334dbbf030f5a06e84f00c912787a7a98c1e8c213855b5395a695", 1699517),
 }
 
 
@@ -13109,7 +13113,7 @@ def _avault_binary_name_for_target(target: str) -> str:
 def _avault_managed_bin_path(target: str | None = None) -> Path:
     from core.avault_verification import versioned_avault_path
 
-    # Leave the previous pin at ~/.local/bin/avault for old Avibe's offline fallback.
+    # Preserve both older versioned installs and the legacy path for offline rollback.
     return versioned_avault_path(AVAULT_VERSION, target or _avault_target()[0] or "")
 
 
