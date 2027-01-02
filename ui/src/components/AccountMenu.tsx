@@ -41,9 +41,10 @@ export const AccountMenu: React.FC<{ openUpward?: boolean }> = ({ openUpward = f
 
   const accountLabel = t('appShell.accountMenuLabel', { email });
   const handleAccountAction = async () => {
-    setIsOpen(false);
-    if (nativeAccount) await nativeShowAccount();
-    else await handleSignOut();
+    if (nativeAccount) {
+      setIsOpen(false);
+      await nativeShowAccount();
+    } else await handleSignOut();  // It can take seconds, and the menu says so.
   };
 
   return (

@@ -45,6 +45,15 @@ describe('AccountMenu', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
+  it('stays open and says that he is being signed out, which can take seconds', () => {
+    auth.signOut.mockImplementation(() => { auth.signingOut = true; return new Promise(() => {}); });
+    const { rerender } = render(<AccountMenu />);
+    fireEvent.click(screen.getByRole('button', { name: 'appShell.accountMenuLabel' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'appShell.signOut' }));
+    rerender(<AccountMenu openUpward />);
+    expect(screen.getByRole<HTMLButtonElement>('menuitem', { name: 'appShell.signingOut' }).disabled).toBe(true);
+  });
+
   it('opens the app account surface instead of globally signing out in a native shell', async () => {
     const call = vi.fn(async () => null);
     Object.defineProperty(window, 'avibeNative', {

@@ -24,10 +24,28 @@ export function markSignedOut(on: boolean): void {
   } catch { /* Then only this tab knows. */ }
 }
 
+// This tab is the one he signs out in: where it goes, the answer says. Its own event stream ends before that one is there, and would
+// lead it to the page that says so at once, past avibe.bot.
+let leads = false;
+export const leadsItself = (): boolean => leads;
+export function leadThisTab(on: boolean): void {
+  leads = on;
+}
+
 // A page that was loaded with the mark and is in: he came back by another way than that button. One that was open before says
 // nothing: it may have asked while the sign-out was on its way.
 let before = typeof window !== 'undefined' && signedOutHere();
 export function noteSignedIn(): void {
   if (before) markSignedOut(false);
   before = false;  // Once: from now on this page is one that was open before.
+}
+
+// By the browser's Back a page can come from memory as he left it: with what he read there, and still on its way out. Nothing of it is
+// for whoever sits here now.
+if (typeof window !== 'undefined') {
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted || !signedOutHere() || /^\/new-device(\/|$)/.test(window.location.pathname)) return;
+    leads = false;
+    window.location.replace(SIGNED_OUT_PATH);
+  });
 }
