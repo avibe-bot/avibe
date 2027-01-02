@@ -1,9 +1,12 @@
 """Offline sibling recovery must not roll back the registry or device cut."""
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -46,6 +49,36 @@ def test_repair_retains_pending_generation_until_purge_cleans_words(pair):
     engine.dispose()
 
 
+@pytest.mark.parametrize('covered', [True, False])
+def test_explicit_restore_retains_pending_purge_or_reports_missing_generation(pair, covered):
+    from storage.archive_restore import restore
+    hot, cold, older = pair
+    freeze(hot, 'active')
+    newer = _daily(hot, '2027-01-02')
+    pending = json.loads(archive.live_pointers(hot)['active'])['generation']
+    cold.unlink()
+    engine = create_sqlite_engine(hot)
+    try:
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.delete().where(agent_sessions.c.id == 'active'))
+    finally:
+        engine.dispose()
+    before = hot.read_bytes()
+    result = restore(newer if covered else older)
+    assert hot.read_bytes() == before
+    assert result['uncleaned_purges'] == ([] if covered else [pending])
+    with archive.reader(cold) as db:
+        assert bool(db.execute('SELECT 1 FROM archived_sessions WHERE generation=?', (pending,)).fetchone()) is covered
+    if covered:
+        engine = create_sqlite_engine(hot)
+        try:
+            archive_startup.drain(engine)
+            with engine.connect() as conn:
+                assert not conn.exec_driver_sql("SELECT 1 FROM message_search_words WHERE message_id='now'").first()
+        finally:
+            engine.dispose()
+
+
 @pytest.mark.parametrize('source_kind', ['daily', 'folder', 'file'])
 def test_restore_only_sibling_preserves_registry_devices_and_displaced_family(pair, source_kind):
     from storage.archive_restore import restore
@@ -78,7 +111,8 @@ def test_restore_only_sibling_preserves_registry_devices_and_displaced_family(pa
 
 
 @pytest.mark.parametrize('problem', ['symlink', 'hardlink', 'sidecar', 'partial', 'corrupt', 'space', 'writer', 'linked_target',
-                                     'foreign_schema', 'mobile', 'symlink_ancestor', 'service', 'daily_receipt', 'changed'])
+                                     'foreign_schema', 'mobile', 'symlink_ancestor', 'service', 'daily_receipt', 'changed',
+                                     'no_live', 'wrong_digest'])
 def test_refuse_before_displacement(pair, problem, monkeypatch):
     from storage.archive_restore import ArchiveMaintenanceError, restore
     hot, cold, source = pair
@@ -113,12 +147,18 @@ def test_refuse_before_displacement(pair, problem, monkeypatch):
         monkeypatch.setattr('vibe.runtime.extra_service_process_pids', lambda **kw: [123])
     elif problem == 'daily_receipt':
         source.with_suffix('').write_text('{"archive_unavailable":true}')
+    elif problem == 'no_live':
+        with closing(sqlite3.connect(hot)) as db, db:
+            db.execute("DELETE FROM state_meta WHERE key GLOB 'archive.live:*'")
+    elif problem == 'wrong_digest':
+        source.with_suffix('').write_text(json.dumps({'archive_generations': '0' * 64}))
     elif problem == 'changed':
         prune = archive_startup._prune_staged
 
         def replace_during_verification(*args, **kwargs):
-            prune(*args, **kwargs)
+            retained = prune(*args, **kwargs)
             cold.write_bytes(b'new evidence')
+            return retained
 
         monkeypatch.setattr(archive_startup, '_prune_staged', replace_during_verification)
     cold.write_bytes(b'original')
@@ -128,10 +168,9 @@ def test_refuse_before_displacement(pair, problem, monkeypatch):
             writer.execute('BEGIN IMMEDIATE')
         with pytest.raises(ArchiveMaintenanceError) as caught:
             restore(source)
-    if problem == 'space':
-        assert caught.value.code == 'insufficient_space'
-    if problem == 'service':
-        assert caught.value.code == 'service_running'
+    codes = {'space': 'insufficient_space', 'service': 'service_running', 'writer': 'archive_busy',
+             'partial': 'archive_unavailable', 'corrupt': 'archive_unavailable', 'foreign_schema': 'archive_unavailable'}
+    assert caught.value.code == codes.get(problem, 'archive_restore_refused')
     assert cold.read_bytes() == (b'new evidence' if problem == 'changed' else b'original') and hot.read_bytes() == before
     assert not list(hot.parent.glob('replaced-archive-*')) and not list(hot.parent.glob('*.restoring'))
 
@@ -141,20 +180,29 @@ def test_missing_sibling_recovery_does_not_checkpoint_committed_wal(pair):
     hot, cold, source = pair
     cold.unlink()
     wal = Path(str(hot) + '-wal')
-    with closing(sqlite3.connect(hot)) as db:
-        assert db.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
-        db.execute("UPDATE messages SET content_text='uncheckpointed' WHERE id='now'")
-        db.commit()
-        before = hot.read_bytes(), wal.read_bytes()
-        assert before[1]
-        assert restore(source)['displaced_path'] is None
-        assert (hot.read_bytes(), wal.read_bytes()) == before
+    # Death, not a still-open test handle, leaves the observer as the sole
+    # reason the last writer closing cannot checkpoint these committed frames.
+    child = '''import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+db.execute('PRAGMA wal_autocheckpoint=0')
+db.execute("UPDATE messages SET content_text='uncheckpointed' WHERE id='now'")
+db.commit()
+os._exit(19)
+'''
+    assert subprocess.run([sys.executable, '-c', child, str(hot)], timeout=30).returncode == 19
+
+    def evidence():
+        return [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ino) for p in (hot, wal)]
+
+    before = evidence()
+    assert b'uncheckpointed' in before[1][0] and b'uncheckpointed' not in before[0][0]
+    assert restore(source)['displaced_path'] is None
+    assert evidence() == before
     assert archive.verify_pair(hot, cold, deep=True)
 
 
 def test_death_before_atomic_publication_is_retryable(pair):
-    import subprocess
-    import sys
     from storage.archive_restore import restore
     hot, cold, source = pair
     cold.write_bytes(b'unusable')

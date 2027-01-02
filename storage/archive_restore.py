@@ -88,7 +88,8 @@ def offline_pair(db_path: Path | None = None):
     except archive.ArchiveUnavailable as exc:
         raise ArchiveMaintenanceError('archive_unavailable') from exc
     except (OSError, sqlite3.Error, ValueError, IncompatibleDatabaseRevisionError) as exc:
-        if getattr(exc, 'sqlite_errorname', '') in ('SQLITE_BUSY', 'SQLITE_LOCKED'):
+        if (getattr(exc, 'sqlite_errorname', '') in ('SQLITE_BUSY', 'SQLITE_LOCKED')
+                or isinstance(exc, sqlite3.OperationalError) and str(exc) in ('database is locked', 'database table is locked')):
             raise ArchiveMaintenanceError('archive_busy') from exc
         raise ArchiveMaintenanceError() from exc
 
@@ -233,7 +234,8 @@ def restore(source: Path, *, db_path: Path | None = None) -> dict:
                 receipt = archive.verify_pair(hot, staged, deep=True)
                 if expected and receipt != expected:
                     raise ArchiveMaintenanceError()
-                archive_startup._prune_staged(staged, live, None, pending=archive_startup._pending_generations(db))
+                retained = archive_startup._prune_staged(staged, live, None, pending=archive_startup._pending_generations(db))
+                missing = archive_startup._pending_generations(db, purged_only=True) - retained
                 verified = _fingerprint(staged)
                 if not os.path.samestat(identity, _file(staged)) or _family(staged) != [staged]:
                     raise ArchiveMaintenanceError()
@@ -245,4 +247,5 @@ def restore(source: Path, *, db_path: Path | None = None) -> dict:
                 backups._fsync_directory(hot.parent)
                 return dict(restored_path=str(cold), displaced_path=str(displaced) if displaced else None,
                             source_path=str(source), verified_sessions=len(live),
+                            uncleaned_purges=sorted(gen for _, gen, _ in missing),
                             generations=sorted(json.loads(p)['generation'] for p in live.values()))

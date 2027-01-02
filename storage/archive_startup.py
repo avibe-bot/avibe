@@ -82,13 +82,13 @@ def _daily_files(directory):
     return tuple(sorted(files))
 
 
-def _pending_generations(db):
+def _pending_generations(db, *, purged_only=False):
     """A committed purge may still need its original frames to unindex words."""
-    return {(sid, generation, digest) for key, sid, generation, digest in db.execute('''
-        SELECT key, json_extract(value_json,'$.session_id'), json_extract(value_json,'$.generation'),
-               json_extract(value_json,'$.bundle_sha256') FROM main.state_meta
+    rows = db.execute('''SELECT key, json_extract(value_json,'$.session_id'), json_extract(value_json,'$.generation'),
+               json_extract(value_json,'$.bundle_sha256'), json_extract(value_json,'$.purged') FROM main.state_meta
         WHERE key GLOB 'archive.gc:*' AND json_valid(value_json)''')
-        if isinstance(generation, str) and key == 'archive.gc:' + generation}
+    return {(sid, gen, digest) for key, sid, gen, digest, purged in rows
+            if isinstance(gen, str) and key == 'archive.gc:' + gen and (not purged_only or purged == 1)}
 
 
 def _prune_staged(staged, live, cancel_event, *, pending):
@@ -102,12 +102,11 @@ def _prune_staged(staged, live, cancel_event, *, pending):
         # Each SID has one generation, already matched by deep verification.
         # No trigger may suppress a deletion or modify a retained generation.
         archive._require(not cold.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' LIMIT 1").fetchone())
-        keep = set(live)
+        retained = set()
         if pending:
-            keep.update(sid for sid, gen, digest in cold.execute(
-                'SELECT session_id,generation,bundle_sha256 FROM archived_sessions')
-                if (sid, gen, digest) in pending)
-        ids = json.dumps(sorted(keep))
+            retained = pending.intersection(cold.execute(
+                'SELECT session_id,generation,bundle_sha256 FROM archived_sessions'))
+        ids = json.dumps(sorted(set(live) | {sid for sid, _, _ in retained}))
         cold.execute('PRAGMA secure_delete=ON')
         # The unpublished staging copy can be discarded on any interruption.
         cold.execute('PRAGMA journal_mode=OFF')
@@ -118,6 +117,7 @@ def _prune_staged(staged, live, cancel_event, *, pending):
     if changed:
         backups._fsync_file(staged)
         archive.verify_pointers(live, staged, deep=True, cancel_event=cancel_event)
+    return retained
 
 
 def _repair(db, path, directory, live, cancel_event, wait):

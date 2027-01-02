@@ -12,15 +12,32 @@ import sys
 import tempfile
 import time
 
-from storage import archive_backup, archive_startup, backups, session_archive as archive
+from storage import archive_backup, archive_startup, backups, payload_blobs, session_archive as archive
 from storage.archive_restore import (ArchiveMaintenanceError, _family, _file, _fingerprint, check_space,
                                      offline_pair, private_stage, registry_writer, rehearsal_registry, require_v1)
 from storage.archive_rows import KINDS, dependencies
 
 
-def _insert(db, kind, rows, rowids, *, shared=False):
-    # Identifiers come from the registry, never from JSON. A reused physical
-    # slot or receipt is a refusal, not permission to replace a newer row.
+def _slots(db, kind, rowids, relocated, strict):
+    # The caller holds BEGIN IMMEDIATE. If any slot has been reused, append
+    # this frame AND the rest of this table's stream after its high water mark.
+    # Returning to low free slots in a later frame would reverse history.
+    if kind not in relocated:
+        occupied = db.execute(f'''SELECT 1 FROM main.{kind}
+            WHERE rowid IN (SELECT value FROM json_each(?)) LIMIT 1''', (json.dumps(rowids),)).fetchone()
+        if not occupied:
+            return rowids
+        if strict:
+            raise ArchiveMaintenanceError('rowid_occupied')
+        relocated.add(kind)
+    high, = db.execute(f'SELECT max(rowid) FROM main.{kind}').fetchone()
+    if high + len(rowids) >= 2**63:
+        raise ArchiveMaintenanceError('rowid_occupied')
+    return list(range(high + 1, high + 1 + len(rowids)))
+
+
+def _insert(db, kind, rows, rowids, *, strict):
+    # Identifiers come from the registry, never from JSON.
     columns = [r[1] for r in db.execute(f'PRAGMA main.table_info({kind})')]
     names = ','.join('"' + name.replace('"', '""') + '"' for name in columns)
     values = []
@@ -28,10 +45,16 @@ def _insert(db, kind, rows, rowids, *, shared=False):
         archive._require(row.keys() == set(columns))
         values.append(tuple(row[c] for c in columns))
     params = ','.join('?' for _ in columns)
-    if shared:
+    if rowids is None:
         key = 'sha256' if kind == 'payload_blobs' else 'digest'
-        db.executemany(f'INSERT INTO main.{kind}({names}) VALUES({params}) ON CONFLICT({key}) DO NOTHING', values)
+        inserted = db.executemany(f'INSERT INTO main.{kind}({names}) VALUES({params}) ON CONFLICT({key}) DO NOTHING', values).rowcount
         actual = db.execute(f'SELECT {names} FROM main.{kind} WHERE {key}=?', (rows[0][key],)).fetchall()
+        if not strict and not inserted and kind == 'payload_blobs' and actual and actual != values:
+            # A newer event can have interned the same payload again with a
+            # different creation date. Never overwrite it or trust a key alone.
+            hot = dict(zip(columns, actual[0]))
+            payload_blobs._decode_blob(hot[key], hot['codec'], hot['raw_bytes'], hot['data'])
+            return
     else:
         db.executemany(f'INSERT INTO main.{kind}(rowid,{names}) VALUES(?,{params})',
                        ((rid, *cells) for rid, cells in zip(rowids, values)))
@@ -40,15 +63,17 @@ def _insert(db, kind, rows, rowids, *, shared=False):
     archive._require(actual == values)
 
 
-def _replay(db, cold, sid, pointer):
+def _replay(db, cold, sid, pointer, strict):
     counts = Counter()
+    relocated = set()
     with db:
         db.execute('BEGIN IMMEDIATE')
         archive._require(archive.pointers(db, [sid]) == {sid: pointer})
         for kind, rows, refs, rowids in archive.ordered_chunks(cold, sid, pointer):
             for table, dependency in dependencies(refs):
-                _insert(db, table, [dependency], None, shared=True)
-            _insert(db, kind, rows, rowids)
+                _insert(db, table, [dependency], None, strict=strict)
+            slots = _slots(db, kind, rowids, relocated, strict)
+            _insert(db, kind, rows, slots, strict=strict)
             counts[kind] += len(rows)
         data = json.loads(pointer)
         key = 'archive.gc:' + data['generation']
@@ -58,8 +83,8 @@ def _replay(db, cold, sid, pointer):
     return counts
 
 
-def rehydrate_all(*, db_path: Path | None = None) -> dict:
-    """Each owner commits all or nothing. An interruption resumes at its next live pointer."""
+def rehydrate_all(*, db_path: Path | None = None, strict_rowids: bool = False) -> dict:
+    """Resume at the next live owner. Only untouched-copy rehearsal requires physical slots."""
     counts = Counter({kind: 0 for kind in sorted(KINDS)})
     with offline_pair(db_path) as binding, registry_writer(binding) as db:
         path = archive.archive_path(binding.path)
@@ -74,7 +99,7 @@ def rehydrate_all(*, db_path: Path | None = None) -> dict:
                 for sid, pointer in live.items():
                     binding.check()
                     check_space(path.parent, 0)
-                    counts.update(_replay(db, cold, sid, pointer))
+                    counts.update(_replay(db, cold, sid, pointer, strict_rowids))
         archive_startup._drain(db, None)
         if archive.pointers(db) or archive_startup._pending(db):
             raise ArchiveMaintenanceError('archive_cleanup_pending')
