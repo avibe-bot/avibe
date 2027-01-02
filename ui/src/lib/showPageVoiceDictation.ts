@@ -62,7 +62,7 @@ type VoicePipeline = Pick<VoiceRecordingPipeline, 'abort' | 'finish' | 'start'> 
   enableProgressiveFallback?: (segmentMs?: number) => void;
 };
 type VoiceRealtime = Pick<VoiceRealtimeSession, 'abort' | 'finish' | 'sendPcm' | 'start'>
-  & Partial<Pick<VoiceRealtimeSession, 'timings' | 'streamCleanupMinChars'>>;
+  & Partial<Pick<VoiceRealtimeSession, 'timings' | 'streamCleanupMinChars' | 'cleanupOutcome'>>;
 type VoiceQueue = Pick<VoiceTranscriptionQueue, 'enqueue'>;
 
 export type VoiceDictationMetrics = {
@@ -574,6 +574,13 @@ export class ShowPageVoiceDictation {
       return null;
     }
     return this.realtime.streamCleanupMinChars?.() ?? null;
+  }
+
+  /** Cleanup outcome of the finalized take: `'success'` when realtime cleanup completed cleanly,
+   *  `'fallback'` when cleanup broke off or HTTP fallback delivered the transcript, or `null` if unknown. */
+  cleanupOutcome(): 'success' | 'fallback' | null {
+    if (!this.finalizedViaRealtime) return 'fallback';
+    return this.realtime?.cleanupOutcome?.() ?? null;
   }
 
   /** Realtime path and timing summary for hold-to-talk reliability telemetry. */
