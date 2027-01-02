@@ -4489,6 +4489,8 @@ async def test_observe_session_macos_reports_single_truth_without_driver_escalat
         "computer_use": "ready",
         "window_control_available": True,
         "whole_desktop_available": True,
+        "whole_desktop_observe_available": True,
+        "whole_desktop_input_available": True,
         "whole_desktop_switch": "on",
         "screen_unlocked": True,
         "permissions": {"accessibility": True, "screen_recording": True},
@@ -4509,17 +4511,34 @@ async def test_observe_session_macos_reports_single_truth_without_driver_escalat
     assert sc["missing"] == ["full_desktop_switch"]
     assert _LEGACY_SESSION_FIELDS.isdisjoint(sc)
 
-    # 3. Live driver health_report shows Screen Recording revoked.
+    # 3. Live driver health_report shows Screen Recording revoked (neither observe nor input).
     switch_on = True
     upstream.tcc_screen_recording = "fail"
     revoked_sr = await server.call_tool("get_session_state", {"session": "ses-mac"})
     sc = revoked_sr["structuredContent"]
     assert sc["window_control_available"] is False
     assert sc["whole_desktop_available"] is False
+    assert sc["whole_desktop_observe_available"] is False
+    assert sc["whole_desktop_input_available"] is False
     assert sc["permissions"] == {"accessibility": True, "screen_recording": False}
     assert sc["missing"] == ["screen_recording"]
 
+    # 3b. Live driver health_report shows Accessibility revoked while Screen Recording stays granted:
+    # viewing still works, but input/control does not; full readiness is False and Screen Recording is not blamed.
+    upstream.tcc_screen_recording = "pass"
+    upstream.tcc_accessibility = "fail"
+    revoked_ax = await server.call_tool("get_session_state", {"session": "ses-mac"})
+    sc = revoked_ax["structuredContent"]
+    assert sc["window_control_available"] is False
+    assert sc["whole_desktop_available"] is False
+    assert sc["whole_desktop_observe_available"] is True
+    assert sc["whole_desktop_input_available"] is False
+    assert sc["permissions"] == {"accessibility": False, "screen_recording": True}
+    assert sc["missing"] == ["accessibility"]
+    assert "observation is available, but desktop input is not available" in revoked_ax["content"][0]["text"]
+
     # 4. Screen locked on macOS blocks both observe session AND real whole-desktop calls.
+    upstream.tcc_accessibility = "pass"
     upstream.tcc_screen_recording = "pass"
     console = "locked"
     locked = await server.call_tool("get_session_state", {"session": "ses-mac"})
@@ -4590,6 +4609,8 @@ async def test_observe_session_windows_omits_permissions_and_reports_lock_elevat
         "computer_use": "ready",
         "window_control_available": True,
         "whole_desktop_available": True,
+        "whole_desktop_observe_available": True,
+        "whole_desktop_input_available": True,
         "whole_desktop_switch": "on",
         "screen_unlocked": True,
         "missing": [],

@@ -1519,12 +1519,18 @@ def _format_observe_session_summary(
     *,
     window_control_available: bool,
     whole_desktop_available: bool,
+    whole_desktop_observe_available: bool,
     missing: list[str],
 ) -> str:
     if whole_desktop_available:
         return "Whole desktop observation and input are available now."
     phrases = [_OBSERVE_SESSION_MISSING_LABELS.get(item, item) for item in missing]
     missing_text = "; ".join(phrases) if phrases else "unknown condition"
+    if whole_desktop_observe_available:
+        return (
+            "Whole desktop observation is available, but desktop input is not available. "
+            f"Missing: {missing_text}."
+        )
     if window_control_available:
         return (
             "Window control is available; whole desktop observation and input are not available. "
@@ -2309,12 +2315,24 @@ class ComputerUseServer:
 
         window_blockers = [item for item in missing if item not in _WHOLE_DESKTOP_ONLY_BLOCKERS]
         window_control_available = computer_use == "ready" and not window_blockers
-        whole_desktop_available = (
+        # On macOS, if the driver is running, switch is on, console is unlocked,
+        # and Screen Recording is granted while only Accessibility is missing,
+        # viewing the desktop still works even though desktop input does not.
+        observe_only_blockers = [item for item in missing if item != "accessibility"]
+        whole_desktop_observe_available = (
+            computer_use == "ready"
+            and switch_on
+            and desktop_tools_present
+            and not observe_only_blockers
+            and (is_windows or screen_recording is True)
+        )
+        whole_desktop_input_available = (
             window_control_available
             and switch_on
             and desktop_tools_present
             and not missing
         )
+        whole_desktop_available = whole_desktop_observe_available and whole_desktop_input_available
 
         payload: dict[str, Any] = {
             "session": session,
@@ -2322,6 +2340,8 @@ class ComputerUseServer:
             "computer_use": computer_use,
             "window_control_available": window_control_available,
             "whole_desktop_available": whole_desktop_available,
+            "whole_desktop_observe_available": whole_desktop_observe_available,
+            "whole_desktop_input_available": whole_desktop_input_available,
             "whole_desktop_switch": whole_desktop_switch,
             "screen_unlocked": screen_unlocked,
             "missing": missing,
@@ -2334,6 +2354,7 @@ class ComputerUseServer:
         summary = _format_observe_session_summary(
             window_control_available=window_control_available,
             whole_desktop_available=whole_desktop_available,
+            whole_desktop_observe_available=whole_desktop_observe_available,
             missing=missing,
         )
         return {

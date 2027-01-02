@@ -1122,6 +1122,8 @@ async def test_session_commands_bind_only_public_settings_to_the_admitted_sessio
                     "computer_use": "ready",
                     "window_control_available": True,
                     "whole_desktop_available": True,
+                    "whole_desktop_observe_available": True,
+                    "whole_desktop_input_available": True,
                     "whole_desktop_switch": "on",
                     "screen_unlocked": True,
                     "permissions": {
