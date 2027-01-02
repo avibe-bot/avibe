@@ -4556,6 +4556,7 @@
     }
   },
   "errors": {
+    "database_busy": "Avibe 的数据库忙了太久，这一步停下了。",
     "sandbox_integrity_failed": "无法验证受保护保险库的安全代码，已阻止打开。请检查网络并更新 Avibe 后重试，不要绕过验证或重新创建通行密钥。",
     "sandbox_unreachable": "网络太慢，安全代码没有加载完。",
     "sandbox_offline": "这台设备没有联网，安全代码无法加载。联网后再重试。",
