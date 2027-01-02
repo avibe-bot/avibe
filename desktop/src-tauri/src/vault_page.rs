@@ -630,17 +630,22 @@ unsafe extern "C-unwind" fn did_receive_challenge(
     answer_challenge(challenge, done);
 }
 
-/// Accepts the certificate this app made for the host, refuses every other for
-/// it, and leaves everything else to WebKit, as if nobody had been asked.
+/// Accepts the certificate this app made for the host and refuses every other
+/// for it. A certificate of any other host is checked as usual, and whatever
+/// else WebKit asks is answered as if this app had no answer.
 pub(crate) fn answer_challenge(challenge: &NSURLAuthenticationChallenge, done: &Completion) {
     let space = challenge.protectionSpace();
     // SAFETY: A constant of Foundation.
     let about_trust = *space.authenticationMethod() == *unsafe { NSURLAuthenticationMethodServerTrust };
-    if !about_trust || !space.host().to_string().eq_ignore_ascii_case(HOST) {
-        done.call((
-            NSURLSessionAuthChallengeDisposition::RejectProtectionSpace,
-            std::ptr::null_mut(),
-        ));
+    let elsewhere = if !about_trust {
+        Some(NSURLSessionAuthChallengeDisposition::RejectProtectionSpace)
+    } else if !space.host().to_string().eq_ignore_ascii_case(HOST) {
+        Some(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling)
+    } else {
+        None
+    };
+    if let Some(answer) = elsewhere {
+        done.call((answer, std::ptr::null_mut()));
         return;
     }
     // SAFETY: The space is about a server's trust, so it has one, which lives

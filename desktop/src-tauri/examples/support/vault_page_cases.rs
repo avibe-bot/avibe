@@ -779,6 +779,9 @@ impl Cases {
 
         assert_eq!(answers(page), "200", "this case needs the real host");
         self.other_window("real");
+        // Any other host is as it was.
+        let other = "return fetch('https://avibe.bot/', { mode: 'no-cors', cache: 'no-store' }).then(() => true, (e) => String(e))";
+        assert_eq!(self.ask("another host", other), json!(true));
         assert!(self
             .ask("the real certificate", &format!("return read({page:?})"))
             .is_string());
