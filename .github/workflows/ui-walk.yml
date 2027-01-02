@@ -1,4 +1,4 @@
-name: "UI walk, case i, rc9 beside the pages of master"
+name: "UI walk, pictures of a chat with the connection away"
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -16,14 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: rc9-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'i', hold_engine: '0', pages: wheel }
-          - { label: master-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'i', hold_engine: '0', pages: master }
-          - { label: rc9-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'i', hold_engine: '0', pages: wheel }
-          - { label: master-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'i', hold_engine: '0', pages: master }
-          - { label: rc9-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'i', hold_engine: '0', pages: wheel }
-          - { label: master-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'i', hold_engine: '0', pages: master }
-          - { label: rc9-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'i', hold_engine: '0', pages: wheel }
-          - { label: master-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'i', hold_engine: '0', pages: master }
+          - { label: rc9-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'p', hold_engine: '0', pages: wheel }
+          - { label: rc9-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'p', hold_engine: '0', pages: wheel }
+          - { label: rc9-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'p', hold_engine: '0', pages: wheel }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0

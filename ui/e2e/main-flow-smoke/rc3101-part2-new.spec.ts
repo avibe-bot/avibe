@@ -1528,4 +1528,47 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await ctx.close().catch(() => {});
     }
   });
+
+  // ==========================================================================
+  // PICTURES p: what an open chat says while the connection is away (for a question, not in the walk)
+  // ==========================================================================
+  test('p: an open chat with the connection away, and the notice of a chat opened meanwhile', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('p'), 'P2_ONLY excludes p');
+    test.setTimeout(180_000);
+    const ctx = await makeContext(browser, device, { theme: 'light', engine });
+    const page = await ctx.newPage();
+    const chat = `/chat/${ready.seed.ordinary_chat_id}`;
+    const seen: { at: string; notice: string | null; status: string | null; typing: boolean }[] = [];
+    const look = async (at: string) => {
+      seen.push({ at, ...(await page.evaluate(() => ({
+        notice: [...document.querySelectorAll('main [role="status"], main [role="alert"]')].map((e) => (e as HTMLElement).innerText.trim()).filter(Boolean).join(' | ') || null,
+        status: (document.querySelector('[data-sidebar-status-row]') as HTMLElement | null)?.innerText ?? null,
+        typing: Boolean(document.querySelector('[contenteditable="true"]')),
+      }))) });
+    };
+    const go = (to: string) => page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, to);
+    try {
+      await page.goto(`${ready.base_url}${chat}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await expect(page.getByText('P2_SEED_ANSWER').first()).toBeVisible({ timeout: 20_000 });
+      await go('/inbox');
+      await page.waitForTimeout(1_500);
+      await go(chat);
+      await page.waitForTimeout(6_000); // what the device saves of it
+      await look('connected');
+      await ctx.setOffline(true);
+      for (const s of [5, 15, 45]) { await page.waitForTimeout((s === 5 ? 5 : s === 15 ? 10 : 30) * 1_000); await look(`away ${s} s`); }
+      await shot(page, outDir, 'p1-open-chat-away-45s');
+      await go('/inbox');
+      await page.waitForTimeout(1_500);
+      await go(chat);
+      await page.waitForTimeout(4_000);
+      await look('opened while away');
+      await shot(page, outDir, 'p2-opened-while-away');
+      await ctx.setOffline(false);
+      for (let k = 0; k < 20; k += 1) { await page.waitForTimeout(1_000); if (k % 4 === 3) await look(`back ${k + 1} s`); }
+    } finally {
+      await writeCaseReport(outDir, 'p', { case: 'p', ok: true, seen });
+      await ctx.close().catch(() => {});
+    }
+  });
 });
