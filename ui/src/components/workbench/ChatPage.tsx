@@ -152,7 +152,7 @@ import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
-import { claimUnacknowledgedSends, forgetUnacknowledgedSend, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
+import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
 import { useKeptVoiceTakes } from '../voice/useKeptVoiceTakes';
@@ -2827,12 +2827,16 @@ export const ChatPage: React.FC = () => {
     })();
   }, [sessionId, hydratedTranscriptSessionId, canSend, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api, setDraftQuote]);
 
+  // Which stay in which chat this is: a send whose stay is over has lost the input box it came from.
+  const stayRef = useRef(0);
+  useLayoutEffect(() => () => { stayRef.current += 1; }, [sessionId]);
+
   // One refused while he was typing the next: whichever page has the chat open now looks again,
   // also when he left it and came back before the answer.
   useEffect(() => {
+    if (!sessionId) return undefined;
     let timer: number | undefined;
-    const stop = onSendReleased((released) => {
-      if (released !== sessionId) return;
+    const stop = onSendReleased(sessionId, () => {
       const look = () => {
         window.clearTimeout(timer);
         const pass = restorePassRef.current;
@@ -4064,10 +4068,13 @@ export const ChatPage: React.FC = () => {
       // He has begun another message since: the refused one stays on the device, and the check for unsent ones
       // puts it under his new words. Asked before the draft is recovered, which writes the same place.
       let kept = false;
-      // The box was emptied before this send, so what the draft holds now was begun since.
+      // The box was emptied before this send, so what the draft holds now was begun since. And he may have left the
+      // chat and be in it again: its box is another one then, and has nothing of this message.
+      const stay = stayRef.current;
       const keepUnderNewWords = () => {
         const begun = (api.getCachedSessionDraft(sessionId) ?? '').trim();
-        if (!keepUntilAnswered || !begun || begun === text.trim()) return;
+        const wanted = begun ? begun !== text.trim() : stay !== stayRef.current && isChatOpen(sessionId);
+        if (!keepUntilAnswered || !wanted) return;
         kept = releaseSend(sessionId, clientId);
       };
       try {
