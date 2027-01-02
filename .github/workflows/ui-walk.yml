@@ -1,4 +1,4 @@
-name: 3.3.1rc8 UI walk, c and h red on purpose
+name: rc8 UI walk with the pages of master
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -37,6 +37,16 @@ jobs:
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 3105dd546f027e66ee9dd15209df54f33c6eb2f2
+          path: master-pages
+      - name: The pages of master over the wheel's
+        run: |
+          set -euo pipefail
+          cd master-pages/ui && npm ci --no-audit --no-fund && npm run build
+          D="$(cd /tmp && "$AVIBE_RC9_PYTHON" -c 'import vibe,os;print(os.path.dirname(vibe.__file__))')/ui/dist"
+          test -f "$D/index.html"; rm -rf "$D"; cp -R dist "$D"; grep -rl "data-voice-unsent" "$D/assets" | head -2
       - name: Playwright
         working-directory: ui
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}
