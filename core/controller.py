@@ -283,14 +283,15 @@ def _remove_retired_memory_runtime(cancel: threading.Event) -> None:
 
 
 def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] = frozenset()) -> bool:
-    """Run one bounded off-loop retention pass for ``agent_core/jobs`` and ``agent_core/prompts``.
+    """Run one bounded off-loop retention pass for ``agent_core/jobs``, ``agent_core/prompts``, and ``watch-cursors``.
 
-    Returns ``True`` when either store reports remaining backlog so the caller can
+    Returns ``True`` when any store reports remaining backlog so the caller can
     drain smoothly on the shorter backlog cadence without spiking disk I/O.
     """
     from sqlalchemy import select
 
     from core.agent_core.tools.jobs import call_instance, prune_finished_jobs
+    from core.watch_cursor_retention import collect_referenced_watch_cursors, prune_watch_cursors
     from modules.agents.vibey.prompt_snapshot import prune_prompt_snapshots
     from storage.agent_transcript import has_call_instance_result
     from storage.background import SQLiteBackgroundTaskStore
@@ -299,9 +300,11 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
     state_dir = paths.get_state_dir()
     jobs_dir = state_dir / "agent_core" / "jobs"
     prompts_dir = state_dir / "agent_core" / "prompts"
+    cursors_dir = state_dir / "watch-cursors"
     has_jobs = jobs_dir.is_dir() and not jobs_dir.is_symlink()
     has_prompts = prompts_dir.is_dir() and not prompts_dir.is_symlink()
-    if not has_jobs and not has_prompts:
+    has_cursors = cursors_dir.is_dir() and not cursors_dir.is_symlink()
+    if not has_jobs and not has_prompts and not has_cursors:
         return False
 
     db_path = paths.get_sqlite_state_path()
@@ -400,6 +403,38 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
                     )
             except Exception:
                 logger.warning("Agent-core prompt retention pass failed; preserving snapshots", exc_info=True)
+
+    if has_cursors:
+        referenced_cursors: frozenset[str] = frozenset()
+        cursors_safe = True
+        try:
+            with track_read_op("controller_watch_cursor_pruning"), engine.connect() as conn:
+                referenced_cursors = collect_referenced_watch_cursors(conn)
+        except Exception:
+            logger.warning("Watch-cursor retention skipped: could not query active definitions", exc_info=True)
+            cursors_safe = False
+        if cursors_safe:
+            try:
+                cursor_stats = prune_watch_cursors(
+                    cursors_dir,
+                    referenced_names=referenced_cursors,
+                )
+                has_more = has_more or cursor_stats.has_more
+                if cursor_stats.deleted or cursor_stats.has_more:
+                    logger.info(
+                        "Watch-cursor retention pass scanned=%d deleted=%d bytes_reclaimed=%d "
+                        "skipped_referenced=%d skipped_recent=%d skipped_locked=%d skipped_invalid=%d has_more=%s",
+                        cursor_stats.scanned,
+                        cursor_stats.deleted,
+                        cursor_stats.bytes_reclaimed,
+                        cursor_stats.skipped_referenced,
+                        cursor_stats.skipped_recent,
+                        cursor_stats.skipped_locked,
+                        cursor_stats.skipped_invalid,
+                        cursor_stats.has_more,
+                    )
+            except Exception:
+                logger.warning("Watch-cursor retention pass failed; preserving cursors", exc_info=True)
 
     return has_more
 
