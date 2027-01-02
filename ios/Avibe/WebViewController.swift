@@ -374,6 +374,7 @@ final class WebViewFactory {
         ObjectIdentifier: KeyboardViewportLayoutController
     ] = [:]
     let selectionTouchForwarder: SelectionEndGuard.TouchForwarder
+    private let onComposerBottomInset: (@MainActor (WKWebView, ComposerBottomInset.Update) -> Void)?
     private lazy var nativeConfiguration = NativeBridgeConfiguration.make(
         instanceOrigin: instanceOrigin,
         websiteDataStore: websiteDataStore,
@@ -454,6 +455,9 @@ final class WebViewFactory {
         deviceLinkEnabled: deviceLinkEnabled,
         onSelectionFollow: { [weak self] webView, seq, mode in
             self?.selectionTouchForwarder.follow(seq: seq, mode: mode, in: webView)
+        },
+        onComposerBottomInset: { [weak self] webView, update in
+            self?.onComposerBottomInset?(webView, update)
         }
     )
 
@@ -500,7 +504,8 @@ final class WebViewFactory {
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         pushCoordinator: NativePushCoordinator? = nil,
-        selectionTouchForwarder: SelectionEndGuard.TouchForwarder? = nil
+        selectionTouchForwarder: SelectionEndGuard.TouchForwarder? = nil,
+        onComposerBottomInset: (@MainActor (WKWebView, ComposerBottomInset.Update) -> Void)? = nil
     ) {
         self.instanceOrigin = instanceOrigin
         self.websiteDataStore = websiteDataStore
@@ -534,6 +539,7 @@ final class WebViewFactory {
         self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
         self.selectionTouchForwarder = selectionTouchForwarder ?? SelectionEndGuard.TouchForwarder()
+        self.onComposerBottomInset = onComposerBottomInset
     }
 
     func makeWebView<Delegate: WKNavigationDelegate & WKUIDelegate>(
@@ -716,6 +722,12 @@ final class WebViewController: UIViewController {
     /// A page shown from the cache reached its instance.
     private let cachedPageConnected: () -> Void
     private let cachedPageKeepsShell: () -> Void
+    private let composerBottomInsetChanged: (CGFloat) -> Void
+    private var observesComposerBottomInset = false
+    private var lastComposerMeasurement: ComposerBottomInset.Measurement?
+    private var lastPublishedComposerBottomPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
+    private var pendingComposerBottomPadding: CGFloat?
+    private var composerBottomPaddingDeliveryScheduled = false
     /// The page shown from the cache is uncovered (it keeps its shell while
     /// the instance cannot be reached): a live navigation from it leaves it
     /// only once a document replaces it.
@@ -1100,7 +1112,10 @@ final class WebViewController: UIViewController {
                 return self.deviceLinkAdmission(origin)
             },
             deviceLinkEnabled: deviceLinkEnabled,
-            pushCoordinator: pushCoordinator
+            pushCoordinator: pushCoordinator,
+            onComposerBottomInset: { [weak self] sourceWebView, update in
+                self?.handleComposerBottomInset(update, from: sourceWebView)
+            }
         )
         retainedWebViewFactory = factory
         return factory
@@ -1276,6 +1291,7 @@ final class WebViewController: UIViewController {
         startURL: @escaping () -> URL? = { nil },
         cachedPageConnected: @escaping () -> Void = {},
         cachedPageKeepsShell: @escaping () -> Void = {},
+        composerBottomInsetChanged: @escaping (CGFloat) -> Void = { _ in },
         didStartLoading: @escaping () -> Void,
         didFinishLoading: @escaping () -> Void,
         didFailLoading: @escaping () -> Void
@@ -1326,6 +1342,7 @@ final class WebViewController: UIViewController {
         self.startURL = startURL
         self.cachedPageConnected = cachedPageConnected
         self.cachedPageKeepsShell = cachedPageKeepsShell
+        self.composerBottomInsetChanged = composerBottomInsetChanged
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -1404,11 +1421,13 @@ final class WebViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         retainedWebViewFactory?.refreshKeyboardViewportLayouts()
+        refreshComposerBottomInset(triggerJS: true)
     }
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         retainedWebViewFactory?.refreshKeyboardViewportLayouts()
+        refreshComposerBottomInset(triggerJS: true)
     }
 
     override func willMove(toParent parent: UIViewController?) {
@@ -1446,6 +1465,112 @@ final class WebViewController: UIViewController {
     @objc
     private func resetOuterScrollPosition() {
         retainedWebViewFactory?.resetLockedContentOffsetsForKeyboardChange()
+        refreshComposerBottomInset(triggerJS: true)
+    }
+
+    func setObservesComposerBottomInset(_ observes: Bool) {
+        guard observes != observesComposerBottomInset else { return }
+        observesComposerBottomInset = observes
+        guard !isInvalidatedForAccountTransition else { return }
+        if observes {
+            if let webView = retainedWebView {
+                startComposerBottomInsetObserver(in: webView)
+            }
+        } else {
+            if let webView = retainedWebView {
+                webView.evaluateJavaScript(
+                    ComposerBottomInset.stopScript,
+                    in: nil,
+                    in: ComposerBottomInset.contentWorld
+                ) { _ in }
+            }
+            resetComposerBottomInset()
+        }
+    }
+
+    private func startComposerBottomInsetObserver(in webView: WKWebView) {
+        guard observesComposerBottomInset, !isInvalidatedForAccountTransition else { return }
+        webView.evaluateJavaScript(
+            ComposerBottomInset.startScript,
+            in: nil,
+            in: ComposerBottomInset.contentWorld
+        ) { _ in }
+    }
+
+    private func handleComposerBottomInset(
+        _ update: ComposerBottomInset.Update,
+        from webView: WKWebView
+    ) {
+        guard
+            observesComposerBottomInset,
+            acceptsRuntimeCallback(from: webView),
+            isPrimaryWebView(webView)
+        else {
+            return
+        }
+        switch update {
+        case .composer(let measurement):
+            lastComposerMeasurement = measurement
+        case .absent:
+            lastComposerMeasurement = nil
+        }
+        publishResolvedComposerBottomInset(for: webView)
+    }
+
+    private func refreshComposerBottomInset(triggerJS: Bool) {
+        guard observesComposerBottomInset, !isInvalidatedForAccountTransition, let webView = retainedWebView else {
+            return
+        }
+        publishResolvedComposerBottomInset(for: webView)
+        if triggerJS {
+            webView.evaluateJavaScript(
+                ComposerBottomInset.measureScript,
+                in: nil,
+                in: ComposerBottomInset.contentWorld
+            ) { _ in }
+        }
+    }
+
+    private func publishResolvedComposerBottomInset(for webView: WKWebView) {
+        let currentPadding = pendingComposerBottomPadding ?? lastPublishedComposerBottomPadding
+        let next = ComposerBottomInset.resolvedBottomPadding(
+            measurement: lastComposerMeasurement,
+            webViewBoundsHeight: webView.bounds.height,
+            webViewSafeAreaBottom: webView.safeAreaInsets.bottom,
+            previousPadding: currentPadding
+        )
+        publishComposerBottomPadding(next)
+    }
+
+    private func resetComposerBottomInset() {
+        lastComposerMeasurement = nil
+        publishComposerBottomPadding(ComposerBottomInset.fallbackBottomPadding)
+    }
+
+    private func publishComposerBottomPadding(_ padding: CGFloat) {
+        let currentPadding = pendingComposerBottomPadding ?? lastPublishedComposerBottomPadding
+        guard abs(padding - currentPadding) > 0.5 else { return }
+        pendingComposerBottomPadding = padding
+        guard !composerBottomPaddingDeliveryScheduled else { return }
+        composerBottomPaddingDeliveryScheduled = true
+        // Defer out of SwiftUI's `updateUIViewController` / UIKit's
+        // `viewDidLayoutSubviews` pass so `@State` is never mutated
+        // synchronously during a view update.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.composerBottomPaddingDeliveryScheduled = false
+            guard
+                !self.isInvalidatedForAccountTransition,
+                let next = self.pendingComposerBottomPadding
+            else {
+                self.pendingComposerBottomPadding = nil
+                return
+            }
+            self.pendingComposerBottomPadding = nil
+            guard abs(next - self.lastPublishedComposerBottomPadding) > 0.5 else { return }
+            self.lastPublishedComposerBottomPadding = next
+            self.composerBottomInsetChanged(next)
+        }
     }
 
     @discardableResult
@@ -3456,6 +3581,7 @@ extension WebViewController: WKNavigationDelegate {
         NativeHoldCapture.shared.stop(webView: webView)
         retainedWebViewFactory?.resetForNavigationCommit(in: webView)
         if isPrimaryWebView(webView) {
+            resetComposerBottomInset()
             attachmentDocument &+= 1
             for task in attachmentObservers.values { task.cancel() }
             attachmentObservers.removeAll()
@@ -3546,6 +3672,9 @@ extension WebViewController: WKNavigationDelegate {
         if fromCache {
             probeCachedPage()
         }
+        if observesComposerBottomInset {
+            startComposerBottomInsetObserver(in: webView)
+        }
         didFinishLoading()
     }
 
@@ -3618,6 +3747,7 @@ extension WebViewController: WKNavigationDelegate {
         retainedWebViewFactory?.selectionTouchForwarder.reset(for: webView)
         cancelPendingDialogs(for: webView)
         if isPrimaryWebView(webView) {
+            resetComposerBottomInset()
             primaryDocumentVerifiedEpoch = nil
             cachedPageMatchEpoch = nil
             guard !primaryWebContentTerminationHandled else {

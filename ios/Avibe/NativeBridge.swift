@@ -602,7 +602,8 @@ enum NativeBridgeConfiguration {
         },
         deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
-        onSelectionFollow: (@MainActor (WKWebView, Int, SelectionEndGuard.FollowMode) -> Void)? = nil
+        onSelectionFollow: (@MainActor (WKWebView, Int, SelectionEndGuard.FollowMode) -> Void)? = nil,
+        onComposerBottomInset: (@MainActor (WKWebView, ComposerBottomInset.Update) -> Void)? = nil
     ) -> WKWebViewConfiguration {
         // `direct` exists only with a provider: a shell with no direct
         // transport neither advertises it nor answers `direct.status`.
@@ -685,6 +686,13 @@ enum NativeBridgeConfiguration {
                 SelectionEndGuard.FollowHandler(instanceOrigin: instanceOrigin, onFollow: onSelectionFollow),
                 contentWorld: SelectionEndGuard.contentWorld,
                 name: SelectionEndGuard.followMessageHandlerName
+            )
+        }
+        if let onComposerBottomInset {
+            controller.add(
+                ComposerBottomInset.MessageHandler(instanceOrigin: instanceOrigin, onUpdate: onComposerBottomInset),
+                contentWorld: ComposerBottomInset.contentWorld,
+                name: ComposerBottomInset.messageHandlerName
             )
         }
         configuration.userContentController = controller
