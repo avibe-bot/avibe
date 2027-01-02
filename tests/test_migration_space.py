@@ -430,6 +430,7 @@ def test_non_epoch3_clone_first_migration_succeeds_below_full_copy_reserve(tmp_p
 
 def test_non_epoch3_clone_fallback_refuses_without_omitting_backup_or_running_ddl(tmp_path, monkeypatch):
     import errno
+    from storage import daily_backup
 
     db = tmp_path / "state" / "vibe.sqlite"
     migrations.run_migrations(db, revision="20261112_0087")
@@ -445,6 +446,7 @@ def test_non_epoch3_clone_fallback_refuses_without_omitting_backup_or_running_dd
         raise OSError(errno.ENOTSUP, "fixture clone unsupported at runtime")
 
     monkeypatch.setattr(backups, "_clone_file", fail_enotsup)
+    monkeypatch.setattr(daily_backup, "_clone_file", fail_enotsup)
     monkeypatch.setattr(migrations.command, "upgrade", lambda *a, **kw: pytest.fail("DDL ran without backup"))
 
     with pytest.raises(space.InsufficientMigrationSpaceError) as exc_info:
@@ -462,6 +464,7 @@ def test_non_epoch3_clone_fallback_refuses_without_omitting_backup_or_running_dd
 
 def test_linux_btrfs_nocow_einval_falls_back_to_online_copy_when_space_fits(tmp_path, monkeypatch):
     import errno
+    from storage import daily_backup
 
     db = tmp_path / "state" / "vibe.sqlite"
     migrations.run_migrations(db, revision="20261112_0087")
@@ -475,12 +478,75 @@ def test_linux_btrfs_nocow_einval_falls_back_to_online_copy_when_space_fits(tmp_
         raise OSError(errno.EINVAL, "Btrfs NODATASUM mismatch")
 
     monkeypatch.setattr(backups, "_clone_file", fail_einval)
+    monkeypatch.setattr(daily_backup, "_clone_file", fail_einval)
 
     result = migrations.run_migrations(db, revision="20261112_0088")
     assert result.backup_omitted is False
     manifests = list((db.parent / "backups").glob("*/manifest.json"))
     assert len(manifests) == 1
     assert json.loads(manifests[0].read_text())["copy_method"] == "sqlite_online_backup"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0088",)
+
+
+@pytest.mark.parametrize("kind", ["idle", "reading"])
+def test_clone_first_migrates_beside_open_external_reader_and_captures_wal(tmp_path, monkeypatch, kind):
+    import shutil
+    from storage import daily_backup
+
+    db = tmp_path / "state" / "vibe.sqlite"
+    migrations.run_migrations(db, revision="20261112_0087")
+    keeper = sqlite3.connect(db)
+    try:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES ('wal-only','\"present\"','now')")
+        keeper.commit()
+        assert Path(str(db) + "-wal").stat().st_size > 0
+
+        full_plan = space.plan_space(db, migration=True, clone_backed=False)
+        clone_plan = space.plan_space(db, migration=True, clone_backed=True)
+        assert clone_plan.required_bytes < full_plan.required_bytes
+        free(monkeypatch, clone_plan.required_bytes)
+        monkeypatch.setattr(backups.sys, "platform", "darwin")
+        monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
+        monkeypatch.setattr(backups, "_clone_file", shutil.copyfile)
+        monkeypatch.setattr(daily_backup, "_clone_file", shutil.copyfile)
+
+        hold_script = (
+            "import sqlite3, sys, time\n"
+            "c = sqlite3.connect('file:%s?mode=ro' % sys.argv[1], uri=True)\n"
+            "if sys.argv[2] == 'reading':\n"
+            "    c.isolation_level = None\n"
+            "    c.execute('BEGIN')\n"
+            "c.execute('SELECT count(*) FROM alembic_version').fetchall()\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", hold_script, str(db), kind],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert child.stdout is not None and child.stdout.readline() == "ready\n"
+            result = migrations.run_migrations(db, revision="20261112_0088")
+            assert result.backup_omitted is False
+        finally:
+            child.kill()
+            child.wait()
+    finally:
+        keeper.close()
+
+    manifests = list((db.parent / "backups").glob("*/manifest.json"))
+    assert len(manifests) == 1
+    assert json.loads(manifests[0].read_text())["copy_method"] == "filesystem_clone"
+    backup_db = manifests[0].parent / "vibe.sqlite"
+    assert sorted(p.name for p in manifests[0].parent.iterdir()) == ["manifest.json", "vibe.sqlite"]
+    with closing(sqlite3.connect(f"file:{backup_db}?mode=ro", uri=True)) as bconn:
+        assert bconn.execute("SELECT value_json FROM state_meta WHERE key='wal-only'").fetchone() == ('"present"',)
+        assert bconn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0087",)
+        assert bconn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0088",)
 

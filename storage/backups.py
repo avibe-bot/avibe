@@ -937,6 +937,23 @@ def _try_clone_sqlite_snapshot(
         return False
 
 
+def _clone_beside_open_connections(source_path: Path, destination_path: Path) -> bool:
+    """The day's-copy way: another process may keep the database open, only writers wait."""
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return False
+    from storage.daily_backup import DailyBackupError, clone_live_database
+
+    staged = destination_path.with_name(f".{destination_path.name}.partial")
+    try:
+        clone_live_database(source_path, destination_path)
+    except (DailyBackupError, OSError, AttributeError, subprocess.SubprocessError) as exc:
+        for leftover in (destination_path, staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
+            leftover.unlink(missing_ok=True)
+        logger.debug("SQLite snapshot clone beside open connections unavailable: %s", exc)
+        return False
+    return True
+
+
 class BackupCopySpaceUnavailableError(RuntimeError):
     """Clone was unavailable and a full copy failed capacity admission.
 
@@ -1060,6 +1077,10 @@ def _create_sqlite_migration_backup_locked(
         cloned = _try_clone_sqlite_snapshot(source_path, temp_db, **options)
         if binding is not None:
             binding.check()
+        if clone_first and not cloned and fallback_migration_space:
+            cloned = _clone_beside_open_connections(source_path, temp_db)
+            if binding is not None:
+                binding.check()
         if clone_first and not cloned:
             try:
                 plan_space(
