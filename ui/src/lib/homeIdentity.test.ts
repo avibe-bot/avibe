@@ -2495,6 +2495,8 @@ describe('home + person identity contract', () => {
     const persistence = new docA.draftPersistence.SessionDraftPersistence(
       new docA.draftCache.SessionDraftLocalCache(window.localStorage),
     );
+    persistence.cache('ses_mismatch_v2', 'alice private');
+    // Second coalesced keystroke before /api/session answers must preserve Alice's provisional ownership.
     persistence.cache('ses_mismatch_v2', 'alice private words');
 
     // First live /api/session confirms Bob instead of Alice.

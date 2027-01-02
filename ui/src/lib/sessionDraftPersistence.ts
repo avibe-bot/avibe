@@ -241,6 +241,7 @@ export class SessionDraftPersistence {
         serverEpoch: current.serverEpoch,
         origin: current.origin,
         ...(current.pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
+        ...(current.provisionalPrincipal !== undefined ? { provisionalPrincipal: current.provisionalPrincipal } : {}),
       };
       this.entries.set(sessionId, nextEntry);
       if (!text || resolvesConflict) {
