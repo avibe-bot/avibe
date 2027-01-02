@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   scheduleUpgradeReload,
+  UPGRADE_RELOAD_ANSWER_MS,
   UPGRADE_RELOAD_DELAY_MS,
+  UPGRADE_RELOAD_LOOK_MS,
   UPGRADE_RELOAD_MIGRATING_RECHECK_MS,
 } from './upgradeReload';
 
@@ -90,5 +92,72 @@ describe('scheduleUpgradeReload', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('when it can ask which version answers', () => {
+    /** Answers by the second: a version, null for an answer that names none, undefined for no answer. */
+    async function run(answers: (string | null | undefined)[], seconds: number, isMigrating?: (second: number) => boolean) {
+      vi.useFakeTimers();
+      const began = Date.now();
+      const second = () => Math.round((Date.now() - began) / 1000);
+      let reloadedAt: number | null = null;
+      const answering = vi.fn(async () => {
+        const answer = answers[Math.min(second(), answers.length - 1)];
+        if (answer === undefined) throw new TypeError('no answer');
+        return answer;
+      });
+      try {
+        scheduleUpgradeReload(() => { reloadedAt ??= second(); }, undefined, {
+          answering, from: '3.3.0', isMigrating: isMigrating && (() => isMigrating(second())),
+        });
+        await vi.advanceTimersByTimeAsync(seconds * 1000);
+        return { reloadedAt, asked: answering.mock.calls.length };
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    const old = '3.3.0';
+
+    it('reloads the moment the new version answers', async () => {
+      expect(await run([old, old, old, undefined, undefined, '3.3.1'], 20)).toEqual({ reloadedAt: 5, asked: 5 });
+    });
+
+    it('reloads when the same version is back after a moment without an answer', async () => {
+      expect((await run([old, old, undefined, undefined, old], 20)).reloadedAt).toBe(4);
+    });
+
+    it('takes a refusal after that moment for an answer', async () => {
+      expect((await run([old, undefined, null], 20)).reloadedAt).toBe(2);
+    });
+
+    it('never reloads while nothing answers, however long that takes', async () => {
+      expect((await run([old, ...Array<undefined>(89).fill(undefined), '3.3.1'], 120)).reloadedAt).toBe(90);
+    });
+
+    it('goes on looking when a read hangs', async () => {
+      vi.useFakeTimers();
+      const reload = vi.fn();
+      const answering = vi.fn<() => Promise<string>>().mockReturnValueOnce(new Promise(() => undefined)).mockResolvedValue(old);
+      try {
+        scheduleUpgradeReload(reload, undefined, { answering, from: old });
+        await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_LOOK_MS + UPGRADE_RELOAD_ANSWER_MS);
+        expect(reload).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_LOOK_MS);
+        expect(reload).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('still reloads after 30 seconds when no sign of a restart was seen', async () => {
+      expect((await run([old], 40)).reloadedAt).toBe(30);
+      expect((await run([null], 40)).reloadedAt).toBe(30);
+    });
+
+    it('asks nothing while the database is migrated, and reloads once that is over', async () => {
+      const { reloadedAt } = await run([old], 120, (second) => second >= 3 && second < 60);
+      expect(reloadedAt).toBeGreaterThanOrEqual(60);
+      expect(reloadedAt).toBeLessThanOrEqual(62);
+    });
   });
 });

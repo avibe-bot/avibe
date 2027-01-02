@@ -21,6 +21,7 @@ import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json
 import windowsPipFixture from './update/__fixtures__/windows_pip_self_update.json';
 import type { DesktopRemoteUpdateResult, ProgramUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
 import { ApiError } from '../lib/apiClient/transport';
+import { scheduleUpgradeReload } from '../lib/upgradeReload';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
   DESKTOP_UPDATE_STATE_EVENT,
@@ -75,6 +76,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // A page looks for its Avibe after a restart until it reloads; a test ends before that.
+  scheduleUpgradeReload(() => undefined)();
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   vi.useRealTimers();
   cleanup();
@@ -2282,6 +2285,36 @@ describe('Windows pip self-update block contract', () => {
         async () => ({ ok: false, code: 'restart_pending', message: 'x', output: null, restarting: false }),
       );
       expect(result).toEqual({ seenFailed: false, stillFailed: false, reloaded: true });
+    });
+
+    it('reloads as soon as the new version answers after an accepted update, and not into a restart', async () => {
+      await import('./update/UpdatePanel');
+      vi.useFakeTimers();
+      const reload = vi.fn();
+      const origLocation = window.location;
+      Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+      try {
+        let answers: () => Promise<unknown> = () => Promise.resolve(base);
+        api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+        api.getVersion.mockReset().mockImplementation((() => answers()) as never);
+        api.doUpgrade.mockResolvedValueOnce({ ok: true, message: 'x', output: null, restarting: true });
+        render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+        const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        await pass(0);
+        fireEvent.click(screen.getByTitle('v3.2.12'));
+        await pass(0);
+        fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+        await pass(3_000);
+        answers = down;
+        await pass(40_000);
+        expect(reload).not.toHaveBeenCalled();
+        answers = () => Promise.resolve(done);
+        await pass(1_000);
+        expect(reload).toHaveBeenCalledTimes(1);
+      } finally {
+        Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+        vi.useRealTimers();
+      }
     });
 
     it('falls back to failed after two clear reads on the old version when restart_pending ends without updating', async () => {
