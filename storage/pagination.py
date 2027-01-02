@@ -25,6 +25,7 @@ class PageResult(Generic[T]):
     page: int
     limit: int
     has_more: bool
+    archive_unavailable: dict | None = None
 
     @property
     def next_page(self) -> int | None:

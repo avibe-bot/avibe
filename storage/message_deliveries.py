@@ -36,6 +36,7 @@ from core.read_attribution import outside_read_family, track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
+from storage.archive_writes import rehydrate
 from storage import message_quotes, revision_replies, turn_speech
 from storage.message_reactions import TICKED
 from storage.optional_step import StepFailed, optional_step
@@ -446,31 +447,37 @@ def get_delivery_by_native_identity(
     )
     if canonical_key is None:
         return None
-    delivery = get_delivery_by_dedupe(conn, canonical_key)
-    if delivery is not None or scope_id is None:
-        return delivery
+    from storage.archive_reads import native_row, projection, snapshot
 
-    legacy_key = native_dedupe_key(platform, native_message_id)
-    if legacy_key is None or legacy_key == canonical_key:
-        return None
-    delivery = get_delivery_by_dedupe(conn, legacy_key)
-    if delivery is None:
-        return None
-    if session_id is not None and delivery["session_id"] != session_id:
-        return None
+    if normalize_legacy and session_id:
+        rehydrate(conn, session_id)
+    with snapshot(conn) as db:
+        def lookup(key):
+            return get_delivery_by_dedupe(conn, key) or native_row(db, 'delivery_dedupe', key, target=session_id)
 
-    delivery_scope = _json_object(delivery.get("snapshot_json")).get("scope_id")
-    if delivery_scope is None and delivery.get("message_id"):
-        delivery_scope = conn.execute(
-            select(messages.c.scope_id)
-            .where(messages.c.id == delivery["message_id"])
-            .limit(1)
-        ).scalar_one_or_none()
-    if delivery_scope != scope_id:
-        return None
-    if not normalize_legacy:
-        return delivery
+        delivery = lookup(canonical_key)
+        if delivery is not None or scope_id is None:
+            return delivery
+        legacy_key = native_dedupe_key(platform, native_message_id)
+        if legacy_key is None or legacy_key == canonical_key:
+            return None
+        delivery = lookup(legacy_key)
+        if delivery is None or (session_id is not None and delivery['session_id'] != session_id):
+            return None
+        delivery_scope = _json_object(delivery.get('snapshot_json')).get('scope_id')
+        if delivery_scope is None and delivery.get('message_id'):
+            with projection(conn, [delivery['session_id']], ids=[delivery['message_id']], kinds={'messages'}):
+                delivery_scope = conn.execute(
+                    select(messages.c.scope_id).where(messages.c.id == delivery['message_id']).limit(1)
+                ).scalar_one_or_none()
+        if delivery_scope != scope_id:
+            return None
+        if not normalize_legacy:
+            return delivery
 
+    # Mutations must outlive the read savepoint.
+    if delivery['session_id'] != session_id:
+        rehydrate(conn, delivery['session_id'])
     result = conn.execute(
         update(message_deliveries)
         .where(message_deliveries.c.id == delivery["id"])
@@ -1389,6 +1396,7 @@ def insert_turn(
     delivery_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """``delivery_ids``: all that begin the Turn together, where they are more than the initial one."""
+    rehydrate(conn, session_id)
     from storage.agent_session_rows import require_runnable_session
 
     require_runnable_session(session_id)
@@ -1481,6 +1489,7 @@ def insert_delivery(
     history_event: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    rehydrate(conn, session_id)
     from core import device_channel_release
 
     from storage.agent_session_rows import require_runnable_session
@@ -1561,6 +1570,7 @@ def enqueue_queued(
 ) -> dict[str, Any]:
     """Persist one P3 submission without creating a transcript Message."""
 
+    rehydrate(conn, session_id)
     delivery_id = new_delivery_id()
     row = insert_delivery(
         conn,

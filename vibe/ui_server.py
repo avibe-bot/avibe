@@ -5133,6 +5133,10 @@ def handle_exception(e):
     from storage.migrations import ServiceUpdatePending
     from vibe.authorization import InstanceAuthorizationError
 
+    from storage.session_archive import ArchiveUnavailable
+    if isinstance(e, ArchiveUnavailable):
+        return _coded_error_response(e.code, e.code, 503, session_id=e.session_id,
+                                     affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
     if device_channel_release.SHIPS_V1:

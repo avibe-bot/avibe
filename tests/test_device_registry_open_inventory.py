@@ -46,6 +46,8 @@ SITES = {
     ('storage/archive_backup.py', '_recover_journal', 'sqlite', "cold.as_uri() + '?mode=rw'"),
     ('storage/archive_backup.py', 'capture', 'sqlite', 'cold_copy (not URI)'),
     ('storage/archive_backup.py', 'stage', 'sqlite', 'restored (not URI)'),
+    # Existing-only sibling under the pair lock after the registry durability fence.
+    ('storage/archive_writes.py', 'collect', 'sqlite', "path.as_uri() + '?mode=rw'"),
     ('vibe/device_cutover_handoff.py', '_marker_writer', 'bound', 'sqlite3.connect'),
     ('storage/device_cutover.py', '_connect', 'sqlite', "path.as_uri() + '?mode=' + mode"),
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),
