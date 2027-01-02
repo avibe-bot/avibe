@@ -51,8 +51,14 @@ import {
 } from '@/lib/vaultFields';
 import { nameIssueAmong } from '@/lib/vaultNameCheck';
 import { isTemporaryVaultSecret } from '@/lib/vaultTemporary';
+import { isOnePasswordSecret } from '@/lib/vaultOnePassword';
 
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
+import {
+  VaultOnePasswordConnectDialog,
+  VaultOnePasswordSourceChoice,
+  type VaultImportSource,
+} from './vault-onepassword-connect';
 import { Badge } from './badge';
 import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
@@ -109,6 +115,8 @@ export type VaultEnvImportViewProps = {
   protectedGate?: React.ReactNode;
   /** Rendered inside the dialog when macOS avault needs its one-time Keychain authorization. */
   avaultAuthorizationNotice?: React.ReactNode;
+  /** Optional `.env file | 1Password` source choice shown at the top of Step 1. */
+  sourceChoice?: React.ReactNode;
   onRawTextChange: (next: string) => void;
   onFileSelected: (file: File) => void;
   onStepChange: (step: EnvImportStep) => void;
@@ -192,6 +200,7 @@ export function VaultEnvImportDialogView({
   protectedReady = true,
   protectedGate,
   avaultAuthorizationNotice,
+  sourceChoice,
   onRawTextChange,
   onFileSelected,
   onStepChange,
@@ -280,6 +289,7 @@ export function VaultEnvImportDialogView({
 
         {step === 1 ? (
           <div className="flex min-w-0 flex-col gap-4">
+            {sourceChoice}
             <input
               ref={fileInputRef}
               type="file"
@@ -805,24 +815,33 @@ export function VaultEnvImportDialog({
   existingSecrets,
   canUpdateExisting = true,
   startProtected = false,
+  canConnectOnePassword = false,
   onImported,
+  onOnePasswordConnected,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existingSecrets: VaultSecret[];
   canUpdateExisting?: boolean;
   startProtected?: boolean;
+  canConnectOnePassword?: boolean;
   onImported: (secretName: string) => void;
+  onOnePasswordConnected?: () => void;
 }) {
   const { t } = useTranslation();
   const api = useApi();
   const protectedVault = useProtectedVault();
+  const [importSource, setImportSource] = useState<VaultImportSource>('env');
 
   const updatableSecrets = useMemo(
     () =>
       canUpdateExisting
         ? existingSecrets.filter(
-            (s) => s.kind !== 'keypair' && !isTemporaryVaultSecret(s) && s.fields_state !== 'corrupt',
+            (s) =>
+              s.kind !== 'keypair' &&
+              !isTemporaryVaultSecret(s) &&
+              !isOnePasswordSecret(s) &&
+              s.fields_state !== 'corrupt',
           )
         : [],
     [canUpdateExisting, existingSecrets],
@@ -867,6 +886,7 @@ export function VaultEnvImportDialog({
   }, [open, step, effectiveProtection, entryIssue, refreshProtectedVault]);
 
   const resetAll = useCallback(() => {
+    setImportSource('env');
     setStep(1);
     setRawText('');
     setFileName(null);
@@ -1267,11 +1287,39 @@ export function VaultEnvImportDialog({
     });
   }, [done]);
 
+  const sourceChoice =
+    canConnectOnePassword && !startProtected ? (
+      <VaultOnePasswordSourceChoice
+        value={importSource}
+        onChange={(next) => {
+          setError(null);
+          setImportSource(next);
+        }}
+      />
+    ) : null;
+
+  if (canConnectOnePassword && !startProtected && importSource === 'onepassword') {
+    return (
+      <VaultOnePasswordConnectDialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) resetAll();
+          onOpenChange(next);
+        }}
+        sourceChoice={sourceChoice}
+        onConnected={() => {
+          onOnePasswordConnected?.();
+        }}
+      />
+    );
+  }
+
   return (
     <VaultEnvImportDialogView
       open={open}
       onOpenChange={handleOpenChange}
       step={step}
+      sourceChoice={sourceChoice}
       rawText={rawText}
       fileName={fileName}
       entries={parsed.entries}

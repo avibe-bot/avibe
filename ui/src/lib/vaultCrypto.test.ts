@@ -4,6 +4,7 @@ import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
 
 import vectors from './__fixtures__/p2_core_crypto.json';
 import reboxVector from './__fixtures__/rebox_standard_reveal.json';
+import externalSourceVector from './__fixtures__/external_source.json';
 import {
   BLIND_BOX_AAD_DOMAIN,
   BLIND_BOX_SCHEME,
@@ -20,10 +21,12 @@ import {
   bytesFromHex,
   bytesToHexString,
   derivePasskeyKek,
+  externalSourceConnectBlindBoxContext,
   generateSigningKey,
   generateStandardRevealKeypair,
   importSigningKey,
   keypairImportBlindBoxContext,
+  newExternalSourceId,
   newVmk,
   passkeyPrfSaltEntries,
   passkeyPrfSalts,
@@ -31,6 +34,7 @@ import {
   protectedRecordAadHex,
   releaseProtectedDek,
   sealBlindBox,
+  sealExternalSourceConnectBlindBox,
   sealProtected,
   openProtected,
   packProtectedRecord,
@@ -712,5 +716,73 @@ describe('vaultCrypto Standard-tier reveal re-boxing', () => {
 
     viewer.destroy();
     await expect(viewer.open(box, requestId, name)).rejects.toThrow('destroyed');
+  });
+});
+
+describe('vaultCrypto external-source-connect blind box', () => {
+  it('reproduces the shared avault external_source.json blind_box vector byte for byte', async () => {
+    const v = externalSourceVector.blind_box;
+    const context = externalSourceConnectBlindBoxContext(
+      v.context.name,
+      {
+        nonce: base64ToBytes(v.context.approval.nonce),
+        expiresAtUnix: v.context.approval.expires_at_unix,
+      },
+      'onepassword',
+    );
+
+    expect(blindBoxAadHex(context)).toBe(v.aad_hex);
+    expect(await avaultPublicKeyFingerprint(v.public_key)).toBe(v.fingerprint);
+
+    const openedVector = await openBlindBox(v.box, blindBoxAad(context));
+    expect(bytesToHexString(openedVector)).toBe(v.plaintext_hex);
+
+    const plaintext = new TextDecoder().decode(bytesFromHex(v.plaintext_hex));
+    const sealed = await sealExternalSourceConnectBlindBox(
+      plaintext,
+      { public_key: v.public_key, fingerprint: v.fingerprint },
+      context,
+    );
+    expect(sealed.scheme).toBe(BLIND_BOX_SCHEME);
+    const openedSealed = await openBlindBox(sealed, bytesFromHex(v.aad_hex));
+    expect(bytesToHexString(openedSealed)).toBe(v.plaintext_hex);
+  });
+
+  it('generates 128-bit lowercase hex source ids and rejects bad context or fingerprint', async () => {
+    const a = newExternalSourceId();
+    const b = newExternalSourceId();
+    expect(a).toMatch(/^[0-9a-f]{32}$/);
+    expect(b).toMatch(/^[0-9a-f]{32}$/);
+    expect(a).not.toBe(b);
+
+    const v = externalSourceVector.blind_box;
+    const validApproval = {
+      nonce: base64ToBytes(v.context.approval.nonce),
+      expiresAtUnix: v.context.approval.expires_at_unix,
+    };
+    const validContext = externalSourceConnectBlindBoxContext(v.context.name, validApproval);
+
+    expect(() => externalSourceConnectBlindBoxContext('00112233445566778899AABBCCDDEEFF', validApproval)).toThrow();
+    expect(() => externalSourceConnectBlindBoxContext('short', validApproval)).toThrow();
+    expect(() =>
+      externalSourceConnectBlindBoxContext(v.context.name, { nonce: new Uint8Array(8), expiresAtUnix: 1800000300 }),
+    ).toThrow();
+    expect(() =>
+      externalSourceConnectBlindBoxContext(v.context.name, { nonce: validApproval.nonce, expiresAtUnix: -1 }),
+    ).toThrow();
+
+    await expect(
+      sealExternalSourceConnectBlindBox('', { public_key: v.public_key, fingerprint: v.fingerprint }, validContext),
+    ).rejects.toThrow();
+    await expect(
+      sealExternalSourceConnectBlindBox('ops_fixture', { public_key: v.public_key }, validContext),
+    ).rejects.toThrow('fingerprint');
+    await expect(
+      sealExternalSourceConnectBlindBox(
+        'ops_fixture',
+        { public_key: v.public_key, fingerprint: '0'.repeat(64) },
+        validContext,
+      ),
+    ).rejects.toThrow('fingerprint mismatch');
   });
 });

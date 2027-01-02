@@ -1,0 +1,421 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
+import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
+
+import externalSourceVector from '@/lib/__fixtures__/external_source.json';
+import {
+  base64ToBytes,
+  blindBoxAad,
+  bytesFromHex,
+  externalSourceConnectBlindBoxContext,
+} from '@/lib/vaultCrypto';
+import type { VaultSecret } from '@/context/ApiContext';
+
+import { VaultOnePasswordConnectDialog } from './vault-onepassword-connect';
+import { VaultOnePasswordDisconnectDialog } from './vault-onepassword-disconnect-dialog';
+import { VaultOnePasswordEntryDialog } from './vault-onepassword-entry-dialog';
+
+const apiMock = {
+  createVaultSourceChallenge: vi.fn(),
+  connectVaultSource: vi.fn(),
+  disconnectVaultSource: vi.fn(),
+  openVaultSourceItem: vi.fn(),
+  updateVaultSecret: vi.fn(),
+  listSkills: vi.fn(),
+  getAvaultAuthorization: vi.fn(),
+  authorizeAvault: vi.fn(),
+};
+
+vi.mock('@/context/ApiContext', () => ({
+  useApi: () => apiMock,
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) => {
+      if (opts?.vaults !== undefined) return `${key}:${opts.vaults}:${opts.count ?? ''}`;
+      if (opts?.vault !== undefined) return `${key}:${opts.vault}`;
+      if (opts?.count !== undefined) return `${key}:${opts.count}`;
+      return key;
+    },
+    i18n: { language: 'en', resolvedLanguage: 'en' },
+  }),
+  Trans: ({ i18nKey }: { i18nKey: string }) => <span>{i18nKey}</span>,
+}));
+
+async function openTestBlindBox(box: { enc: string; ct: string }, aad: Uint8Array): Promise<string> {
+  const suite = new CipherSuite({
+    kem: new DhkemX25519HkdfSha256(),
+    kdf: new HkdfSha256(),
+    aead: new Aes256Gcm(),
+  });
+  const enc = new TextEncoder();
+  const master = bytesFromHex(externalSourceVector.blind_box.master_key_hex);
+  const rawKey = await crypto.subtle.importKey(
+    'raw',
+    master.buffer.slice(master.byteOffset, master.byteOffset + master.byteLength) as ArrayBuffer,
+    'HKDF',
+    false,
+    ['deriveBits'],
+  );
+  const ikm = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: enc.encode('avault:blind-box:receiver-salt:v1'),
+        info: enc.encode('avault:blind-box:receiver-x25519:v1'),
+      },
+      rawKey,
+      256,
+    ),
+  );
+  const keypair = await suite.kem.deriveKeyPair(ikm);
+  const plain = await suite.open(
+    {
+      recipientKey: keypair.privateKey,
+      enc: base64ToBytes(box.enc),
+      info: enc.encode(externalSourceVector.blind_box.hpke_info_utf8),
+    },
+    base64ToBytes(box.ct),
+    aad,
+  );
+  return new TextDecoder().decode(new Uint8Array(plain));
+}
+
+const SAMPLE_OP_SECRET: VaultSecret = {
+  name: 'GITHUB_WORK',
+  default_field: null,
+  fields: [],
+  tags: ['work'],
+  kind: 'static',
+  protection: 'standard',
+  signer_kind: null,
+  source: 'op-reference',
+  onepassword: {
+    source_id: '00112233445566778899aabbccddeeff',
+    vault_id: 'avibevault0000000000000001',
+    vault_title: 'Avibe',
+    item_id: 'item0000000000000000000001',
+    title: 'GitHub（工作）',
+    category: 'Login',
+    fields_known: false,
+  },
+  policy: { allowed_hosts: ['github.com'], always_ask: false },
+  last_used_at: null,
+  use_count: 0,
+  created_at: '2026-11-01T00:00:00Z',
+  updated_at: '2026-11-01T00:00:00Z',
+};
+
+describe('VaultOnePasswordConnectDialog (Item 2 client sealing)', () => {
+  afterEach(() => {
+    cleanup();
+  });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // Isolate native and fallback clipboard paths in tests.
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText: vi.fn().mockResolvedValue('') },
+    });
+    document.execCommand = vi.fn().mockReturnValue(true);
+    apiMock.getAvaultAuthorization.mockResolvedValue({ ok: true, required: false });
+    apiMock.listSkills.mockResolvedValue({ ok: true, skills: [] });
+  });
+
+  it('seals the token in a blind box bound to server challenge, never sends plaintext, and clears input on return', async () => {
+    const v = externalSourceVector.blind_box;
+    const syntheticToken = 'ops_fake_fixture_not_a_token';
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: true,
+      source: {
+        source_id: '1'.repeat(32),
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [
+          { id: 'v1', title: 'Avibe', state: 'active', content_version: 1, active_items: 4 },
+          { id: 'v2', title: '工作', state: 'active', content_version: 1, active_items: 2 },
+        ],
+      },
+    });
+    const onConnected = vi.fn();
+
+    render(
+      <VaultOnePasswordConnectDialog
+        open
+        onOpenChange={vi.fn()}
+        onConnected={onConnected}
+      />,
+    );
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    expect(input.type).toBe('password');
+    expect(input.getAttribute('autocomplete')).toBe('off');
+    expect(input.getAttribute('data-1p-ignore')).toBe('true');
+    expect(input.getAttribute('data-lpignore')).toBe('true');
+    expect(input.getAttribute('data-bwignore')).toBe('true');
+
+    fireEvent.change(input, { target: { value: syntheticToken } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.connectedStatus')).toBeTruthy();
+    });
+    expect(screen.getByText('Avibe')).toBeTruthy();
+    expect(screen.getByText('工作')).toBeTruthy();
+    expect(onConnected).toHaveBeenCalledTimes(1);
+
+    const challengeArg = apiMock.createVaultSourceChallenge.mock.calls[0][0];
+    expect(challengeArg.source_id).toMatch(/^[0-9a-f]{32}$/);
+
+    const connectArg = apiMock.connectVaultSource.mock.calls[0][0];
+    expect(connectArg.source_id).toBe(challengeArg.source_id);
+    expect(connectArg.approval).toEqual({
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    // Plaintext token must never appear anywhere in the outbound payload.
+    expect(JSON.stringify(connectArg)).not.toContain(syntheticToken);
+
+    const aad = blindBoxAad(
+      externalSourceConnectBlindBoxContext(
+        challengeArg.source_id,
+        {
+          nonce: base64ToBytes(v.context.approval.nonce),
+          expiresAtUnix: v.context.approval.expires_at_unix,
+        },
+        'onepassword',
+      ),
+    );
+    expect(await openTestBlindBox(connectArg.blind_box, aad)).toBe(syntheticToken);
+  });
+
+  it('empties the input and shows the refused sentence on token_refused / revoked', async () => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: false,
+      code: 'token_refused',
+      message: 'refused',
+    });
+
+    render(
+      <VaultOnePasswordConnectDialog
+        open
+        onOpenChange={vi.fn()}
+        onConnected={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_bad_fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.tokenRefused');
+    });
+    expect(input.value).toBe('');
+  });
+
+  it('aborts before connectVaultSource if challenge fingerprint does not match public_key', async () => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: '0'.repeat(64),
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+
+    render(
+      <VaultOnePasswordConnectDialog
+        open
+        onOpenChange={vi.fn()}
+        onConnected={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeTruthy();
+    });
+    expect(apiMock.connectVaultSource).not.toHaveBeenCalled();
+    expect(input.value).toBe('');
+  });
+
+  it('sends replace_source_id in challenge and connect and shows old-account reminder in replace mode', async () => {
+    const v = externalSourceVector.blind_box;
+    const oldId = 'a'.repeat(32);
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: true,
+      source: {
+        source_id: 'b'.repeat(32),
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [{ id: 'v1', title: 'Avibe', state: 'active', content_version: 1, active_items: 4 }],
+      },
+    });
+
+    render(
+      <VaultOnePasswordConnectDialog
+        open
+        replaceSourceId={oldId}
+        onOpenChange={vi.fn()}
+        onConnected={vi.fn()}
+      />,
+    );
+
+    expect(screen.getAllByText('vaults.onepassword.replaceTitle').length).toBeGreaterThan(0);
+    expect(screen.getByText('vaults.onepassword.replaceIntro')).toBeTruthy();
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_replacement_fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.oldAccountReminder')).toBeTruthy();
+    });
+    expect(apiMock.createVaultSourceChallenge.mock.calls[0][0].replace_source_id).toBe(oldId);
+    expect(apiMock.connectVaultSource.mock.calls[0][0].replace_source_id).toBe(oldId);
+  });
+});
+
+describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
+  afterEach(() => {
+    cleanup();
+  });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiMock.listSkills.mockResolvedValue({ ok: true, skills: [] });
+  });
+
+  it('loads fields via POST /api/vault/sources/item and saves allowed_hosts, always_ask, tags via PATCH', async () => {
+    apiMock.openVaultSourceItem.mockResolvedValue({
+      ok: true,
+      secret: {
+        ...SAMPLE_OP_SECRET,
+        default_field: 'password',
+        fields: ['username', 'password', 'totp'],
+        field_types: { totp: 'totp' },
+        onepassword: { ...SAMPLE_OP_SECRET.onepassword!, fields_known: true },
+      },
+    });
+    apiMock.updateVaultSecret.mockResolvedValue({ ok: true, secret: SAMPLE_OP_SECRET });
+    const onSaved = vi.fn();
+
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={onSaved}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(apiMock.openVaultSourceItem).toHaveBeenCalledWith({ name: 'GITHUB_WORK' });
+      expect(screen.getByText('username')).toBeTruthy();
+      expect(screen.getByText('password')).toBeTruthy();
+      expect(screen.getByText('vaults.onepassword.totpBadge')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('switch'));
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.dialog.save' }));
+
+    await waitFor(() => {
+      expect(apiMock.updateVaultSecret).toHaveBeenCalledWith(
+        'GITHUB_WORK',
+        {
+          tags: ['work'],
+          policy: { allowed_hosts: ['github.com'] },
+          always_ask: true,
+        },
+        { handleError: false },
+      );
+      expect(onSaved).toHaveBeenCalledWith('GITHUB_WORK');
+    });
+  });
+
+  it('hides Save and renders read-only for non-managers', async () => {
+    apiMock.openVaultSourceItem.mockResolvedValue({
+      ok: true,
+      secret: {
+        ...SAMPLE_OP_SECRET,
+        default_field: 'password',
+        fields: ['password'],
+        onepassword: { ...SAMPLE_OP_SECRET.onepassword!, fields_known: true },
+      },
+    });
+
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage={false}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('password')).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: 'vaults.dialog.save' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'common.close' }).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('disconnects the whole source on confirm and names every group', async () => {
+    apiMock.disconnectVaultSource.mockResolvedValue({ ok: true });
+    const onDisconnected = vi.fn();
+    const onOpenChange = vi.fn();
+
+    render(
+      <VaultOnePasswordDisconnectDialog
+        open
+        onOpenChange={onOpenChange}
+        sourceId={'c'.repeat(32)}
+        vaults={['Avibe', 'Work']}
+        onDisconnected={onDisconnected}
+      />,
+    );
+
+    expect(screen.getByText(/Avibe.*Work/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.disconnectConfirm' }));
+
+    await waitFor(() => {
+      expect(apiMock.disconnectVaultSource).toHaveBeenCalledWith('c'.repeat(32));
+      expect(onDisconnected).toHaveBeenCalledTimes(1);
+    });
+  });
+});

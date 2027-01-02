@@ -253,6 +253,11 @@ const BOTS_AGENTS_DEFERRED_METHODS: Record<keyof Omit<BotsAgentsApi, keyof Initi
 const VAULT_DEFERRED_METHODS: Record<keyof Omit<VaultApi, keyof InitialVaultApi>, true> = {
   getVaultVmk: true,
   listVaultSecrets: true,
+  createVaultSourceChallenge: true,
+  connectVaultSource: true,
+  disconnectVaultSource: true,
+  syncVaultSources: true,
+  openVaultSourceItem: true,
   getVaultPubkey: true,
   getVaultAgentPubkey: true,
   getAvaultAuthorization: true,

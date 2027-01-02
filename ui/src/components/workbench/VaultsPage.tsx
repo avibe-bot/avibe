@@ -39,6 +39,7 @@ import {
   type VaultRequest,
   type VaultRevealContextResult,
   type VaultSecret,
+  type VaultSourceSummary,
 } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { KeyAddressList } from '../ui/btc-address-row';
@@ -46,6 +47,10 @@ import { VaultHandoffDone } from '../ui/vault-handoff-done';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { VaultGeneratedOriginBadge } from '../ui/vault-generated-origin';
 import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
+import { VaultOnePasswordConnectDialog } from '../ui/vault-onepassword-connect';
+import { VaultOnePasswordDisconnectDialog } from '../ui/vault-onepassword-disconnect-dialog';
+import { VaultOnePasswordEntryDialog } from '../ui/vault-onepassword-entry-dialog';
+import { VaultOnePasswordAccount, VaultOnePasswordGroup } from '../ui/vault-onepassword-group';
 import { VaultKeyNoticeBanner } from '../ui/vault-key-notice';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
 import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
@@ -82,6 +87,12 @@ import {
 } from '../../lib/vaultBrowserHandoff';
 import { isReviewableVaultRequest } from '../../lib/vaultPendingRequests';
 import { isTemporaryVaultSecret } from '../../lib/vaultTemporary';
+import {
+  accountStateFromCode,
+  displayVaultTitles,
+  formatRetryUntil,
+  isOnePasswordSecret,
+} from '../../lib/vaultOnePassword';
 import { usePreparedRequest } from '../../lib/usePreparedRequest';
 import { vaultEntryIssue } from '../../lib/vaultEntry';
 import { VaultEntryNotice } from '../ui/vault-entry-notice';
@@ -785,10 +796,23 @@ export const VaultsPage: React.FC = () => {
   const canReadVaultState = canUseVaultSecrets;
   const [searchParams, setSearchParams] = useSearchParams();
   const [secrets, setSecrets] = useState<VaultSecret[]>([]);
+  const [sources, setSources] = useState<VaultSourceSummary[]>([]);
+  const [sourcesFetchedAt, setSourcesFetchedAt] = useState<number>(() => Date.now());
+  const sourcesRef = useLatestRef(sources);
   // Only a list that was read can be empty: until then the page says neither how many secrets there are nor "none".
   const [listed, setListed] = useState(false);
   const [listFailed, setListFailed] = useState(false);
   const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
+  const vaultCapabilitiesRef = useLatestRef(vaultCapabilities);
+  const [syncingSources, setSyncingSources] = useState(false);
+  const canManageOnePassword =
+    typeof vaultCapabilities.onepassword_manage === 'boolean'
+      ? vaultCapabilities.onepassword_manage
+      : isInstanceOwner;
+  const canConnectOnePassword = Boolean(vaultCapabilities.onepassword) && canManageOnePassword;
+  const [opReplaceSourceId, setOpReplaceSourceId] = useState<string | null>(null);
+  const [opDisconnectTarget, setOpDisconnectTarget] = useState<{ sourceId: string; vaults: string[] } | null>(null);
+  const [opEntryName, setOpEntryName] = useState<string | null>(null);
   const secretsByName = useMemo(() => {
     const map = new Map<string, VaultSecret>();
     for (const secret of secrets) map.set(secret.name, secret);
@@ -1053,16 +1077,18 @@ export const VaultsPage: React.FC = () => {
   );
   const onBannerOpenSettings = useCallback(() => openSettingsDialog(null), [openSettingsDialog]);
 
-  const refresh = useCallback(async (): Promise<VaultSecret[] | null> => {
+  const refresh = useCallback(async (opts?: { cache?: boolean }): Promise<VaultSecret[] | null> => {
     let liveSecrets: VaultSecret[] | null = null;
     setLoading(true);
     setError(null);
     try {
       const requestedAt = Date.now();
-      const res = await api.listVaultSecrets({ quiet: true });
+      const res = await api.listVaultSecrets({ quiet: true, ...(opts?.cache === false ? { cache: false } : {}) });
       const fetchedAt = Date.now();
       const current = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
       setSecrets(current);
+      setSources(res.sources ?? []);
+      setSourcesFetchedAt(fetchedAt);
       setListed(true);
       setListFailed(false);
       setVaultCapabilities(res.capabilities ?? {});
@@ -1091,8 +1117,50 @@ export const VaultsPage: React.FC = () => {
   }, [api, canReadVaultState]);
 
   useEffect(() => {
-    refresh();
+    void refresh();
   }, [refresh]);
+
+  // On page open, trigger a non-blocking external-source look beside the ordinary list request.
+  // Never polls on a timer; refreshes the list only if sources actually changed.
+  useEffect(() => {
+    if (!canReadVaultState || typeof api.syncVaultSources !== 'function') return;
+    let cancelled = false;
+    void api
+      .syncVaultSources({ force: false })
+      .then((res) => {
+        if (cancelled || !mountedRef.current || !res?.ok || !Array.isArray(res.sources)) return;
+        const changed = JSON.stringify(res.sources) !== JSON.stringify(sourcesRef.current);
+        setSources(res.sources);
+        setSourcesFetchedAt(Date.now());
+        if (changed) {
+          void refresh({ cache: false });
+        }
+      })
+      .catch(() => {
+        // Older backends without /api/vault/sources/sync or transient errors stay quiet on page open.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, canReadVaultState, refresh, sourcesRef]);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (syncingSources) return;
+    const shouldSyncSources =
+      typeof api.syncVaultSources === 'function' &&
+      (sourcesRef.current.length > 0 || Boolean(vaultCapabilitiesRef.current.onepassword));
+    if (!shouldSyncSources) {
+      void refresh({ cache: false });
+      return;
+    }
+    setSyncingSources(true);
+    try {
+      await api.syncVaultSources({ force: true }).catch(() => {});
+      await refresh({ cache: false });
+    } finally {
+      if (mountedRef.current) setSyncingSources(false);
+    }
+  }, [api, refresh, sourcesRef, syncingSources, vaultCapabilitiesRef]);
 
   const onRequestResolved = useCallback((requestId: string) => {
     if (requestId === handoffRequestId) setDesktopHandoffDone(true);
@@ -1275,15 +1343,18 @@ export const VaultsPage: React.FC = () => {
     const hidden = !visibleSecretNames.has(secret.name);
     if (step.kind === 'reveal') {
       // A link naming one field (older handoffs) opens the same menu: the window shows every field.
-      if (!isTemporaryVaultSecret(secret)) setMenuSecret(secret.name);
+      if (!isTemporaryVaultSecret(secret) && !isOnePasswordSecret(secret)) setMenuSecret(secret.name);
     } else if (step.kind === 'edit') {
-      if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
+      if (isOnePasswordSecret(secret)) {
+        setOpEntryName(secret.name);
+      } else if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
         setEditTarget(secret);
       }
     } else if (
       isInstanceOwner &&
       secret.protection !== 'protected' &&
       !isTemporaryVaultSecret(secret) &&
+      !isOnePasswordSecret(secret) &&
       (secret.kind !== 'keypair' ||
         ((secret.signer_kind == null || secret.signer_kind === 'local' || secret.signer_kind === 'hd-seed') &&
           !(isHdWallet(secret) && (isHdWalletBlocked(secret.name) || !Array.isArray(secret.accounts) || secret.accounts.length === 0))))
@@ -1358,29 +1429,52 @@ export const VaultsPage: React.FC = () => {
     if (next) void readAudit();
   }, [readAudit, showAudit]);
 
+  const localVisibleSecrets = useMemo(
+    () => visibleSecrets.filter((secret) => !isOnePasswordSecret(secret)),
+    [visibleSecrets],
+  );
+  const opVisibleByGroup = useMemo(() => {
+    const grouped = new Map<string, VaultSecret[]>();
+    for (const secret of visibleSecrets) {
+      if (!isOnePasswordSecret(secret) || !secret.onepassword) continue;
+      const key = `${secret.onepassword.source_id}:${secret.onepassword.vault_id}`;
+      const list = grouped.get(key);
+      if (list) list.push(secret);
+      else grouped.set(key, [secret]);
+    }
+    return grouped;
+  }, [visibleSecrets]);
+  const vaultDisplayTitles = useMemo(() => displayVaultTitles(sources), [sources]);
+
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
   const [editTarget, setEditTarget] = useState<VaultSecret | null>(null);
   const minVisibleSecrets = useMemo(() => {
     let maxIndex = -1;
-    if (menuSecret) maxIndex = Math.max(maxIndex, visibleSecrets.findIndex((entry) => entry.name === menuSecret));
-    if (editTarget) maxIndex = Math.max(maxIndex, visibleSecrets.findIndex((entry) => entry.name === editTarget.name));
-    if (pinnedSecretName) maxIndex = Math.max(maxIndex, visibleSecrets.findIndex((entry) => entry.name === pinnedSecretName));
+    if (menuSecret) maxIndex = Math.max(maxIndex, localVisibleSecrets.findIndex((entry) => entry.name === menuSecret));
+    if (editTarget) maxIndex = Math.max(maxIndex, localVisibleSecrets.findIndex((entry) => entry.name === editTarget.name));
+    if (pinnedSecretName) maxIndex = Math.max(maxIndex, localVisibleSecrets.findIndex((entry) => entry.name === pinnedSecretName));
     return maxIndex >= 0 ? maxIndex + 1 : 0;
-  }, [editTarget, menuSecret, pinnedSecretName, visibleSecrets]);
+  }, [editTarget, localVisibleSecrets, menuSecret, pinnedSecretName]);
   const {
     visibleCount: renderedSecretCount,
     hasMore: hasMoreSecrets,
     loadMore: loadMoreSecrets,
     sentinelRef: secretsSentinelRef,
   } = useIncrementalList(
-    visibleSecrets.length,
+    localVisibleSecrets.length,
     `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`,
     { minVisibleCount: minVisibleSecrets },
   );
   const renderedSecrets = useMemo(
-    () => visibleSecrets.slice(0, renderedSecretCount),
-    [visibleSecrets, renderedSecretCount],
+    () => localVisibleSecrets.slice(0, renderedSecretCount),
+    [localVisibleSecrets, renderedSecretCount],
   );
+  const activeOpEntry = opEntryName ? secretsByName.get(opEntryName) ?? null : null;
+  const activeOpEntryVaultTitle = activeOpEntry?.onepassword
+    ? vaultDisplayTitles.get(`${activeOpEntry.onepassword.source_id}:${activeOpEntry.onepassword.vault_id}`) ??
+      activeOpEntry.onepassword.vault_title
+    : '';
+  const onOpenOpEntry = useCallback((entry: VaultSecret) => setOpEntryName(entry.name), []);
   const activeDeleteTarget = deleteTarget && secretsByName.has(deleteTarget.name) ? deleteTarget : null;
   const activeEditSecret = editTarget
     ? secretsByName.get(editTarget.name) ?? editTarget
@@ -1894,10 +1988,11 @@ export const VaultsPage: React.FC = () => {
               variant="ghost"
               size="icon"
               className="max-sm:border max-sm:border-border max-sm:bg-surface"
-              onClick={refresh}
+              disabled={syncingSources}
+              onClick={() => { void handleManualRefresh(); }}
               aria-label={t('vaults.refresh')}
             >
-              <RefreshCw className="size-4" />
+              <RefreshCw className={cn('size-4', syncingSources && 'animate-spin')} />
             </Button>
             {canUseVaultSecrets ? (
               <>
@@ -2005,7 +2100,7 @@ export const VaultsPage: React.FC = () => {
             {t('vaults.loading')}
           </div>
         )
-      ) : secrets.length === 0 ? (
+      ) : secrets.length === 0 && sources.length === 0 ? (
         canUseVaultSecrets ? (
           <div className="flex flex-col items-center gap-4 rounded-2xl border border-edge bg-surface px-6 py-12 text-center shadow-elevation-0">
             <span className="flex size-12 items-center justify-center rounded-2xl bg-accent/10 text-accent-ink">
@@ -2013,7 +2108,9 @@ export const VaultsPage: React.FC = () => {
             </span>
             <div className="flex max-w-md flex-col gap-1">
               <span className="text-base font-semibold text-foreground">{t('vaults.envImport.emptyTitle')}</span>
-              <span className="text-xs leading-relaxed text-muted">{t('vaults.envImport.emptyBody')}</span>
+              <span className="text-xs leading-relaxed text-muted">
+                {t(canConnectOnePassword ? 'vaults.onepassword.emptyBody' : 'vaults.envImport.emptyBody')}
+              </span>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
               <Button type="button" onClick={() => setAdding({ startProtected: false })}>
@@ -2029,50 +2126,114 @@ export const VaultsPage: React.FC = () => {
         ) : (
           <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
         )
-      ) : visibleSecrets.length === 0 ? (
+      ) : hasActiveFilter && visibleSecrets.length === 0 ? (
         <div className="flex flex-col items-center gap-2 rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">
           {t('vaults.filter.empty')}
           <Button variant="ghost" size="sm" onClick={clearFilters}>{t('vaults.filter.reset')}</Button>
         </div>
       ) : (
         <>
-          <ul aria-label={t('vaults.title')} className="flex flex-col gap-2">
-            {renderedSecrets.map((s) => (
-              <SecretRow
-                key={s.name}
-                secret={s}
-                terms={terms}
-                now={isTemporaryVaultSecret(s) ? now : s.last_used_at ? minuteNow : 0}
-                selected={selected}
-                onToggleTag={toggleTag}
-                onEdit={onEdit}
-                onDelete={onDelete}
-                onReveal={revealSecret}
-                onRevealStandard={revealStandard}
-                onViewTotp={onViewTotp}
-                onPrepareTotpChip={onPrepareTotpChip}
-                onCancelTotpChipPrepare={onCancelTotpChipPrepare}
-                onUpgradeStandard={onUpgradeStandard}
-                totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
-                totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
-                isInstanceOwner={isInstanceOwner}
-                canManage={canManageVaultSecrets}
-                canUse={canUseVaultSecrets}
-                onOpenWallet={onOpenWallet}
-                menuOpen={s.name === menuSecret}
-                revealPreparing={(s.name === menuRevealKey?.name && revealPreparing) || (s.name === menuStandardRevealName && !revealSandboxReady)}
-                onMenuOpenChange={onMenuOpenChange}
-                passkeyHandoff={passkeyHandoff}
-              />
-            ))}
-          </ul>
-          {hasMoreSecrets ? (
-            <div ref={secretsSentinelRef} className="flex justify-center py-2">
-              <Button type="button" variant="outline" size="xs" onClick={loadMoreSecrets}>
-                {t('workbench.inbox.loadMore')}
-              </Button>
-            </div>
+          {renderedSecrets.length > 0 ? (
+            <>
+              <ul aria-label={t('vaults.title')} className="flex flex-col gap-2">
+                {renderedSecrets.map((s) => (
+                  <SecretRow
+                    key={s.name}
+                    secret={s}
+                    terms={terms}
+                    now={isTemporaryVaultSecret(s) ? now : s.last_used_at ? minuteNow : 0}
+                    selected={selected}
+                    onToggleTag={toggleTag}
+                    onEdit={onEdit}
+                    onDelete={onDelete}
+                    onReveal={revealSecret}
+                    onRevealStandard={revealStandard}
+                    onViewTotp={onViewTotp}
+                    onPrepareTotpChip={onPrepareTotpChip}
+                    onCancelTotpChipPrepare={onCancelTotpChipPrepare}
+                    onUpgradeStandard={onUpgradeStandard}
+                    totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
+                    totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
+                    isInstanceOwner={isInstanceOwner}
+                    canManage={canManageVaultSecrets}
+                    canUse={canUseVaultSecrets}
+                    onOpenWallet={onOpenWallet}
+                    menuOpen={s.name === menuSecret}
+                    revealPreparing={(s.name === menuRevealKey?.name && revealPreparing) || (s.name === menuStandardRevealName && !revealSandboxReady)}
+                    onMenuOpenChange={onMenuOpenChange}
+                    passkeyHandoff={passkeyHandoff}
+                  />
+                ))}
+              </ul>
+              {hasMoreSecrets ? (
+                <div ref={secretsSentinelRef} className="flex justify-center py-2">
+                  <Button type="button" variant="outline" size="xs" onClick={loadMoreSecrets}>
+                    {t('workbench.inbox.loadMore')}
+                  </Button>
+                </div>
+              ) : null}
+            </>
           ) : null}
+          {sources.map((source) => {
+            const accountState = accountStateFromCode(source.last_code);
+            const until = accountState === 'limit' ? formatRetryUntil(source.retry_after_secs, t, sourcesFetchedAt) : null;
+            const fallbackError =
+              accountState === 'error' && source.last_code
+                ? vaultErrorMessage(t, { code: source.last_code }, source.last_code, i18n?.language)
+                : null;
+            const allSourceVaultLabels = source.vaults.map(
+              (v) => vaultDisplayTitles.get(`${source.source_id}:${v.id}`) ?? v.title,
+            );
+            const visibleVaults = hasActiveFilter
+              ? source.vaults.filter(
+                  (v) => (opVisibleByGroup.get(`${source.source_id}:${v.id}`)?.length ?? 0) > 0,
+                )
+              : source.vaults;
+            if (visibleVaults.length === 0) return null;
+            return (
+              <VaultOnePasswordAccount
+                key={source.source_id}
+                state={accountState}
+                until={until}
+                errorMessage={fallbackError}
+                canReplace={canConnectOnePassword}
+                onReplace={() => setOpReplaceSourceId(source.source_id)}
+              >
+                {visibleVaults.map((vaultItem) => {
+                  const key = `${source.source_id}:${vaultItem.id}`;
+                  const vaultLabel = vaultDisplayTitles.get(key) ?? vaultItem.title;
+                  const groupEntries = opVisibleByGroup.get(key) ?? [];
+                  const badgeCount = hasActiveFilter
+                    ? groupEntries.length
+                    : groupEntries.length || vaultItem.active_items;
+                  return (
+                    <VaultOnePasswordGroup
+                      key={vaultItem.id}
+                      vaultLabel={vaultLabel}
+                      count={badgeCount}
+                      state={vaultItem.state}
+                      dim={accountState !== 'ok'}
+                      entries={groupEntries}
+                      terms={terms}
+                      now={minuteNow}
+                      selectedTags={selected}
+                      onToggleTag={toggleTag}
+                      onOpenEntry={onOpenOpEntry}
+                      canManage={canManageOnePassword}
+                      canReplace={canConnectOnePassword}
+                      onReplace={() => setOpReplaceSourceId(source.source_id)}
+                      onDisconnect={() =>
+                        setOpDisconnectTarget({
+                          sourceId: source.source_id,
+                          vaults: allSourceVaultLabels,
+                        })
+                      }
+                    />
+                  );
+                })}
+              </VaultOnePasswordAccount>
+            );
+          })}
         </>
       )}
       {canReadVaultState && showAudit && (
@@ -2185,6 +2346,7 @@ export const VaultsPage: React.FC = () => {
             <VaultEnvImportDialog
               open={importing != null}
               startProtected={importing?.startProtected}
+              canConnectOnePassword={canConnectOnePassword}
               onOpenChange={(o) => {
                 if (!o) setImporting(null);
               }}
@@ -2194,10 +2356,71 @@ export const VaultsPage: React.FC = () => {
                 if (importing?.desktopHandoff) setDesktopHandoffDone(true);
                 setPinnedSecretName(name);
                 showToast(t('vaults.saved', { name }), 'success');
-                refresh();
+                void refresh({ cache: false });
+              }}
+              onOnePasswordConnected={() => {
+                void refresh({ cache: false });
               }}
             />
           )}
+        />
+      ) : null}
+      {canConnectOnePassword ? (
+        <LazyDialogSlot
+          open={opReplaceSourceId != null}
+          render={() => (
+            <VaultOnePasswordConnectDialog
+              open={opReplaceSourceId != null}
+              replaceSourceId={opReplaceSourceId}
+              onOpenChange={(o) => {
+                if (!o) setOpReplaceSourceId(null);
+              }}
+              onConnected={() => {
+                void refresh({ cache: false });
+              }}
+            />
+          )}
+        />
+      ) : null}
+      {canManageOnePassword ? (
+        <LazyDialogSlot
+          open={opDisconnectTarget != null}
+          render={() => (
+            <VaultOnePasswordDisconnectDialog
+              open={opDisconnectTarget != null}
+              sourceId={opDisconnectTarget?.sourceId ?? ''}
+              vaults={opDisconnectTarget?.vaults ?? []}
+              onOpenChange={(o) => {
+                if (!o) setOpDisconnectTarget(null);
+              }}
+              onDisconnected={() => {
+                setOpDisconnectTarget(null);
+                void refresh({ cache: false });
+              }}
+            />
+          )}
+        />
+      ) : null}
+      {activeOpEntry ? (
+        <VaultOnePasswordEntryDialog
+          key={activeOpEntry.name}
+          open
+          secret={activeOpEntry}
+          vaultTitle={activeOpEntryVaultTitle}
+          existingSecrets={secrets}
+          canManage={canManageVaultSecrets}
+          onOpenChange={(o) => {
+            if (!o) setOpEntryName(null);
+          }}
+          onSecretLoaded={(updated) => {
+            setSecrets((prev) => prev.map((item) => (item.name === updated.name ? updated : item)));
+          }}
+          onSaved={(name) => {
+            setOpEntryName(null);
+            setPinnedSecretName(name);
+            showToast(t('vaults.saved', { name }), 'success');
+            void refresh({ cache: false });
+          }}
         />
       ) : null}
       {canUseVaultSecrets ? (
