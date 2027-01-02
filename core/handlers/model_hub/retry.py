@@ -669,7 +669,9 @@ class RecoveryPolicy:
     def end_away_rest(self, source: ModelHubSourceConfig, model_id: str) -> None:
         """Let the next request ask now. Refused again, its next rest is the longer one, as after any trial."""
         state = self._state(source, model_id)
-        if state is None or state.owner is not None or state.reason not in AWAY_REASONS or not self.resting(source.id, model_id):
+        if (state is None or state.owner is not None or state.reason not in AWAY_REASONS
+                or state.quota is not None  # A rate limit that declared itself a quota.
+                or not self.resting(source.id, model_id)):
             return
         if (observation := self._cooldown_observation(source, model_id)) is not None:
             self._retired_cooldowns[source.id, model_id] = observation

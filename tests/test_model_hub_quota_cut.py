@@ -602,6 +602,8 @@ def test_quota_cut_facts_require_the_current_exact_ending(tmp_path, guard, proje
 @pytest.mark.parametrize("refusal,lifted", [
     (_outcome(RawOutcomeKind.HTTP_ERROR, status=429, source_id=TEAM), True),
     (_quota(TEAM), False),  # Nobody brings a quota back by pressing.
+    (replace(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error", source_id=TEAM), retry_after="600",
+             response_received_at=_received(), upstream_detail="Individual quota reached. Resets in 1h0m0s."), False),
 ])
 async def test_his_press_asks_a_provider_that_rests_at_once_and_only_where_it_was_away(tmp_path, refusal, lifted):
     service, clock, models = configured_service(
