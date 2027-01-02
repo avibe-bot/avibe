@@ -37,7 +37,7 @@ def db(name): return sqlite3.connect(f"file:{ROOT / name}/avibe/state/vibe.sqlit
 def install():
     for name, h in HOMES.items():
         home = ROOT / name; (home / "user").mkdir(parents=True); (home / "avibe").mkdir()
-        file = home / h["wheel"]; urllib.request.urlretrieve(f"https://dl.avibe.bot/releases/{h['tag']}/{h['wheel']}", file)
+        file = home / h["wheel"]; subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(file), f"https://dl.avibe.bot/releases/{h['tag']}/{h['wheel']}"], check=True)
         digest = hashlib.sha256(file.read_bytes()).hexdigest(); print(f"[{name}] {h['wheel']} {digest}")
         assert not h["sha"] or digest == h["sha"], "another wheel"
         subprocess.run(["uv", "venv", "-q", "--python", "3.12", str(home / "venv")], check=True)
