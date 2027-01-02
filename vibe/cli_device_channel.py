@@ -342,12 +342,28 @@ REMINDER = Capability(
 HEALTH_METRICS = ("steps", "activity", "workouts", "sleep", "heart_rate", "resting_heart_rate", "hrv")
 
 
+def _add_person(parser) -> None:
+    parser.add_argument("--person", metavar="NAME", help="A name or id from `vibe device health people`. "
+                        "Default: the user")
+
+
 def _health_verbs(verbs) -> None:
     verbs.add_parser(
+        "people",
+        help="Who has connected Health here, and when each last came",
+        description=_para(
+            "Everyone who has connected Health on this instance: name, whether it is the user (self), the phone, and "
+            "last_contact_at, when that phone last sent anything. No Health data. Name somebody with --person in "
+            "status and read."
+        ),
+        error_help_command="vibe device health people --help",
+    )
+
+    status = verbs.add_parser(
         "status",
         help="Connection, allowed metrics, last sync and history reach",
         description=_para(
-            "Whether Health is connected, the phone it syncs from (device; one at a time), which metrics the user "
+            "Whether Health is connected, the phone it syncs from (device; one at a time), which metrics the person "
             "allowed, when each last synced, and "
             "history: {from, complete}. Days before history.from are still arriving while complete is false; "
             "complete means the iPhone reached the oldest data Health gave it. If it is complete and "
@@ -357,6 +373,7 @@ def _health_verbs(verbs) -> None:
         ),
         error_help_command="vibe device health status --help",
     )
+    _add_person(status)
 
     read = verbs.add_parser(
         "read",
@@ -372,23 +389,23 @@ def _health_verbs(verbs) -> None:
                           still arriving. history_unreadable: the iPhone could
                           not read it and it will not come.
             A null value or sleep part is missing data, never zero. An empty day never
-            replaces a stored day: if the user turns off read access in iOS, earlier
-            days stay and new days are empty; a day deleted in Apple Health stays here
-            until disconnect --erase.
+            replaces a stored one: with read access turned off in iOS, earlier days
+            stay. A day deleted in Apple Health stays here until disconnect --erase.
             heart_rate: min_bpm, average_bpm, max_bpm. resting_heart_rate: bpm, the
             day's latest estimate. hrv: sdnn_ms, mean SDNN (not RMSSD). Without an
             Apple Watch, heart data is usually empty.
-            Say how old the data is (queried_at).
+            Say how old the data is (queried_at). person says whose it is.
 
             Examples:
-              vibe device health read --metric sleep,steps --period last7d
               vibe device health read --metric steps --period today --refresh
-              vibe device health read --metric resting_heart_rate --from 2026-01-01 --to 2026-11-29 --by month
+              vibe device health read --metric hrv --from 2026-01-01 --to 2026-11-29 --by month
+              vibe device health read --person anna --metric sleep,heart_rate --period last7d
             """
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe device health read --help",
     )
+    _add_person(read)
     read.add_argument(
         "--metric", default=",".join(HEALTH_METRICS),
         help="Comma-separated: " + ", ".join(HEALTH_METRICS) + ". Default: all; name only what the question needs"
@@ -401,10 +418,10 @@ def _health_verbs(verbs) -> None:
         "--by",
         choices=("day", "week", "month"),
         help="Default: day up to 30 days, week up to 90, month beyond. Week and month give sum, mean, min, "
-        "max and days with data; the output names the grouping",
+        "max and days with data",
     )
     read.add_argument("--max-age", metavar="AGE", help="Mark data older than this stale, e.g. 6h")
-    read.add_argument("--refresh", action="store_true", help="Ask the iPhone for newer data first")
+    read.add_argument("--refresh", action="store_true", help="Ask the user's own iPhone for newer data first")
     read.add_argument(
         "--wait", type=float, default=DEFAULT_WAIT, metavar="S",
         help=f"With --refresh: waits up to S seconds while Avibe is open on the iPhone (default {DEFAULT_WAIT:g})",
@@ -414,9 +431,9 @@ def _health_verbs(verbs) -> None:
         "connect",
         help="Ask the user to connect Health on the iPhone",
         description=_para(
-            "Ask the user to connect Health. It asks on the phone you name with --device, or on the only one "
+            "Ask the user to connect their own Health. It asks on the phone you name with --device, or on the only one "
             "that can: they approve in Avibe there, then "
-            "choose in iOS which data to share. If another phone is the source, approving replaces it, and "
+            "choose in iOS which data to share. If another phone of theirs is the source, approving replaces it, and "
             "the data stays. It covers every metric not yet connected; asking again while one is open "
             "returns that request. If Health is already connected, it asks the phone to sync instead."
         ),
@@ -427,9 +444,9 @@ def _health_verbs(verbs) -> None:
 
     disconnect = verbs.add_parser(
         "disconnect",
-        help="Stop syncing from the source phone; the data stays",
+        help="Stop syncing from the user's phone; the data stays",
         description=_para(
-            "Stop syncing Health from the current source phone, the same as turning Health off for it in "
+            "Stop syncing the user's own Health from their source phone, the same as turning Health off for it in "
             "Settings > Devices. The data on this instance stays, with no age limit, across a new or "
             "signed-out iPhone."
         ),
@@ -438,7 +455,7 @@ def _health_verbs(verbs) -> None:
     disconnect.add_argument(
         "--erase",
         action="store_true",
-        help="Also delete the Health data stored on this instance (the Health app keeps its own). Ask the user "
+        help="Also delete the user's own Health data stored on this instance (the Health app keeps its own). Ask the user "
         "one question first, and run it only after they say yes",
     )
 
@@ -488,8 +505,11 @@ def max_age_seconds(value: str | None) -> float | None:
 
 def _run_health(service, ctx, args):
     verb = args.device_verb
+    if verb == "people":
+        return Call("health_people", service.health_people, (ctx,))
+    person = {"person": args.person} if getattr(args, "person", None) is not None else {}
     if verb == "status":
-        return Call("health", service.health_status, (ctx,))
+        return Call("health", service.health_status, (ctx,), person)
     if verb == "connect":
         return Call("device_request", service.create_request, (ctx, "health.connect", {}),
                     {"device": args.device, "wait": args.wait}, owes_output=True)
@@ -502,7 +522,8 @@ def _run_health(service, ctx, args):
     def read(refresh=None):
         request = (refresh or {}).get("request")
         try:
-            body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age)
+            # After a refresh it is the user's own: a name is not resolved a second time.
+            body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age, **({} if request else person))
         except Exception as error:  # noqa: BLE001 - only coded refusals are reported
             code = getattr(error, "code", None)
             if not request or not isinstance(code, str):
@@ -516,7 +537,7 @@ def _run_health(service, ctx, args):
     if not args.refresh:
         return Call("health", read)
     # The stored data is read after the refresh settles or returns, and shown in the same output.
-    return Call("health", service.create_request, (ctx, "health.refresh", {"metrics": names}), {"wait": args.wait},
+    return Call("health", service.create_request, (ctx, "health.refresh", {"metrics": names, **person}), {"wait": args.wait},
                 owes_output=True, finish=read)
 
 
@@ -529,7 +550,10 @@ _HEALTH_LINK_ENDED = (
 HEALTH = Capability(
     name="health",
     summary="Health data synced from the iPhone",
-    description=_para("Health data synced from a linked iPhone to this instance: " + ", ".join(HEALTH_METRICS) + "."),
+    description=_para(
+        "Health data synced from linked iPhones to this instance: " + ", ".join(HEALTH_METRICS) + ". Each person "
+        "connects their own. A command is about the user; `people` names the others, and --person reads one of them."
+    ),
     epilog=_text(
         """
         Reads use data already on this instance and do not wake the phone unless
@@ -538,6 +562,7 @@ HEALTH = Capability(
         Examples:
           vibe device health status
           vibe device health read --metric sleep,steps --period last7d
+          vibe device health people
           vibe device health connect
           vibe device health disconnect   # stops syncing; the data stays
         """
@@ -689,13 +714,9 @@ HEALTH_REFUSED = "health_sign_in_required"
 #: Codes whose output also carries a fixed ``error`` sentence for the user, and nothing else.
 ERROR_SENTENCE = {
     HEALTH_REFUSED: "Sign in to this Avibe again to use Health.",
-    # core.mobile_health_authority.require_health_owner
+    # core.mobile_health_authority.require_health_owner, until connecting is opened to every member
     "health_connect_owner_only": "For now, only the owner of this Avibe can connect Apple Health.",
-    "health_stop_owner_only": "For now, only the owner of this Avibe can stop Health syncing.",
-    "health_clear_owner_only": "For now, only the owner of this Avibe can clear Health data.",
 }
-
-_OWNER_ONLY_NEXT = "Nothing was done. Tell the user this; do not try another way."
 
 ERROR_NEXT = {
     **LINK_NEXT,
@@ -715,9 +736,20 @@ ERROR_NEXT = {
     "device_channel_not_ready:windows_unavailable": _t("device.storageWindowsUnavailable", "en"),
     "device_channel_not_ready:no_restart": _UNAVAILABLE,
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
-    "health_connect_owner_only": _OWNER_ONLY_NEXT,
-    "health_stop_owner_only": _OWNER_ONLY_NEXT,
-    "health_clear_owner_only": _OWNER_ONLY_NEXT,
+    "health_connect_owner_only": "Nothing was done. Tell the user this; do not try another way.",
+    "health_person_ambiguous": (
+        "Several people here have that name: {candidates}. Ask the user whom they mean, then rerun with --person ID."
+    ),
+    "health_person_not_found": (
+        "Nobody with that name or id has connected Health here. `vibe device health people` names who has."
+    ),
+    "health_refresh_self_only": (
+        "Nothing was sent: an iPhone is asked for newer data only for its own person. Read without --refresh for "
+        "what is stored; queried_at there says how old it is. {last_contact}."
+    ),
+    "health_read_forbidden": (
+        "This account may only view here, so it cannot read Health. Tell the user; do not retry or try another way."
+    ),
     "device_required": (
         "Several devices can do this: {candidates}. Ask the user which one, then rerun with --device ID."
     ),
@@ -740,7 +772,10 @@ ERROR_NEXT = {
     ),
     "invalid_operation": "This Avibe cannot do that yet. Tell the user it needs an Avibe update.",
     # Raised only by Health; shared here so the code has a text wherever it surfaces.
-    "not_connected": "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone.",
+    "not_connected": (
+        "The user has not connected Health. Run `vibe device health connect`; they approve on the iPhone. "
+        "`vibe device health people` names who else here has."
+    ),
     "confirmation_required": (
         "Some metrics are not connected yet. Run `vibe device health connect`; the others keep syncing."
     ),
@@ -982,7 +1017,8 @@ def error_payload(code: str, next_text: str, **facts) -> dict:
 
 class _Fields(dict):
     #: Words for a fact the service left out; any other missing name shows as <name>, which tests reject.
-    DEFAULTS = {"caller": "This Session", "id": "ID", "device": "the device", "request_id": "ID", "candidates": "see `vibe device list`"}
+    DEFAULTS = {"caller": "This Session", "id": "ID", "device": "the device", "request_id": "ID", "candidates": "see `vibe device list`",
+                "name": "that person", "last_contact": "When their iPhone last reached Avibe is not known"}
 
     def __missing__(self, key):
         return self.DEFAULTS.get(key, f"<{key}>")
@@ -1245,12 +1281,16 @@ def execute(args, write: Callable[[dict], None]) -> int:
         details = {} if code in ERROR_SENTENCE or code == HEALTH_REFUSED else dict(getattr(error, "details", None) or {})
         details.setdefault("request_id", getattr(args, "request_id", None))
         lookup_fields = _device_channel_not_ready_fields(details) if code == "device_channel_not_ready" else details
+        person = details.get("person")
+        if isinstance(person, dict):
+            lookup_fields = {**lookup_fields, "last_contact": _last_contact(person)}
         write(error_payload(
             code,
             next_for_error(capability, code, lookup_fields),
             error=ERROR_SENTENCE.get(code),
             reason=details.get("reason"),
             candidates=details.get("candidates"),
+            person=person,
         ))
         return 1
 
@@ -1298,6 +1338,8 @@ def present(kind: str, body: dict, observer: bool = False) -> dict:
         return {**shown, "next": text} if text else shown
     if kind == "health":
         return present_health(body)
+    if kind == "health_people":
+        return present_people(body)
     if kind == "device_list":
         return present_devices(body)
     return body
@@ -1324,8 +1366,66 @@ def _with_local_time(item: dict) -> dict:
     return {**item, "at": local.isoformat(timespec="minutes")}
 
 
+#: The same facts about somebody else's Health: only that person can act on them, on their own iPhone.
+OTHER_PERSON_NEXT = {
+    "not_connected": "{name} is not connected now. Only they can connect, in the Avibe App on their iPhone.",
+    "confirmation_required": "Some metrics are not connected. Only {name} can add them, on their iPhone.",
+    "health_approved_waiting_for_phone": (
+        "{name} approved Health and the phone has not answered yet: they open the Avibe App on that iPhone once."
+    ),
+}
+
+NOBODY_CONNECTED_NEXT = (
+    "Nobody has connected Health here. Each person connects their own; for the user: `vibe device health connect`."
+)
+
+#: A phone that syncs sends something every day it is used.
+QUIET_AFTER_HOURS = 48
+
+
+def _contact(person: dict):
+    from datetime import datetime
+
+    try:
+        at = datetime.fromisoformat(str(person.get("last_contact_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
+def _last_contact(person: dict) -> str:
+    """The phone's last contact. How old the stored values are is another fact, and `read` says it."""
+
+    whose = f"{person.get('name') or _Fields.DEFAULTS['name']}'s iPhone"
+    return f"{whose} last reached Avibe at {person['last_contact_at']}" if _contact(person) else f"{whose} has not reached Avibe yet"
+
+
+def present_people(body: dict) -> dict:
+    """``vibe device health people``; the one thing to do about a quiet phone stands beside it."""
+
+    from datetime import datetime, timedelta, timezone
+
+    oldest = datetime.now(timezone.utc) - timedelta(hours=QUIET_AFTER_HOURS)
+    people = []
+    for person in body.get("people", []):
+        at = _contact(person)
+        quiet = at is None or at < oldest
+        people.append({**person, "next": (
+            "Nothing has come from this iPhone for a while. Opening the Avibe App on it once lets it catch up."
+        )} if quiet else person)
+    shown = {**body, "people": people}
+    return shown if people else {**shown, "next": NOBODY_CONNECTED_NEXT}
+
+
 def present_health(body: dict) -> dict:
     shown = dict(body)
+    person = shown.get("person") if isinstance(shown.get("person"), dict) else {}
+
+    def text_for(code: str, fields: dict) -> str:
+        if person.get("self") is False and code in OTHER_PERSON_NEXT:
+            return OTHER_PERSON_NEXT[code].format_map(_Fields({"name": person.get("name")}))
+        return next_for_error(HEALTH, code, fields)
+
     if "refresh" in shown:
         refresh = present_request(shown["refresh"])
         if refresh.get("state") not in FINAL_STATES and "read_error" in shown:
@@ -1341,15 +1441,15 @@ def present_health(body: dict) -> dict:
     diagnostic = shown.get("diagnostic") if isinstance(shown.get("diagnostic"), dict) else None
     if shown.get("read_allowed") is False and diagnostic:
         reason = (diagnostic.get("details") or {}).get("reason")
-        texts.append(next_for_error(HEALTH, str(diagnostic.get("code")), {"reason": reason}))
+        texts.append(text_for(str(diagnostic.get("code")), {"reason": reason}))
     if shown.get("connected") is False:
-        texts.append(next_for_error(HEALTH, "not_connected", {}))
+        texts.append(text_for("not_connected", {}))
     if shown.get("disconnected") is False:
         texts.append(next_for_error(HEALTH, "not_source" if shown.get("reason") == "not_source" else "nothing_to_disconnect",
                                     {}))
     metrics = shown.get("metrics") if isinstance(shown.get("metrics"), dict) else {}
     if any(isinstance(value, dict) and value.get("confirmation_required") for value in metrics.values()):
-        texts.append(next_for_error(HEALTH, "confirmation_required", {}))
+        texts.append(text_for("confirmation_required", {}))
     if texts:
         shown["next"] = " ".join(texts)
     return shown

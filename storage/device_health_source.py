@@ -34,6 +34,24 @@ def valid_digest(value):
 # One registry accompanies one private Health file, even when the binding changes.
 ERASE_ROOT = 'device.health.erase-root.v1'
 WITHDRAW_ROOT = 'device.health.withdraw-root.v1'
+WITHDRAW_PERSON = 'device.health.withdraw-person.v1:'
+CLEAR_PERSON = 'device.health.clear-person.v1:'
+
+
+def person_key(prefix, owner, account):
+    if account is None or account == owner.subject:
+        return WITHDRAW_ROOT if prefix == WITHDRAW_PERSON else prefix + 'owner'
+    # A clear follows the person's retained series through a same-owner
+    # rebind. A stop, in contrast, is about a particular instance's link.
+    if prefix == CLEAR_PERSON:
+        return prefix + fingerprint(owner.subject, account)
+    return prefix + fingerprint(owner.instance, owner.subject, account)
+
+
+def fenced(reg, owner, account):
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    return execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
+                   (person_key(WITHDRAW_PERSON, owner, account), person_key(CLEAR_PERSON, owner, account))).fetchone()
 TRANSFER_ROOT = 'device.health.owner-transfer.v1'
 
 
@@ -56,6 +74,8 @@ def require_transfer_settled(reg):
 
 
 SLOT_PREFIX = 'device.health.source.v1:'
+MEMBER_PREFIX = 'device.health.member-source.v1:'
+SLOT_PREFIXES = (SLOT_PREFIX, MEMBER_PREFIX)
 
 
 def erase_key(instance):
@@ -66,7 +86,7 @@ def erase_key(instance):
 def admit(reg, owner):
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
-    if reg.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((ERASE_ROOT, WITHDRAW_ROOT, erase_key(owner.instance))))):
+    if reg.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((ERASE_ROOT, erase_key(owner.instance))))):
         raise MobileError('instance_eligibility_unavailable', 503)
     require_transfer_settled(reg)
     obs = registry.observations.c
@@ -75,8 +95,26 @@ def admit(reg, owner):
         raise MobileError('instance_eligibility_unavailable', 503)
 
 
-def _slot_key(owner):
-    return SLOT_PREFIX + fingerprint(owner.instance,owner.binding,owner.pairing_epoch,owner.subject)
+def _slot_key(owner, account=None):
+    scope = owner.instance, owner.binding, owner.pairing_epoch, owner.subject
+    if account is None or account == owner.subject:
+        return SLOT_PREFIX + fingerprint(*scope)
+    return MEMBER_PREFIX + fingerprint(*scope, account)
+
+
+def grant_owner(g):
+    return registry.Owner(g.binding, g.instance, g.owner, g.pairing)
+
+
+def grant_key(g):
+    return _slot_key(grant_owner(g), g.account)
+
+
+def publications(reg):
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    for prefix in SLOT_PREFIXES:
+        yield from execute('SELECT key, CAST(value_json AS BLOB) FROM state_meta WHERE key>=? AND key<?',
+                           (prefix, prefix + '\uffff'))
 
 
 def _interval_key(owner):
@@ -130,9 +168,14 @@ def published_grant(value):
     return grant
 
 
-def slot(reg, owner):
+def slot(reg, owner, account=None):
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
-    item = execute('SELECT value_json FROM state_meta WHERE key=?', (_slot_key(owner),)).fetchone()
+    key = _slot_key(owner, account)
+    item = execute('SELECT value_json FROM state_meta WHERE key=?', (key,)).fetchone()
+    # A read-only snapshot can precede the first post-upgrade Health write.
+    if item is None and key != _slot_key(owner):
+        key = _slot_key(owner)
+        item = execute('SELECT value_json FROM state_meta WHERE key=?', (key,)).fetchone()
     if item is None:
         return None
     try:
@@ -142,7 +185,15 @@ def slot(reg, owner):
             if (grant.instance,grant.binding,grant.pairing,grant.owner) != (
                     owner.instance,owner.binding,owner.pairing_epoch,owner.subject):
                 raise ValueError
+            if key not in (_slot_key(owner), grant_key(grant)):
+                raise ValueError
+            if grant.account != (owner.subject if account is None else account):
+                return None
         elif value['kind'] in {'legacy', 'ended_legacy'}:
+            if key != _slot_key(owner):
+                raise ValueError
+            if account is not None and account != owner.subject:
+                return None
             if not (re.fullmatch('mdev_[a-f0-9]{32}',value['mobile']) and re.fullmatch('[a-f0-9]{64}',value['digest'])
                     and registry.usable_epoch(value['interval']) and value['account'] == owner.subject
                     and isinstance(value['device'],str) and value['device']):
@@ -192,9 +243,11 @@ class Source:
     local_digest: str | None = None  # private half of an unindexed, non-adoptable generation
 
 
-def current(reg, owner, now):
+def current(reg, owner, now, account=None):
     admit(reg,owner)
-    value = slot(reg,owner)
+    if fenced(reg, owner, account):
+        raise MobileError('instance_eligibility_unavailable', 503)
+    value = slot(reg,owner,account)
     if value is None:
         return Source('initial')
     if value['kind'] == 'ended_legacy':
@@ -218,7 +271,11 @@ def current(reg, owner, now):
         return Source('retired:'+grant.id, prior_mobile=grant.mobile)
     if (link['grant_id'],link['grant_revision'],link['health_device_id']) != (grant.id,grant.revision,grant.mobile):
         raise MobileError('registry_unavailable', 503)
-    _association(reg,owner,grant.account,grant.device,grant.mobile)
+    # The exact channel link above is the association for new member phones.
+    # A migrated phone also has a legacy association; respect its cleanup fence.
+    if grant.account == owner.subject or reg.scalar(select(associations.c.mobile_id).where(
+            associations.c.mobile_id == grant.mobile)):
+        _association(reg,owner,grant.account,grant.device,grant.mobile)
     return Source(grant.id,grant,link,prior_mobile=grant.mobile)
 
 
@@ -243,7 +300,7 @@ def replacement_name(reg, owner, src, target):
 
 
 def exact(reg, owner, link, grant_id, now):
-    src = current(reg,owner,now)
+    src = current(reg,owner,now,link['subject'])
     if (not src.grant or src.grant.id != grant_id or not src.link or
             (link['subject'],link['device_id'],link['epoch'],link['credential_hash']) !=
             tuple(src.link[k] for k in ('subject','device_id','epoch','credential_hash'))):
@@ -348,16 +405,18 @@ def publish(reg, owner, link, source, grant, now, *, replay=None):
         health_device_id=grant.mobile, grant_id=grant.id, grant_revision=grant.revision, last_seen=int(now)))
     if changed.rowcount != 1:
         raise MobileError('source_changed', 409)
-    if not reg.scalar(select(associations.c.mobile_id).where(associations.c.mobile_id == grant.mobile)):
-        reg.execute(associations.insert().values(mobile_id=grant.mobile,binding=owner.binding,subject=grant.account,
-                    device_id=grant.device,linked_at=datetime.fromtimestamp(now,timezone.utc).isoformat()))
-    _association(reg,owner,grant.account,grant.device,grant.mobile)
+    if grant.account == owner.subject:
+        if not reg.scalar(select(associations.c.mobile_id).where(associations.c.mobile_id == grant.mobile)):
+            reg.execute(associations.insert().values(mobile_id=grant.mobile,binding=owner.binding,subject=grant.account,
+                        device_id=grant.device,linked_at=datetime.fromtimestamp(now,timezone.utc).isoformat()))
+        _association(reg,owner,grant.account,grant.device,grant.mobile)
     # Keep a value-free, expiring witness to why the old decision cannot be
     # consumed. A known, superseded proof is not an unknown credential.
     c = registry.codes.c
     reg.execute(registry.codes.update().where(c.binding == owner.binding,c.instance_id == owner.instance,
-                c.pairing_epoch == owner.pairing_epoch,c.kind == 'consent',c.digest.is_not(None)).values(challenge='superseded'))
-    _set(reg,owner,dict(kind='grant',grant=asdict(grant),replay=replay),now)
+                c.pairing_epoch == owner.pairing_epoch,c.subject == grant.account,
+                c.kind == 'consent',c.digest.is_not(None)).values(challenge='superseded'))
+    _set_meta(reg,grant_key(grant),dict(kind='grant',grant=asdict(grant),replay=replay),now)
 
 
 def new_grant(owner, link, mobile=None):

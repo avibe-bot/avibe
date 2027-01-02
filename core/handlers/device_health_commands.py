@@ -14,11 +14,13 @@ from vibe.authorization import current_invocation_authority
 def create_command(receipt, ctx, operation, args, device, until, *, reuse_open=False, check_device=None):
     with health.admitted(ctx) as expected, ExitStack() as stack:
         connect = operation == 'health.connect'
-        object_fields(args, set(), set() if connect else {'metrics'})
+        object_fields(args, set(), set() if connect else {'metrics', 'person'})
         if not connect and device is not None:
             raise MobileError('invalid_payload')
         if connect:
             require_health_owner(ctx.authority, 'connect')
+        else:
+            health.persons.require_reader(ctx)
         health._preflight(ctx,connect=connect,device=device,expected=expected,open_source=ctx.open_source)
         # The incarnation must commit before the first accepted request. Do not
         # initialize the private file on a selector refusal or a refresh without a source.
@@ -32,7 +34,12 @@ def create_command(receipt, ctx, operation, args, device, until, *, reuse_open=F
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
             else:
-                selected = health.sources.current(reg,owner,now).link
+                legacy = None
+                if args.get('person') is not None and ctx.open_source is not None:
+                    source = health.retire.paired(reg, ctx.open_source)
+                    legacy = health._legacy(reg, owner, source.existing_store(), source)
+                account = health.persons.resolve(reg, owner, ctx, args.get('person'), refresh=True, legacy=legacy)
+                selected = health.sources.current(reg,owner,now,account).link
                 if selected is None or selected['subject'] != schedule.acting_subject(ctx.authority, owner):
                     raise MobileError('not_connected', 409)
             health._prepare(reg,owner,create=True,source=health.retire.paired(reg,ctx.open_source))
@@ -44,7 +51,7 @@ def create_command(receipt, ctx, operation, args, device, until, *, reuse_open=F
             if connect:
                 row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
             else:
-                row = w._source().link
+                row = w._source(selected['subject']).link
             if row is None or any(row[k] != selected[k] for k in ('binding','subject','device_id','epoch','grant_revision')):
                 raise MobileError('instance_eligibility_unavailable', 503)
             w.service_link = row

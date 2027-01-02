@@ -36,25 +36,28 @@ vibe device list
    to do it (a restart stops every running Agent; do not run it yourself
    unless they ask); then run `vibe device list` again and, if it still shows
    no iPhone, give the steps above.
-9. To erase Health data, run `vibe device health disconnect --erase`. It
-   deletes the days stored on this Avibe; the iPhone's own Health records
-   stay. Ask the user ONE question first, for example "Delete the Health
-   data stored on this Avibe? Your iPhone's own Health records stay.", and
-   run it only on a yes.
+9. Everyone here has their own Health; without `--person` a command is about
+   the user you are talking with. `vibe device health people` says who has
+   connected; `--person` reads one of them. To erase the user's, run
+   `vibe device health disconnect --erase`. It deletes their days stored on
+   this Avibe; the iPhone's own Health records stay. Ask the user ONE question
+   first, for example "Delete your Health data stored on this Avibe? Your
+   iPhone's own Health records stay.", and run it only on a yes.
 10. If the user asks to cancel an alarm or reminder that
     `vibe device alarm list` (or `vibe device reminder list`) does not show,
     it may have been set outside Avibe: tell them to delete it in Clock or
     Reminders. If it is listed, cancel it with `vibe device alarm cancel ID`
     (or `reminder cancel ID`).
 11. If `vibe device health status` says Health is not connected for a phone
-    that used to sync (it was linked on an older version), tell the user to
-    open the Avibe App on the iPhone and connect Health again; the days
+    of the user's that used to sync (it was linked on an older version), tell
+    them to open the Avibe App on the iPhone and connect Health again; the days
     stored earlier are kept. If a command's `next` says instead that
     reconnecting deletes the stored data, follow that `next`: ask the user
     first.
 12. `health_approved_waiting_for_phone` in `vibe device health status`:
-    Health was approved and the phone has not answered yet. Tell the user to
-    open the Avibe App on the iPhone once; do not retry in a loop.
+    Health was approved and the phone has not answered yet. Tell the user, or
+    through them whoever's iPhone it is, to open the Avibe App on the iPhone
+    once; do not retry in a loop.
 
 A callback carries only id, operation, state and reason: run
 `vibe device request show ID` for the rest.

@@ -118,7 +118,9 @@ def next_wake(now, *, defer_cleanup=False, source=None, open_source=None):
     with get_cached_sqlite_engine().connect() as registry:
         if open_source is not None:
             registry.exec_driver_sql('BEGIN')
+        from storage.device_health_personal import obligations
         if (retire.pending(registry) is not None or retire.pending_withdrawal(registry) is not None
+                or (not defer_cleanup and next(obligations(registry), None))
                 or (not defer_cleanup and retire.cleanup_due(registry))):
             return now
         marker = service._incarnation(registry)
@@ -324,8 +326,9 @@ def recover(request_store, *, open_source=None, release_schedule=None):
             release_schedule = partial(service._release, open_source=open_source)
     storage = {'open_source':open_source} if open_source is not None else {}
     selection = {**storage,'release_schedule':release_schedule} if storage else {}
-    from storage import device_health_retirement as retire
+    from storage import device_health_retirement as retire, device_health_personal as personal
     with get_cached_sqlite_engine().connect() as reg:
+        orders = list(personal.obligations(reg))
         pending = retire.pending(reg)
         withdrawal = retire.pending_withdrawal(reg)
     health_unavailable = False
@@ -337,6 +340,19 @@ def recover(request_store, *, open_source=None, release_schedule=None):
         # incarnation below; a Health-only file mismatch is not its refusal.
         health_unavailable = True
     deferred = False if health_unavailable else retire.finish_cleanup(**storage)
+    if open_source is not None and not health_unavailable:
+        try:
+            personal.partition.recover(open_source)
+        except (MobileError, OSError, sqlite3.Error):
+            deferred = True
+    for key, raw in orders:
+        try:
+            if key.startswith(personal.sources.CLEAR_PERSON):
+                personal.finish((key, raw), open_source=open_source)
+            else:
+                retire.finish_withdrawal(raw, key=key, **storage)
+        except (MobileError, OSError, sqlite3.Error):
+            deferred = True
     now = time.time()
     due = next_wake(now, **storage)
     if due is None or due > now:
