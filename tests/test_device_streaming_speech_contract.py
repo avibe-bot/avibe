@@ -599,7 +599,7 @@ async def test_stream_crosses_recent_cutoff_only_after_first_frame(device_runtim
 @pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
 @pytest.mark.parametrize("proof", ["overage", "overage_contended", "overage_exhausted", "overage_reconnect_busy",
                                    "untrusted_count"])
-async def test_only_measured_stream_overage_retires_its_rendering(device_runtime, cloud, monkeypatch, proof):
+async def test_only_measured_stream_overage_retires_its_rendering(device_runtime, cloud, monkeypatch, proof, capsys):
     import time
     from contextlib import ExitStack
     from dataclasses import replace
@@ -623,15 +623,51 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
     blocker = None
     lock_scope = ExitStack()
     handle = device_voice.handle_device_voice
+    # Diagnostic only. Record the real controller-to-listener boundary and
+    # hold just the final sample in one arm until the original clock expires.
+    release_last = asyncio.Event()
+    counts = {"blocks": 0, "frames": 0, "late": 0}
+    times = {}
+    timeout = None
+    first_cid = None
+    remember = DeviceSessions._remember_overage
+
+    def stamp(label):
+        times.setdefault(label, round(time.monotonic() - started, 3))
+
+    def observed_retirement(self, binding, selected):
+        stamp("retired")
+        return remember(self, binding, selected)
+
+    monkeypatch.setattr(DeviceSessions, "_remember_overage", observed_retirement)
 
     async def short_admission(controller, request, **options):
-        nonlocal admission
+        nonlocal admission, first_cid
         if request.arguments["action"] == "speech_stream" and admission is None:
+            first_cid = request.arguments["conversation_id"]
+            emit = options["emit"]
+
+            async def track(event):
+                await emit(event)
+                if event["event"] == "speech_pcm":
+                    counts["blocks"] += 1
+                    if counts["blocks"] == 500:
+                        stamp("last_valid")
+
+            options["emit"] = track
             # Accelerate the admission clock, keeping real IPC and playback.
             # The overage must have its own bounded writer window afterwards.
             admission = time.time() + 2
             request = replace(request, deadline=admission)
-        return await handle(controller, request, **options)
+        result = await handle(controller, request, **options)
+        if (request.arguments.get("phase") == "stream_frame"
+                and request.arguments.get("conversation_id") == first_cid):
+            if result["payload"]["ok"]:
+                counts["frames"] += 1
+                counts["late"] += int("retired" in times)
+            else:
+                stamp("frame_refused")
+        return result
 
     monkeypatch.setattr(device_voice, "handle_device_voice", short_admission)
 
@@ -648,6 +684,9 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
             # the sum of decoded, ordered PCM already proves the overage.
             for seq in range(52, 500):
                 await response.write(audio(seq, pcm))
+            if proof == "overage_contended":
+                await release_last.wait()
+            stamp("extra_sent")
             await response.write(audio(500, pcm[:2]))
         else:
             await response.write(event("done", total_samples=720001))
@@ -667,6 +706,7 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                 await ws.send_json({**tts, "type": "playback", "state": "started"})
                 assert (await ws.receive(timeout=4)).type == aiohttp.WSMsgType.BINARY
                 await asyncio.sleep(max(0, admission - time.time()) + .05)
+                started = time.monotonic()
                 if proof in {"overage_contended", "overage_exhausted", "overage_reconnect_busy"}:
                     writer = get_cached_sqlite_engine(synchronous_full=True)
                     writer_busy = asyncio.Event()
@@ -675,21 +715,46 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                     def saw_busy(context):
                         if (context.statement == "BEGIN IMMEDIATE"
                                 and getattr(context.original_exception, "sqlite_errorname", None) == "SQLITE_BUSY"):
+                            stamp("busy")
                             loop.call_soon_threadsafe(writer_busy.set)
 
                     blocker = lock_scope.enter_context(runtime.engine.connect())
                     blocker.exec_driver_sql("BEGIN IMMEDIATE")
                     sqlalchemy_event.listen(writer, "handle_error", saw_busy)
+                    lock_scope.callback(sqlalchemy_event.remove, writer, "handle_error", saw_busy)
                     try:
+                        stamp("finish")
                         finish.set()
-                        await asyncio.wait_for(writer_busy.wait(), 5)
+                        try:
+                            await asyncio.wait_for(writer_busy.wait(), 5)
+                        except asyncio.TimeoutError as error:
+                            timeout = error
+                            stamp("timeout")
+                            counts["blocks_at_timeout"] = counts["blocks"]
+                        finally:
+                            release_last.set()
+                        # Observe the socket independently; the original timeout
+                        # remains a failure even if playback retires correctly.
+                        binary = 1
+                        while True:
+                            packet = await ws.receive(timeout=4)
+                            if packet.type == aiohttp.WSMsgType.BINARY:
+                                binary += 1
+                            elif packet.type == aiohttp.WSMsgType.TEXT:
+                                assert packet.json()["type"] == "link"
+                            else:
+                                assert packet.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                                break
+                        stamp("wire_closed")
+                        counts["received"] = binary
+                        assert counts["late"] == 0 and counts["frames"] == binary
+                        assert blocker.in_transaction() and "retired" in times
                         if proof != "overage_reconnect_busy":
                             # Keep the lock across the next wire admission.
                             await asyncio.sleep(WRITE_RETRY_SECONDS + .20 if proof == "overage_exhausted" else .25)
                             if proof == "overage_exhausted":
                                 assert not _pending_window(runtime)["requests"][long_id].get("audio_too_long")
                     finally:
-                        sqlalchemy_event.remove(writer, "handle_error", saw_busy)
                         if proof != "overage_reconnect_busy":
                             blocker.rollback()
                 else:
@@ -738,11 +803,18 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                 entries_after_wake = _pending_window(runtime)["requests"]
                 assert not entries_after_wake[long_id]["settled"]
                 assert set(entries_after_wake[short_id]["settled"]) == {ids[1]}
+                if blocker is not None:
+                    with capsys.disabled():
+                        print("OVERAGE-DIAG", proof, counts, times, "reconnected=short-only; long=marked,unsettled", flush=True)
+                    assert "busy" in times
+                    if timeout is not None:
+                        raise timeout
             else:
                 assert [body["text"] for body, _ in requests] == [ANSWER]
                 assert not entries[long_id].get("audio_too_long")
     finally:
         finish.set()
+        release_last.set()
         lock_scope.close()
 
 
