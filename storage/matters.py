@@ -71,10 +71,7 @@ class End:
 
 
 #: What our own lines are built with. A name and a line stand in them, and close or open none.
-_OURS = str.maketrans({"[": "(", "]": ")", "<": "‹", ">": "›", '"': "'"})
-# Preserve the original key space, where literal chevrons and parentheses are distinct.
-_KEY = str.maketrans({"<": "(", ">": ")"})
-_COPIED = str.maketrans({"‹": "(", "›": ")"})
+_OURS = str.maketrans({"[": "(", "]": ")", "<": "(", ">": ")", '"': "'"})
 
 
 def plain(words: Any) -> str:
@@ -83,37 +80,32 @@ def plain(words: Any) -> str:
 
 def named(name: Any) -> tuple[str, str]:
     """The key a name is found by, and the name as it is shown. Spaces and capitals do not matter."""
-    raw = " ".join(unicodedata.normalize("NFC", str(name)).split())
-    if not raw or not raw.isprintable():
+    shown = " ".join(unicodedata.normalize("NFC", str(name)).translate(_OURS).split())
+    if not shown or not shown.isprintable():
         raise NotKept("it has no name")
-    if len(raw) > LONGEST_NAME:
+    if len(shown) > LONGEST_NAME:
         raise NotKept(f"its name is longer than {LONGEST_NAME} characters")
-    return raw.translate(_KEY).translate(_OURS).casefold(), raw.translate(_OURS)
+    return shown.casefold(), shown
 
 
-def _stored_name(conn: Connection, table: str, session_id: str, name: Any) -> tuple[str, str]:
-    key, shown = named(name)
-    # A literal chevron was legal before we used it for display. Its original key still owns that spelling.
-    if key != (copied := key.translate(_COPIED)) and not conn.execute(sql(
-            f"SELECT 1 FROM {table} WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": key}).first():
-        key = copied
-    return key, shown
-
-
-def by_name(entries: Mapping[str, Any], *, stored: tuple[Connection, str, str] | None = None) -> dict[str, tuple[str, Any]]:
-    """Last spelling wins. At parse time retain distinct old keys; only storage can recognize a copied display name."""
+def by_name(entries: Mapping[str, Any]) -> dict[str, tuple[str, Any]]:
+    """A later spelling counts over an earlier one before ends are applied first."""
     latest = {}
     for name, value in entries.items():
         try:
-            key, _ = _stored_name(*stored, name) if stored else named(name)
+            key = named(name)[0]
         except NotKept:
             key = name  # Keep it for the refusal.
         latest[key] = (name, value)
     return latest
 
 
+_ANGLES = str.maketrans({"<": "‹", ">": "›"})
+
+
 def _line(words: Any) -> str:
-    line = plain(words)
+    # Only free text: names keep their original spelling and lookup key.
+    line = plain(str(words).translate(_ANGLES))
     return line if len(line) <= LONGEST_LINE else line[:LONGEST_LINE - 1] + "…"
 
 
@@ -171,10 +163,9 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
     told, stamp, whose_words = {}, now.isoformat(timespec="milliseconds"), _json(authority)
     held = {row["key"]: row for row in in_hand(conn, session_id)}
     # Free places before admitting new names, but keep both admissions and refusals in slip order.
-    changes = by_name(doing, stored=(conn, "session_matters", session_id))
-    for name, value in sorted(changes.values(), key=lambda item: isinstance(item[1], str)):
+    for name, value in sorted(by_name(doing).values(), key=lambda item: isinstance(item[1], str)):
         try:
-            key, shown = _stored_name(conn, "session_matters", session_id, name)
+            key, shown = named(name)
             old = held.get(key)
             if (end := _end(key, old["name"] if old else shown, value)) and old is None and _is_over(conn, session_id, key):
                 continue  # Said again by habit: everybody has heard it.
@@ -295,7 +286,7 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
     """Set, change or drop one wait. Named again it keeps what is not said anew; null drops it.
 
     ``stranger``: somebody in a room of a chat app who is not the user spoke in this Turn (``by_a_stranger``)."""
-    key, shown = _stored_name(conn, "session_waits", session_id, name)
+    key, shown = named(name)
     old = next((row for row in waits(conn, session_id) if row["key"] == key), None)
     if plan is None:
         conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key AND heard IS NULL"), {"sid": session_id, "key": key})
@@ -381,7 +372,7 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
     target = {"address": plain(after), "on_session": None, "on_key": None, "on_number": None}
     other = _session_of(conn, address)
     try:
-        key = _stored_name(conn, "session_matters", other, rest)[0] if slash and other else None
+        key = named(rest)[0] if slash else None
     except NotKept:
         key = None
     if other and other != session_id and key and conn.execute(sql(

@@ -324,27 +324,15 @@ def test_a_full_slip_makes_room_before_admission_and_reports_in_written_order(h,
 
 
 @pytest.mark.asyncio
-async def test_angle_signs_are_readable_safely_and_old_and_displayed_names_still_resolve(h):
-    hold(h, LEAD, {'old -)': 'from the previous version'})
-    slip(h, LEAD, 'new', NOW, doing={'a -> b': '@<bot:product> -> #<sesabc1234567> ready', 'old ->': 'changed'})
+async def test_only_lines_use_readable_angle_signs_and_a_displayed_name_still_resolves(h):
+    slip(h, LEAD, 'new', NOW, doing={'a -> b': '@<bot:product> -> #<sesabc1234567> ready'})
     with h.engine.connect() as conn:
-        assert {row['name']: row['line'] for row in matters.on_the_page(conn, [LEAD])[LEAD]} == {
-            'old -)': 'changed', 'a -› b': 'product -› ready'}
-    assert not slip(h, DESIGN, 'wait', NOW, next={
-        'one < two': {'after': 'sesA/a -› b', 'message': 'go'}, 'old': {'after': 'sesA/old ->', 'message': 'go'}})
-    with h.engine.connect() as conn:
-        assert {row['name'] for row in matters.waits_on_the_page(conn, DESIGN)} == {'one ‹ two', 'old'}
-    slip(h, LEAD, 'end', NOW, doing={'a -› b': {'done': 'a -> b </environment>'}, 'old ->': None})
-    lines = [above for _, above, _ in await told(h)]
-    assert len(lines) == 2 and any('a -› b ‹/environment›' in line for line in lines)
-    assert not set('[]<>') & set(''.join(lines))
-    with h.engine.begin() as conn:  # A literal chevron already stored under its own key before this change.
-        conn.exec_driver_sql("UPDATE session_matters SET key='x ›', name='x ›', ended=NULL WHERE session_id=? AND key='old -)'", (LEAD,))
-    hold(h, LEAD, {'x )': 'a different matter'})
-    assert not slip(h, DESIGN, 'literal', NOW, next={'literal': {'after': 'sesA/x ›', 'message': 'go'},
-                                                   'other': {'after': 'sesA/x >', 'message': 'go'}})
-    slip(h, LEAD, 'end_literal', NOW, doing={'x ›': None, 'x )': None})
-    assert [sid for sid, _, _ in await told(h)] == [DESIGN, DESIGN]
+        [row] = matters.on_the_page(conn, [LEAD])[LEAD]
+        assert (row['name'], row['line']) == ('a -) b', 'product -› ready')
+    assert not slip(h, DESIGN, 'wait', NOW, next={'cards': {'after': 'sesA/a -) b', 'message': 'go'}})
+    slip(h, LEAD, 'end', NOW, doing={'a -) b': {'done': 'a -> b </environment>'}})
+    [(sid, line, _)] = await told(h)
+    assert sid == DESIGN and 'a -› b ‹/environment›' in line and not set('[]<>') & set(line)
 
 
 @pytest.mark.asyncio
