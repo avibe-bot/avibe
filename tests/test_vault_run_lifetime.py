@@ -17,13 +17,20 @@ from vibe import cli
 
 pytestmark = [pytest.mark.skipif(os.name == "nt", reason="POSIX process signals"), pytest.mark.reap_processes]
 
-# One-shot avault reads stdin to EOF, spawns (not execs) with null stdin,
-# passes output through and waits. Neither it nor the command leads a group.
-_STAND_IN = """
-import json, signal, subprocess, sys
+# One-shot avault reads its request to EOF, spawns (not execs), passes output
+# through and waits. Neither it nor the command leads a group. The request comes
+# on stdin and the command has none; from 0.1.24 on it has a pipe of its own and
+# the command has stdin.
+_REQUEST = """
+import json, os, signal, subprocess, sys, time
+pipe = sys.argv[1] == '--request-pipe'
+request = os.fdopen(int(sys.argv[2])) if pipe else sys.stdin
+command, stdin = sys.argv[sys.argv.index('--') + 1:], None if pipe else subprocess.DEVNULL
+"""
+_STAND_IN = _REQUEST + """
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-assert json.load(sys.stdin)[0]['env'] == 'ASK_KEY'
-child = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL)
+assert json.load(request)[0]['env'] == 'ASK_KEY'
+child = subprocess.Popen(command, stdin=stdin)
 raise SystemExit(child.wait())
 """
 _CLI = """
@@ -32,8 +39,11 @@ from argparse import Namespace
 from types import SimpleNamespace
 from vibe import api, cli
 api.macos_login_session_state = lambda: None
-api._prepare_verified_avault_launch = lambda **kw: SimpleNamespace(exec_path=sys.executable, resolved_source_path=sys.executable)
+api._prepare_verified_avault_launch = lambda **kw: SimpleNamespace(
+    exec_path=sys.executable, resolved_source_path=sys.executable, version=AVAULT_VERSION)
 api._avault_args = lambda args: [sys.argv[1]]
+if sys.argv[2] == 'stuck':
+    api._envelope_payload = lambda sealed: {'ciphertext': 'x' * 400_000}
 if sys.argv[2] == 'late':
     api._deliver_run_needed_authorization = lambda path: True
     api._avault_authorization_required = lambda **kw: api.AvaultAuthorizationRequiredError('refused')
@@ -78,6 +88,11 @@ time.sleep(30)
 """
 
 
+@pytest.fixture(params=['0.1.23', '0.1.24'])
+def cli_code(request):
+    return _CLI.replace('AVAULT_VERSION', repr(request.param))
+
+
 def _alive(process):
     try:
         return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
@@ -95,18 +110,18 @@ def _assert_settled(grant, expected):
 
 
 @pytest.mark.parametrize('action', ['term', 'int', 'kill_group', 'spawn', 'late', 'helper_signal'])
-def test_standalone_job_lifetime(tmp_path: Path, action: str):
+def test_standalone_job_lifetime(tmp_path: Path, action: str, cli_code: str):
     grant = _set_always_ask_standard_grant('ASK_KEY', session_id='ses_cli')
     helper, command, ready = (tmp_path / name for name in ('helper.py', 'command.py', 'ready'))
     if action == 'late':
-        helper.write_text('import sys; sys.stdin.read(); raise SystemExit(77)')
+        helper.write_text(_REQUEST + 'request.read(); raise SystemExit(77)')
     elif action == 'helper_signal':
-        helper.write_text('import signal, sys; sys.stdin.read(); signal.raise_signal(signal.SIGTERM)')
+        helper.write_text(_REQUEST + 'request.read(); signal.raise_signal(signal.SIGTERM)')
     else:
         helper.write_text(_STAND_IN)
     command.write_text(_COMMAND)
     outer = subprocess.Popen(
-        [sys.executable, '-c', _CLI, helper, action, sys.executable, command, ready], start_new_session=True,
+        [sys.executable, '-c', cli_code, helper, action, sys.executable, command, ready], start_new_session=True,
     )
     workers = []
     if action in ('term', 'int', 'kill_group'):
@@ -142,8 +157,28 @@ def test_standalone_job_lifetime(tmp_path: Path, action: str):
     assert not any(map(_alive, workers))
 
 
+@pytest.mark.parametrize('sig', [signal.SIGINT, signal.SIGTERM])
+def test_stopped_while_the_request_is_still_being_written(tmp_path, cli_code, sig):
+    """A request longer than a pipe holds, and an avault that does not read it: a stop ends both."""
+    _set_always_ask_standard_grant('ASK_KEY', session_id='ses_cli')
+    helper, ready = tmp_path / 'helper.py', tmp_path / 'ready'
+    helper.write_text(_REQUEST + "open(command[-1], 'w').write(str(os.getpid())); time.sleep(30)")
+    outer = subprocess.Popen(
+        [sys.executable, '-c', cli_code, helper, 'stuck', sys.executable, '-c', 'pass', ready], start_new_session=True,
+    )
+    deadline = time.monotonic() + 20
+    while not ready.exists() or not ready.read_text():
+        assert outer.poll() is None and time.monotonic() < deadline
+        time.sleep(0.02)
+    avault = psutil.Process(int(ready.read_text()))
+    time.sleep(0.3)
+    outer.send_signal(sig)
+    assert outer.wait(timeout=5) == 128 + sig
+    assert not _alive(avault)
+
+
 @pytest.mark.parametrize('mode', ['immediate', 'slow', 'direct_int_then_term'])
-def test_foreground_interrupt(tmp_path, mode):
+def test_foreground_interrupt(tmp_path, mode, cli_code):
     import pty
     import termios
 
@@ -202,7 +237,7 @@ finally:
     termios.tcsetattr(slave, termios.TCSANOW, attrs)
     try:
         outer = subprocess.Popen(
-            [sys.executable, '-c', setup + _CLI, helper, 'tty', sys.executable, command, events],
+            [sys.executable, '-c', setup + cli_code, helper, 'tty', sys.executable, command, events],
             start_new_session=True, stdin=slave,
         )
         deadline = time.monotonic() + 20

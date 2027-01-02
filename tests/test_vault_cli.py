@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock
@@ -1297,10 +1298,8 @@ sys.exit(subprocess.run(command, env=env, stdin=None if options else subprocess.
 """
 
 
-@pytest.mark.parametrize("version,input_arrives", [("0.1.24", True), ("0.1.23", False)])
-@pytest.mark.parametrize("given", [b"", b'[{"env": "OTHER"}]\n\x00\x1a\xff', b"x" * 300_000])
-def test_run_leaves_the_commands_input_to_it(tmp_path, monkeypatch, version, input_arrives, given):
-    """Real processes: what is piped into `vibe vault run` reaches the command, whatever it holds."""
+def _run_for_real(tmp_path, monkeypatch, *, version, given, sealed):
+    """`vibe vault run` with real processes; returns what its command read from stdin."""
     from core.avault_verification import VerifiedAvaultLaunch
     from vibe import api
 
@@ -1311,7 +1310,7 @@ def test_run_leaves_the_commands_input_to_it(tmp_path, monkeypatch, version, inp
         exec_path=sys.executable, exec_dir="", source_path=sys.executable, resolved_source_path=sys.executable,
         version=version, sha256="a" * 64, size=1, target="linux-x64"))
     monkeypatch.setattr(api, "_avault_args", lambda args: [str(script), *args])
-    _create_standard_secret("SRC_KEY", sealed=_sealed("run"))
+    _create_standard_secret("SRC_KEY", sealed=sealed)
     command = [sys.executable, "-c", "import os, sys; assert os.environ['TOKEN'] == 'made-up'; "
                "open(sys.argv[1], 'wb').write(sys.stdin.buffer.read()); sys.exit(17)", str(seen)]
     kept = os.dup(0)
@@ -1322,7 +1321,23 @@ def test_run_leaves_the_commands_input_to_it(tmp_path, monkeypatch, version, inp
         finally:
             os.dup2(kept, 0)
             os.close(kept)
-    assert seen.read_bytes() == (given if input_arrives else b"")
+    return seen.read_bytes()
+
+
+@pytest.mark.parametrize("version,input_arrives", [("0.1.24", True), ("0.1.23", False)])
+@pytest.mark.parametrize("given", [b"", b'[{"env": "OTHER"}]\n\x00\x1a\xff', b"x" * 300_000])
+def test_run_leaves_the_commands_input_to_it(tmp_path, monkeypatch, version, input_arrives, given):
+    """What is piped into `vibe vault run` reaches the command, whatever it holds."""
+    seen = _run_for_real(tmp_path, monkeypatch, version=version, given=given, sealed=_sealed("run"))
+    assert seen == (given if input_arrives else b"")
+
+
+@pytest.mark.parametrize("version", ["0.1.24", "0.1.23"])
+def test_run_hands_over_a_request_longer_than_a_pipe_holds(tmp_path, monkeypatch, version):
+    sealed = replace(_sealed("run"), ciphertext="c" * 400_000)
+    given = b"x" * 300_000
+    seen = _run_for_real(tmp_path, monkeypatch, version=version, given=given, sealed=sealed)
+    assert seen == (given if version == "0.1.24" else b"")
 
 
 def test_run_without_standard_streams_sends_the_request_as_before(monkeypatch):
