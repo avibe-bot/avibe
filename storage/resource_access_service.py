@@ -1776,6 +1776,12 @@ def apply_control_plane_intent(
     policy = _policy_row(connection, kind, identifier)
     if policy is None:
         raise ResourceAccessError("resource_not_found")
+    if kind == "vault_secret":
+        from storage.vault_service import get_secret_resource_metadata
+
+        # A local policy alone does not make a Vault entry a hosted resource.
+        if get_secret_resource_metadata(connection, identifier) is None:
+            raise ResourceAccessError("resource_not_found")
     if _clean_optional_string(policy.get("organization_id")) != organization:
         raise ResourceAccessError("resource_organization_mismatch")
 

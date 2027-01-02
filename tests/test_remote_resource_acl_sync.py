@@ -3,14 +3,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import pytest
+
 from config import paths
 from config.v2_config import AgentsConfig, PlatformsConfig, RemoteAccessConfig, RuntimeConfig, SlackConfig, UiConfig, V2Config
 from core.services.skills import skill_resource_id
-from storage import resource_access_service
+from storage import resource_access_service, vault_service
 from storage.db import get_cached_sqlite_engine
 from storage.migrations import run_migrations
 from storage.models import agents, vault_secrets
-from vibe import remote_access
+from tests.test_vault_sources import LOCAL, _connect, home as source_home  # noqa: F401
+from vibe import api, remote_access, vault_sources
+from vibe.authorization import AuthorizationContext
 
 
 @dataclass
@@ -179,6 +183,69 @@ def test_local_descriptors_resolve_all_resource_names_without_content() -> None:
         "private.example",
     ):
         assert forbidden not in serialized
+
+
+@pytest.fixture
+def connected_vault(source_home, monkeypatch):
+    engine, _ = source_home
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda **kw: engine)
+    owner = AuthorizationContext(instance_role="owner", subject="owner", organization_id="org-1",
+                                 instance_access_source="owner", is_remote=True)
+    with engine.begin() as conn:
+        vault_service.create_secret(conn, name="LOCAL", sealed=LOCAL, user_context=owner)
+    _connect(engine, owner=owner)
+    vault_sources.prepare(engine, ["WORK"], user_context=owner)
+    with engine.connect() as conn:
+        own, ref = (vault_service.require_secret_access(conn, name, user_context=owner)["id"]
+                    for name in ("LOCAL", "WORK"))
+    return engine, own, ref
+
+
+@pytest.mark.parametrize("onboarding", [False, True], ids=["poll", "agent-onboarding"])
+def test_organization_snapshot_only_publishes_owned_secrets(connected_vault, monkeypatch, onboarding):
+    _, own, ref = connected_vault
+    published = []
+
+    def device_request(config, method, suffix, payload=None):
+        if (method, suffix) == ("PUT", "resource-index"):
+            published.append(payload)
+        else:
+            assert (method, suffix) == ("GET", "resource-acl-intents")
+        return {"organization_id": "org-1", "intents": []}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", device_request)
+    resources = api._agent_onboarding_resource_descriptors("org-1", []) if onboarding else None
+    assert remote_access.sync_resource_acl_once(_config(), organization_id="org-1", resources=resources)["ok"]
+    snapshot, = published
+    assert [(r["resource_kind"], r["display_name"], r["resource_id"]) for r in snapshot["resources"]] == [
+        ("vault_secret", "LOCAL", own),
+    ]
+    for private in (ref, "WORK", "Work", "Group", "example.test", "Custom Key", "custom_key"):
+        assert private not in repr(snapshot)
+
+
+def test_organization_intent_cannot_change_a_connected_entry(connected_vault, monkeypatch):
+    engine, _, ref = connected_vault
+    identity = dict(resource_kind="vault_secret", resource_id=ref, revision=9)
+    replies = []
+
+    def device_request(config, method, suffix, payload=None):
+        if suffix == "resource-acl-intents":
+            return {"organization_id": "org-1", "intents": [dict(identity, access_level="public", group_ids=[])]}
+        if suffix == "resource-acl-acks":
+            replies.append(payload)
+        return {"organization_id": "org-1"}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", device_request)
+    with engine.connect() as conn:
+        before = resource_access_service.get_resource_policy("vault_secret", ref, connection=conn)
+        assert before["access_level"] == "private"
+    result = remote_access.sync_resource_acl_once(_config(), organization_id="org-1")
+    assert result["ok"] and result["organizations"][0]["applied"] == 0
+    assert replies == [dict(identity, outcome="rejected", error_code="resource_not_found")]
+    with engine.connect() as conn:
+        assert resource_access_service.get_resource_policy("vault_secret", ref, connection=conn) == before
+    assert ref not in {row["resource_id"] for row in remote_access._local_policy_resource_descriptors("org-1")}
 
 
 def test_local_descriptors_omit_missing_source_rows() -> None:
@@ -408,6 +475,11 @@ def test_applied_acl_changes_publish_one_authorization_change_for_all_resource_c
         "vault_secret": "vault-cache-revocation",
     }
     with engine.begin() as connection:
+        # The policy must target an actual, hosted-index-eligible Vault row.
+        now = "2026-07-27T20:00:00+00:00"
+        connection.execute(vault_secrets.insert().values(
+            id=resource_ids["vault_secret"], name="CACHE_KEY", source="manual", created_at=now, updated_at=now,
+        ))
         for resource_kind, resource_id in resource_ids.items():
             resource_access_service.ensure_resource_policy(
                 connection,
