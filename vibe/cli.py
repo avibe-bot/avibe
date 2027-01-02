@@ -14787,6 +14787,17 @@ _OPEN_LATER = {
 _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudflare", None: "running"}
 
 
+def _reconnects_by_off_and_on(result: dict) -> bool:
+    """Whether that is the one thing to do: not beside an error, a binding or an Avibe that needs something else."""
+    return (
+        result.get("local_reconnect_available") is True
+        and bool(result.get("ok") and result.get("enabled") and result.get("paired"))
+        and result.get("pid_state") != "unknown"
+        and result.get("binding_state") not in _REMOTE_BINDING_STATUS_LINES
+        and result.get("avibe") not in _AVIBE_BEHIND
+    )
+
+
 def _print_remote_status(result: dict) -> None:
     refused = _is_refused_and_stopped(result)
     print("Remote access:")
@@ -14805,11 +14816,11 @@ def _print_remote_status(result: dict) -> None:
             result.get("binding_state") == "binding_rejected" and not _connector_confirmed_stopped(result)
         ):
             pass  # Do not claim stopped or waiting when secondary slots are unknown or unconfirmed.
-        elif result.get("enabled") and result.get("paired") and result.get("local_reconnect_available") is True:
-            print("  Remote access isn't connected. Turn it off and on again on this computer.")
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
+        elif _reconnects_by_off_and_on(result):
+            print("  Remote access isn't connected. Turn it off and on again on this computer.")
         elif result.get("connector_requested") and result.get("enabled") and result.get("paired"):
             stage = "waiting to start" if result.get("binary_found") else "waiting for cloudflared"
             print(f"  Tunnel: {stage}")

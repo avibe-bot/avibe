@@ -174,10 +174,10 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  /** `stuck`: switched on, and it cannot start again until it is turned off and on at this computer. */
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; stuck?: boolean; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
-  /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  /** Bound, switched off: the domain is kept. `stuck`: not running though the switch is on, and it cannot start
+   *  again until it is turned off and on at this computer; nothing that needs a connection is offered either. */
+  | { state: 'paused'; host: string; account?: string; stuck?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, and avibe.bot refused this computer's binding (`binding_rejected`). */
   | { state: 'refused'; host: string; account?: string }
   /** The state is being read for the first time. */

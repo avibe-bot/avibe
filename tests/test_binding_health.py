@@ -525,6 +525,12 @@ def test_withdrawal_rechecks_the_current_pairing_and_retries_local_errors(issuer
         ({'paired': False}, False),
         ({'running': True}, False),
         ({'binding_state': 'binding_rejected'}, False),
+        ({'binding_state': 'needs_reentry'}, False),
+        ({'binding_state': 'unbinding'}, False),
+        ({'ok': False}, False),
+        ({'pid_state': 'unknown'}, False),
+        ({'avibe': 'not_running'}, False),
+        ({'cloudflared_download': {'downloaded_bytes': 1}}, False),
     ],
 )
 def test_status_says_when_remote_access_has_to_be_turned_off_and_on(change, said, capsys):

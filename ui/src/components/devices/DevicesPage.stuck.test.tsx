@@ -27,12 +27,12 @@ const STUCK = {
   local_reconnect_available: true,
 };
 
-const open = (status: Record<string, unknown>) => {
+const open = (status: Record<string, unknown>, remote = false) => {
   vi.spyOn(devicesApi, 'status').mockResolvedValue(status as never);
   return render(
     <InstanceAuthorizationContext.Provider
       value={{
-        remote: false,
+        remote,
         instanceKind: 'personal',
         instanceRole: 'owner',
         capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true },
@@ -70,6 +70,10 @@ describe('Remote access that cannot start again by itself', () => {
     expect(screen.getByRole('switch', { name: words.devices.reach.title }).getAttribute('aria-checked')).toBe('true');
     expect(screen.queryByText(words.devices.reach.paused)).toBeNull();
     expect(screen.queryByRole('button', { name: words.common.retry })).toBeNull();
+    // Nothing beside it that needs the connection, and nothing that says it is off.
+    for (const name of [words.devices.reach.copyAddress, words.devices.reach.openAddress]) expect(screen.queryByRole('button', { name })).toBeNull();
+    expect(screen.queryByText(words.devices.list.add)).toBeNull();
+    expect(screen.queryByText(words.devices.list.emptyOff)).toBeNull();
   });
 
   it('turns off by the switch beside it', async () => {
@@ -84,8 +88,9 @@ describe('Remote access that cannot start again by itself', () => {
     ['an older Avibe', { local_reconnect_available: undefined }],
     ['another value', { local_reconnect_available: 'true' }],
     ['switched off', { enabled: false }],
-  ])('says what it said before with %s', async (_name, change) => {
-    open({ ...STUCK, ...change });
+    ['a browser elsewhere, which turning it off would shut out', {}, true],
+  ])('says what it said before with %s', async (_name, change, remote = false) => {
+    open({ ...STUCK, ...change }, remote);
     expect(await screen.findByText(zh.devices.reach.paused)).toBeTruthy();
     expect(screen.queryByText(zh.devices.reach.stuck)).toBeNull();
   });
