@@ -403,17 +403,14 @@ impl Coordinator {
         let Some(operation) = self.begin_show_operation(receipt) else {
             return Ok(ShowReady::Waiting);
         };
-        let reply = self
-            .request_owned(
-                ClientRequest {
-                    version: 1,
-                    request_id: format!("native-show-{}", receipt.serial),
-                    expected_generation: state.generation,
-                    action,
-                },
-                false,
-            )
-            .await;
+        let steps = Steps::default();
+        let request = ClientRequest {
+            version: 1,
+            request_id: format!("native-show-{}", receipt.serial),
+            expected_generation: state.generation,
+            action,
+        };
+        let reply = self.request_noted(request, false, &steps).await;
         let mut cleanup = self.view.settle_retired().await.err();
         if let Some(renewed) = self.transfer_show(receipt) {
             if let Some(source) = account_source {
@@ -436,6 +433,11 @@ impl Coordinator {
         }
         if let Some(error) = cleanup {
             return Err(error);
+        }
+        if steps.signed_out.load(Ordering::SeqCst) != 0 {
+            // The account had been signed out elsewhere. The intent goes on as
+            // for anybody who is signed out: by way of the sign-in (`Account`).
+            return Ok(ShowReady::Waiting);
         }
         if let Some(error) = reply.error {
             // Another existing owner can still hold a descriptor/claim operation.

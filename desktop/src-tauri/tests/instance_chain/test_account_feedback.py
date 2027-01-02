@@ -135,6 +135,8 @@ def account_native(tmp_path, request):
                     assert sign_in_release.wait(timeout=25), "fixture sign-in not released"
                 status = 302
                 location = "https://avibe.bot/oauth/authorize?state=owned&redirect_uri=" + quote(f"https://{host}/auth/callback", safe="")
+            elif path == "/api/desktop/instance-authorization" and policy.get("account_ended"):
+                status, value = 401, {"error": "unauthorized"}
             elif path == "/api/desktop/instance-authorization":
                 callback = parse_qs(body["authorize_query"])["redirect_uri"][0]
                 value = ({"status": "denied"} if body["decision"] == "deny" else
@@ -2269,7 +2271,7 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
     assert f["state"]()["instance_stores"] == 1
 
 
-@pytest.mark.parametrize("pressed", ["retry", "another", "refused_factor"])
+@pytest.mark.parametrize("pressed", ["retry", "another", "approve", "refused_factor"])
 def test_a_press_that_finds_the_account_signed_out_ends_at_the_sign_in(account_native, pressed):
     """AUTH-SETUP-176: avibe.bot says so only when something is asked of it. Whoever
     pressed Retry, or chose an instance, is not left on this computer without a word."""
@@ -2293,8 +2295,14 @@ def test_a_press_that_finds_the_account_signed_out_ends_at_the_sign_in(account_n
         f["identity"]["instances"] = [catalog_entry()]
         assert password(f)["ok"]
         f["present"]("instances")
+        if pressed == "approve":
+            f["policy"]["consent"] = True
+            dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+            eventually(f, lambda state: state["state"]["consent"])
     f["policy"]["account_ended"] = True
-    if pressed == "retry":
+    if pressed == "approve":
+        dispatch(f, {"type": "decide_consent", "approve": True})
+    elif pressed == "retry":
         f["send"](action="eval", script="document.querySelector('[data-instance-switch-progress] button').click();")
     else:
         dispatch(f, {"type": "select_instance", "instance_id": "studio"})
@@ -2698,6 +2706,28 @@ def show_entry_click(f, session="fixture-session", instance=None):
         "title": "Fixture Show",
     })
     return f["wait"]("show_entry_received")
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
+def test_a_show_entry_clicked_after_a_sign_out_elsewhere_goes_on_by_the_sign_in(account_native):
+    """AUTH-SETUP-176: the click is kept, and its sign-in comes up instead of an error."""
+    f = account_native
+    f["identity"]["instances"] = [catalog_entry()]
+    assert password(f)["ok"]
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    f["policy"]["account_ended"] = True
+    show_entry_click(f, instance={"kind": "remote", "instance_id": "studio",
+                                 "canonical_origin": "https://studio.avibe.bot"})
+    eventually(f, lambda state: state["state"]["account"]["status"] == "signed_out")
+    eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
+    assert w1_dom(f, "[...document.querySelectorAll('button')].some(each=>each.textContent.trim()==='Continue with email')")
+    # Signed in there, the click ends where it was meant to.
+    f["policy"]["account_ended"] = False
+    assert password(f)["ok"]
+    f["request"]({"type": "return_home"})
+    eventually(f, lambda state: state["state"]["connection"]["committed"]["kind"] == "remote")
+    f["wait"]("show_entry_opened")
 
 
 @pytest.mark.parametrize("account_native", [

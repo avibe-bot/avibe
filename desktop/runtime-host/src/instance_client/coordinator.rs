@@ -1107,9 +1107,18 @@ impl Coordinator {
             .selection
             .as_mut()
             .ok_or_else(|| ClientError::new("invalid_action"))?;
-        let ready = selection
+        let ready = match selection
             .authorize(&mut working.account, &mut working.state, decision)
-            .await?;
+            .await
+        {
+            // Here avibe.bot only refuses an account that has ended since it was
+            // read. Asked for the account itself, it says so.
+            Err(error) if error.code == "unauthorized" => {
+                working.account.discover(&mut working.state).await?;
+                return Err(error);
+            }
+            answer => answer?,
+        };
         if ready {
             self.commit_selection(working, epoch).await?;
         }
