@@ -959,6 +959,11 @@ jobs:
           uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install --system --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev hatchling hatch-vcs tomlkit editables
 
+      - name: Install the system Opus codec for device tests
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends libopus0
+
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
       # Four prefork dynamic-queue lanes use all four vCPUs on the hosted runner
@@ -970,6 +975,9 @@ jobs:
           CI_TEST_METRICS_MODULES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12' && '1' || '' }}
           CI_TEST_METRICS_FILE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12' && format('/tmp/ci-test-metrics-shard-{0}.jsonl', matrix.shard) || '' }}
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 4
+
+      - name: Reject device tests skipped for missing Opus
+        run: python -I scripts/ci_device_opus.py ci-junit
 
       - name: Upload Python TIA runtime metrics shard
         if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'
