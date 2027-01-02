@@ -31,19 +31,23 @@ export type VaultImportSource = 'env' | 'onepassword';
 export function VaultOnePasswordSourceChoice({
   value,
   onChange,
+  disabled = false,
 }: {
   value: VaultImportSource;
   onChange: (next: VaultImportSource) => void;
+  disabled?: boolean;
 }) {
   const { t } = useTranslation();
   return (
     <SegmentedRadio<VaultImportSource>
       value={value}
-      onChange={onChange}
+      onChange={(next) => {
+        if (!disabled) onChange(next);
+      }}
       ariaLabel={t('vaults.onepassword.sourceLabel')}
       options={[
-        { id: 'env', label: t('vaults.onepassword.sourceEnv'), icon: FileUp },
-        { id: 'onepassword', label: t('vaults.onepassword.sourceOnePassword'), icon: Link2 },
+        { id: 'env', label: t('vaults.onepassword.sourceEnv'), icon: FileUp, disabled },
+        { id: 'onepassword', label: t('vaults.onepassword.sourceOnePassword'), icon: Link2, disabled },
       ]}
     />
   );
@@ -306,6 +310,7 @@ export function VaultOnePasswordConnectDialog({
   onOpenChange,
   replaceSourceId,
   sourceChoice,
+  onSubmittingChange,
   onConnected,
 }: {
   open: boolean;
@@ -313,6 +318,7 @@ export function VaultOnePasswordConnectDialog({
   /** When set, replaces this existing connected source (`换令牌`). */
   replaceSourceId?: string | null;
   sourceChoice?: ReactNode;
+  onSubmittingChange?: (submitting: boolean) => void;
   onConnected: () => void;
 }) {
   const { t } = useTranslation();
@@ -345,17 +351,19 @@ export function VaultOnePasswordConnectDialog({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      onSubmittingChange?.(false);
     };
-  }, []);
+  }, [onSubmittingChange]);
 
   const resetAll = useCallback(() => {
     clearTokenInput();
     setPhase('paste');
     setSubmitting(false);
+    onSubmittingChange?.(false);
     setError(null);
     setNeedsAvaultAuth(false);
     setVaults([]);
-  }, [clearTokenInput]);
+  }, [clearTokenInput, onSubmittingChange]);
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
@@ -371,6 +379,7 @@ export function VaultOnePasswordConnectDialog({
     if (!rawToken || submitting) return;
 
     setSubmitting(true);
+    onSubmittingChange?.(true);
     setError(null);
     setNeedsAvaultAuth(false);
     try {
@@ -452,9 +461,10 @@ export function VaultOnePasswordConnectDialog({
     } finally {
       // Always empty the token input as soon as the request returns.
       clearTokenInput();
+      onSubmittingChange?.(false);
       if (mountedRef.current) setSubmitting(false);
     }
-  }, [api, clearTokenInput, onConnected, replaceSourceId, submitting, t]);
+  }, [api, clearTokenInput, onConnected, onSubmittingChange, replaceSourceId, submitting, t]);
 
   return (
     <VaultOnePasswordConnectView

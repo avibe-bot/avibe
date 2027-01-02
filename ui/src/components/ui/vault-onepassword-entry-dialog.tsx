@@ -10,7 +10,7 @@ import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
 import { normalizeVaultAllowedHost, onePasswordErrorMessage } from '@/lib/vaultOnePassword';
-import { partitionTags, toSkillTag } from '@/lib/vaultTags';
+import { normalizeTagOrSkillEntry, partitionTags, toSkillTag } from '@/lib/vaultTags';
 
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import { Badge } from './badge';
@@ -234,6 +234,7 @@ export function VaultOnePasswordEntryView({
                 <TagInput
                   values={tags}
                   onChange={onTagsChange}
+                  normalize={normalizeTagOrSkillEntry}
                   suggestions={tagSuggestions}
                   placeholder={t('vaults.onepassword.tagsPlaceholder')}
                   ariaLabel={t('vaults.dialog.tags')}

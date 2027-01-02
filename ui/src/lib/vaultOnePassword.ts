@@ -122,6 +122,77 @@ export function normalizeVaultAllowedHost(raw: string): string | null {
   return new RegExp(`^${label}(?:\\.${label})*$`).test(core) ? host : null;
 }
 
+const ACCOUNT_ERROR_KEYS = {
+  helper_unavailable: 'vaults.onepassword.errors.helper_unavailable',
+  agent_required: 'vaults.onepassword.errors.agent_required',
+  too_many_vaults: 'vaults.onepassword.errors.too_many_vaults',
+  too_large: 'vaults.onepassword.errors.too_large',
+  list_too_large: 'vaults.onepassword.errors.list_too_large',
+  not_found: 'vaults.onepassword.errors.not_found',
+  wrong_kind: 'vaults.onepassword.errors.wrong_kind',
+  failed: 'vaults.onepassword.errors.failed',
+} as const;
+
+type KnownOnePasswordErrorCode = keyof typeof ACCOUNT_ERROR_KEYS;
+
+function isKnownOnePasswordErrorCode(code: string): code is KnownOnePasswordErrorCode {
+  return Object.prototype.hasOwnProperty.call(ACCOUNT_ERROR_KEYS, code);
+}
+
+/**
+ * Translate a persisted account-level `last_code` from `GET /api/vault/secrets`
+ * (which carries only the code, not a localized message). Never displays a raw identifier.
+ */
+export function onePasswordAccountErrorMessage(
+  t: TFunction,
+  code: string | null | undefined,
+): string {
+  if (code && isKnownOnePasswordErrorCode(code)) {
+    return t(ACCOUNT_ERROR_KEYS[code]);
+  }
+  if (code === 'avault_authorization_required') {
+    return t('errors.avault_authorization_required', {
+      defaultValue: t('vaults.onepassword.errors.failed'),
+    });
+  }
+  return t('vaults.onepassword.errors.failed');
+}
+
+export type OnePasswordOriginSummary = {
+  title: string;
+  vaultTitle: string;
+};
+
+type MemberFieldWithOrigin = {
+  name?: string;
+  onepassword?: { title?: unknown; vault_title?: unknown } | null;
+};
+
+/**
+ * Extract untrusted 1Password entry title and vault title from an approval/request card's
+ * `grant_options[].member_fields[]` entry matching `name`. Absent on local secrets.
+ */
+export function onePasswordMemberOrigin(
+  grantOptions: ReadonlyArray<{ member_fields?: ReadonlyArray<MemberFieldWithOrigin> }> | undefined,
+  name: string | null | undefined,
+): OnePasswordOriginSummary | null {
+  if (!name || !grantOptions?.length) return null;
+  for (const opt of grantOptions) {
+    const match = opt.member_fields?.find((member) => member.name === name);
+    const op = match?.onepassword;
+    if (
+      op &&
+      typeof op.title === 'string' &&
+      op.title.trim() !== '' &&
+      typeof op.vault_title === 'string' &&
+      op.vault_title.trim() !== ''
+    ) {
+      return { title: op.title, vaultTitle: op.vault_title };
+    }
+  }
+  return null;
+}
+
 /** Turn a backend 1Password error response into a user-facing line. */
 export function onePasswordErrorMessage(
   t: TFunction,
@@ -139,7 +210,9 @@ export function onePasswordErrorMessage(
   }
   if (code === 'vault_gone') return t('vaults.onepassword.vaultGone');
   if (code === 'cannot_open') return t('vaults.onepassword.noticeCannotOpen');
-  if (error?.message && error.message.trim()) return error.message;
-  if (code) return code;
-  return t('vaults.request.saveFailed');
+  if (error?.message && error.message.trim() && error.message.trim() !== code) {
+    return error.message;
+  }
+  if (code) return onePasswordAccountErrorMessage(t, code);
+  return t('vaults.onepassword.errors.failed');
 }

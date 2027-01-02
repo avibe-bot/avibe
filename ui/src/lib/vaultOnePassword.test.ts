@@ -7,7 +7,9 @@ import {
   formatRetryUntil,
   formatVaultList,
   normalizeVaultAllowedHost,
+  onePasswordAccountErrorMessage,
   onePasswordErrorMessage,
+  onePasswordMemberOrigin,
 } from './vaultOnePassword';
 
 const fakeT = ((key: string, opts?: Record<string, unknown>) => {
@@ -82,5 +84,28 @@ describe('vaultOnePassword helpers', () => {
     expect(normalizeVaultAllowedHost('::1')).toBe('::1');
     expect(normalizeVaultAllowedHost('https://github.com')).toBeNull();
     expect(normalizeVaultAllowedHost('github.com:443')).toBeNull();
+  });
+
+  it('translates persisted account error codes instead of exposing raw identifiers', () => {
+    expect(onePasswordAccountErrorMessage(fakeT, 'agent_required')).toBe('vaults.onepassword.errors.agent_required');
+    expect(onePasswordAccountErrorMessage(fakeT, 'helper_unavailable')).toBe('vaults.onepassword.errors.helper_unavailable');
+    expect(onePasswordAccountErrorMessage(fakeT, 'unknown_future_code')).toBe('vaults.onepassword.errors.failed');
+    expect(onePasswordErrorMessage(fakeT, { code: 'agent_required', message: 'agent_required' })).toBe(
+      'vaults.onepassword.errors.agent_required',
+    );
+  });
+
+  it('extracts untrusted 1Password origin metadata from approval grant_options member_fields', () => {
+    const options = [
+      {
+        member_fields: [
+          { name: 'LOCAL_KEY' },
+          { name: 'TAOBAO_COM', onepassword: { title: '淘宝', vault_title: 'Avibe' } },
+        ],
+      },
+    ];
+    expect(onePasswordMemberOrigin(options, 'TAOBAO_COM')).toEqual({ title: '淘宝', vaultTitle: 'Avibe' });
+    expect(onePasswordMemberOrigin(options, 'LOCAL_KEY')).toBeNull();
+    expect(onePasswordMemberOrigin(options, 'MISSING')).toBeNull();
   });
 });

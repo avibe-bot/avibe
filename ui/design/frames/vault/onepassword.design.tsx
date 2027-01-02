@@ -5,6 +5,7 @@
 // No real token and no secret value exists anywhere in this file.
 import type { ReactNode } from 'react';
 
+import { VaultApprovalDialog } from '@/components/ui/vault-approval-dialog';
 import {
   VaultOnePasswordConnectView,
   VaultOnePasswordSourceChoice,
@@ -12,7 +13,7 @@ import {
 import { VaultOnePasswordDisconnectView } from '@/components/ui/vault-onepassword-disconnect-dialog';
 import { VaultOnePasswordEntryView } from '@/components/ui/vault-onepassword-entry-dialog';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
-import type { VaultSecret, VaultSourceSummary } from '@/context/ApiContext';
+import type { VaultRequest, VaultSecret, VaultSourceSummary } from '@/context/ApiContext';
 
 import { frames, type FrameSpec } from '../../frame';
 import { DESIGN_NOW } from '../../shell/clock';
@@ -21,6 +22,7 @@ import { secret, vaultApi, vaultFixtures, vaultSecrets } from './fixtures';
 
 const noop = () => {};
 const ago = (minutes: number) => new Date(DESIGN_NOW - minutes * 60_000).toISOString();
+const inSeconds = (seconds: number) => new Date(DESIGN_NOW + seconds * 1000).toISOString();
 
 const SOURCE_ID = '00112233445566778899aabbccddeeff';
 const VAULT_AVIBE_ID = 'avibevault0000000000000001';
@@ -105,6 +107,85 @@ const VAULTS_SUMMARY = [
 ];
 
 const OP_CAPS = { onepassword: true, onepassword_manage: true };
+
+const opApprovalRequest: VaultRequest = {
+  id: 'vrq_op_taobao',
+  request_type: 'access',
+  secret_name: 'TAOBAO_COM',
+  requester: {},
+  delivery: {},
+  status: 'pending',
+  message_id: null,
+  created_at: ago(2),
+  decided_at: null,
+  expires_at: inSeconds(15 * 60),
+  session: {
+    id: 'ses_orders',
+    title: '查询本月订单',
+    label: null,
+    platform: 'avibe',
+    scope_kind: 'project',
+    is_workbench: true,
+  },
+  card: {
+    request_type: 'access',
+    secret_name: 'TAOBAO_COM',
+    kind: 'static',
+    protection: 'standard',
+    command: 'python scripts/fetch_orders.py --month 2027-01',
+    egress: 'taobao.com',
+    source_selector: { env: ['TAOBAO_COM'] },
+    grant_options: [
+      {
+        grant_id: 'grt_op_taobao',
+        default_ttl_seconds: 300,
+        session_binding_default: true,
+        member_count: 1,
+        member_snapshot: ['TAOBAO_COM'],
+        member_fields: [
+          {
+            name: 'TAOBAO_COM',
+            default_field: 'password',
+            fields: ['username', 'password'],
+            onepassword: {
+              source_id: SOURCE_ID,
+              vault_id: VAULT_AVIBE_ID,
+              vault_title: VAULT,
+              item_id: 'item0000000000000000000009',
+              title: '淘宝',
+              category: 'Login',
+              fields_known: true,
+            },
+          },
+        ],
+      },
+    ],
+  },
+};
+
+const approvalFixtures = vaultFixtures(
+  vaultApi({
+    secrets: [...vaultSecrets.slice(0, 3), ...avibeEntries, ...workEntries],
+    grants: [],
+    requests: [opApprovalRequest],
+    capabilities: OP_CAPS,
+    sources: makeSources(),
+  }),
+);
+
+const approvalPhoneFixtures = vaultFixtures(
+  vaultApi({
+    secrets: [...vaultSecrets.slice(0, 1), ...avibeEntries, ...workEntries],
+    grants: [],
+    requests: [opApprovalRequest],
+    capabilities: OP_CAPS,
+    sources: makeSources(),
+  }),
+);
+
+const approvalDialog = (
+  <VaultApprovalDialog request={opApprovalRequest} onResolved={noop} onClose={noop} />
+);
 
 function makeSources(
   lastCode: string | null = null,
@@ -328,6 +409,13 @@ const designFrames = frames([
     1080,
     <VaultOnePasswordDisconnectView open onOpenChange={noop} vaults={[VAULT, WORK]} onConfirm={noop} />,
   ),
+  desktop(
+    'approval',
+    '⑥ 审批 · 每次先问的 1Password 条目：名称旁标出标题和所属保险库',
+    920,
+    approvalDialog,
+    approvalFixtures,
+  ),
   phone(
     'connect-phone',
     '① 连接 · 手机 · 「导入」按钮里选 1Password：两步，一个贴令牌的框',
@@ -351,6 +439,13 @@ const designFrames = frames([
     1420,
     undefined,
     phoneFixtures('limit', { retry_after_secs: LIMIT_RETRY_SECS }),
+  ),
+  phone(
+    'approval-phone',
+    '⑥ 审批 · 手机 · 每次先问的 1Password 条目：名称旁标出标题和所属保险库',
+    920,
+    approvalDialog,
+    approvalPhoneFixtures,
   ),
 ]);
 

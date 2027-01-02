@@ -8900,7 +8900,18 @@
       "disconnectHintLabel": "What happens at 1Password",
       "disconnectHint": "Nothing in 1Password is touched.",
       "disconnectConfirm": "Disconnect",
-      "disconnectReminder": "The service account still works. Delete it at 1Password."
+      "disconnectReminder": "The service account still works. Delete it at 1Password.",
+      "approvalOrigin": "“{{title}}” · 1Password · {{vault}}",
+      "errors": {
+        "helper_unavailable": "Avibe on this computer cannot connect 1Password yet. It needs an update first.",
+        "agent_required": "1Password entries can't be used right now: Avibe's Vault service is not running.",
+        "too_many_vaults": "This token opens more than 64 vaults. Use one that opens fewer.",
+        "too_large": "This value is too large to use.",
+        "list_too_large": "This vault holds too many entries to list.",
+        "not_found": "This entry is no longer found in 1Password.",
+        "wrong_kind": "This is an entry in 1Password. Its value is viewed and changed there.",
+        "failed": "Something went wrong while asking 1Password for this entry. Try again later."
+      }
     },
     "history": "History",
     "audit": {

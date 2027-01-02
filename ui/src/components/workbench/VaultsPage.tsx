@@ -92,6 +92,7 @@ import {
   displayVaultTitles,
   formatRetryUntil,
   isOnePasswordSecret,
+  onePasswordAccountErrorMessage,
 } from '../../lib/vaultOnePassword';
 import { usePreparedRequest } from '../../lib/usePreparedRequest';
 import { vaultEntryIssue } from '../../lib/vaultEntry';
@@ -2178,8 +2179,8 @@ export const VaultsPage: React.FC = () => {
             const accountState = accountStateFromCode(source.last_code);
             const until = accountState === 'limit' ? formatRetryUntil(source.retry_after_secs, t, sourcesFetchedAt) : null;
             const fallbackError =
-              accountState === 'error' && source.last_code
-                ? vaultErrorMessage(t, { code: source.last_code }, source.last_code, i18n?.language)
+              accountState === 'error'
+                ? onePasswordAccountErrorMessage(t, source.last_code)
                 : null;
             const allSourceVaultLabels = source.vaults.map(
               (v) => vaultDisplayTitles.get(`${source.source_id}:${v.id}`) ?? v.title,

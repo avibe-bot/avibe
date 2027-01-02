@@ -13,9 +13,11 @@ import {
 } from '@/lib/vaultCrypto';
 import type { VaultSecret } from '@/context/ApiContext';
 
+import { VaultEnvImportDialog } from './vault-env-import-dialog';
 import { VaultOnePasswordConnectDialog } from './vault-onepassword-connect';
 import { VaultOnePasswordDisconnectDialog } from './vault-onepassword-disconnect-dialog';
 import { VaultOnePasswordEntryDialog } from './vault-onepassword-entry-dialog';
+import { VaultRequestCard } from './vault-request-card';
 
 const apiMock = {
   createVaultSourceChallenge: vi.fn(),
@@ -32,9 +34,21 @@ vi.mock('@/context/ApiContext', () => ({
   useApi: () => apiMock,
 }));
 
+vi.mock('@/lib/useProtectedVault', () => ({
+  useProtectedVault: () => ({
+    status: 'locked',
+    refresh: vi.fn(),
+    sealValue: vi.fn(),
+    discardAndRefresh: vi.fn(),
+    afterCreated: vi.fn(),
+  }),
+  useVaultSandboxWarm: () => true,
+}));
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
+      if (key === 'vaults.onepassword.approvalOrigin') return `“${opts?.title}” · 1Password · ${opts?.vault}`;
       if (opts?.vaults !== undefined) return `${key}:${opts.vaults}:${opts.count ?? ''}`;
       if (opts?.vault !== undefined) return `${key}:${opts.vault}`;
       if (opts?.count !== undefined) return `${key}:${opts.count}`;
@@ -304,6 +318,41 @@ describe('VaultOnePasswordConnectDialog (Item 2 client sealing)', () => {
     expect(apiMock.createVaultSourceChallenge.mock.calls[0][0].replace_source_id).toBe(oldId);
     expect(apiMock.connectVaultSource.mock.calls[0][0].replace_source_id).toBe(oldId);
   });
+
+  it('disables source switching in VaultEnvImportDialog while a 1Password connection is in flight', async () => {
+    let resolveChallenge: (value: unknown) => void = () => {};
+    apiMock.createVaultSourceChallenge.mockImplementation(
+      () => new Promise((resolve) => { resolveChallenge = resolve; }),
+    );
+
+    render(
+      <VaultEnvImportDialog
+        open
+        onOpenChange={vi.fn()}
+        existingSecrets={[]}
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('radio', { name: 'vaults.onepassword.sourceOnePassword' }));
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_pending_fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    const envOption = screen.getByRole('radio', { name: 'vaults.onepassword.sourceEnv' }) as HTMLButtonElement;
+    expect(envOption.disabled).toBe(true);
+    fireEvent.click(envOption);
+    // Still on the 1Password connect view, not unmounted to .env.
+    expect(screen.getByLabelText('vaults.onepassword.tokenLabel')).toBeTruthy();
+
+    resolveChallenge({ ok: false, code: 'token_refused', message: 'refused' });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeTruthy();
+    });
+    expect((screen.getByRole('radio', { name: 'vaults.onepassword.sourceEnv' }) as HTMLButtonElement).disabled).toBe(false);
+  });
 });
 
 describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
@@ -417,5 +466,64 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
       expect(apiMock.disconnectVaultSource).toHaveBeenCalledWith('c'.repeat(32));
       expect(onDisconnected).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('rejects tags with interior whitespace before committing them as chips in VaultOnePasswordEntryDialog', async () => {
+    apiMock.openVaultSourceItem.mockResolvedValue({
+      ok: true,
+      secret: { ...SAMPLE_OP_SECRET, fields: ['password'], default_field: 'password', onepassword: { ...SAMPLE_OP_SECRET.onepassword!, fields_known: true } },
+    });
+
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const tagInput = screen.getByLabelText('vaults.dialog.tags') as HTMLInputElement;
+    fireEvent.change(tagInput, { target: { value: 'production database' } });
+    fireEvent.keyDown(tagInput, { key: 'Enter' });
+    expect(tagInput.getAttribute('aria-invalid')).toBe('true');
+    expect((screen.getByRole('button', { name: 'vaults.dialog.save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows quoted 1Password title and vault group beside secret name on VaultRequestCard', () => {
+    render(
+      <VaultRequestCard
+        request={{
+          id: 'vrq_op_1',
+          request_type: 'access',
+          secret_name: 'TAOBAO_COM',
+          requester: {},
+          delivery: {},
+          status: 'pending',
+          message_id: null,
+          created_at: '2026-11-01T00:00:00Z',
+          decided_at: null,
+          expires_at: '2026-11-01T01:00:00Z',
+          card: {
+            request_type: 'access',
+            secret_name: 'TAOBAO_COM',
+            grant_options: [
+              {
+                member_fields: [
+                  { name: 'TAOBAO_COM', onepassword: { title: '淘宝', vault_title: 'Avibe' } },
+                ],
+              },
+            ],
+          },
+        }}
+        onResolved={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('TAOBAO_COM')).toBeTruthy();
+    expect(screen.getByText('“淘宝” · 1Password · Avibe')).toBeTruthy();
   });
 });

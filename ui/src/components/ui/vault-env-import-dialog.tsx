@@ -832,6 +832,7 @@ export function VaultEnvImportDialog({
   const api = useApi();
   const protectedVault = useProtectedVault();
   const [importSource, setImportSource] = useState<VaultImportSource>('env');
+  const [onePasswordSubmitting, setOnePasswordSubmitting] = useState(false);
 
   const updatableSecrets = useMemo(
     () =>
@@ -887,6 +888,7 @@ export function VaultEnvImportDialog({
 
   const resetAll = useCallback(() => {
     setImportSource('env');
+    setOnePasswordSubmitting(false);
     setStep(1);
     setRawText('');
     setFileName(null);
@@ -1291,7 +1293,9 @@ export function VaultEnvImportDialog({
     canConnectOnePassword && !startProtected ? (
       <VaultOnePasswordSourceChoice
         value={importSource}
+        disabled={submitting || onePasswordSubmitting}
         onChange={(next) => {
+          if (submitting || onePasswordSubmitting) return;
           setError(null);
           setImportSource(next);
         }}
@@ -1303,10 +1307,12 @@ export function VaultEnvImportDialog({
       <VaultOnePasswordConnectDialog
         open={open}
         onOpenChange={(next) => {
+          if (!next && onePasswordSubmitting) return;
           if (!next) resetAll();
           onOpenChange(next);
         }}
         sourceChoice={sourceChoice}
+        onSubmittingChange={setOnePasswordSubmitting}
         onConnected={() => {
           onOnePasswordConnected?.();
         }}

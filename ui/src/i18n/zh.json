@@ -8900,7 +8900,18 @@
       "disconnectHintLabel": "1Password 那边会怎样",
       "disconnectHint": "1Password 里的条目不受影响。",
       "disconnectConfirm": "断开",
-      "disconnectReminder": "服务帐户还开着，到 1Password 把它删掉。"
+      "disconnectReminder": "服务帐户还开着，到 1Password 把它删掉。",
+      "approvalOrigin": "「{{title}}」 · 1Password · {{vault}}",
+      "errors": {
+        "helper_unavailable": "这台电脑上的 Avibe 还不能连接 1Password，需要先更新。",
+        "agent_required": "1Password 的条目现在用不了：Avibe 的保险库服务没有在运行。",
+        "too_many_vaults": "这把令牌能打开的保险库超过 64 个，请换一把少一些的。",
+        "too_large": "这个值太大，用不了。",
+        "list_too_large": "这个保险库的条目太多，列不出来。",
+        "not_found": "这个条目在 1Password 里找不到了。",
+        "wrong_kind": "这是 1Password 里的条目，它的值在 1Password 里看和改。",
+        "failed": "向 1Password 取这个条目时出了问题，过一阵再试。"
+      }
     },
     "history": "历史",
     "audit": {

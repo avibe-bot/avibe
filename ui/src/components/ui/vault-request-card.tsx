@@ -8,6 +8,7 @@ import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserH
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 import { vaultRequestNeedsFullRead } from '@/lib/vaultFullRequest';
 import { partitionTags } from '@/lib/vaultTags';
+import { onePasswordMemberOrigin } from '@/lib/vaultOnePassword';
 import { isTemporaryVaultRequest, temporaryVaultRequestMinutes } from '@/lib/vaultTemporary';
 import { Badge } from './badge';
 import { Button } from './button';
@@ -126,6 +127,12 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
     secret_names?: string[];
     protected_secret_names?: string[];
     source_selector?: { env?: string[]; env_from?: string[]; tags?: string[] };
+    grant_options?: Array<{
+      member_fields?: Array<{
+        name?: string;
+        onepassword?: { title?: string; vault_title?: string } | null;
+      }>;
+    }>;
   };
   const isTemporary = type === 'provision' && isTemporaryVaultRequest(request);
   const temporaryMinutes = isTemporary ? temporaryVaultRequestMinutes(request) : null;
@@ -154,6 +161,14 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
     return { name: token ?? '', extra: 0 };
   }, [request, card, t]);
 
+  const primaryOrigin = useMemo(
+    () =>
+      vaultRequestNeedsFullRead(request)
+        ? null
+        : onePasswordMemberOrigin(card.grant_options, request.secret_name ?? card.secret_names?.[0]),
+    [card.grant_options, card.secret_names, request],
+  );
+
   const meta =
     type === 'provision'
       ? {
@@ -178,6 +193,11 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
           <span className="text-[12px] text-muted">{meta.title}</span>
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="truncate font-mono text-[13px] font-semibold text-foreground">{name}</span>
+            {primaryOrigin ? (
+              <span className="min-w-0 max-w-full truncate text-xs text-muted">
+                {t('vaults.onepassword.approvalOrigin', { title: primaryOrigin.title, vault: primaryOrigin.vaultTitle })}
+              </span>
+            ) : null}
             {extra > 0 ? <Badge variant="secondary">+{extra}</Badge> : null}
             {isTemporary && temporaryMinutes != null ? (
               <Badge variant="success">{t('vaults.requests.tempDuration', { minutes: temporaryMinutes })}</Badge>
