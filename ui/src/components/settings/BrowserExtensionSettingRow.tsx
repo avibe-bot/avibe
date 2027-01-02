@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 
 import { Switch } from '@/components/ui/switch';
 import { apiFetch } from '@/lib/apiFetch';
@@ -152,8 +152,10 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
       title={t('settings.browserExtensionTitle')}
       description={(
         <span id={description}>
-          {t('settings.browserExtensionHint')}{' '}
-          <a href={storeUrl} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">{t('settings.browserExtensionInstall')}</a>
+          <Trans
+            i18nKey="settings.browserExtensionHint"
+            components={{ store: <a href={storeUrl} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2" /> }}
+          />
           {status && <span className="mt-1 block" role="status">{t(status)}</span>}
           {error && <span className="mt-1 block" role="alert">{t(errorText[error])}</span>}
         </span>

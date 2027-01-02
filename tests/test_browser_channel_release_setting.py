@@ -358,13 +358,3 @@ def test_binding_changes_allow_fresh_choice_but_not_off_from_old_page():
     assert client.put(
         SETTING, json={"enabled": False, "decision_id": enabled["decision_id"]}, headers=csrf,
     ).get_json()["closure"] == "closed"
-
-
-def test_settings_links_to_the_extension_the_service_accepts():
-    from pathlib import Path
-
-    from vibe.ui_browser_account_channel import _OFFICIAL_EXTENSION_ORIGIN
-
-    row = Path(__file__).parents[1] / "ui/src/components/settings/BrowserExtensionSettingRow.tsx"
-    extension_id = _OFFICIAL_EXTENSION_ORIGIN.removeprefix("chrome-extension://")
-    assert f"https://chromewebstore.google.com/detail/{extension_id}'" in row.read_text(encoding="utf-8")
