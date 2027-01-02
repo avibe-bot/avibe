@@ -944,7 +944,7 @@ describe('the chat row under an optimistic write', () => {
     await settle();
 
     expect(accepted).toBe(false);
-    expect(screen.getByRole('alert').textContent).toBe('network lost');
+    expect(screen.getByRole('alert').textContent).toBe('chat.compose.sendFailed');
     expect(screen.queryByText('Unknown outcome draft')).toBeNull();
     expect(messagePosts()).toHaveLength(1);
   });
