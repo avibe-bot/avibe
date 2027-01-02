@@ -133,6 +133,18 @@ for name in chats:
 must(not (left := everybody(1, 240)), f"all twenty are answered before anything is refused: {left}")  # noqa: F821
 for name in left:
     print("   ", name, json.dumps(rows(name))[:500], flush=True)
+if HOW.startswith("first"):  # Only the first answers, and the whole log of a chat that has none.
+    text = "".join(path.read_text(errors="replace") for path in sorted((s.home / "logs").glob("vibe_remote.log*"), reverse=True)).splitlines()
+    for name in left[:2]:
+        thread = {m.group(0) for line in text if chats[name] in line for m in re.finditer(r"01[0-9a-f]{6}-[0-9a-f]{4}-7[0-9a-f-]{18,}", line)}
+        print(f"LOG of {name} {chats[name]} {thread}", flush=True)
+        for n in [n for n, line in enumerate(text) if chats[name] in line or any(t in line for t in thread) or ("codex" in line.lower() and "10" in line[:30] and n < 400)][:90]:
+            print("   L " + text[n][:460], flush=True)
+            if "Traceback" in "".join(text[n + 1:n + 2]):
+                print("\n".join("   L    " + line[:200] for line in text[n + 1:n + 40]), flush=True)
+    print(f"RESULT {len(left)} of 20 first messages unanswered: {left}", flush=True)
+    s.stop()
+    sys.exit(bool(left))
 time.sleep(10)
 refusing = True
 for name in chats:

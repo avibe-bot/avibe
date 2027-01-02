@@ -355,9 +355,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {version: 3.3.1rc9, how: codex}
-          - {version: 3.3.1rc8, how: codex}
-          - {version: 3.3.0, how: codex}
+          - {version: 3.3.1rc9, how: first1}
+          - {version: 3.3.1rc9, how: first2}
+          - {version: 3.3.1rc9, how: first3}
+          - {version: 3.3.1rc8, how: first1}
+          - {version: 3.3.1rc8, how: first2}
+          - {version: 3.3.1rc8, how: first3}
+          - {version: 3.3.0, how: first1}
+          - {version: 3.3.0, how: first2}
+          - {version: 3.3.0, how: first3}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
