@@ -16008,6 +16008,7 @@ def cmd_upgrade():
         self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
+        upgrade_failure_help,
         verify_upgrade_candidate,
     )
 
@@ -16030,6 +16031,9 @@ def cmd_upgrade():
 
     if info["error"]:
         print(f"\033[33mFailed to check for updates: {info['error']}\033[0m")
+    elif info.get("previews_unread"):
+        print("\033[33mThere is no newer stable version. The list of previews could not be read; try again later.\033[0m")
+        return 1
     elif not info["has_update"]:
         print("\033[32mYou are already using the latest version.\033[0m")
         return 0
@@ -16230,7 +16234,7 @@ def cmd_upgrade():
             )
             return 0
         print(f"\033[31mUpdate failed: {e}\033[0m")
-        print(upgrade_download_help(plan.method))
+        print(upgrade_failure_help(e, plan.method))
         return 1
 
 

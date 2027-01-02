@@ -1047,6 +1047,7 @@
     "checkFailed": "Update check failed. Please try again later.",
     "infoUnavailable": "Update information unavailable. Please try again later.",
     "upgradeFailed": "Update failed. Please check logs.",
+    "wrongFile": "The downloaded file is not the one this release names, so it was not installed. Your current version still works. Try again later, or on another network.",
     "downloadHelp": "If PyPI or its dependency downloads are unreachable (including in mainland China), retry from a terminal with an HTTPS proxy: {proxyCommand}\nOr explicitly choose an index you trust: {indexCommand}\nReplace the example addresses with your actual proxy or trusted index. These variables must be set in the terminal running the update, not only in a browser. Exact version pins do not authenticate dependency bytes.",
     "upgradeFailedShort": "Update failed",
     "upgradeFailedSlack": "❌ *Update Failed*\n\nPlease check the logs for details.",

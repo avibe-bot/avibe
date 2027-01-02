@@ -65,6 +65,9 @@ def _tree_is_not_an_installed_distribution(monkeypatch):
     monkeypatch.setattr("vibe.upgrade._distributions_providing_this_package", lambda: [])
 
 
+_read_version_info = api.get_version_info
+
+
 @pytest.fixture(autouse=True)
 def _no_latest_release_lookup(monkeypatch):
     """``do_upgrade`` installs exactly the offer a version read shows.
@@ -3463,3 +3466,38 @@ def test_the_release_index_is_signed_and_never_older_than_the_last_one_read(monk
         read(plain)
     monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", "http://127.0.0.1:1/index.json")
     assert read(plain)["releases"] == []
+
+
+def test_a_list_of_previews_that_cannot_be_read_is_not_nothing_newer(monkeypatch, tmp_path, capsys):
+    _write_release_feeds(tmp_path, monkeypatch, stable=["3.2.6"], candidates=["3.2.7rc1"])
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", (tmp_path / "missing.json").as_uri())
+    read = vibe_upgrade.get_latest_version_info
+
+    assert read("3.2.6", prereleases=True)["previews_unread"] is True
+    assert "previews_unread" not in read("3.2.6")  # Nobody asked for previews.
+    assert "previews_unread" not in read("3.2.5", prereleases=True)  # A newer stable release is there.
+
+    monkeypatch.setattr("vibe.__version__", "3.2.6", raising=False)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package", as_dict=lambda: {"kind": "package"}))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "prerelease_updates_enabled", lambda: True)
+    asked, unasked = _read_version_info(explicit=True), _read_version_info()
+    assert asked["error"] and not asked["has_update"]
+    assert unasked["error"] is None and "previews_unread" not in {**asked, **unasked}
+
+    monkeypatch.setattr(vibe_upgrade, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(vibe_upgrade, "self_update_block", lambda **_: None)
+    monkeypatch.setattr(vibe_upgrade, "blocked_upgrade_for_cli", lambda _version: None)
+    monkeypatch.setattr(cli, "get_latest_version", lambda: read("3.2.6", prereleases=True))
+    assert cli.cmd_upgrade() == 1
+    said = capsys.readouterr().out
+    assert "could not be read" in said and "already using the latest" not in said
+
+
+def test_a_wrong_file_is_named_as_such_and_no_proxy_is_advised():
+    from vibe.release_dependencies import WrongFile
+
+    for language, words in (("en", "not the one this release names"), ("zh", "不一样")):
+        text = vibe_upgrade.upgrade_failure_help(WrongFile("Avibe wheel SHA-256 mismatch"), "uv", language)
+        assert words in text and "PROXY" not in text
+    assert vibe_upgrade.upgrade_failure_help(OSError("unreachable"), "uv") == vibe_upgrade.upgrade_download_help("uv")
