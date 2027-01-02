@@ -678,8 +678,9 @@ export class ShowPageVoiceDictation {
     this.clearReplayBuffer(true);
     if (this.abortController.signal.aborted) return;
     this.realtimeGeneration += 1;
-    this.abortController.abort();
+    // Abort realtime before aborting the shared signal so user cancellation re-warms standby.
     this.realtime?.abort();
+    this.abortController.abort();
     this.pipeline?.abort();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.releaseCaptureClaim();

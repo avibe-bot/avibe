@@ -2006,6 +2006,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     recorderRef.current?.finish();
   }, []);
   const abortRecording = useCallback(() => {
+    // Abort the realtime session BEFORE aborting the shared signal so cancellation cleanly
+    // re-warms the next standby socket instead of routing through socket-close failure.
+    recordingSessionRef.current?.realtime?.abort();
     recordingSessionRef.current?.abortController.abort();
     recorderRef.current?.abort();
   }, []);

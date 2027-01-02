@@ -13,6 +13,7 @@ export const VOICE_STANDBY_ERROR_COOLDOWN_MS = 10_000;
 export const VOICE_STANDBY_NUDGE_COOLDOWN_MS = 15_000;
 
 const RECENT_VOICE_STORAGE_PREFIX = 'avibe:voice-last-used:';
+const STANDBY_NUDGE_STORAGE_PREFIX = 'avibe:voice-standby-nudge:';
 
 export type VoiceRealtimeStandbyLease = {
   connection: AvibeWebSocketConnection;
@@ -51,6 +52,44 @@ const clearReleaseCloseTimer = (): void => {
 const storageKeyForPrincipal = (principal: string | null): string => (
   `${RECENT_VOICE_STORAGE_PREFIX}${principal ?? 'default'}`
 );
+
+const nudgeStorageKeyForPrincipal = (principal: string | null): string => (
+  `${STANDBY_NUDGE_STORAGE_PREFIX}${principal ?? 'default'}`
+);
+
+const readLastNudgeAt = (): number => {
+  let latest = lastNudgeAt;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(nudgeStorageKeyForPrincipal(getLocalSnapshotPrincipal()));
+      if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+      }
+    }
+  } catch {
+    // Private browsing or blocked storage falls back to in-memory cooldown.
+  }
+  return latest;
+};
+
+const noteNudgeAt = (now: number): void => {
+  lastNudgeAt = now;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(nudgeStorageKeyForPrincipal(getLocalSnapshotPrincipal()), String(now));
+    }
+  } catch {
+    // Best-effort cross-tab cooldown persistence only.
+  }
+};
+
+const nudgeVoiceRealtimeStandby = (): void => {
+  if (standby || activeVoiceSessions > 0 || chatSurfaceCount <= 0) return;
+  const now = Date.now();
+  if (now - readLastNudgeAt() < VOICE_STANDBY_NUDGE_COOLDOWN_MS) return;
+  if (warmVoiceRealtimeStandby()) noteNudgeAt(now);
+};
 
 const readLastVoiceUsedAt = (): number | null => {
   const principal = getLocalSnapshotPrincipal();
@@ -151,6 +190,11 @@ const ensureGlobalListeners = (): void => {
     lastFailureAt = 0;
     warmVoiceRealtimeStandby();
   };
+  // Only hardware human gestures on a mounted chat page re-warm an expired standby socket;
+  // deliberately omit DOM `scroll` so programmatic auto-scroll while an Agent streams never
+  // keeps opening sockets in an unattended room.
+  const onHumanActivity = () => nudgeVoiceRealtimeStandby();
+  const passiveCapture: AddEventListenerOptions = { passive: true, capture: true };
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibility);
   }
@@ -159,6 +203,10 @@ const ensureGlobalListeners = (): void => {
     window.addEventListener('pageshow', onPageShow);
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
+    window.addEventListener('pointerdown', onHumanActivity, passiveCapture);
+    window.addEventListener('keydown', onHumanActivity, passiveCapture);
+    window.addEventListener('wheel', onHumanActivity, passiveCapture);
+    window.addEventListener('touchmove', onHumanActivity, passiveCapture);
   }
   const offConsent = subscribeVoiceConsent(() => {
     if (voiceConsentForPress() !== 'granted') {
@@ -182,6 +230,10 @@ const ensureGlobalListeners = (): void => {
       window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('pointerdown', onHumanActivity, passiveCapture);
+      window.removeEventListener('keydown', onHumanActivity, passiveCapture);
+      window.removeEventListener('wheel', onHumanActivity, passiveCapture);
+      window.removeEventListener('touchmove', onHumanActivity, passiveCapture);
     }
     offConsent();
     offPrincipal();
@@ -276,7 +328,11 @@ export function warmVoiceRealtimeStandby(options?: WarmStandbyOptions): boolean 
       let wsOpened = socket.readyState === WebSocket.OPEN;
       const onClosedOrError = (event: Event) => {
         if (entry.taken) return;
-        const isNormalClose = event.type === 'close' && (event as CloseEvent).code === 1000;
+        const closeEvent = event.type === 'close' ? (event as CloseEvent) : null;
+        const isNormalClose = closeEvent !== null && closeEvent.code === 1000;
+        if (closeEvent?.reason === 'standby_superseded') {
+          noteNudgeAt(Date.now());
+        }
         if (!isNormalClose && standby === entry) {
           lastFailureAt = Date.now();
           if (!wsOpened) connection.invalidate?.();
@@ -323,11 +379,8 @@ export function retainVoiceRealtimeStandbySurface(): { nudge: () => void; releas
   let released = false;
   return {
     nudge: () => {
-      if (released || standby) return;
-      const now = Date.now();
-      if (now - lastNudgeAt < VOICE_STANDBY_NUDGE_COOLDOWN_MS) return;
-      lastNudgeAt = now;
-      warmVoiceRealtimeStandby();
+      if (released) return;
+      nudgeVoiceRealtimeStandby();
     },
     release: () => {
       if (released) return;
