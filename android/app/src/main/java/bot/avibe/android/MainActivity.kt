@@ -478,10 +478,14 @@ open class MainActivity : Activity() {
         }
     }
 
-    /** The store page of the component that is this phone's WebView, often Chrome. Null without a store. */
+    /**
+     * Google Play's page of the component that is this phone's WebView, often Chrome. Null without Google Play: another
+     * store that takes the link may offer something else (Honor's shows eight other apps, ticked, and "install").
+     */
     private fun webViewStorePage(): Intent? {
         val provider = WebViewCompat.getCurrentWebViewPackage(this)?.packageName ?: return null
-        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).setPackage("com.android.vending")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .takeIf { it.resolveActivity(packageManager) != null }
     }
 
