@@ -315,6 +315,9 @@ def _lane(config, doc, request):
     thread = threading.current_thread()
     with MigrationFileLock(_lane_path(), timeout_seconds=0):
         with _admit(config, doc['epoch'], doc, request):
+            if not remote._retire_damaged_speed_owner(config):
+                raise _Retry
+            remote._preempt_speed()
             if remote._reserve_recovery(thread, manual=False, emergency=True, now=time.time(), renewal=True):
                 raise _Retry
         try:
@@ -348,9 +351,12 @@ def _commit(config, doc, request, token, *, window=None):
     if not value:
         raise _Retry
     prepared[_TOKEN] = value = replace(value, masked='****')
+    if (remote._state_connector('draining') or {}).get('speed_drain') or (remote._pending_tail_rollback() or {}).get('speed_trial'):
+        with _admit(config, doc['epoch'], doc, request, window=window):
+            remote._preempt_speed()
     with _admit(config, doc['epoch'], doc, request, window=window), remote._RECOVERY_LOCK:
         from vibe.connection_settings import journal
-        if remote._connector_lane_reserved_locked() or journal.owns_connector_lane():
+        if not remote._retire_damaged_speed_owner(config) or remote._connector_lane_reserved_locked() or journal.owns_connector_lane():
             raise _Retry
         with try_config_file_lock():
             live = V2Config.load(recover=False)
@@ -486,7 +492,7 @@ def _bounded(seconds, work, *, lease=0):
     return result[0]
 
 
-def _metrics(record, path):
+def _metrics(record, path, *, process=None):
     """Read the recorded process's own loopback listener, never a proxy or redirect."""
     import psutil
     from vibe import remote_access as remote
@@ -495,7 +501,7 @@ def _metrics(record, path):
     if not port or url != f'http://127.0.0.1:{port}' or not remote._is_cloudflared_pid(pid):
         raise _Retry
     if not any(c.status == psutil.CONN_LISTEN and c.laddr == ('127.0.0.1', port)
-               for c in psutil.Process(pid).net_connections(kind='tcp')):
+               for c in (process or psutil.Process(pid)).net_connections(kind='tcp')):
         raise _Retry
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=.5)
     try:
@@ -503,9 +509,26 @@ def _metrics(record, path):
         response = conn.getresponse()
         if response.status not in ((200, 503) if path == '/ready' else (200,)):
             raise _Retry
-        return response.read(1024 * 1024)
+        body = response.read(1024 * 1024 + 1)
+        if len(body) > 1024 * 1024 or response.length:
+            raise _Retry
+        return body
     finally:
         conn.close()
+
+
+def idle_connector(record, process):
+    """Only cloudflared's single unlabelled gauge can attest to an idle replica.
+
+    ProxyHTTP defers its decrement until the proxy returns, including for
+    upgraded connections. Byte counters cannot distinguish quiet from closed.
+    """
+    name = b'cloudflared_tunnel_concurrent_requests_per_tunnel'
+    started = time.monotonic()
+    body = _metrics(record, '/metrics', process=process)
+    readings = [line for line in body.splitlines() if line.lstrip().startswith(name)]
+    # The socket timeout limits each read, not the age of the whole sample.
+    return readings == [name + b' 0'] and time.monotonic() - started < 0.5
 
 
 def _ready(record, minimum=1):

@@ -290,7 +290,7 @@ def _switch_gate(actor, config, key, new):
     if key == 'relay' and not cs.relay_enrolled(config):
         raise cs.ConnectionError('relay_not_enrolled', 403)
     if not actor.local and config.remote_access.vibe_cloud.direct and (key == 'relay' or (key == 'direct' and not new)):
-        if tunnel._connector_lane_reserved_locked() or cs.journal.owns_connector_lane() or _waiting_for_connector_sample(config):
+        if tunnel._connector_lane_reserved_locked(preempt_speed=True) or cs.journal.owns_connector_lane() or _waiting_for_connector_sample(config):
             raise cs.ConnectionError('connection_change_busy')
         if not tunnel_healthy(config):
             raise cs.ConnectionError('tunnel_unhealthy')
@@ -344,7 +344,7 @@ def prepare(actor, key, new):
             if attempt and route and route['attempt'] == attempt and key in route['relaxed']:
                 cancel_pin = attempt['id']
             candidate = tunnel._state_connector('candidate') or {}
-            if tunnel._connector_lane_reserved_locked() and not (
+            if tunnel._connector_lane_reserved_locked(preempt_speed=True) and not (
                     cancel_pin and not tunnel._RECOVERY_THREAD and not tunnel._pending_tail_rollback()
                     and (not candidate or candidate.get('pin_attempt') == cancel_pin)
                     and (candidate or tunnel._state_connector('draining'))):
@@ -418,10 +418,17 @@ def apply(actor, reservation):
                 # The ASGI body was sent; give the old direct stream a chance
                 # to carry it before retiring the endpoint. No locks held here.
                 time.sleep(1.0)
+            with config_file_lock():
+                config = V2Config.load()
+                _bound(actor, config)
+                cs.journal.applying(config, op_id)
+            tunnel._preempt_speed()
             with _connection_transaction(tunnel._connector_lifecycle, tunnel._RECOVERY_LOCK, tunnel._CONNECTOR_LOCK):
                 config = V2Config.load()
                 _bound(actor, config)
                 cs.journal.applying(config, op_id)
+                if (tunnel._state_connector('draining') or {}).get('speed_drain'):
+                    raise cs.ConnectionError('connection_change_busy')
                 _switch_gate(actor, config, key, new)
                 config.remote_access.vibe_cloud.set_path_choice(cs.FIELDS[key], new)
                 config.save()
@@ -576,6 +583,7 @@ def _requested(config):
 def _repair_runtime(config, op, at_bound):
     if not _requested(config):
         return True
+    tunnel._preempt_speed()
     with tunnel._RECOVERY_LOCK:
         if tunnel._connector_lane_reserved_locked():
             return False
@@ -724,7 +732,7 @@ def observe_pins(window, config, *, active, pid_state, sample, interval_seconds,
     if identity and down is not False:
         for name in ('candidate', 'draining'):
             connector = tunnel._state_connector(name)
-            if (connector and tunnel._cloudflared_pid_state(connector.get('pid')) == 'cloudflared'
+            if (connector and not connector.get('speed_drain') and tunnel._cloudflared_pid_state(connector.get('pid')) == 'cloudflared'
                     and (_registered(connector.get('metrics_url')) or 0) > 0):
                 down = False
                 break
@@ -735,7 +743,7 @@ def observe_pins(window, config, *, active, pid_state, sample, interval_seconds,
     with _connection_transaction(lambda: tunnel._connector_lifecycle(timeout=0), tunnel._RECOVERY_LOCK):
         live = V2Config.load()
         if (not _requested(live) or cs.relay_pairing(live) != identity[0] or _request_identity() != request
-                or not _match_pins(live, pins) or tunnel._connector_lane_reserved_locked()
+                or not _match_pins(live, pins) or tunnel._connector_lane_reserved_locked(preempt_speed=True)
                 or _active_id(tunnel._state_connector('active') or {}) != _active_id(active)):
             return
         state = cs.journal.load(live)
@@ -807,6 +815,9 @@ def _pin_leg(attempt, relaxed, protocol, *, anchor=None, promote=None):
     """Borrow the candidate slot. Controls retire by platform policy; they never replace the active replica."""
     pid = None
     try:
+        with config_file_lock():
+            _pin_live(attempt)
+        tunnel._preempt_speed()
         with _connection_transaction(tunnel._connector_lifecycle, tunnel._RECOVERY_LOCK):
             config, _ = _pin_live(attempt)
             binary = tunnel._resolve_binary(config)
