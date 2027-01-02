@@ -334,7 +334,6 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             if terminal is not None:
                 yield terminal
             return
-        transformed_messages, loaded_images = prepared.messages, prepared.loaded_images
         if cancel.cancelled:
             terminal = assembler.terminal(assembler.aborted(cancel.reason))
             if terminal is not None:
@@ -348,7 +347,11 @@ class OpenAIResponsesAdapter(ProviderAdapter):
         hosted = frozenset(native_hosted_tools(request))
 
         try:
-            wire = wire_request(request, transformed_messages, gateway=self._gateway, loaded_images=loaded_images)
+            wire = wire_request(request, prepared.messages, gateway=self._gateway, loaded_images=prepared.loaded_images)
+            # Native retries and HTTP handback use the rendered wire, not another copy of
+            # the transformed history or its media. The reply is an AssistantMessage.
+            del prepared
+
             async def translate(events: AsyncIterator[Any]) -> AsyncIterator[Any]:
                 nonlocal status, incomplete_reason, refusal
                 async for event in events:
@@ -1319,7 +1322,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                     reasons = responses_native.ineligible(request, wire)
                 if grant and not reasons:
                     driver = responses_native.drive(self._client, request, wire, cancel, assembler, translate,
-                        lambda m: _message_to_response(m, request, loaded_images), self._served_hop_resolver)
+                        lambda m: _message_to_response(m, request), self._served_hop_resolver)
                     try:
                         async for event in driver:
                             yield event
@@ -1363,8 +1366,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 on_send=full_http_sent if observation and observation.session_id else None,
             )
             # Native continuation/HTTP handback is settled; this send cannot reuse the tree.
-            del wire, prepared, transformed_messages
-            loaded_images = {}
+            del wire
             try:
                 async for event in driver:
                     if isinstance(event, PinUnavailable):

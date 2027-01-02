@@ -84,7 +84,21 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
 @pytest.mark.asyncio
 async def test_native_header_and_byte_waits_follow_the_gateway_http_budget(monkeypatch):
     import asyncio
+    from weakref import ref
+    from core.agent_core.ai import openai_responses
 
+    # The slow header wait must not keep the transformed history behind the rendered wire.
+    prepare = openai_responses.prepare_messages
+    transformed = []
+
+    async def observe(*args, **kwargs):
+        prepared = await prepare(*args, **kwargs)
+        # Distinguish the render-only object even if preparation can reuse the original input.
+        message = replace(prepared.messages[0])
+        transformed.append(ref(message))
+        return replace(prepared, messages=(message,))
+
+    monkeypatch.setattr(openai_responses, "prepare_messages", observe)
     base = _request("openai_responses", base_url="http://127.0.0.1/vibey/v1")
     ep = replace(
         base.endpoint,
@@ -123,6 +137,7 @@ async def test_native_header_and_byte_waits_follow_the_gateway_http_budget(monke
         try:
             for expected, gap in (("headers", 610), ("bytes", 180), ("bytes", 180), ("bytes", 180)):
                 assert await asyncio.wait_for(reading.get(), 2) == expected
+                assert len(transformed) == 1 and transformed[0]() is None
                 elapsed += gap
                 await asyncio.sleep(0)
                 proceed.put_nowait(None)
