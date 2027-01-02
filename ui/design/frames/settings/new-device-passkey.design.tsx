@@ -101,6 +101,7 @@ const designFrames = frames([
   waits('wait-checking-phone', '等待页 · 手机 · 按下以后：按钮的位置换成「正在确认…」', 'busy'),
   waits('wait-failed-phone', '等待页 · 手机 · 没有通过：一行字，可以再试', 'failed'),
   waits('wait-missed-phone', '等待页 · 手机 · 中途取消了：一行字，可以再试', 'missed'),
+  waits('wait-never-asked-phone', '等待页 · 手机 · iPhone App 里系统没有弹出通行密钥：改用浏览器', 'neverAsked'),
   waits('wait-ended-phone', '等待页 · 手机 · 第五次没有通过：这次不能再用', 'ended'),
   { name: 'in-phone', title: '等待页 · 手机 · 通过了：这一页直接变成他的 Avibe', ...PHONE, status: 'shipped', route: '/inbox', fixtures: inside, render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />) },
 
@@ -127,6 +128,7 @@ const designFrames = frames([
   settings('row-stopped-elsewhere-phone', '那一行 · 手机 · 停用了，这里不能验证：能删除，启用要到浏览器里', 'phone', STOPPED, { on: true }, false),
   settings('row-moved-elsewhere-phone', '那一行 · 手机 · 地址变了，这里不能创建', 'phone', { state: 'moved' }, { on: true }, false),
   settings('row-missed-phone', '那一行 · 手机 · 没有完成', 'phone', { state: 'none', failed: true }),
+  settings('row-never-asked-phone', '那一行 · 手机 · iPhone App 里系统没有弹出通行密钥：改用浏览器', 'phone', { state: 'none', failed: 'neverAsked' }),
   { ...settings('row-remove-phone', '那一行 · 手机 · 点了「删除」：在这一行里问一句', 'phone', KEPT), click: ['[data-passkey-delete]'] },
   { ...settings('row-remove-stopped-phone', '那一行 · 手机 · 停用的那把，点了「删除」', 'phone', STOPPED), click: ['[data-passkey-delete]'] },
   { ...settings('row-remove-desktop', '那一行 · 电脑上 · 点了「删除」', 'host', KEPT), click: ['[data-passkey-delete]'] },
