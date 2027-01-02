@@ -641,7 +641,7 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypat
     assert asyncio.run(handler.handle_im_stop(context)) is canceled
     assert send.await_count == int(canceled)
     if canceled:
-        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        assert send.await_args.args[1] == "Stopped. It won't go on by itself."
     find_spy.assert_called_once()
     assert find_spy.call_args.args[0].message_id is None
     assert find_spy.call_args.kwargs["base_session_id"] == ("slack_T1" if case == "thread" else "slack_C1")

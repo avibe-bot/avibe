@@ -6297,7 +6297,7 @@
       "endOrphan": "杀进程",
       "confirmEnd": "确认",
       "endedToast": "已结束",
-      "endedQuotaWaitToast": "已断开。额度恢复后会自动继续。",
+      "endedQuotaWaitToast": "已断开，恢复以后自己接着做。",
       "stopUnconfirmedToast": "没能确认它已停下，可以再点一次。",
       "endFailedToast": "没有停下，再试一次。",
       "pidShared": "（共享）"

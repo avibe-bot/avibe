@@ -1278,7 +1278,7 @@
     "stop": {
       "noActiveSession": "此频道没有要停止的活动会话。",
       "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
-      "waitCanceled": "已停止，额度恢复后不会自动继续。",
+      "waitCanceled": "已停止，不会再自己接着做。",
       "partnerIdle": "我手上没有在做的事。",
       "partnerAdminOnly": "只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。",
       "partnerStopped": "我停下了。"
