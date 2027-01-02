@@ -6,6 +6,7 @@ import {
   LOCAL_HOME_MARK,
   parseOwnerKey,
   sameHomeIdentity,
+  subscribeConfirmedHomeIdentity,
   type HomeIdentity,
 } from './homeIdentity';
 import { getLocalSnapshotPrincipal } from './localSnapshots';
@@ -60,6 +61,10 @@ type DraftEntry = {
   /** True when a first legacy v1 -> marked v2 migration hit quota and must
    *  retire v1 once a later marked write is confirmed persisted. */
   pendingLegacyRetire?: boolean;
+  /** Bare principal observed when an edit was held in memory before live
+   *  `/api/session` named the home (e.g. legacy v2 boot replay). Used so the
+   *  deferred flush stamps only if the same person confirms. */
+  provisionalPrincipal?: string | null;
 };
 
 const LOCAL_CACHE_COALESCE_MS = 150;
@@ -86,6 +91,7 @@ export class SessionDraftPersistence {
   private readonly localCache: SessionDraftLocalCache;
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private lifecycleAttached = false;
+  private stopConfirmedHomeListener: (() => void) | null = null;
   // Advanced when the reader is forgotten. Everything started under an earlier
   // epoch (a write, a read, a retry) is void when it settles: it must not touch
   // what a later reader holds, even for the same session id.
@@ -242,6 +248,7 @@ export class SessionDraftPersistence {
       return;
     }
 
+    const writeBlockedUntilConfirmed = entryOrigin === undefined && isRemoteHostContext();
     const local = this.localCache.writeDirty(
       sessionId,
       text,
@@ -263,6 +270,12 @@ export class SessionDraftPersistence {
       sessionDraftAttachmentsCache.stampLegacyIfPresent(sessionId, remoteStamp);
     }
     this.cancelSessionLocalFlush(sessionId);
+    if (writeBlockedUntilConfirmed) {
+      this.attachLifecycleListeners();
+    }
+    const bareProvisionalPrincipal = writeBlockedUntilConfirmed
+      ? (parseOwnerKey(getLocalSnapshotPrincipal())?.principal ?? getLocalSnapshotPrincipal())
+      : undefined;
     this.entries.set(sessionId, {
       revision: (current?.revision ?? 0) + 1,
       text,
@@ -275,12 +288,13 @@ export class SessionDraftPersistence {
       // edit onto the revision returned by the conflict and resume CAS writes.
       conflict: resolvesConflict ? false : current?.conflict ?? false,
       localOwned: true,
-      localWritePending: false,
+      localWritePending: writeBlockedUntilConfirmed,
       rebaseOnConflict,
       rebaseOnConflictServerText,
       serverEpoch: current?.serverEpoch ?? this.serverEpochs.get(sessionId) ?? 0,
       origin: entryOrigin === undefined ? null : originOfDraftRecord(local),
       ...(pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
+      ...(bareProvisionalPrincipal !== undefined ? { provisionalPrincipal: bareProvisionalPrincipal } : {}),
     });
   }
 
@@ -971,6 +985,28 @@ export class SessionDraftPersistence {
     this.observeInvalidation(sessionId);
     const entry = this.entries.get(sessionId);
     if (!entry || !entry.localWritePending || !entry.dirty || !entry.localId) return;
+    let upgradingHeldEdit = false;
+    if (entry.origin === null && isRemoteHostContext()) {
+      const confirmed = getConfirmedHomeIdentity();
+      const display = parseOwnerKey(getLocalSnapshotPrincipal());
+      const remoteStamp =
+        (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK ? confirmed : null)
+        ?? (display && display.homeMark !== LOCAL_HOME_MARK ? display : null);
+      if (!remoteStamp) {
+        // Still awaiting live /api/session home confirmation on a legacy v2 boot
+        // replay: retain localWritePending so confirmation flushes it promptly.
+        return;
+      }
+      if (entry.provisionalPrincipal && entry.provisionalPrincipal !== remoteStamp.principal) {
+        // Confirmed reader differs from the provisional v2 replay reader: never
+        // stamp the previous reader's held words onto the new reader.
+        entry.localWritePending = false;
+        return;
+      }
+      entry.origin = remoteStamp;
+      entry.provisionalPrincipal = undefined;
+      upgradingHeldEdit = true;
+    }
     entry.localWritePending = false;
     const local = this.localCache.writeDirty(
       sessionId,
@@ -982,10 +1018,15 @@ export class SessionDraftPersistence {
       entry.origin,
     );
     entry.localId = local.mutationId;
-    if (entry.pendingLegacyRetire) {
+    if (entry.pendingLegacyRetire || upgradingHeldEdit) {
       if (this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entry.origin)) {
         entry.pendingLegacyRetire = false;
+      } else {
+        entry.pendingLegacyRetire = true;
       }
+    }
+    if (upgradingHeldEdit && entry.origin) {
+      sessionDraftAttachmentsCache.stampLegacyIfPresent(sessionId, entry.origin);
     }
   }
 
@@ -1005,6 +1046,9 @@ export class SessionDraftPersistence {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.onVisibilityChange);
     }
+    this.stopConfirmedHomeListener = subscribeConfirmedHomeIdentity((next) => {
+      if (next && !this.sealed) this.flushAllLocalCache();
+    });
   }
 
   private detachLifecycleListeners(): void {
@@ -1014,5 +1058,7 @@ export class SessionDraftPersistence {
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.onVisibilityChange);
     }
+    this.stopConfirmedHomeListener?.();
+    this.stopConfirmedHomeListener = null;
   }
 }

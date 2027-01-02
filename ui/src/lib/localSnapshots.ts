@@ -420,6 +420,17 @@ export async function forgetLocalSnapshots(): Promise<void> {
   const voiceFencePersisted = departingParsed
     ? bumpHomeVoiceSignOutGeneration(departingParsed.homeMark).persisted
     : true;
+  if (!voiceFencePersisted && departingParsed && typeof BroadcastChannel !== 'undefined') {
+    // When full localStorage rejects creating the per-home generation key, notify
+    // any already-loaded voiceTakeStore in other tabs directly over BroadcastChannel.
+    try {
+      const bc = new BroadcastChannel('avibe-voice-takes');
+      bc.postMessage({ type: 'home-sign-out', homeMark: departingParsed.homeMark });
+      bc.close();
+    } catch {
+      // Best-effort cross-tab broadcast; global sign-out storage event also fences.
+    }
+  }
   clearOwnerScopedServerKeys();
   notifyWorkspaceOwnerCleared();
   try {

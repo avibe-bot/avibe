@@ -2411,4 +2411,58 @@ describe('home + person identity contract', () => {
       if (origDesc) Object.defineProperty(window, 'localStorage', origDesc);
     }
   });
+
+  it('retains a legacy v2 boot-replay edit in memory and flushes it to v2 storage once live /api/session confirms', async () => {
+    const docA = await freshDocument(HOME_A);
+    // Simulate first load after update replaying a pre-update v2 boot record (bare principal, no live answer yet).
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    persistence.cache('ses_v2boot', 'typed before first live answer');
+    // Before /api/session answers: held in memory, nothing leaked to unmarked v1 storage.
+    persistence.flushLocalCache('ses_v2boot');
+    expect(persistence.peek('ses_v2boot')).toBe('typed before first live answer');
+    expect(Object.keys(window.localStorage).filter((k) => k.includes('session-draft'))).toEqual([]);
+
+    // Live /api/session answers confirming Alice on Home A -> held edit auto-flushes to marked v2 storage!
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const storedKeys = Object.keys(window.localStorage).filter((k) => k.includes('session-draft.v2') || k.includes('session-draft-mutation.v2'));
+    expect(storedKeys.length).toBeGreaterThanOrEqual(1);
+    const freshPersistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    expect(freshPersistence.peek('ses_v2boot')).toBe('typed before first live answer');
+  });
+
+  it('invalidates another tab voiceTakeFence when storage is full and per-home voice generation write fails', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { SIGN_OUT_GENERATION_KEY } = await import('./signOutGeneration');
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const fenceBefore = docA.voiceStore.voiceTakeFence();
+
+    // Simulate another tab signing out of Home A while localStorage rejected both
+    // HOME_VOICE_SIGNOUT_GEN_PREFIX and SIGN_OUT_HOME_KEY, only advancing SIGN_OUT_GENERATION_KEY.
+    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, '4');
+    window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY, newValue: '4' }));
+
+    const saved = await docA.voiceStore.saveVoiceTake(
+      {
+        id: 'late-take-after-full-signout',
+        target: 'ses_a',
+        intent: 'insert',
+        createdAt: 1,
+        updatedAt: 1,
+        status: 'pending',
+        segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+      },
+      fenceBefore,
+    );
+    expect(saved).toBe(false);
+  });
 });

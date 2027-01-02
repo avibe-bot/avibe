@@ -41,6 +41,7 @@ import {
   HOME_VOICE_SIGNOUT_GEN_PREFIX,
   readHomeVoiceSignOutGeneration,
   readSignOutGeneration,
+  readSignOutHomeMarkForGeneration,
   SIGN_OUT_GENERATION_KEY,
 } from './signOutGeneration';
 
@@ -114,10 +115,20 @@ function readGeneration(): number {
   }
 }
 
+// Document-local fallback bumps per homeMark used when another tab signed out
+// while localStorage was full and could not persist the per-home counter key.
+const localHomeFenceBumps = new Map<string, number>();
+
 function readGenerationFor(owner: string | null): number {
   const parsed = parseOwnerKey(owner);
-  if (parsed) return readHomeVoiceSignOutGeneration(parsed.homeMark);
+  if (parsed) {
+    return readHomeVoiceSignOutGeneration(parsed.homeMark) + (localHomeFenceBumps.get(parsed.homeMark) ?? 0);
+  }
   return readGeneration();
+}
+
+function bumpLocalHomeFence(homeMark: string): void {
+  localHomeFenceBumps.set(homeMark, (localHomeFenceBumps.get(homeMark) ?? 0) + 1);
 }
 
 // The sign-out generation when this document last named its reader: a write is fenced to it, so
@@ -188,7 +199,17 @@ const channel = (() => {
     return null;
   }
 })();
-if (channel) channel.onmessage = () => notifyHere();
+if (channel) {
+  channel.onmessage = (event) => {
+    const data = event?.data as { type?: unknown; homeMark?: unknown } | undefined;
+    if (data && typeof data === 'object' && data.type === 'home-sign-out' && typeof data.homeMark === 'string' && data.homeMark) {
+      bumpLocalHomeFence(data.homeMark);
+      void noteHomeSignOut(data.homeMark).finally(notifyHere);
+      return;
+    }
+    notifyHere();
+  };
+}
 
 const notify = () => {
   notifyHere();
@@ -700,6 +721,25 @@ function watchReader(): void {
   });
   window.addEventListener('storage', (event) => {
     if (event.key === SIGN_OUT_GENERATION_KEY) {
+      const signOutHome = readSignOutHomeMarkForGeneration();
+      const activeParsed = parseOwnerKey(getLocalSnapshotPrincipal());
+      if (signOutHome) {
+        // If localStorage was full and could not persist the per-home voice key,
+        // bump the local fallback fence so already-loaded writers for that home
+        // are invalidated immediately.
+        if (activeParsed?.homeMark === signOutHome && readGenerationFor(getLocalSnapshotPrincipal()) === principalGeneration) {
+          bumpLocalHomeFence(signOutHome);
+        }
+        void noteHomeSignOut(signOutHome);
+      } else {
+        // When both SIGN_OUT_HOME_KEY and the per-home voice counter could not be
+        // written (storage full), fence any active remote writer whose per-home
+        // counter did not advance so forgotten audio cannot be recreated.
+        if (activeParsed && readGenerationFor(getLocalSnapshotPrincipal()) === principalGeneration) {
+          bumpLocalHomeFence(activeParsed.homeMark);
+          void noteHomeSignOut(activeParsed.homeMark);
+        }
+      }
       void noteSignOut(null);
     } else if (event.key?.startsWith(HOME_VOICE_SIGNOUT_GEN_PREFIX)) {
       try {
