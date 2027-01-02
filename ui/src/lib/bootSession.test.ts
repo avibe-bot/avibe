@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { declareReplayedShell, forgetBootSession, readBootSession, recordBootSession } from './bootSession';
 import { OWNER_INSTANCE_CAPABILITIES } from './sessionInfo';
@@ -7,21 +7,40 @@ import { OWNER_INSTANCE_CAPABILITIES } from './sessionInfo';
 // Forgetting is what keeps a signed-out or revoked reader from being replayed on
 // the next cold start, so it must hold even when storage refuses writes.
 
+const TEST_HOME_MARK = 'hm1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
 const reader = {
   remote: true as const,
   authenticated: true as const,
   email: 'alice@example.com',
+  author_id: 'remote:alice',
   instance_kind: 'personal' as const,
   instance_role: 'owner' as const,
   capabilities: OWNER_INSTANCE_CAPABILITIES,
   authorization_state: 'current' as const,
+  home_mark: TEST_HOME_MARK,
   // The instance reports when this browser's cookie expires (30 days out).
   session_expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
 };
 
+function setDocumentHomeMark(mark: string | null) {
+  document.head.querySelectorAll('meta[name="avibe-home-mark"]').forEach((el) => el.remove());
+  if (mark) {
+    const meta = document.createElement('meta');
+    meta.name = 'avibe-home-mark';
+    meta.content = mark;
+    document.head.appendChild(meta);
+  }
+}
+
+beforeEach(() => {
+  setDocumentHomeMark(TEST_HOME_MARK);
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
   window.localStorage.clear();
+  setDocumentHomeMark(null);
 });
 
 describe('forgetting the boot session', () => {

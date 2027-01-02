@@ -17,6 +17,18 @@ import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate, Workbenc
 import { ApiError } from '@/lib/apiClient/transport';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
 import {
+  canSendWorkForOrigin,
+  ensureConfirmedHomeIdentity,
+  getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
+  isRemoteHostContext,
+  isSameReaderOwner,
+  LOCAL_HOME_MARK,
+  parseOwnerKey,
+  type HomeIdentity,
+} from '@/lib/homeIdentity';
+import {
   getLocalSnapshotPrincipal,
   subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
@@ -30,20 +42,34 @@ import { uploadWorkbenchAttachment } from '@/lib/workbenchUpload';
 const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
 const LEGACY_UNCERTAIN_KEY_PREFIX = 'avibe:new-topic-uncertain:v1:';
+const MARKED_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v2:';
+const MARKED_UNCERTAIN_KEY_PREFIX = 'avibe:new-topic-uncertain:v2:';
 const LEGACY_ADDRESSEE_MARK = '::with:';
 
-function scopeKeyFor(partner: string | null, projectId: string | null): string {
+function activeRemoteScope(): HomeIdentity | null {
+  const confirmed = getConfirmedHomeIdentity();
+  if (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK) return confirmed;
+  const display = parseOwnerKey(getLocalSnapshotPrincipal());
+  if (display && display.homeMark !== LOCAL_HOME_MARK) return display;
+  return null;
+}
+
+function scopeKeyFor(partner: string | null, projectId: string | null, scope: HomeIdentity | null): string {
   const who = projectId === null ? partner : `${partner ?? ''}@${projectId}`;
-  const principal = getLocalSnapshotPrincipal() ?? '__anon__';
+  const principal = scope
+    ? `${encodeURIComponent(scope.homeMark)}:${encodeURIComponent(scope.principal)}`
+    : (parseOwnerKey(getLocalSnapshotPrincipal())?.principal ?? getLocalSnapshotPrincipal() ?? '__anon__');
   return who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
 }
 
-function draftStorageKeyFor(partner: string | null, projectId: string | null): string {
-  return `${LEGACY_DRAFT_KEY_PREFIX}${scopeKeyFor(partner, projectId)}`;
+function draftStorageKeyFor(partner: string | null, projectId: string | null, scope: HomeIdentity | null): string {
+  const prefix = scope ? MARKED_DRAFT_KEY_PREFIX : LEGACY_DRAFT_KEY_PREFIX;
+  return `${prefix}${scopeKeyFor(partner, projectId, scope)}`;
 }
 
-function uncertainStorageKeyFor(partner: string | null, projectId: string | null): string {
-  return `${LEGACY_UNCERTAIN_KEY_PREFIX}${scopeKeyFor(partner, projectId)}`;
+function uncertainStorageKeyFor(partner: string | null, projectId: string | null, scope: HomeIdentity | null): string {
+  const prefix = scope ? MARKED_UNCERTAIN_KEY_PREFIX : LEGACY_UNCERTAIN_KEY_PREFIX;
+  return `${prefix}${scopeKeyFor(partner, projectId, scope)}`;
 }
 
 export interface PendingLegacyUncertain {
@@ -51,19 +77,17 @@ export interface PendingLegacyUncertain {
   error: string;
 }
 
-/**
- * Reads persisted uncertain-send state left by the retired NewTopicPage
- * (`avibe:new-topic-uncertain:v1:<principal>[::with:<addressee>]`) so a user who
- * upgraded after an uncertain first send can inspect the original session and never
- * accidentally resend duplicate words into a new topic.
- */
 function readLegacyNewTopicUncertain(
   partner: string | null,
   projectId: string | null,
 ): PendingLegacyUncertain | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const raw = window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId));
+    const remoteScope = activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext()) return null;
+    const raw =
+      (remoteScope ? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, remoteScope)) : null)
+      ?? window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId, null));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingLegacyUncertain>;
     if (typeof parsed.sessionId === 'string' && parsed.sessionId.length > 0 && typeof parsed.error === 'string') {
@@ -78,28 +102,37 @@ function readLegacyNewTopicUncertain(
 function clearLegacyNewTopicUncertain(partner: string | null, projectId: string | null): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId));
+      const remoteScope = activeRemoteScope();
+      if (remoteScope) window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, remoteScope));
+      window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId, null));
     }
   } catch {
     // Ignore restricted/private storage errors.
   }
 }
 
-/**
- * Reads unsent drafts left in sessionStorage by the retired NewTopicPage
- * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), or persisted when a failed
- * pending creation was left before retrying. Never deletes on read so reloading mid-POST or
- * after failure keeps the durable copy until adoption transfers it into the real session.
- */
 function readLegacyNewTopicDraft(
   partner: string | null,
   projectId: string | null,
-): string | null {
+): { text: string; isLegacyScope: boolean } | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const saved = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId));
+    const remoteScope = activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext()) return null;
+    if (remoteScope) {
+      const marked = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, remoteScope));
+      if (typeof marked === 'string' && marked.length > 0) {
+        return { text: marked, isLegacyScope: false };
+      }
+      const legacy = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null));
+      if (typeof legacy === 'string' && legacy.length > 0) {
+        return { text: legacy, isLegacyScope: true };
+      }
+      return null;
+    }
+    const saved = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null));
     if (typeof saved === 'string' && saved.length > 0) {
-      return saved;
+      return { text: saved, isLegacyScope: false };
     }
   } catch {
     // Restricted storage environments carry no draft to migrate.
@@ -107,12 +140,21 @@ function readLegacyNewTopicDraft(
   return null;
 }
 
-function savePendingDraftForRecovery(partner: string | null, projectId: string | null, text: string): void {
+function savePendingDraftForRecovery(
+  partner: string | null,
+  projectId: string | null,
+  text: string,
+  useLegacyScope = false,
+): void {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return;
-    const key = draftStorageKeyFor(partner, projectId);
+    const remoteScope = activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext()) return;
+    const key = draftStorageKeyFor(partner, projectId, useLegacyScope ? null : remoteScope);
     if (!text.trim()) {
       window.sessionStorage.removeItem(key);
+      if (remoteScope) window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
+      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
     } else {
       window.sessionStorage.setItem(key, text);
     }
@@ -124,7 +166,9 @@ function savePendingDraftForRecovery(partner: string | null, projectId: string |
 function clearPendingDraftRecovery(partner: string | null, projectId: string | null): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId));
+      const remoteScope = activeRemoteScope();
+      if (remoteScope) window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
+      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
     }
   } catch {
     // Ignore restricted/private storage errors.
@@ -142,6 +186,10 @@ export interface PendingTopicEntry {
   id: string;
   /** Sign-out / principal-switch epoch at creation; late callbacks from an older epoch are ignored. */
   epoch: number;
+  /** Originating home+person captured at creation; checked before creating/uploading. */
+  origin: HomeIdentity | null;
+  /** True when initialDraft was loaded from an unmarked pre-update v1 key. */
+  legacyDraftScope: boolean;
   partner: string | null;
   projectId: string | null;
   initialDraft: string | null;
@@ -202,7 +250,12 @@ function clearStoredDraftKeys(filter?: (key: string) => boolean): void {
       const key = window.sessionStorage.key(i);
       if (
         key
-        && (key.startsWith(LEGACY_DRAFT_KEY_PREFIX) || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX))
+        && (
+          key.startsWith(LEGACY_DRAFT_KEY_PREFIX)
+          || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
+          || key.startsWith(MARKED_DRAFT_KEY_PREFIX)
+          || key.startsWith(MARKED_UNCERTAIN_KEY_PREFIX)
+        )
         && (!filter || filter(key))
       ) {
         toRemove.push(key);
@@ -220,26 +273,62 @@ function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string
   adoptedKeyBySessionId.clear();
   adoptedSessionBySessionId.clear();
   if (clearAllKeys) {
-    clearStoredDraftKeys();
+    const parsedDeparting = parseOwnerKey(previousPrincipal);
+    const active = (parsedDeparting && parsedDeparting.homeMark !== LOCAL_HOME_MARK ? parsedDeparting : null)
+      ?? activeRemoteScope();
+    if (active) {
+      const seg = `${encodeURIComponent(active.homeMark)}:${encodeURIComponent(active.principal)}`;
+      clearStoredDraftKeys((key) => {
+        if (key.startsWith(MARKED_DRAFT_KEY_PREFIX)) {
+          const rest = key.slice(MARKED_DRAFT_KEY_PREFIX.length);
+          return rest === seg || rest.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
+        }
+        if (key.startsWith(MARKED_UNCERTAIN_KEY_PREFIX)) {
+          const rest = key.slice(MARKED_UNCERTAIN_KEY_PREFIX.length);
+          return rest === seg || rest.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
+        }
+        return true;
+      });
+    } else {
+      clearStoredDraftKeys((key) => key.startsWith(LEGACY_DRAFT_KEY_PREFIX) || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX));
+    }
   } else if (previousPrincipal) {
+    const parsedPrev = parseOwnerKey(previousPrincipal);
+    const currentParsed = parseOwnerKey(getLocalSnapshotPrincipal());
+    // Never delete another home's stored pending-topic recovery keys on home switch.
+    if (parsedPrev && currentParsed && parsedPrev.homeMark !== currentParsed.homeMark) {
+      notify();
+      return;
+    }
+    const seg = parsedPrev
+      ? `${encodeURIComponent(parsedPrev.homeMark)}:${encodeURIComponent(parsedPrev.principal)}`
+      : previousPrincipal;
     clearStoredDraftKeys((key) => {
-      const scope = key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
-        ? key.slice(LEGACY_UNCERTAIN_KEY_PREFIX.length)
-        : key.slice(LEGACY_DRAFT_KEY_PREFIX.length);
-      return scope === previousPrincipal || scope.startsWith(`${previousPrincipal}${LEGACY_ADDRESSEE_MARK}`);
+      const prefix = key.startsWith(MARKED_UNCERTAIN_KEY_PREFIX)
+        ? MARKED_UNCERTAIN_KEY_PREFIX
+        : key.startsWith(MARKED_DRAFT_KEY_PREFIX)
+          ? MARKED_DRAFT_KEY_PREFIX
+          : key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
+            ? LEGACY_UNCERTAIN_KEY_PREFIX
+            : LEGACY_DRAFT_KEY_PREFIX;
+      if (parsedPrev && (prefix === LEGACY_DRAFT_KEY_PREFIX || prefix === LEGACY_UNCERTAIN_KEY_PREFIX)) {
+        return false;
+      }
+      const scope = key.slice(prefix.length);
+      return scope === seg || scope.startsWith(`${seg}${LEGACY_ADDRESSEE_MARK}`);
     });
   }
   notify();
 }
 
-subscribeLocalSnapshotForget(() => {
-  lastKnownPrincipal = getLocalSnapshotPrincipal();
-  resetOnReaderBoundary(true);
+subscribeLocalSnapshotForget((departingOwner) => {
+  lastKnownPrincipal = departingOwner ?? getLocalSnapshotPrincipal();
+  resetOnReaderBoundary(true, departingOwner);
 });
 
 subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
-  if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
+  if (lastKnownPrincipal !== null && !isSameReaderOwner(lastKnownPrincipal, next)) {
     const prev = lastKnownPrincipal;
     lastKnownPrincipal = next;
     resetOnReaderBoundary(false, prev);
@@ -341,7 +430,8 @@ export function updatePendingTopicDraft(pendingId: string, text: string): void {
   // Persist every edit immediately so a hard page reload mid-create or after a failure never loses words.
   // While an optimistic submission is in flight, ignore blank clears so the submitted words stay durable.
   if (!entry.sending || text.trim().length > 0) {
-    savePendingDraftForRecovery(entry.partner, entry.projectId, text);
+    savePendingDraftForRecovery(entry.partner, entry.projectId, text, entry.legacyDraftScope);
+    if (!text.trim()) entry.legacyDraftScope = false;
   }
 }
 
@@ -384,7 +474,7 @@ export function seedPendingTopicCarriedDraft(
   const next = entry.draftText ? `${entry.draftText}${text}` : text;
   entry.draftText = next;
   entry.initialDraft = next;
-  savePendingDraftForRecovery(entry.partner, entry.projectId, next);
+  savePendingDraftForRecovery(entry.partner, entry.projectId, next, entry.legacyDraftScope);
   if (entry.adopted && entry.session && api) {
     api.cacheSessionDraft?.(entry.session.id, next);
     void api.setSessionDraft?.(entry.session.id, next)?.catch(() => undefined);
@@ -414,7 +504,7 @@ export function setPendingTopicSending(
   if (!entry) return;
   entry.sending = sending;
   if (sending && submittedText && submittedText.trim().length > 0) {
-    savePendingDraftForRecovery(entry.partner, entry.projectId, submittedText);
+    savePendingDraftForRecovery(entry.partner, entry.projectId, submittedText, entry.legacyDraftScope);
   }
   notify();
 }
@@ -451,6 +541,9 @@ function formatCreateError(err: unknown, fallbackError: string, partnerGoneError
   if ((code === 'bot_unavailable' || code === 'unknown_bot') && partnerGoneError) {
     return partnerGoneError;
   }
+  if (code === 'origin_revalidation_paused' || code === 'origin_mismatch') {
+    return fallbackError;
+  }
   const serverMessage = serverLocalizedRejectionMessage(rejection);
   if (serverMessage) return serverMessage;
   if (err instanceof Error && err.message.trim()) return err.message;
@@ -474,7 +567,12 @@ function persistAbandonedEdits(entry: PendingTopicEntry, session: WorkbenchSessi
         const file = files[idx];
         if (readerEpoch !== startEpoch) return;
         try {
-          const json = await uploadWorkbenchAttachment(session.id, file, `abandoned-${entry.id}-${idx}`);
+          const json = await uploadWorkbenchAttachment(
+            session.id,
+            file,
+            `abandoned-${entry.id}-${idx}`,
+            entry.origin,
+          );
           if (readerEpoch !== startEpoch) return;
           uploaded.push({
             token: json.token,
@@ -508,10 +606,29 @@ function runCreate(
   fallbackError: string,
 ): Promise<WorkbenchSession | null> {
   const payload = buildPayload(entry.partner, entry.projectId);
-  const promise = api
-    .createSession(payload, { quiet: true })
+  const startCreate = (): Promise<WorkbenchSession> => {
+    if (!canSendWorkForOrigin(entry.origin)) {
+      return Promise.reject(new ApiError('', 409, 'origin_revalidation_paused'));
+    }
+    return api.createSession(payload, { quiet: true });
+  };
+  const needsRevalidation =
+    !isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched();
+  const createCall: Promise<WorkbenchSession | null> = needsRevalidation
+    ? ensureConfirmedHomeIdentity().then((confirmed) => {
+        if (entry.epoch !== readerEpoch) return null;
+        if (entry.discarded && !hasPendingUserState(entry)) {
+          entries.delete(entry.id);
+          notify();
+          return null;
+        }
+        if (!entry.origin && confirmed) entry.origin = confirmed;
+        return startCreate();
+      })
+    : startCreate();
+  const promise = createCall
     .then((session) => {
-      if (entry.epoch !== readerEpoch) {
+      if (!session || entry.epoch !== readerEpoch) {
         return null;
       }
       if (entry.discarded) {
@@ -538,7 +655,7 @@ function runCreate(
       }
       if (entry.discarded) {
         if (entry.draftText.trim().length > 0) {
-          savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+          savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText, entry.legacyDraftScope);
         }
         entries.delete(entry.id);
         notify();
@@ -563,7 +680,9 @@ export function startPendingTopicCreate({
 }: StartOptions): PendingTopicEntry {
   const id = `${PENDING_TOPIC_PREFIX}${++seq}`;
   const legacyUncertain = readLegacyNewTopicUncertain(partner, projectId);
-  const savedDraft = readLegacyNewTopicDraft(partner, projectId);
+  const savedDraftRecord = readLegacyNewTopicDraft(partner, projectId);
+  const savedDraft = savedDraftRecord?.text ?? null;
+  const legacyDraftScope = savedDraftRecord?.isLegacyScope ?? false;
   const migratedDraft =
     savedDraft && initialDraft && initialDraft.length > 0
       ? `${savedDraft}${savedDraft.endsWith('\n') ? '\n' : '\n\n'}${initialDraft}`
@@ -572,6 +691,8 @@ export function startPendingTopicCreate({
   const entry: PendingTopicEntry = {
     id,
     epoch: readerEpoch,
+    origin: getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()),
+    legacyDraftScope,
     partner,
     projectId,
     initialDraft: seededDraft,
@@ -666,7 +787,7 @@ export function discardPendingTopic(
     // If still creating, runCreate().then() will persistAbandonedEdits instead of discarding.
     // If failed, persist unsent words into sessionStorage so reopening the same place restores them.
     else if (entry.status === 'failed') {
-      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText, entry.legacyDraftScope);
       entries.delete(pendingId);
     }
     notify();
@@ -682,7 +803,7 @@ export function discardPendingTopic(
     entries.delete(pendingId);
   } else if (entry.status === 'failed') {
     if (entry.legacyUncertain && entry.draftText.trim().length > 0) {
-      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText, entry.legacyDraftScope);
     }
     entries.delete(pendingId);
   }

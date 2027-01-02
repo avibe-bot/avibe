@@ -4,6 +4,11 @@ import {
   type AvibeWebSocket,
   type AvibeWebSocketConnection,
 } from './avibeFetch';
+import {
+  canSendWorkForOrigin,
+  resolveWorkSendOriginSync,
+  type HomeIdentity,
+} from './homeIdentity';
 import { resolveVoiceContext, type VoiceContextSource } from './voiceContext';
 import { voiceSendAllowed } from './voiceConsent';
 import { VOICE_REALTIME_PATH, VOICE_REALTIME_PROTOCOL } from './voiceRealtimeProtocol';
@@ -53,6 +58,9 @@ export type VoiceRealtimeOptions = {
   /** The conversation this dictation is spoken into; recognition context only. Never log it.
    *  One still loading is waited for briefly while the socket opens (`resolveVoiceContext`). */
   context?: VoiceContextSource;
+  /** Originating home+person captured when this recording started; enforced before sending
+   *  the handshake context or any audio frame. */
+  origin?: HomeIdentity | null;
   signal?: AbortSignal;
   openSocket?: (
     path: string,
@@ -216,6 +224,7 @@ export class VoiceRealtimeSession {
   private standbyFailHook: ((error: Error) => void) | null = null;
   private standbySessionActive = false;
   private invalidateHandshakeToken: (() => void) | null = null;
+  private readonly origin: HomeIdentity | null;
   private tokenMs?: number;
   private wsOpenMs?: number;
   private readyMs?: number;
@@ -228,6 +237,13 @@ export class VoiceRealtimeSession {
     this.options = options;
     this.openSocket = options.openSocket ?? openAvibeWebSocket;
     this.useStandbyPool = options.openSocket === undefined;
+    this.origin = options.origin !== undefined
+      ? options.origin
+      : resolveWorkSendOriginSync().origin;
+  }
+
+  private originAllowed(): boolean {
+    return canSendWorkForOrigin(this.origin);
   }
 
   private markStandbySessionActive(): void {
@@ -293,6 +309,11 @@ export class VoiceRealtimeSession {
     contextPromise: Promise<Awaited<ReturnType<typeof resolveVoiceContext>>>,
     standbyLease: VoiceRealtimeStandbyLease | null,
   ): Promise<'ready' | 'retry' | 'failed'> {
+    if (!this.originAllowed()) {
+      standbyLease?.connection.socket.close(1000, 'origin_blocked');
+      this.fail(asError('realtime_origin_blocked'));
+      return 'failed';
+    }
     const fromStandby = standbyLease !== null;
     const connectStartedAt = Date.now();
     let opened: AvibeWebSocketConnection;
@@ -318,6 +339,11 @@ export class VoiceRealtimeSession {
     if (this.aborted || this.finished || this.terminalError || this.options.signal?.aborted) {
       socket.close(1000, 'aborted');
       this.fail(this.terminalError ?? asError('realtime_aborted'));
+      return 'failed';
+    }
+    if (!this.originAllowed()) {
+      socket.close(1000, 'origin_blocked');
+      this.fail(asError('realtime_origin_blocked'));
       return 'failed';
     }
     this.socket = socket;
@@ -454,6 +480,7 @@ export class VoiceRealtimeSession {
       const { reply, userPrevious, vocabulary } = await contextPromise;
       if (this.aborted) throw asError('realtime_aborted');
       if (!voiceSendAllowed()) throw asError('realtime_consent_withdrawn');
+      if (!this.originAllowed()) throw asError('realtime_origin_blocked');
       const startSentAt = Date.now();
       socket.send(JSON.stringify({
         type: 'start',
@@ -499,6 +526,7 @@ export class VoiceRealtimeSession {
         && this.standbySentAudio.length + this.pendingAudio.length <= MAX_PENDING_AUDIO_FRAMES
         && code !== 'realtime_aborted'
         && code !== 'realtime_consent_withdrawn'
+        && code !== 'realtime_origin_blocked'
         && code !== 'realtime_timeout'
         && !NON_RETRYABLE_STANDBY_SERVER_CODES.has(code)
       );
@@ -592,6 +620,10 @@ export class VoiceRealtimeSession {
         this.fail(asError('realtime_consent_withdrawn'));
         return;
       }
+      if (!this.originAllowed()) {
+        this.fail(asError('realtime_origin_blocked'));
+        return;
+      }
       const frame = this.pendingAudio.shift()!;
       try {
         this.socket.send(JSON.stringify({ type: 'audio', audio: frame }));
@@ -629,6 +661,10 @@ export class VoiceRealtimeSession {
     // and nothing more is sent.
     if (!voiceSendAllowed()) {
       this.fail(asError('realtime_consent_withdrawn'));
+      return false;
+    }
+    if (!this.originAllowed()) {
+      this.fail(asError('realtime_origin_blocked'));
       return false;
     }
     // Measure backlog BEFORE queuing this frame: `WebSocket.send()` adds the new frame's bytes

@@ -1,3 +1,13 @@
+import {
+  canSendWorkForOrigin,
+  HOME_REVALIDATION_WAIT_TIMEOUT_MS,
+  needsHomeRevalidationWait,
+  originHeadersFor,
+  UNMARKED_RECORD_HEADER,
+  prepareWorkSendOrigin,
+  resolveWorkSendOriginSync,
+  type HomeIdentity,
+} from './homeIdentity';
 import { apiFetch } from './apiFetch';
 import { blobToBase64 } from './blobToBase64';
 import {
@@ -102,6 +112,8 @@ export type VoiceTranscriptionDependencies = {
   durationMs?: number;
   attemptCount?: number;
   dictationId?: string;
+  /** Originating home+person stored on a kept voice take (null for unmarked legacy/local takes). */
+  origin?: HomeIdentity | null;
   telemetry?: (event: VoiceTelemetryEvent) => void;
   /** The conversation this dictation is spoken into, sent with every segment (each is recognized
    *  on its own). Pass one `resolveVoiceContext` promise per dictation, so it settles once. */
@@ -357,7 +369,12 @@ const transcribeLocally = async (
   localFetch: VoiceFetch,
   signal: AbortSignal,
   metadata?: VoiceRequestMetadata,
+  origin?: HomeIdentity | null,
 ): Promise<VoiceServerResponse> => {
+  const effectiveOrigin = origin === undefined ? null : origin;
+  if (!canSendWorkForOrigin(effectiveOrigin)) {
+    throw new VoiceTranscriptionError('unavailable');
+  }
   try {
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
@@ -366,9 +383,15 @@ const transcribeLocally = async (
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
     }
+    if (!canSendWorkForOrigin(effectiveOrigin)) {
+      throw new VoiceTranscriptionError('unavailable');
+    }
     const response = await localFetch('/api/asr/transcribe', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(effectiveOrigin ? originHeadersFor(effectiveOrigin) : { [UNMARKED_RECORD_HEADER]: '1' }),
+      },
       body: JSON.stringify({
         ...(blob
           ? {
@@ -395,10 +418,12 @@ const transcribeLocally = async (
       }),
       signal,
     });
-    if (response.status === 403 && typeof window !== 'undefined') {
+    if (response.status === 403) {
       const body = (await response.clone().json().catch(() => null)) as { error?: unknown } | null;
       // This account has not allowed voice input (any more): read the answer again.
-      if (body?.error === 'voice_consent_required') window.dispatchEvent(new Event(VOICE_CONSENT_REQUIRED_EVENT));
+      if (typeof window !== 'undefined' && body?.error === 'voice_consent_required') {
+        window.dispatchEvent(new Event(VOICE_CONSENT_REQUIRED_EVENT));
+      }
     }
     return await responsePayload(response);
   } catch (error) {
@@ -423,7 +448,37 @@ const requestVoiceServer = async (
   );
   const telemetry = dependencies.telemetry ?? emitVoiceTelemetry;
   const attemptCount = dependencies.attemptCount ?? 1;
+  // Dictation's own time limit counts from the start of the attempt (including
+  // any live-session confirmation wait), never starting fresh after the wait.
   const timeout = requestTimeout(timeoutMs, dependencies.signal);
+  // Unified origin gate: live dictation captures its home+person when created
+  // and waits (bounded by both the confirmation wait limit and this request's
+  // own timeout/retry deadline) while the page is asking who answers.
+  const waitTimeoutMs = dependencies.retryUntil !== undefined
+    ? Math.max(0, Math.min(HOME_REVALIDATION_WAIT_TIMEOUT_MS, dependencies.retryUntil - Date.now()))
+    : HOME_REVALIDATION_WAIT_TIMEOUT_MS;
+  const originOpts = {
+    capturedOrigin: dependencies.origin,
+    signal: timeout.signal,
+    timeoutMs: waitTimeoutMs,
+  };
+  let prepared: { allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> };
+  try {
+    prepared = needsHomeRevalidationWait()
+      ? await prepareWorkSendOrigin(originOpts)
+      : resolveWorkSendOriginSync(originOpts);
+  } catch (error) {
+    timeout.cancel();
+    throw error;
+  }
+  const origin = prepared.origin;
+  if (!prepared.allowed) {
+    const timedOut = isTimeoutError(timeout.signal.reason);
+    timeout.cancel();
+    if (dependencies.signal?.aborted) throw new VoiceTranscriptionError('cancelled');
+    if (timedOut) throw new VoiceTranscriptionError('timeout');
+    throw new VoiceTranscriptionError('unavailable');
+  }
   let cloudAttemptCount = attemptCount;
   let cloudStageStartedAt = Date.now();
   let cloudRefreshStarted = false;
@@ -534,6 +589,7 @@ const requestVoiceServer = async (
         bodyFor: formFor,
         signal: timeout.signal,
         onAttempt: handleCloudAttempt,
+        originGuard: () => canSendWorkForOrigin(origin),
       });
       const payload = await responsePayload(response);
       requestSettled = true;
@@ -558,7 +614,7 @@ const requestVoiceServer = async (
         );
         const localStartedAt = Date.now();
         try {
-          const payload = await transcribeLocally(blob, localFetch, timeout.signal);
+          const payload = await transcribeLocally(blob, localFetch, timeout.signal, undefined, origin);
           requestSettled = true;
           report('local', 'response', 'success', localStartedAt);
           return payload;
@@ -662,7 +718,7 @@ const requestVoiceServer = async (
         if (settled || localStarted) return;
         localStarted = true;
         localStartedAt = Date.now();
-        void transcribeLocally(blob, localFetch, localController.signal, metadata).then(
+        void transcribeLocally(blob, localFetch, localController.signal, metadata, origin).then(
           (payload) => {
             if (settled) return;
             settled = true;
@@ -723,6 +779,7 @@ const requestVoiceServer = async (
           bodyFor: formFor,
           signal: cloudController.signal,
           onAttempt: handleCloudAttempt,
+          originGuard: () => canSendWorkForOrigin(origin),
         });
         return await responsePayload(response);
       })().then(

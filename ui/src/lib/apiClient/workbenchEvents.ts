@@ -7,10 +7,29 @@ import {
   refreshBrowserRestartHintFromVersion,
   shouldReprobeDeviceChannelOnStreamReconnect,
 } from '../deviceLinkState';
+import {
+  getConfirmedHomeIdentity,
+  getHomeInvalidationGeneration,
+  homeIdentityFromSession,
+  invalidateConfirmedHomeIdentity,
+  isLiveSessionConfirmed,
+  isRemoteHostContext,
+  LOCAL_HOME_MARK,
+  parseOwnerKey,
+  recordLiveAuthSession,
+  registerLiveSessionRevalidator,
+  subscribeConfirmedHomeIdentity,
+  tagSessionInvalidationGeneration,
+} from '../homeIdentity';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
 import { liveStreamVia, setLiveStreamVia } from '../liveStreamVia';
-import { clearLocalSnapshots, forgetLocalSnapshots } from '../localSnapshots';
+import {
+  clearLocalSnapshots,
+  forgetLocalSnapshots,
+  getLocalSnapshotPrincipal,
+} from '../localSnapshots';
+import { reportRemoteAuthorizationState } from '../remoteAuth';
 import {
   applyLocalStoreSessionActivity,
   noteLocalStoreStreamGap,
@@ -140,6 +159,7 @@ export function createWorkbenchEventsController(
   };
 
   const readAuthSession = async ({ quiet = false }: { quiet?: boolean } = {}): Promise<SessionInfo> => {
+    const startInvalidationGen = getHomeInvalidationGeneration();
     const payload: unknown = quiet
       ? await apiFetch('/api/session').then((res) => {
         if (!res.ok) throw new Error(`Request failed: /api/session (${res.status})`);
@@ -147,6 +167,44 @@ export function createWorkbenchEventsController(
       })
       : await transport.getJson('/api/session');
     const session = normalizeSessionInfo(payload);
+    // Tag the returned SessionInfo with the invalidation generation captured when
+    // the read started so InstanceAuthorizationProvider cannot re-confirm a stale
+    // pre-invalidation answer when it later commits that session object.
+    tagSessionInvalidationGeneration(session, startInvalidationGen);
+    // If a quiet background recheck (stream reconnect or foreground resume)
+    // discovers a DIFFERENT remote reader or home than currently rendered in
+    // InstanceAuthorizationProvider, do NOT enable sending under the new
+    // principal while the open composer still belongs to the previous reader.
+    // Trigger AuthGuard to re-read /api/session and reconcile the UI first.
+    const nextIdentity = homeIdentityFromSession(session);
+    const rawDisplayedOwner = getLocalSnapshotPrincipal();
+    const displayedOwner = parseOwnerKey(rawDisplayedOwner);
+    const displayedPrincipal = displayedOwner?.principal ?? rawDisplayedOwner;
+    const homeChanged = Boolean(
+      nextIdentity
+      && nextIdentity.homeMark !== LOCAL_HOME_MARK
+      && displayedOwner
+      && displayedOwner.homeMark !== nextIdentity.homeMark,
+    );
+    const principalChanged = Boolean(
+      nextIdentity
+      && nextIdentity.homeMark !== LOCAL_HOME_MARK
+      && (
+        (displayedPrincipal && displayedPrincipal !== nextIdentity.principal)
+        || (remoteReader && remoteReader !== nextIdentity.principal)
+      ),
+    );
+    if (quiet && (homeChanged || principalChanged)) {
+      invalidateConfirmedHomeIdentity();
+      if (homeChanged) {
+        // Different home answered on this already-open document: permanently seal it.
+        recordLiveAuthSession(session);
+      }
+      reportRemoteAuthorizationState('changed');
+      await applyAuthorizationChange({});
+      return session;
+    }
+    recordLiveAuthSession(session, startInvalidationGen);
     if (quiet) {
       const shown = getShownExperiments();
       if (
@@ -170,9 +228,17 @@ export function createWorkbenchEventsController(
 
   const announceStreamGap = ({ evictInFlight = true }: { evictInFlight?: boolean } = {}) => {
     if (evictInFlight) invalidateInFlightGets();
+    const current = getConfirmedHomeIdentity();
+    const shouldRevalidateRemote =
+      isRemoteHostContext()
+      && !(current && current.homeMark === LOCAL_HOME_MARK)
+      && (current !== null || remoteReader !== null);
+    if (shouldRevalidateRemote) {
+      invalidateConfirmedHomeIdentity();
+    }
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
-    if (remoteReader || getShownExperiments() !== null) {
+    if (shouldRevalidateRemote || remoteReader || getShownExperiments() !== null) {
       void readAuthSession({ quiet: true }).catch(() => undefined);
     }
     rereadVoiceConsent();
@@ -727,7 +793,21 @@ export function createWorkbenchEventsController(
         && (awaySince === null || awaySince < wakeBurstState.announcedAt);
       if (sameWakeBurst) return;
       wakeWorkbenchEvents(awaySince);
-      syncSessionDrafts();
+      const current = getConfirmedHomeIdentity();
+      if (!isRemoteHostContext() || (current && current.homeMark === LOCAL_HOME_MARK)) {
+        syncSessionDrafts();
+        return;
+      }
+      // Remote or unconfirmed session: revalidate live /api/session before any
+      // queued draft PUT may leave the browser.
+      invalidateConfirmedHomeIdentity();
+      void readAuthSession({ quiet: true })
+        .then(() => {
+          if (document.visibilityState === 'visible' && isLiveSessionConfirmed()) {
+            syncSessionDrafts();
+          }
+        })
+        .catch(() => undefined);
     };
     const wakeFromNetwork = () => wakeIfVisible(null);
     const clearWakeProofOnHide = () => {
@@ -747,10 +827,24 @@ export function createWorkbenchEventsController(
     const stopDirectBaseline = subscribeNativeDirectBaseline(() => {
       if (nativeDirectBaselineState() === 'ready') ensureWorkbenchEventSource();
     });
-    if (document.visibilityState === 'visible') syncSessionDrafts();
+    const stopConfirmedSync = subscribeConfirmedHomeIdentity(() => {
+      if (document.visibilityState === 'visible' && isLiveSessionConfirmed()) {
+        syncSessionDrafts();
+      }
+    });
+    registerLiveSessionRevalidator(() =>
+      readAuthSession({ quiet: true })
+        .then((session) => homeIdentityFromSession(session))
+        .catch(() => null),
+    );
+    if (document.visibilityState === 'visible' && (!isRemoteHostContext() || isLiveSessionConfirmed())) {
+      syncSessionDrafts();
+    }
 
     return () => {
+      registerLiveSessionRevalidator(null);
       window.removeEventListener('storage', onStorageAccessDigest);
+      stopConfirmedSync();
       stopReactivation();
       stopAndroidRouteReady();
       stopDirectClosures();

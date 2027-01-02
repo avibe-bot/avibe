@@ -1,6 +1,14 @@
 import {
+  getConfirmedHomeIdentity,
+  isRemoteHostContext,
+  LOCAL_HOME_MARK,
+  parseOwnerKey,
+  type HomeIdentity,
+} from './homeIdentity';
+import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
+  subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
@@ -26,23 +34,21 @@ import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 //    go back to the composer as a draft. It is never sent again by itself: the
 //    instance does not deduplicate by client id, and a message twice is worse than
 //    a draft the reader sends again.
-//  * It belongs to the reader who sent it, as the local snapshots do
-//    (docs/plans/web-ui-local-cache.md): none is kept while the reader is not
-//    named, a record of another reader is deleted and never restored, and the
-//    records go when the reader's local data does (sign-out, revocation; an
-//    authorization change keeps only the current reader's).
-//  * A send still out is its sending page's, in this tab or another: no page
-//    restores it. The sending page holds a Web Lock named for it until the answer
-//    settles it, and the browser releases that lock when the page is torn down,
-//    so a record whose lock nobody holds belongs to a page that is gone.
+//  * Remote sends are bound to BOTH homeMark and principal under ``v2`` (still
+//    starting with ``avibe.unacknowledged-send.v`` so Desktop WebView carry-over
+//    preserves them). Unmarked legacy ``v1`` records follow ``unmarkedWorkDisposition()``
+//    and are never stamped or deleted across homes. At 127.0.0.1 nothing changes.
 
 export const UNACKNOWLEDGED_SEND_PREFIX = 'avibe.unacknowledged-send.v1.';
+export const UNACKNOWLEDGED_SEND_MARKED_PREFIX = 'avibe.unacknowledged-send.v2.';
 
 export type UnacknowledgedSend = {
-  version: 1;
+  version: 1 | 2;
   sessionId: string;
   clientId: string;
   principal: string;
+  /** Fixed-label home digest for remote marked sends; absent on legacy v1 / loopback records. */
+  homeMark?: string;
   text: string;
   attachments: SessionDraftAttachment[];
   quote?: MessageQuote;
@@ -64,8 +70,24 @@ function locks(): Locks | undefined {
   }
 }
 
-const sessionPrefix = (sessionId: string) => `${UNACKNOWLEDGED_SEND_PREFIX}${encodeURIComponent(sessionId)}:`;
-const keyOf = (sessionId: string, clientId: string) => `${sessionPrefix(sessionId)}${encodeURIComponent(clientId)}`;
+function activeRemoteScope(): HomeIdentity | null {
+  const confirmed = getConfirmedHomeIdentity();
+  if (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK) return confirmed;
+  const display = parseOwnerKey(getLocalSnapshotPrincipal());
+  if (display && display.homeMark !== LOCAL_HOME_MARK) return display;
+  return null;
+}
+
+const scopeSegment = (scope: HomeIdentity) =>
+  `${encodeURIComponent(scope.homeMark)}:${encodeURIComponent(scope.principal)}:`;
+
+const sessionPrefix = (sessionId: string, scope: HomeIdentity | null = null) =>
+  scope
+    ? `${UNACKNOWLEDGED_SEND_MARKED_PREFIX}${scopeSegment(scope)}${encodeURIComponent(sessionId)}:`
+    : `${UNACKNOWLEDGED_SEND_PREFIX}${encodeURIComponent(sessionId)}:`;
+
+const keyOf = (sessionId: string, clientId: string, scope: HomeIdentity | null = null) =>
+  `${sessionPrefix(sessionId, scope)}${encodeURIComponent(clientId)}`;
 
 function keys(target: SendStorage, prefix: string): string[] {
   const found: string[] = [];
@@ -80,23 +102,25 @@ function parse(raw: string | null): UnacknowledgedSend | null {
   if (!raw) return null;
   try {
     const value = JSON.parse(raw) as Partial<UnacknowledgedSend>;
+    const isV1 = value.version === 1 && value.homeMark === undefined;
+    const isV2 = value.version === 2 && typeof value.homeMark === 'string' && value.homeMark.length > 0;
     if (
-      value.version !== 1
+      (!isV1 && !isV2)
       || typeof value.sessionId !== 'string'
       || typeof value.clientId !== 'string'
       || !value.clientId
       || typeof value.principal !== 'string'
+      || !value.principal
       || typeof value.text !== 'string'
       || !Array.isArray(value.attachments)
       || typeof value.sentAt !== 'number'
     ) return null;
-    // Ignore retired extra fields (e.g. legacy `boundReply`) so older stored
-    // records still restore their words and attachments as an ordinary draft.
     return {
-      version: 1,
+      version: value.version as 1 | 2,
       sessionId: value.sessionId,
       clientId: value.clientId,
       principal: value.principal,
+      ...(isV2 ? { homeMark: value.homeMark } : {}),
       text: value.text,
       attachments: value.attachments,
       ...(value.quote && typeof value.quote.message_id === 'string' ? { quote: value.quote } : {}),
@@ -109,9 +133,17 @@ function parse(raw: string | null): UnacknowledgedSend | null {
 }
 
 /** Keep a send on the device until its answer settles it (``settleSend``). */
-export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'principal' | 'sentAt'>): void {
-  const principal = getLocalSnapshotPrincipal();
+export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'principal' | 'homeMark' | 'sentAt'>): void {
+  // Use activeRemoteScope() (confirmed identity OR verified display owner while
+  // resuming) so a remote Send pressed before /api/session finishes still
+  // persists a marked v2 recovery record under its originating home+person.
+  const remoteScope = activeRemoteScope();
+  const rawOwner = getLocalSnapshotPrincipal();
+  const parsedOwner = parseOwnerKey(rawOwner);
+  const principal = remoteScope?.principal ?? parsedOwner?.principal ?? rawOwner;
   if (!principal) return;
+  if (isRemoteHostContext() && !remoteScope) return;
+
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
   const lock = locks()?.request(`${LOCK_PREFIX}${send.clientId}`, () => held).catch(() => {});
@@ -120,24 +152,44 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
     return Promise.resolve(lock);
   });
   try {
-    getSafeLocalStorage()?.setItem(keyOf(send.sessionId, send.clientId), JSON.stringify({
-      version: 1,
-      sessionId: send.sessionId,
-      clientId: send.clientId,
-      principal,
-      text: send.text,
-      attachments: send.attachments,
-      ...(send.quote ? { quote: send.quote } : {}),
-      ...(send.passages?.length ? { passages: send.passages } : {}),
-      sentAt: Date.now(),
-    } satisfies UnacknowledgedSend));
+    const record: UnacknowledgedSend = remoteScope
+      ? {
+          version: 2,
+          sessionId: send.sessionId,
+          clientId: send.clientId,
+          homeMark: remoteScope.homeMark,
+          principal: remoteScope.principal,
+          text: send.text,
+          attachments: send.attachments,
+          ...(send.quote ? { quote: send.quote } : {}),
+          ...(send.passages?.length ? { passages: send.passages } : {}),
+          sentAt: Date.now(),
+        }
+      : {
+          version: 1,
+          sessionId: send.sessionId,
+          clientId: send.clientId,
+          principal,
+          text: send.text,
+          attachments: send.attachments,
+          ...(send.quote ? { quote: send.quote } : {}),
+          ...(send.passages?.length ? { passages: send.passages } : {}),
+          sentAt: Date.now(),
+        };
+    const key = keyOf(send.sessionId, send.clientId, remoteScope);
+    recordKeys.set(send.clientId, key);
+    getSafeLocalStorage()?.setItem(key, JSON.stringify(record));
   } catch {
     // Storage full or denied: the send goes on as before, unprotected.
   }
 }
 
 /** The send's answer arrived (or this page withdrew it): nothing is left to recover. */
+const recordKeys = new Map<string, string>();
 export function settleSend(sessionId: string, clientId: string): void {
+  const own = recordKeys.get(clientId);
+  recordKeys.delete(clientId);
+  try { if (own) getSafeLocalStorage()?.removeItem(own); } catch { /* matched against the chat again */ }
   forgetUnacknowledgedSend(sessionId, clientId);
   void inFlight.get(clientId)?.();
   inFlight.delete(clientId);
@@ -170,7 +222,13 @@ export function releaseSend(sessionId: string, clientId: string): boolean {
 
 export function forgetUnacknowledgedSend(sessionId: string, clientId: string): void {
   try {
-    getSafeLocalStorage()?.removeItem(keyOf(sessionId, clientId));
+    const target = getSafeLocalStorage();
+    if (!target) return;
+    const remoteScope = activeRemoteScope();
+    if (remoteScope) {
+      target.removeItem(keyOf(sessionId, clientId, remoteScope));
+    }
+    target.removeItem(keyOf(sessionId, clientId, null));
   } catch {
     // Best effort: a record that stays is matched against the chat again.
   }
@@ -208,11 +266,6 @@ function take(manager: Locks, clientId: string): Promise<(() => void) | null> {
   });
 }
 
-/** Decide on this chat's records under a lock every tab takes for the chat, so a
- *  record is given back by one page only: ``decide`` sees each record still
- *  stored, read again under the lock, and a record it returns true for is deleted.
- *  The deletion reaches a page in another process a moment later, after the lock
- *  has already passed to it, so a decided record also stays taken for a while. */
 export async function claimUnacknowledgedSends(
   sessionId: string,
   decide: (send: UnacknowledgedSend) => boolean,
@@ -236,19 +289,38 @@ export async function claimUnacknowledgedSends(
   await manager.request(`${CLAIM_PREFIX}${sessionId}`, run);
 }
 
+function readPrefixSends(
+  target: SendStorage,
+  sessionId: string,
+  scope: HomeIdentity | null,
+  out: UnacknowledgedSend[],
+): void {
+  for (const key of keys(target, sessionPrefix(sessionId, scope))) {
+    const record = parse(target.getItem(key));
+    if (!record || record.sessionId !== sessionId) {
+      target.removeItem(key);
+      continue;
+    }
+    if (scope) {
+      if (record.homeMark !== scope.homeMark || record.principal !== scope.principal) continue;
+    } else if (record.homeMark !== undefined) {
+      continue;
+    }
+    out.push(record);
+  }
+}
+
 function storedSends(sessionId: string): UnacknowledgedSend[] {
   const target = getSafeLocalStorage();
   if (!target) return [];
+  const remoteScope = activeRemoteScope();
+  if (!remoteScope && isRemoteHostContext()) return [];
   try {
     const found: UnacknowledgedSend[] = [];
-    for (const key of keys(target, sessionPrefix(sessionId))) {
-      const record = parse(target.getItem(key));
-      if (!record || record.sessionId !== sessionId) {
-        target.removeItem(key);
-        continue;
-      }
-      found.push(record);
+    if (remoteScope) {
+      readPrefixSends(target, sessionId, remoteScope, found);
     }
+    readPrefixSends(target, sessionId, null, found);
     return found.sort((left, right) => left.sentAt - right.sentAt);
   } catch {
     return [];
@@ -269,14 +341,41 @@ function forgetWhere(prefix: string, keep: (record: UnacknowledgedSend) => boole
 }
 
 export function forgetSessionUnacknowledgedSends(sessionId: string): void {
-  forgetWhere(sessionPrefix(sessionId), () => false);
+  const remoteScope = activeRemoteScope();
+  if (remoteScope) {
+    forgetWhere(sessionPrefix(sessionId, remoteScope), () => false);
+  }
+  forgetWhere(sessionPrefix(sessionId, null), () => false);
 }
 
-// A reader named, or this reader's local data cleared: what anyone else sent
-// goes. A sign-out unnames the reader before it clears, so then all of it goes.
-const keepOnly = (principal: string | null) => {
-  forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, (record) => principal !== null && record.principal === principal);
+// A reader named, or this reader's local data cleared: delete only another
+// person's sends inside THIS SAME home; never delete another home's sends or
+// unmarked pre-update sends on a home switch.
+const keepOnly = (rawOwner: string | null) => {
+  const parsed = parseOwnerKey(rawOwner);
+  if (parsed) {
+    forgetWhere(
+      UNACKNOWLEDGED_SEND_MARKED_PREFIX,
+      (record) => record.homeMark !== parsed.homeMark || record.principal === parsed.principal,
+    );
+    return;
+  }
+  if (rawOwner === null) {
+    forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
+    return;
+  }
+  forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, (record) => record.principal === rawOwner);
 };
+subscribeLocalSnapshotForget((departingOwner) => {
+  const parsed = parseOwnerKey(departingOwner);
+  if (parsed && parsed.homeMark !== LOCAL_HOME_MARK) {
+    forgetWhere(
+      UNACKNOWLEDGED_SEND_MARKED_PREFIX,
+      (record) => !(record.homeMark === parsed.homeMark && record.principal === parsed.principal),
+    );
+  }
+  forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
+});
 subscribeLocalSnapshotPrincipal((next) => {
   if (next) keepOnly(next);
 });

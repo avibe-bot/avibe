@@ -30,6 +30,7 @@ export type SessionInfo =
       instance_role?: 'owner';
       capabilities?: InstanceCapabilities;
       author_id?: string | null;
+      home_mark?: string;
       revise_latest?: boolean;
       letters?: boolean;
     }
@@ -52,6 +53,8 @@ export type SessionInfo =
       capabilities: InstanceCapabilities;
       authorization_state: 'current';
       author_id?: string | null;
+      /** Fixed-label digest of this Avibe's instance_id, emitted ONLY on current sessions. */
+      home_mark?: string;
       /** Whether the Avibe is this reader's own (`AuthorizationContext.owns_instance`), not one they
        *  were given a role on. Absent from a session kept by an earlier version. */
       owns_instance?: boolean;
@@ -108,6 +111,9 @@ const normalizeInstanceKind = (value: unknown): InstanceKind | null =>
 const authorIdField = (value: unknown): { author_id?: string } =>
   typeof value === 'string' && value.trim() ? { author_id: value.trim() } : {};
 
+const homeMarkField = (value: unknown): { home_mark?: string } =>
+  typeof value === 'string' && value.trim() ? { home_mark: value.trim() } : {};
+
 export const normalizeSessionInfo = (value: unknown): SessionInfo => {
   if (!isRecord(value)) return { remote: true, authenticated: false };
 
@@ -118,6 +124,7 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       instance_role: 'owner',
       capabilities: OWNER_INSTANCE_CAPABILITIES,
       ...authorIdField(value.author_id),
+      ...homeMarkField(value.home_mark),
       ...(value.revise_latest === true ? { revise_latest: true } : {}),
       ...(value.letters === true ? { letters: true } : {}),
     };
@@ -171,6 +178,7 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
     capabilities,
     authorization_state: 'current',
     ...authorIdField(value.author_id),
+    ...homeMarkField(value.home_mark),
     ...(typeof value.owns_instance === 'boolean' ? { owns_instance: value.owns_instance } : {}),
     ...(typeof value.session_expires_at === 'number' && Number.isFinite(value.session_expires_at)
       ? { session_expires_at: value.session_expires_at }

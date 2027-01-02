@@ -36,6 +36,7 @@ import {
   subscribeLocalSnapshotPrincipal,
 } from '../localSnapshots';
 import { isStandalonePwa } from '../platform';
+import { parseOwnerKey } from '../homeIdentity';
 import { readSignOutGeneration, SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
 import {
   type CoverageRange,
@@ -2092,10 +2093,13 @@ function speakerForReader(row: WorkbenchMessage, reader: string): RowSpeaker | u
     : row.type === 'user' && row.author === 'user';
   if (!isPerson) return undefined;
   const authorId = typeof row.author_id === 'string' && row.author_id ? row.author_id : null;
-  const normalizedReader = reader.startsWith('remote:') ? reader.slice('remote:'.length) : reader;
+  const unwrappedReader = parseOwnerKey(reader)?.principal ?? reader;
+  const normalizedReader = unwrappedReader.startsWith('remote:')
+    ? unwrappedReader.slice('remote:'.length)
+    : unwrappedReader;
   if (
-    (authorId && (authorId === reader || authorId === normalizedReader))
-    || (reader === 'local' && (!authorId || authorId === 'local'))
+    (authorId && (authorId === unwrappedReader || authorId === normalizedReader))
+    || (unwrappedReader === 'local' && (!authorId || authorId === 'local'))
   ) {
     return { kind: 'you' };
   }

@@ -15,8 +15,17 @@
 // IndexedDB is per origin, and every Avibe instance has its own origin, so
 // records of different instances never meet.
 
+import {
+  invalidateConfirmedHomeIdentity,
+  parseOwnerKey,
+  setDisplayedHomeIdentity,
+} from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
-import { bumpSignOutGeneration, readSignOutGeneration } from './signOutGeneration';
+import {
+  bumpHomeVoiceSignOutGeneration,
+  bumpSignOutGeneration,
+  readSignOutGeneration,
+} from './signOutGeneration';
 
 const DB_NAME = 'avibe-local-snapshots';
 const DB_VERSION = 1;
@@ -112,6 +121,7 @@ export function setLocalSnapshotPrincipal(next: string | null): void {
   const normalized = next || null;
   if (normalized === principal) return;
   principal = normalized;
+  setDisplayedHomeIdentity(parseOwnerKey(normalized));
   principalGeneration = readSignOutGeneration();
   if (normalized) void deleteOtherPrincipals(normalized);
   for (const listener of principalListeners) listener(normalized);
@@ -124,20 +134,38 @@ export function subscribeLocalSnapshotPrincipal(listener: (next: string | null) 
   };
 }
 
+function isStaleKeyForOwner(key: IDBValidKey, owner: string): boolean {
+  if (typeof key !== 'string') return true;
+  const nl = key.indexOf('\n');
+  if (nl <= 0) return true;
+  const recordOwner = key.slice(0, nl);
+  if (recordOwner === owner) return false;
+  const currentParsed = parseOwnerKey(owner);
+  const recordParsed = parseOwnerKey(recordOwner);
+  if (currentParsed) {
+    // Delete another person's records inside THIS SAME home AND another
+    // person's old unmarked pre-update records (matching master's sign-in cleanup);
+    // never delete another home's marked records or this person's own old unmarked records.
+    if (recordParsed === null) return recordOwner !== currentParsed.principal;
+    return recordParsed.homeMark === currentParsed.homeMark;
+  }
+  // Bare/local owner: delete other bare principals; never touch another remote home's marked records.
+  return recordParsed === null;
+}
+
 async function deleteOtherPrincipals(owner: string): Promise<void> {
-  const prefix = `${owner}\n`;
   // Fast path on cold boot: scan only keys in a readonly transaction so we
   // never deserialize multi-MB snapshot blobs or take a readwrite lock unless
   // another principal's records are actually present.
   const staleKeys = await withStore('readonly', async (store) => {
     const keys = await settle(store.getAllKeys());
-    return keys.filter((key) => typeof key !== 'string' || !key.startsWith(prefix));
+    return keys.filter((key) => isStaleKeyForOwner(key, owner));
   });
   if (!staleKeys || staleKeys.length === 0) return;
   await withStore('readwrite', async (store) => {
     const keys = await settle(store.getAllKeys());
     for (const key of keys) {
-      if (typeof key !== 'string' || !key.startsWith(prefix)) store.delete(key);
+      if (isStaleKeyForOwner(key, owner)) store.delete(key);
     }
   });
 }
@@ -152,13 +180,18 @@ export async function readLocalSnapshot<T>(
   const owner = principal;
   if (!owner) return null;
   const epoch = clearEpoch;
-  const record = await withStore('readonly', (store) =>
-    settle(store.get(recordId(owner, key)) as IDBRequest<StoredRecord | undefined>),
-  );
+  const parsedOwner = parseOwnerKey(owner);
+  const legacyOwner = parsedOwner ? parsedOwner.principal : null;
+  const record = await withStore('readonly', async (store) => {
+    const exact = await settle(store.get(recordId(owner, key)) as IDBRequest<StoredRecord | undefined>);
+    if (exact || !legacyOwner) return exact;
+    return settle(store.get(recordId(legacyOwner, key)) as IDBRequest<StoredRecord | undefined>);
+  });
   // The principal may have changed while the read was in flight, and a clear
   // that began meanwhile voids what the read found.
   if (!record || owner !== principal || epoch !== clearEpoch) return null;
-  if (record.principal !== owner || record.schema !== schema) return null;
+  const ownerMatches = record.principal === owner || (legacyOwner !== null && record.principal === legacyOwner);
+  if (!ownerMatches || record.schema !== schema) return null;
   try {
     return parse(record.value);
   } catch {
@@ -179,15 +212,26 @@ export async function readLocalSnapshotsWithPrefix<T>(
   const owner = principal;
   if (!owner) return found;
   const epoch = clearEpoch;
+  const parsedOwner = parseOwnerKey(owner);
+  const legacyOwner = parsedOwner ? parsedOwner.principal : null;
   const idPrefix = recordId(owner, prefix);
+  const legacyIdPrefix = legacyOwner ? recordId(legacyOwner, prefix) : null;
   const records = await withStore('readonly', async (store) => {
     const ids = await settle(store.getAllKeys());
-    const matching = ids.filter((id): id is string => typeof id === 'string' && id.startsWith(idPrefix));
+    const matching = ids.filter(
+      (id): id is string =>
+        typeof id === 'string' && (id.startsWith(idPrefix) || (legacyIdPrefix !== null && id.startsWith(legacyIdPrefix))),
+    );
     return Promise.all(matching.map((id) => settle(store.get(id) as IDBRequest<StoredRecord | undefined>)));
   });
   if (!records || owner !== principal || epoch !== clearEpoch) return found;
-  for (const record of records) {
-    if (!record || record.principal !== owner || record.schema !== schema) continue;
+  // Pass 1: legacy unmarked fallback (only when policy allows), Pass 2: marked records win.
+  const ordered = [
+    ...records.filter((r) => r && legacyOwner !== null && r.principal === legacyOwner),
+    ...records.filter((r) => r && r.principal === owner),
+  ];
+  for (const record of ordered) {
+    if (!record || record.schema !== schema) continue;
     try {
       const value = parse(record.value);
       if (value !== null) found.set(record.key, value);
@@ -219,12 +263,26 @@ export async function writeLocalSnapshot(key: string, schema: number, value: unk
  *  revocation use this: a write still scheduled for the reader (a debounce timer,
  *  a page being hidden) must not put back what was just removed. */
 export async function forgetLocalSnapshots(): Promise<void> {
-  // Every tab's pending writes were captured under the old generation.
-  bumpSignOutGeneration();
+  // Capture the departing owner BEFORE clearing confirmed identity / principal
+  // so forget listeners (e.g. sessionDraftPersistence.discardAll) know which
+  // home+person's marked drafts to remove without touching other homes' data.
+  const departingOwner = principal;
+  const departingParsed = parseOwnerKey(departingOwner);
+  // Every tab's pending writes were captured under the old generation. Tag the
+  // bump with the departing homeMark so open tabs of OTHER homes on the same
+  // browser origin do not delete their own marked drafts on cross-tab sign-out.
+  bumpSignOutGeneration(departingParsed?.homeMark ?? null);
+  // Advance the departing home's voice sign-out generation here (always loaded)
+  // so signing out on a non-chat page before the lazy voice store loads still
+  // invalidates that home's retained audio without touching other homes.
+  if (departingParsed) {
+    bumpHomeVoiceSignOutGeneration(departingParsed.homeMark);
+  }
+  invalidateConfirmedHomeIdentity();
   setLocalSnapshotPrincipal(null);
   for (const listener of [...forgetListeners]) {
     try {
-      listener();
+      listener(departingOwner);
     } catch {
       // One store failing to let go must not keep the others from doing so.
     }
@@ -235,11 +293,11 @@ export async function forgetLocalSnapshots(): Promise<void> {
 // Stores that hold a reader's own unsent input (drafts) are not emptied by an
 // ordinary whole-store clear, which a quota failure or an access change also
 // runs. They let go only when the reader is forgotten, here.
-const forgetListeners = new Set<() => void>();
+const forgetListeners = new Set<(departingOwner: string | null) => void>();
 
 /** Called synchronously each time the reader is forgotten (sign-out,
  *  revocation), before anything is awaited. */
-export function subscribeLocalSnapshotForget(listener: () => void): () => void {
+export function subscribeLocalSnapshotForget(listener: (departingOwner: string | null) => void): () => void {
   forgetListeners.add(listener);
   return () => {
     forgetListeners.delete(listener);

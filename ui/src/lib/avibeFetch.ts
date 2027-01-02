@@ -47,6 +47,8 @@ export type AvibeFetchRequestInit = RequestInit & {
   /** Builds the body for the token an attempt carries (in place of `body`), so optional fields
    *  follow the capabilities of the backend that will parse them, a re-minted token's included. */
   bodyFor?: (capabilities: readonly string[]) => BodyInit;
+  /** Rechecked synchronously right before token mint/refresh and before each cloud upload attempt. */
+  originGuard?: () => boolean;
 };
 
 export class CloudUnavailableError extends Error {
@@ -339,7 +341,13 @@ export const avibeFetch = async (
   path: string,
   init: AvibeFetchRequestInit = {},
 ): Promise<Response> => {
-  const { onAttempt, bodyFor, ...requestInit } = init;
+  const { onAttempt, bodyFor, originGuard, ...requestInit } = init;
+  const assertOrigin = (): void => {
+    if (originGuard && !originGuard()) {
+      throw new DOMException('origin mismatch', 'AbortError');
+    }
+  };
+  assertOrigin();
   let token: CloudToken | null;
   try {
     token = await waitForSignal(
@@ -350,6 +358,7 @@ export const avibeFetch = async (
     if (requestInit.signal?.aborted) throw requestInit.signal.reason ?? error;
     throw new CloudUnavailableError();
   }
+  assertOrigin();
   if (!token) throw new CloudUnavailableError();
 
   const notifyAttempt = (event: AvibeFetchAttemptEvent): void => {
@@ -360,6 +369,7 @@ export const avibeFetch = async (
     }
   };
   const send = async (active: CloudToken, attempt: number): Promise<Response> => {
+    assertOrigin();
     const headers = new Headers(requestInit.headers ?? {});
     headers.set('Authorization', `Bearer ${active.token}`);
     notifyAttempt({ phase: 'started', attempt });
@@ -381,6 +391,7 @@ export const avibeFetch = async (
   if (res.status !== 401) return res;
 
   // Token rejected (revoked / clock skew / server restart) — re-mint once.
+  assertOrigin();
   current = null;
   try {
     token = await waitForSignal(mint(), requestInit.signal ?? undefined);
@@ -388,6 +399,7 @@ export const avibeFetch = async (
     if (requestInit.signal?.aborted) throw requestInit.signal.reason ?? error;
     throw new CloudUnavailableError('cloud_refresh_unavailable', { uploadStarted: true });
   }
+  assertOrigin();
   if (!token) {
     throw new CloudUnavailableError('cloud_refresh_unavailable', { uploadStarted: true });
   }

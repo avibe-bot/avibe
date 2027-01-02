@@ -152,6 +152,14 @@ import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
+import {
+  getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  LOCAL_HOME_MARK,
+  needsHomeRevalidationWait,
+  prepareWorkSendOrigin,
+  resolveWorkSendOriginSync,
+} from '../../lib/homeIdentity';
 import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
@@ -491,6 +499,7 @@ export const ChatPage: React.FC = () => {
   const {
     capabilities,
     readerPrincipal,
+    homeMark: readerHomeMark,
     provisional: readerProvisional,
   } = useInstanceAuthorization();
   // A Bot's permanent conversation (docs/plans/bots.md D5): the header shows the
@@ -2603,6 +2612,22 @@ export const ChatPage: React.FC = () => {
   const onDraftChange = useCallback(
     (text: string) => {
       if (!sessionId) return;
+      // Fence stale callbacks from an earlier reader (e.g. a refused send
+      // unwinding after revalidation confirmed a different person or home) so
+      // they can never stamp text into the new reader's draft cache.
+      if (isDocumentHomeMismatched()) return;
+      const liveIdentity = getConfirmedHomeIdentity();
+      if (
+        liveIdentity
+        && liveIdentity.homeMark !== LOCAL_HOME_MARK
+        && readerPrincipal
+        && (
+          liveIdentity.principal !== readerPrincipal
+          || (readerHomeMark && readerHomeMark !== LOCAL_HOME_MARK && liveIdentity.homeMark !== readerHomeMark)
+        )
+      ) {
+        return;
+      }
       if (isPendingTopicId(sessionId)) {
         const pending = readPendingTopic(sessionId);
         if (pending?.adopted && pending.session) {
@@ -2626,7 +2651,7 @@ export const ChatPage: React.FC = () => {
         if (pending) void api.setSessionDraft(pending.sessionId, pending.text);
       }, 600);
     },
-    [api, sessionId],
+    [api, readerHomeMark, readerPrincipal, sessionId],
   );
   useLayoutEffect(() => {
     onDraftChangeRef.current = onDraftChange;
@@ -2758,6 +2783,14 @@ export const ChatPage: React.FC = () => {
     void (async () => {
       try {
         const unsent = (await unacknowledgedSends(sessionId)).filter((send) => {
+          if (send.homeMark !== undefined) {
+            // Marked send: must match BOTH this home and this person; never delete another home's send.
+            if (readerHomeMark && send.homeMark === readerHomeMark && send.principal === principal) return true;
+            if (readerHomeMark && send.homeMark === readerHomeMark && send.principal !== principal) {
+              forgetUnacknowledgedSend(sessionId, send.clientId);
+            }
+            return false;
+          }
           if (send.principal === principal) return true;
           // Another reader's never comes back.
           forgetUnacknowledgedSend(sessionId, send.clientId);
@@ -4120,11 +4153,27 @@ export const ChatPage: React.FC = () => {
         // content and metadata only), so gating the send would trade the gap for
         // the very latency this optimistic path removes — a slow PATCH would make
         // Enter feel dead. Atomic admission belongs to the server.
-        const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(requestBody),
-        });
+        const sendOpts = {
+          capturedOrigin: readerHomeMark && readerPrincipal
+            ? { homeMark: readerHomeMark, principal: readerPrincipal }
+            : undefined,
+        };
+        const send = needsHomeRevalidationWait()
+          ? await prepareWorkSendOrigin(sendOpts)
+          : resolveWorkSendOriginSync(sendOpts);
+        const response = send.allowed
+          ? await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...send.headers,
+              },
+              body: JSON.stringify(requestBody),
+            })
+          : new Response(JSON.stringify({ ok: false, code: 'origin_mismatch' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            });
         const body = await response.json().catch(() => null);
         if (isSessionArchivedConflict(response.status, body)) {
           noteCertainSendRefusal(clientId);
@@ -5960,30 +6009,44 @@ export const ChatPage: React.FC = () => {
         });
       }
       try {
-        const response = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            ...(content ? { content } : {}),
-            metadata: sentMetadata,
-          }),
-        });
-        const body = await response.json().catch(() => null);
-        if (!sameReader()) return false;
-        if (response.ok) {
-          if (keepUntilAnswered) settleSend(targetId, clientId);
-          if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
-            void api.reconcileSessionDraftAfterSend(targetId, body.draft);
+        const sendOpts = {
+          capturedOrigin: pendingTopic?.origin
+            ?? (readerHomeMark && readerPrincipal
+              ? { homeMark: readerHomeMark, principal: readerPrincipal }
+              : undefined),
+        };
+        const send = needsHomeRevalidationWait()
+          ? await prepareWorkSendOrigin(sendOpts)
+          : resolveWorkSendOriginSync(sendOpts);
+        if (send.allowed) {
+          const response = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/messages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...send.headers,
+            },
+            body: JSON.stringify({
+              text,
+              ...(content ? { content } : {}),
+              metadata: sentMetadata,
+            }),
+          });
+          const body = await response.json().catch(() => null);
+          if (!sameReader()) return false;
+          if (response.ok) {
+            if (keepUntilAnswered) settleSend(targetId, clientId);
+            if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
+              void api.reconcileSessionDraftAfterSend(targetId, body.draft);
+            }
+            return true;
           }
-          return true;
-        }
-        if (isRetiredDuplicateReplay(response.status, body)) {
-          if (keepUntilAnswered) settleSend(targetId, clientId);
-          return true;
-        }
-        if (isCertainSendRefusal(response.status, body)) {
-          noteCertainSendRefusal(clientId);
+          if (isRetiredDuplicateReplay(response.status, body)) {
+            if (keepUntilAnswered) settleSend(targetId, clientId);
+            return true;
+          }
+          if (isCertainSendRefusal(response.status, body)) {
+            noteCertainSendRefusal(clientId);
+          }
         }
       } catch {
         // Network/response error: settle the in-flight marker and persist submitted words
@@ -5996,9 +6059,10 @@ export const ChatPage: React.FC = () => {
         ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)
         : text;
       persistDeferredDraft(targetId, recovered, uploadedAttachments, startReaderEpoch);
+      showToast(t('chat.compose.sendFailed'), 'error');
       return false;
     },
-    [api, persistDeferredDraft],
+    [api, persistDeferredDraft, showToast, t],
   );
 
   const handleComposerSend = useCallback(

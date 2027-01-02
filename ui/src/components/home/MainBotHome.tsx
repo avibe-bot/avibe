@@ -10,6 +10,7 @@ import { useOpenNewSessionSheet } from '../../context/NewSessionSheetContext';
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
 import { isBareCode, REFUSED_SEND_STATUSES, parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
+import { prepareWorkSendOrigin } from '../../lib/homeIdentity';
 import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
 import { isChunkLoadError } from '../../lib/chunkLoadError';
 import { reportNativePageReloadReason } from '../../lib/native';
@@ -163,13 +164,22 @@ export function MainBotHome() {
             })),
           }
         : undefined;
+      const send = await prepareWorkSendOrigin();
       let response: Response;
       try {
-        response = await apiFetch(`/api/sessions/${encodeURIComponent(MAIN_BOT_SESSION_ID)}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, ...(content ? { content } : {}), ...(metadata ? { metadata } : {}) }),
-        });
+        response = send.allowed
+          ? await apiFetch(`/api/sessions/${encodeURIComponent(MAIN_BOT_SESSION_ID)}/messages`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...send.headers,
+              },
+              body: JSON.stringify({ text, ...(content ? { content } : {}), ...(metadata ? { metadata } : {}) }),
+            })
+          : new Response(JSON.stringify({ ok: false, code: 'origin_revalidation_paused' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            });
       } catch {
         setUncertain(true);
         setError(t('bots.conversation.sendStatusUnknown', { name }));

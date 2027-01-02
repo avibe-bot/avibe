@@ -2272,7 +2272,8 @@ def test_remote_web_oauth_cold_launch_retry_is_single_owner(monkeypatch, tmp_pat
             follow_redirects=False,
         )
         assert response.status_code == 200
-        assert response.text == "<html><body>Avibe shell</body></html>"
+        assert response.text.endswith("<html><body>Avibe shell</body></html>")
+        assert 'name="avibe-home-mark"' in response.text
         assert response.headers.get("Location") is None
         assert ui_server.REMOTE_OAUTH_COOKIE_NAME not in response.headers.get("Set-Cookie", "")
 
@@ -2338,7 +2339,8 @@ def test_remote_web_oauth_cold_launch_retry_is_single_owner(monkeypatch, tmp_pat
             follow_redirects=False,
         )
         assert retry_shell.status_code == 200
-        assert retry_shell.text == "<html><body>Avibe shell</body></html>"
+        assert retry_shell.text.endswith("<html><body>Avibe shell</body></html>")
+        assert 'name="avibe-home-mark"' in retry_shell.text
 
         login = current.retry.get(
             f"/auth/login?{httpx.QueryParams({'next': retry_target})}",
@@ -2402,7 +2404,8 @@ def test_remote_web_oauth_cold_launch_retry_is_single_owner(monkeypatch, tmp_pat
             follow_redirects=False,
         )
         assert shell.status_code == 200
-        assert shell.text == "<html><body>Avibe shell</body></html>"
+        assert shell.text.endswith("<html><body>Avibe shell</body></html>")
+        assert 'name="avibe-home-mark"' in shell.text
 
     asyncio.run(
         runner.run(

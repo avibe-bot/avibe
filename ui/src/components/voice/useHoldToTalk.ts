@@ -1495,7 +1495,20 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
 
   const fail = useCallback((current: Take, error: unknown) => {
     if (take.current !== current || current.ending === 'cancel' || current.ending === 'undo-hold') return;
-    if (error instanceof VoiceTranscriptionError && error.code === 'cancelled') return;
+    if (error instanceof VoiceTranscriptionError && error.code === 'cancelled') {
+      // Never leave a settling hold-to-talk card stuck on "finishing" when an
+      // inner transcription rejects with cancelled while the user already let go.
+      if (current.ending === 'send' || current.ending === 'edit') {
+        const localRaw = `${current.heard.text}${current.heard.stash}`.trim();
+        const combined = joinVoiceText(current.prefixText, localRaw).trim();
+        if (current.ending === 'edit' && combined) {
+          landEdit(current, combined);
+        } else {
+          interrupt('failed', combined);
+        }
+      }
+      return;
+    }
     const nativeInterrupted = nativeCaptureEndReason(error) !== null;
     // Ruling 6: a start that never answered keeps today's `micFailed` (except an awaiting-live
     // take whose native capture ended as interrupted before `adopt` resolved).

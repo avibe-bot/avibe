@@ -420,6 +420,32 @@ function isUnreachable(failure: unknown): boolean {
 // change and reset the layout to a "Loading..." div while the two API
 // calls round-tripped — that made every sidebar click feel like a full
 // page reload because ``<AppShell>`` got unmounted and re-mounted.
+/** Whether a live `/api/session` answer names the same reader as a replayed
+ *  boot page. When one side carries no `home_mark` (for example an older local
+ *  record replayed on this computer before a marked answer), compare only the
+ *  person so the same reader's page is not remounted once after an update. */
+function sameReplayedReader(previous: SessionInfo | null, next: SessionInfo): boolean {
+    if (!previous) return true;
+    if (previous.remote !== next.remote) return false;
+    if (!previous.remote && !next.remote) {
+        const prevMark = previous.home_mark?.trim() || null;
+        const nextMark = next.home_mark?.trim() || null;
+        if (prevMark && nextMark && prevMark !== nextMark) return false;
+        return (previous.author_id ?? '') === (next.author_id ?? '');
+    }
+    if (!previous.remote || !next.remote) return false;
+    if (!previous.authenticated || !next.authenticated) return previous.authenticated === next.authenticated;
+    const prevMark = previous.authorization_state === 'current' ? (previous.home_mark?.trim() || null) : null;
+    const nextMark = next.authorization_state === 'current' ? (next.home_mark?.trim() || null) : null;
+    if (prevMark && nextMark && prevMark !== nextMark) return false;
+    const prevId = (previous.authorization_state === 'current' ? previous.author_id : null)
+        ?? (previous.sub ? `remote:${previous.sub}` : null);
+    const nextId = (next.authorization_state === 'current' ? next.author_id : null)
+        ?? (next.sub ? `remote:${next.sub}` : null);
+    if (prevId && nextId) return prevId === nextId;
+    return previous.email === next.email;
+}
+
 export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const { getConfig, getAuthSession } = useApi();
     const { t } = useTranslation();
@@ -464,6 +490,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // and the authority the shell was mounted under.
     const guardStatusRef = useRef(guardStatus);
     const mountedAuthorityRef = useRef(authorityOf(bootSession));
+    const mountedSessionRef = useRef<SessionInfo | null>(bootSession);
     // An outage ended: reads that failed in it are owed one fresh mount.
     const remountOwedRef = useRef(false);
     // Bumped to mount the shell again, once.
@@ -625,15 +652,20 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         if (signalAsked) invalidateInFlightGets();
         // A replayed shell is not a confirmed one: its first check keeps the replay's own rules.
         const behindShell = signalAsked && guardStatusRef.current === 'ready' && !provisionalRef.current;
+        const behindReplay = provisionalRef.current;
+        let remountedForReplay = false;
         const settleReady = (session: SessionInfo) => {
             // Mounted again only where what it rendered may no longer hold: the
             // authority differs, or an outage its reads failed in has ended.
             const authority = authorityOf(session);
-            if (behindShell && (remountOwedRef.current || authority !== mountedAuthorityRef.current)) {
+            const otherReaderThanReplayed =
+                behindReplay && !remountedForReplay && !sameReplayedReader(mountedSessionRef.current, session);
+            if (otherReaderThanReplayed || (behindShell && (remountOwedRef.current || authority !== mountedAuthorityRef.current))) {
                 setShellEpoch((epoch) => epoch + 1);
             }
             remountOwedRef.current = false;
             mountedAuthorityRef.current = authority;
+            mountedSessionRef.current = session;
             setGuardStatus('ready');
         };
         if (!provisionalRef.current && !behindShell) setGuardStatus('loading');
@@ -641,9 +673,17 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         setAwaitingReconnect(false);
         // Whether this check runs behind the replayed shell (it clears the
         // flag as soon as the session answers, before the setup check).
-        const behindReplay = provisionalRef.current;
 
         const commitAuthorizationSession = (session: SessionInfo): void => {
+            if (
+                behindReplay
+                && !remountedForReplay
+                && (!session.remote || (session.authenticated && session.authorization_state === 'current'))
+                && !sameReplayedReader(mountedSessionRef.current, session)
+            ) {
+                remountedForReplay = true;
+                setShellEpoch((epoch) => epoch + 1);
+            }
             provisionalRef.current = false;
             setProvisional(false);
             setAuthorizationSession(session);

@@ -1452,7 +1452,21 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       await flushMicrotasks();
       expect(window.avibeDevice).toBeDefined();
 
-      setLocalSnapshotPrincipal('remote:sub_2');
+      // Composite homeMark\0principal for the SAME principal keeps device-link alive.
+      setLocalSnapshotPrincipal('hm1.homeA\u0000remote:sub_1');
+      expect(window.avibeDevice).toBeDefined();
+
+      // Switching homes for the same principal tears down immediately.
+      setLocalSnapshotPrincipal('hm1.homeB\u0000remote:sub_1');
+      expect(window.avibeDevice).toBeUndefined();
+
+      // Switching principals on the same home also tears down immediately.
+      const stopSameHome = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stopSameHome);
+      await flushMicrotasks();
+      expect(window.avibeDevice).toBeDefined();
+
+      setLocalSnapshotPrincipal('hm1.homeB\u0000remote:sub_2');
       expect(window.avibeDevice).toBeUndefined();
 
       // Cross-tab sign-out bumps sign-out generation and dispatches storage event.

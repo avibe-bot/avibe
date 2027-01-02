@@ -1,5 +1,21 @@
 import { apiFetch } from '../apiFetch';
-import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
+import {
+  canSendWorkForOrigin,
+  getConfirmedHomeIdentity,
+  LOCAL_HOME_MARK,
+  originHeadersFor,
+  UNMARKED_RECORD_HEADER,
+  parseOwnerKey,
+  readDocumentHomeMark,
+  sameHomeIdentity,
+  subscribeConfirmedHomeIdentity,
+  type HomeIdentity,
+} from '../homeIdentity';
+import {
+  getLocalSnapshotPrincipal,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
 import { joinDraft, sameQuote, splitDraft } from '../draftWithQuote';
@@ -14,7 +30,10 @@ import {
 } from '../sessionDraftPersistence';
 import { normalizeSessionInfo } from '../sessionInfo';
 import { isPartnerTopicId } from '../partnerTopicId';
-import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
+import {
+  readSignOutHomeMarkForGeneration,
+  SIGN_OUT_GENERATION_KEY,
+} from '../signOutGeneration';
 import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
 import type { ApiTransport } from './transport';
 import type { MessageQuote } from './types';
@@ -88,6 +107,11 @@ export function createSessionDraftsController(transport: ApiTransport) {
     sessionId: string,
     draft: SessionDraftWrite,
   ): Promise<SessionDraftSaveResult> => {
+    const origin = draft.origin ?? null;
+    // Final recheck immediately before the request body leaves the browser.
+    if (!canSendWorkForOrigin(origin)) {
+      return { ok: false };
+    }
     const controller = new AbortController();
     let timedOut = false;
     const { text, quote } = splitDraft(draft.text);
@@ -101,7 +125,10 @@ export function createSessionDraftsController(transport: ApiTransport) {
         `/api/sessions/${encodeURIComponent(sessionId)}/draft`,
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(origin ? originHeadersFor(origin) : { [UNMARKED_RECORD_HEADER]: '1' }),
+          },
           body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote, ...(inside.length ? { passages: inside } : {}) }),
           signal: controller.signal,
         },
@@ -174,13 +201,13 @@ export function createSessionDraftsController(transport: ApiTransport) {
     let sealedByOtherTab = false;
     let checking = false;
     let lastCheckAt = 0;
-    const discardDrafts = () => {
+    const discardDrafts = (departingOwner?: string | null) => {
       discards += 1;
       sealedByOtherTab = false;
-      sessionDraftPersistence.discardAll();
+      sessionDraftPersistence.discardAll(departingOwner);
       sessionDraftQuotes.discardAll();
       passages.discardAll();
-      sessionDraftAttachmentsCache.discardAll();
+      sessionDraftAttachmentsCache.discardAll(departingOwner);
       transport.clearReadCache();
     };
     // A plain read of who the instance says the reader is. It must not go through
@@ -206,14 +233,42 @@ export function createSessionDraftsController(transport: ApiTransport) {
         .finally(() => { checking = false; });
     };
     recheckSealedReader = recheckReader;
+    let lastConfirmed: HomeIdentity | null = null;
+    const stopConfirmed = subscribeConfirmedHomeIdentity((next) => {
+      if (!next) return;
+      if (lastConfirmed && !sameHomeIdentity(next, lastConfirmed)) {
+        // Switched to another home or person: drop in-memory drafts without deleting storage.
+        sessionDraftPersistence.dropInMemoryForIdentityChange();
+        sessionDraftAttachmentsCache.dropInMemoryForIdentityChange();
+      } else {
+        // First confirmation: flush & drop any provisional entries owned by another person/home.
+        sessionDraftPersistence.reconcileInMemoryForIdentity(next);
+      }
+      lastConfirmed = next;
+    });
     const stopForget = subscribeLocalSnapshotForget(discardDrafts);
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
       if (!next) return;
+      const parsed = parseOwnerKey(next);
+      if (parsed) {
+        sessionDraftPersistence.reconcileInMemoryForIdentity(parsed);
+      }
       sessionDraftPersistence.reopen();
       sessionDraftAttachmentsCache.reopen();
     });
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      if (event.key === SIGN_OUT_GENERATION_KEY) {
+        const signedOutHome = readSignOutHomeMarkForGeneration();
+        const activeHome =
+          getConfirmedHomeIdentity()?.homeMark
+          ?? parseOwnerKey(getLocalSnapshotPrincipal())?.homeMark
+          ?? readDocumentHomeMark();
+        if (signedOutHome && activeHome && activeHome !== LOCAL_HOME_MARK && signedOutHome !== activeHome) {
+          // Another home signed out in another tab: leave this home's marked drafts intact.
+          return;
+        }
+      }
       discardDrafts();
       sealedByOtherTab = true;
       checking = false;
@@ -223,6 +278,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
     const stopReactivation = onPageReactivated(() => recheckReader());
     window.addEventListener('storage', onStorage);
     return () => {
+      stopConfirmed();
       stopForget();
       stopPrincipal();
       stopReactivation();

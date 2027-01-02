@@ -1,6 +1,17 @@
 import i18n from 'i18next';
 import { appLanguageFor, LANGUAGE_CHOICE_KEY, type AppLanguage } from '../i18n/options';
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
+import {
+  canSendWorkForOrigin,
+  getHomeInvalidationGeneration,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
+  ORIGIN_INSTANCE_HEADER,
+  ORIGIN_PRINCIPAL_HEADER,
+  getConfirmedHomeIdentity,
+  LOCAL_HOME_MARK,
+  UNMARKED_RECORD_HEADER,
+} from './homeIdentity';
 import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
 import { inputTerminalHint } from './inputSource';
@@ -283,6 +294,64 @@ function forwardsAppLanguage(method: string, requestPath: string): boolean {
   return method === 'PUT' && requestPath === '/api/permissions/authorized-users';
 }
 
+function isPendingWorkMutation(method: string, requestPath: string): boolean {
+  if (method === 'PUT') return /^\/api\/sessions\/[^/]+\/draft$/.test(requestPath);
+  if (method === 'POST') {
+    return (
+      requestPath === '/api/asr/transcribe'
+      || requestPath === '/api/sessions'
+      || /^\/api\/sessions\/[^/]+\/(?:messages|attachments)$/.test(requestPath)
+    );
+  }
+  return false;
+}
+
+/**
+ * Recheck originating home+person synchronously at the actual fetch/replay
+ * boundary (after async CSRF token acquisition or CSRF-403 refresh) so a
+ * home/account switch while awaiting CSRF can never send a stale body.
+ */
+function originGateRefusal(
+  method: string,
+  requestPath: string,
+  headers: Headers,
+  unmarkedRecord: boolean,
+): Response | null {
+  if (!MUTATING_METHODS.has(method)) return null;
+  const originInstance = headers.get(ORIGIN_INSTANCE_HEADER)?.trim() ?? '';
+  const originPrincipal = headers.get(ORIGIN_PRINCIPAL_HEADER)?.trim() ?? '';
+  if (originInstance || originPrincipal) {
+    if (
+      !originInstance
+      || !originPrincipal
+      || !canSendWorkForOrigin({ homeMark: originInstance, principal: originPrincipal })
+    ) {
+      // Distinguish a transient local revalidation pause (resuming tab waiting
+      // on live /api/session) from an actual home/person mismatch so callers
+      // never permanently quarantine work on a transient pause.
+      const transientPause =
+        Boolean(originInstance && originPrincipal)
+        && !isLiveSessionConfirmed()
+        && !isDocumentHomeMismatched();
+      return new Response(
+        JSON.stringify({ ok: false, code: transientPause ? 'origin_revalidation_paused' : 'origin_mismatch' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return null;
+  }
+  const live = getConfirmedHomeIdentity();
+  const markedHome = live !== null && live.homeMark !== LOCAL_HOME_MARK;
+  if (isPendingWorkMutation(method, requestPath) && ((markedHome && !unmarkedRecord) || !canSendWorkForOrigin(null))) {
+    const transientPause = !isLiveSessionConfirmed() && !isDocumentHomeMismatched();
+    return new Response(
+      JSON.stringify({ ok: false, code: transientPause ? 'origin_revalidation_paused' : 'origin_mismatch' }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+  return null;
+}
+
 export type ApiFetchInit = RequestInit & {
   /** `fail`: this read rejects when nobody answers it, instead of waiting for an answer. For callers to whom just that
    *  is the news, or who ask again by themselves. */
@@ -357,7 +426,13 @@ async function sendOnce(
     && init.cache !== 'reload';
 
   if (isDeduplicableGet) {
-    const key = buildInFlightGetKey(input as string | URL, nextInit, headers);
+    const baseKey = buildInFlightGetKey(input as string | URL, nextInit, headers);
+    // Partition own `/api/session` single-flight dedupe by invalidation
+    // generation so a post-invalidation read never joins an older in-flight
+    // request and tags a delayed pre-invalidation response as fresh.
+    const key = isOwnSessionRead(input)
+      ? `${baseKey}\n__homeGen=${getHomeInvalidationGeneration()}`
+      : baseKey;
     return runSingleFlightGet(key, input as string | URL, init.signal ?? undefined, async (sharedSignal) => {
       const requestHeaders = new Headers(headers);
       const fetchInit: RequestInit = { ...nextInit, headers: requestHeaders };
@@ -381,6 +456,10 @@ async function sendOnce(
   }
 
   const isMutating = MUTATING_METHODS.has(method);
+  const unmarkedRecord = headers.has(UNMARKED_RECORD_HEADER);
+  if (unmarkedRecord) headers.delete(UNMARKED_RECORD_HEADER);
+  const earlyRefusal = originGateRefusal(method, requestPath, headers, unmarkedRecord);
+  if (earlyRefusal) return earlyRefusal;
   let csrfToken = '';
   if (isMutating) {
     // Any GET started after a mutation begins must not join a pre-mutation GET.
@@ -394,6 +473,8 @@ async function sendOnce(
   }
 
   nextInit.headers = headers;
+  const preFetchRefusal = originGateRefusal(method, requestPath, headers, unmarkedRecord);
+  if (preFetchRefusal) return preFetchRefusal;
   let response: Response;
   if (isMutating) {
     // Evict synchronously as soon as the mutation settles or rejects/aborts,
@@ -419,6 +500,8 @@ async function sendOnce(
     // Read once more at the replay boundary in case another tab won the race.
     csrfToken = readCookie(CSRF_COOKIE_NAME) || recoveredToken;
     headers.set(CSRF_HEADER_NAME, csrfToken);
+    const replayRefusal = originGateRefusal(method, requestPath, headers, unmarkedRecord);
+    if (replayRefusal) return replayRefusal;
     try {
       response = await fetch(input, { ...nextInit, headers });
     } finally {

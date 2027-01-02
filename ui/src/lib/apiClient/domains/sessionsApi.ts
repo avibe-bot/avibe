@@ -30,6 +30,10 @@ import type { Passage } from '../../letters';
 import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
+import {
+  prepareWorkSendOrigin,
+  type HomeIdentity,
+} from '../../homeIdentity';
 import type {
   AnswerEndTopicResult,
   ArchivePreview,
@@ -130,10 +134,13 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    createSession: (
+    createSession: async (
       payload: WorkbenchSessionCreate,
-      options?: { quiet?: boolean },
+      options?: { quiet?: boolean; origin?: HomeIdentity | null },
     ): Promise<WorkbenchSession> => {
+      const send = await prepareWorkSendOrigin({
+        capturedOrigin: options?.origin,
+      });
       if (payload.reuse_empty) {
         const excluded = new Set<string>(payload.exclude_session_ids ?? []);
         const addIfReal = (sid: string) => {
@@ -147,7 +154,13 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
         }
       }
-      return postJson('/api/sessions', payload, options);
+      // When `!send.allowed`, `send.headers` is empty and `apiFetch`'s pre-CSRF
+      // origin gate returns 409 immediately (zero network fetch) so `postJson`
+      // runs its standard error + toast handling.
+      return postJson('/api/sessions', payload, {
+        quiet: options?.quiet,
+        headers: send.headers,
+      });
     },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
@@ -482,7 +495,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         { quiet: true, signal: opts?.signal },
       );
     },
-    sendSessionMessage: (
+    sendSessionMessage: async (
       sessionId: string,
       payload: {
         text?: string;
@@ -492,15 +505,21 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         author_name?: string;
         retry_for?: string;
       },
-    ): Promise<WorkbenchMessage> =>
-      postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
+      options?: { origin?: HomeIdentity | null },
+    ): Promise<WorkbenchMessage> => {
+      const send = await prepareWorkSendOrigin({
+        capturedOrigin: options?.origin,
+      });
+      return postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
+        headers: send.headers,
         // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
         // message. What is dictated in the pet has no card.
         unnamed: (status) => {
           const told = payload.metadata?.input_surface === 'mini' ? !REFUSED_SEND_STATUSES.has(status) : payload.metadata?.input === 'voice';
           return told ? null : 'chat.queue.sendFailed';
         },
-      }),
+      });
+    },
     markSessionRead: (
       sessionId: string,
       untilMessageId?: string,
@@ -751,6 +770,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       messageId: string,
       choice: string,
     ): Promise<AnswerEndTopicResult> => {
+      const send = await prepareWorkSendOrigin();
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
       const { res, payloadJson } = await requestJson<{
         answer?: { outcome?: string; choice?: string | null; undo_token?: string | null };
@@ -760,7 +780,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         path,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...send.headers,
+          },
           body: JSON.stringify({ text: choice, metadata: { quick_reply_for: messageId } }),
         },
         `POST ${path}`,

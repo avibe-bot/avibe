@@ -1,5 +1,9 @@
 import type { TranslationKey } from '@/i18n/types';
 import { apiFetch } from './apiFetch';
+import {
+  prepareWorkSendOrigin,
+  type HomeIdentity,
+} from './homeIdentity';
 
 // Product safety limit, enforced again by core/workbench_media.py. This is an
 // Avibe attachment policy, not an upstream proxy limit.
@@ -52,10 +56,17 @@ export async function uploadWorkbenchAttachment(
   sessionId: string,
   file: File,
   uploadId: string,
+  origin?: HomeIdentity | null,
 ): Promise<WorkbenchUploadResult> {
   if (file.size === 0) throw new WorkbenchUploadError('empty_file', 'File is empty', 400);
   if (file.size > MAX_WORKBENCH_ATTACHMENT_BYTES) {
     throw new WorkbenchUploadError('too_large', 'File exceeds the attachment size limit', 413);
+  }
+  const send = await prepareWorkSendOrigin({
+    capturedOrigin: origin,
+  });
+  if (!send.allowed) {
+    throw new WorkbenchUploadError('upload_failed', '', 409);
   }
 
   const form = new FormData();
@@ -66,6 +77,7 @@ export async function uploadWorkbenchAttachment(
   try {
     response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: 'POST',
+      ...(Object.keys(send.headers).length > 0 ? { headers: send.headers } : {}),
       body: form,
     });
   } catch (error) {
@@ -106,5 +118,5 @@ export function workbenchUploadErrorTranslationKey(error: unknown): TranslationK
 export function isWorkbenchUploadRetryable(error: unknown): boolean {
   if (!(error instanceof WorkbenchUploadError)) return true;
   if (error.code === 'network_error') return true;
-  return error.code === 'upload_failed' && (error.status == null || error.status >= 500);
+  return error.code === 'upload_failed' && (error.status == null || error.status >= 500 || error.status === 409);
 }

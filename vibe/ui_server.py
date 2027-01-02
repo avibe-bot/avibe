@@ -163,6 +163,7 @@ from vibe.service_logging import (
 )
 from vibe import (
     desktop_claim_admission,
+    home_mark,
     instance_address,
     instance_address_responses,
     service_claim_binding,
@@ -3938,6 +3939,25 @@ def protect_mutating_ui_requests():
     csrf_header = request.headers.get(CSRF_HEADER_NAME, "")
     if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
         return _browser_compatible_guard_refusal("message", "Forbidden: invalid csrf token")
+
+    origin_instance = (request.headers.get("X-Avibe-Origin-Instance") or "").strip()
+    origin_principal = (request.headers.get("X-Avibe-Origin-Principal") or "").strip()
+    if origin_instance or origin_principal:
+        # Optional work-origin check: requests without these headers (old tabs,
+        # older Apps, CLI, local/LAN) are never required to send them. When a
+        # page sends them, refuse a mismatch against this home and signed-in reader.
+        payload = getattr(g, "remote_session_payload", None)
+        expected_mark = _remote_document_home_mark()
+        expected_principal = _remote_author_id(payload.get("sub")) if isinstance(payload, dict) else None
+        if (
+            not origin_instance
+            or not origin_principal
+            or not expected_mark
+            or not expected_principal
+            or not hmac.compare_digest(origin_instance, expected_mark)
+            or not hmac.compare_digest(origin_principal, expected_principal)
+        ):
+            return jsonify({"ok": False, "error": "origin_mismatch", "code": "origin_mismatch"}), 409
 
     return None
 
@@ -12958,6 +12978,9 @@ def api_session():
                 # browser is ``local``; a LAN setup host is not remote either,
                 # but it is not the machine owner and writes no local author.
                 "author_id": "local" if _is_direct_loopback_connection() else None,
+                # Every session answer that lets this caller chat carries the home's mark:
+                # loopback, LAN owner, and declared trusted proxies alike.
+                "home_mark": home_mark.LOCAL_HOME_MARK,
             }
         )
     else:
@@ -13023,6 +13046,15 @@ def api_session():
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
                         "instance_id": config.remote_access.vibe_cloud.instance_id,
+                        **(
+                            {"home_mark": resolved_home_mark}
+                            if (
+                                resolved_home_mark := home_mark.home_mark_for_instance_id(
+                                    config.remote_access.vibe_cloud.instance_id
+                                )
+                            )
+                            else {}
+                        ),
                         "authorization_policy": resolution.policy,
                         # Exactly the signed exp of the cookie this request
                         # carried: this route is auth-exempt and never renews
@@ -23864,6 +23896,48 @@ def _ui_static_file_response(
     )
 
 
+def _remote_document_home_mark() -> str | None:
+    """Fixed-label home digest embedded in served remote SPA HTML (early veto only).
+
+    Local loopback requests return ``None`` so ``127.0.0.1`` index serving stays
+    byte-for-byte unchanged, and LAN setup hosts never receive a ``local`` mark.
+    """
+    config = _load_remote_access_config()
+    if config is None or not _is_remote_access_request(config):
+        return None
+    return home_mark.home_mark_for_instance_id(config.remote_access.vibe_cloud.instance_id)
+
+
+def _serve_index_document(index_resolved: Path) -> Response:
+    mark = _remote_document_home_mark()
+    if not mark:
+        return _ui_static_file_response(
+            index_resolved,
+            content_type="text/html",
+            cache_control="no-store, private",
+            allowed_sidecar_root=None,
+        )
+    raw = home_mark.inject_home_mark_meta(index_resolved.read_bytes(), mark)
+    headers: dict[str, str] = {
+        "Cache-Control": "no-store, private",
+        "Vary": "Accept-Encoding",
+    }
+    body = raw
+    if (
+        len(raw) >= ui_static_compression.STATIC_COMPRESSIBLE_MIN_BYTES
+        and ui_static_compression.parse_accept_encoding(request.headers.get("accept-encoding")).get("gzip", 0.0) > 0.0
+    ):
+        body = gzip.compress(raw, compresslevel=ui_static_compression.GZIP_COMPRESS_LEVEL)
+        headers["Content-Encoding"] = "gzip"
+    headers["Content-Length"] = str(len(body))
+    return Response(
+        body if request.method == "GET" else b"",
+        status=200,
+        headers=headers,
+        mimetype="text/html",
+    )
+
+
 def _mark_workbench_document(response: Response) -> Response:
     # Stamp the actual index response, not merely its request. If middleware
     # substitutes another document before send, it cannot inherit admission.
@@ -23927,18 +24001,19 @@ def serve_static(path):
 
         mime_type, _ = mimetypes.guess_type(str(resolved_path))
         if is_index_document:
-            cache_control = "no-store, private"
             ui_asset_archive.record_served_build(ui_dist)
-        elif is_current_asset or is_archived_asset:
-            cache_control = "public, max-age=31536000, immutable"
+            response = _serve_index_document(resolved_path)
         else:
-            cache_control = "public, max-age=3600"
-        response = _ui_static_file_response(
-            resolved_path,
-            content_type=mime_type or "application/octet-stream",
-            cache_control=cache_control,
-            allowed_sidecar_root=allowed_sidecar_root,
-        )
+            if is_current_asset or is_archived_asset:
+                cache_control = "public, max-age=31536000, immutable"
+            else:
+                cache_control = "public, max-age=3600"
+            response = _ui_static_file_response(
+                resolved_path,
+                content_type=mime_type or "application/octet-stream",
+                cache_control=cache_control,
+                allowed_sidecar_root=allowed_sidecar_root,
+            )
         if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and is_index_document:
             return _mark_workbench_document(response)
         return response
@@ -23957,12 +24032,7 @@ def serve_static(path):
                 )
             ui_asset_archive.record_served_build(ui_dist)
             index_resolved = index_path.resolve()
-            response = _ui_static_file_response(
-                index_resolved,
-                content_type='text/html',
-                cache_control='no-store, private',
-                allowed_sidecar_root=None,
-            )
+            response = _serve_index_document(index_resolved)
             if (device_channel_release.SHIPS_V1 and not _is_show_page_response_path('/' + path) and path != 'assets' and not path.startswith('assets/')
                     and index_resolved == ui_dist_resolved / 'index.html'):
                 return _mark_workbench_document(response)
