@@ -9960,6 +9960,8 @@
       "availableDetail": "更新后 Avibe 会重新启动，对话和设置都会保留。",
       "availableInstanceDetail": "更新时 {{name}} 会重新启动，通常一两分钟，正在进行的工作可能中断。",
       "availableAppDetail": "更新时这台电脑上的 Avibe 会重新启动，{{name}} 不受影响。",
+      "layerAvailableDatabase_one": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停半分钟左右，正在进行的工作可能中断。",
+      "layerAvailableDatabase_other": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停半分钟左右，正在进行的工作可能中断。",
       "layerAvailableDetail_one": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。",
       "layerAvailableDetail_other": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。",
       "layerTouches": "{{detail}}这次改到了{{what}}，更新前会先备份数据库。",
@@ -10074,7 +10076,8 @@
     },
     "layerTouch": {
       "vault": "保险库",
-      "signIn": "登录"
+      "signIn": "登录",
+      "database": "数据库"
     },
     "setting": {
       "prereleases": "接收预览版",

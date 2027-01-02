@@ -28,6 +28,7 @@ from tests.test_program_layer_loader import Key
 
 BASE = "gh-v3.3.0rc11"
 STAMP = "VERIFIED_PREDECESSOR_EPOCH: int | None = {}\n"
+ADDS = 'MIGRATION_COMPATIBILITY = "additive"\n'
 METADATA = "Metadata-Version: 2.4\nName: avibe-os\nVersion: {}\nRequires-Python: <3.16,>=3.10\nRequires-Dist: fastapi==0.140.0\nRequires-Dist: lxml==7.0.0\n\nReadme\n"
 PAGE = "/".join(("ui", "src", "lib", "vaultPasskeys"))  # Only a name here: no page is read.
 MERGED = "2026-12-31T10:00:00Z"
@@ -64,7 +65,8 @@ def master(tmp_path, monkeypatch):
         "pyproject.toml": '[project]\nrequires-python = ">=3.10"\ndependencies = ["fastapi"]\n',
         "desktop/program-layer/roots.json": json.dumps({"schema_version": 1, "roots": [root.entry()]}),
         "main.py": "SERVICE = 1\n", "vibe/__init__.py": "WHO = 'layer'\n", "core/__init__.py": "", "skills/a/SKILL.md": "a",
-        "storage/compatibility.py": STAMP.format(None),
+        "storage/compatibility.py": STAMP.format(None), "storage/alembic/versions/0001_a.py": ADDS, "storage/models.py": "ONE = 1\n",
+        "core/program_layer.py": 'TOUCHES = ("vault", "sign-in", "database")\n',
     })
     git("tag", BASE)
 
@@ -136,7 +138,12 @@ def test_only_a_newer_commit_with_a_green_full_run_and_no_stop(master):
         {"desktop/runtime-sources.json": "{ }"},
         {"scripts/show_runtime_source_pin.json": "{ }"},
         {"pyproject.toml": '[project]\nrequires-python = ">=3.10"\ndependencies = ["fastapi", "new"]\n'},
-        {"storage/alembic/versions/0002_x.py": 'MIGRATION_COMPATIBILITY = "additive"\n'},
+        {"storage/alembic/versions/0002_x.py": 'MIGRATION_COMPATIBILITY = "breaking"\n'},
+        {"storage/alembic/versions/0002_x.py": "MIGRATION_COMPATIBILITY = str('additive')\n"},
+        {"storage/alembic/versions/0002_x.py": ADDS, "storage/alembic/versions/0001_a.py": ADDS + "# again\n"},
+        {"storage/alembic/versions/0002_x.py": ADDS, "storage/device_pool_erase.py": "1"},
+        {"storage/alembic/versions/0002_x.py": ADDS, "core/lines.py": "SQL = 'CREATE TABLE more (n)'\n"},
+        {"storage/alembic/versions/0002_x.py": ADDS, "storage/compatibility.py": "SUPPORTED_EPOCHS = {1, 2}\n"},
         {"storage/compatibility.py": "SUPPORTED_EPOCHS = {1, 2}\n"},
         {"storage/migrations.py": "def run(db):\n    db.execute('CREATE TABLE late (a)')\n"},
         {"storage/migrations.py": 'def mend(db):\n    db.execute("""\n        UPDATE messages\n        SET type = 1""")\n'},
@@ -170,6 +177,49 @@ def test_a_store_may_change_around_the_statements_that_shape_it(master):
     refused(master, master.merge(**{"storage/pool.py": later.replace("(a)", "(a, b)")}), "no released app can carry")
     # What came and went again since the app was sealed never reached a computer.
     assert master.admit(master.merge(**{"storage/pool.py": later})).over == {"3.3.0rc11": 2}
+
+
+def test_a_database_that_only_gains_something_travels_and_is_named(master):
+    sha = master.merge(**{"storage/alembic/versions/0002_x.py": ADDS, "storage/models.py": "ONE = 1\nTWO = 2\n"})
+    plan = master.admit(master.merge(**{"core/a.py": "1"}))
+    assert (plan.over, plan.touched, plan.consents) == ({"3.3.0rc11": 1}, {"database": 2}, [])
+    assert publisher.touches(["storage/alembic/versions/0002_x.py", "storage/models.py"]) == []  # Its merge needs no mark.
+    master.git("tag", "-f", "gh-v3.3.0rc12", sha)  # Once an app carries it, the next layer changes nothing there.
+    assert master.admit(master.merge(**{"core/a.py": "2"})).touched == {}
+
+
+def test_an_app_that_does_not_know_the_kind_is_offered_no_change_of_its_database(master):
+    master.merge(**{"core/program_layer.py": 'TOUCHES = ("vault", "sign-in")\n'})
+    master.git("tag", "-f", BASE)
+    refused(master, master.merge(**{"storage/alembic/versions/0002_x.py": ADDS}), "no released app can carry")
+
+
+@pytest.mark.parametrize(
+    ("statement", "lost"),
+    [
+        ("CREATE TABLE more (a)", []), ("ALTER TABLE lines ADD COLUMN more TEXT", []), ("DROP INDEX by_n", []),
+        ("UPDATE alembic_version SET version_num = '0002'", []),
+        ("DROP TABLE lines", ["column lines.n", "table lines"]), ("ALTER TABLE lines DROP COLUMN old", ["column lines.old"]),
+        ("DROP TRIGGER t", ["trigger t"]), ("PRAGMA user_version = 2", ["version 0"]),
+        ("UPDATE state_meta SET value_json = '4'", ["state_meta 3"]),
+    ],
+)
+def test_the_check_tells_what_a_database_gained_from_what_it_lost(tmp_path, statement, lost):
+    from scripts.program_layer_check import App, gone
+
+    path = tmp_path / ".avibe/state/vibe.sqlite"
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as database:
+        database.executescript(
+            "CREATE TABLE lines (n INTEGER, old TEXT); CREATE INDEX by_n ON lines (n);"
+            "CREATE TRIGGER t AFTER INSERT ON lines BEGIN SELECT 1; END; CREATE TABLE alembic_version (version_num);"
+            "INSERT INTO alembic_version VALUES ('0001'); CREATE TABLE state_meta (key, value_json);"
+            "INSERT INTO state_meta VALUES ('compatibility_epoch', '3');"
+        )
+        (before,) = App.shape(SimpleNamespace(home=tmp_path)).values()
+        database.executescript(statement)
+    (after,) = App.shape(SimpleNamespace(home=tmp_path)).values()
+    assert before != after and set(lost) <= set(gone(before, after)) and bool(lost) == bool(gone(before, after))
 
 
 @pytest.mark.parametrize("path", ["storage/alembic/env.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py"])

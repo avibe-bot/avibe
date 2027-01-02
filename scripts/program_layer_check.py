@@ -220,12 +220,32 @@ class App:
                 continue
             with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as database:
                 shapes[path] = set(database.execute("select type, name, coalesce(sql, '') from sqlite_master"))
+                for table in [name for kind, name, _sql in shapes[path] if kind == "table"]:
+                    columns = database.execute("select * from pragma_table_info(?)", (table,))
+                    shapes[path] |= {("column", f"{table}.{name}", repr(rest)) for _place, name, *rest in columns}
                 shapes[path] |= {("version", str(number), "") for number, in database.execute("pragma user_version")}
                 for table, what in (("alembic_version", "version_num"), ("state_meta", "value_json")):
                     if any(name == table for kind, name, _sql in shapes[path] if kind == "table"):
                         where = " where key = 'compatibility_epoch'" if table == "state_meta" else ""
                         shapes[path] |= {(table, str(stamp), "") for stamp, in database.execute(f"select {what} from {table}{where}")}
         return shapes
+
+    def proves_additive(self, layer: Path, work: Path) -> None:
+        """Every migration the layer brings only adds: proven by its own policy, which knows literal operations and no rewritten row."""
+
+        there = {path.name for path in (self.site / "storage/alembic/versions").glob("*.py")}
+        with zipfile.ZipFile(layer) as source:
+            source.extractall(work, [name for name in source.namelist() if name.startswith(("storage/", "core/", "config/", "vibe/")) and name.endswith(".py")])
+        new = sorted(path for path in (work / "storage/alembic/versions").glob("*.py") if path.name not in there)
+        said = run(
+            self.python, "-I", "-B", "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); from storage.migration_policy import classify_migration\n"
+            "for path in sys.argv[2:]: found = classify_migration(path); print(found.permitted, path.rsplit('/', 1)[-1], found.reason or '')",
+            work, *new,
+        ).splitlines()
+        print("\n".join(said), flush=True)
+        if not new or len(said) != len(new) or any(line.split(" ", 1)[0] != "additive" for line in said):
+            raise SystemExit("a migration of this layer is not proven to add only")
 
     def leaves_by_itself(self) -> None:
         """Withdrawn, with nobody pressing anything: it reads its index once a minute."""
@@ -244,7 +264,7 @@ class App:
             raise SystemExit(f"the history says {last}")
 
     def answers(self) -> None:
-        """One Turn of Vibey through the Model Hub, with a source that lives in this process."""
+        """A source for the Model Hub that lives in this process, and the first Turn through it."""
 
         def helpers() -> bool:
             rows = self.ask("GET", "/api/dependencies?id=avault&id=model-hub-engine")["deps"]
@@ -252,13 +272,33 @@ class App:
 
         self.until("the Model Hub is installed", helpers, 240)
         self.until("the Model Hub answers", lambda: "sources" in self.ask("GET", "/api/models/sources"), 180)
-        source = Source(self.root)
-        source.done.set()  # No tool call: the first request is answered with the final text.
-        source.configure(self.ask)
+        self.source = Source(self.root)
+        self.source.done.set()  # No tool call: the first request is answered with the final text.
+        self.source.configure(self.ask)
         self.vibe("agent", "create", "layer-check", "--backend", "vibey", "--model", MODEL)
-        started = json.loads(self.vibe("agent", "run", "--agent", "layer-check", "--cwd", str(self.home), "--message-file", "-", input=source.marker))
+        self.turn()
+
+    def turn(self) -> None:
+        """One Turn of Vibey through the Model Hub, by the program that runs."""
+
+        self.until("the Model Hub answers", lambda: "sources" in self.ask("GET", "/api/models/sources"), 180)
+        started = json.loads(self.vibe("agent", "run", "--agent", "layer-check", "--cwd", str(self.home), "--message-file", "-", input=self.source.marker))
         identity = started["run"]["id"]
         self.until("an Agent answered", lambda: json.loads(self.vibe("runs", "show", identity))["run"]["status"] == "succeeded")
+
+
+def gone(before: set[tuple[str, ...]], after: set[tuple[str, ...]]) -> list[str]:
+    """What an older program would miss in a database that was only meant to gain something.
+
+    The text of a table changes when it gains a column, and its columns are
+    compared one by one. An index that is no longer there costs time and no row.
+    """
+
+    tables = {name for kind, name, _sql in after if kind == "table"}
+    return sorted(
+        f"{kind} {name}" for kind, name, _sql in before - after
+        if kind not in ("index", "alembic_version") and not (kind == "table" and name in tables)
+    )
 
 
 def main() -> int:
@@ -274,6 +314,9 @@ def main() -> int:
     app = App(args.work.resolve(), plan, args.base_wheel.resolve(), args.sealed_loader)
     app.offer(args.layer)
     try:
+        gains = "database" in plan["touched"]
+        if gains:
+            app.proves_additive(args.layer, args.work / "brought")
         app.vibe("start", "--no-open-browser")
         app.runs(app.sealed_version)
         app.until("the layer is offered", app.offered, 240)
@@ -281,9 +324,13 @@ def main() -> int:
         app.use()
         after = app.shape(before)
         for path, shape in before.items():
-            if changed := shape ^ after.get(path, set()):
+            found = after.get(path, set())
+            if gains:
+                if lost := gone(shape, found):
+                    raise SystemExit(f"{path.name} lost what an older program needs: {lost}")
+            elif changed := shape ^ found:
                 raise SystemExit(f"the layer changes the form of {path.name}: {sorted(name for _type, name, _sql in changed)}")
-        print(f"{', '.join(path.name for path in before)} keep their form: {'yes' if before else 'none was found'}", flush=True)
+        print(f"{', '.join(path.name for path in before)} {'only gained' if gains else 'keep their form'}: {'yes' if before else 'none was found'}", flush=True)
         if not before:
             raise SystemExit("there is no database to look at")
         page = app.ask("GET", "/").decode()
@@ -295,6 +342,8 @@ def main() -> int:
         app.answers()
         app.vibe("desktop", "program", "--back")
         app.runs(app.sealed_version)
+        if gains:
+            app.turn()  # The older program works with the newer database, and does not only open it.
         app.leaves_by_itself()
     except BaseException:
         for log in sorted((app.home / ".avibe" / "logs").glob("*")):

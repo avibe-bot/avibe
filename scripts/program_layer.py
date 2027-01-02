@@ -80,6 +80,11 @@ _PROGRAM = ("vibe/", "core/", "config/", "modules/", "storage/", "ui/src/", "mai
 #: statement; the epochs (`_STAMPED`) by which an older program accepts or refuses it; and, in the whole
 #: program, every statement of this form.
 _DATABASE = ("storage/alembic/versions", "storage/models.py", "storage/device_pool_erase.py")
+_MIGRATIONS = "storage/alembic/versions/"
+_CLIENT = "core/program_layer.py"
+#: Named in a layer's list when it brings a migration. Found by comparing commits, so it is not in `KINDS`:
+#: no merge needs a mark for it, and no layer that touches anything installs itself.
+DATABASE = "database"
 _SHAPES = r"(create|alter|drop)[[:space:]]+((virtual|unique)[[:space:]]+)*(table|index|trigger|view)"
 _SHAPES_RE = re.compile(_SHAPES.replace("[[:space:]]", r"\s"), re.IGNORECASE)
 #: These run the migrations and mend old rows at a start. Going back brings the program back and not
@@ -231,13 +236,52 @@ def shapes_database(revision: str, *, repo: Path) -> tuple[bytes, frozenset[str]
     return migrations, frozenset(statements)
 
 
+def _constant(source: bytes | None, name: str) -> Any:
+    """The literal a module gives this name at its top, or None."""
+
+    for node in ast.parse(source or b"").body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if any(isinstance(target, ast.Name) and target.id == name for target in targets):
+            try:
+                return ast.literal_eval(node.value)
+            except ValueError:
+                return None
+    return None
+
+
+def database_fits(tag: str, source_sha: str, *, repo: Path) -> bool:
+    """Whether the app sealed at `tag` can go on using the database after this commit's program has run.
+
+    Its form is the same, or it only gained something: new migrations beside
+    untouched old ones, each declared additive, and the models that go with
+    them. An older program opens such a database (storage/compatibility.py).
+    The declaration is proven by `check`, with the program's own policy and a
+    real database, there and back. The sealed app must know the kind: only then
+    does it say what the change touches, and refuse it without a copy.
+    """
+
+    (before, statements), (after, later) = (shapes_database(revision, repo=repo) for revision in (tag, source_sha))
+    if statements != later:
+        return False
+    if before == after:
+        return True
+    words = _git("diff", "--name-status", "--no-renames", "-z", tag, source_sha, "--", *_DATABASE, repo=repo).decode().split("\0")
+    changed = dict(zip(words[1::2], words[::2]))
+    migrations = [path for path in changed if path.startswith(_MIGRATIONS)]
+    return (
+        bool(migrations)
+        and set(changed) - set(migrations) <= {"storage/models.py"}
+        and all(changed[path] == "A" and _constant(_at(source_sha, path, repo=repo), "MIGRATION_COMPATIBILITY") == "additive" for path in migrations)
+        and DATABASE in (_constant(_at(tag, _CLIENT, repo=repo), "TOUCHES") or ())
+    )
+
+
 def carries_over(tag: str, source_sha: str, merges: Sequence[Merge], *, repo: Path) -> bool:
     """Whether a layer of this commit may lie over the app sealed at `tag`.
 
     The app must know the root key and hold the same packages, tools and Python.
-    What gives the database its form must be the same in both: whoever goes back
-    then finds the database as he left it. And no merge may have changed the
-    app's shell and the program together.
+    Whoever goes back must be able to use the database he finds. And no merge
+    may have changed the app's shell and the program together.
     """
 
     roots = _at(tag, _ROOTS, repo=repo)
@@ -247,7 +291,7 @@ def carries_over(tag: str, source_sha: str, merges: Sequence[Merge], *, repo: Pa
         return False
     if _dependencies(_at(tag, "pyproject.toml", repo=repo) or b"") != _dependencies(_at(source_sha, "pyproject.toml", repo=repo) or b""):
         return False
-    if shapes_database(tag, repo=repo) != shapes_database(source_sha, repo=repo):
+    if not database_fits(tag, source_sha, repo=repo):
         return False
     return not any(
         any(path.startswith(_SHELL) for path in merge.files) and any(path.startswith(_PROGRAM) for path in merge.files)
@@ -306,7 +350,7 @@ def admit(source_sha: str, *, api: Any, index: Mapping[str, Any], repo: Path = R
     sealed = place - len(merges)
     touched: dict[str, int] = {}
     for merge in merges:
-        for kind in touches(merge.files):
+        for kind in (*touches(merge.files), *([DATABASE] if any(path.startswith(_MIGRATIONS) for path in merge.files) else [])):
             touched.setdefault(kind, merge.place)
     consents = []
     for merge in merges:

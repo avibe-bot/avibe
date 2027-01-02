@@ -1013,6 +1013,26 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     )).toBeTruthy();
     cleanup();
 
+    // A change of the database stops Avibe for longer, and says so.
+    const database = withProgramLayer(
+      relay(),
+      layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database'], changes: 4 } }),
+      '3.3.0rc11',
+      view({ layerOffered: true }),
+    );
+    for (const [language, words] of [
+      ['zh', '比现在多 4 处改动，已经下载好。更新时 Avibe 停半分钟左右，正在进行的工作可能中断。这次改到了数据库，更新前会先备份数据库。'],
+      ['en', '4 changes since the version you have, already downloaded. Avibe stops for about half a minute, and running work may be interrupted. It changes the database. The database is backed up first.'],
+    ] as const) {
+      await i18n.changeLanguage(language);
+      render(<I18nextProvider i18n={i18n}>
+        <UpdatePanel model={database} actions={{ update: { run: () => {} } }} />
+      </I18nextProvider>);
+      expect(screen.getByText(words)).toBeTruthy();
+      cleanup();
+    }
+    await i18n.changeLanguage('zh');
+
     // Running a layer with nothing newer shows up to date and no footer buttons.
     const runningCurrent = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301' }),
