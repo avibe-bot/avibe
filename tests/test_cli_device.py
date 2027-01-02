@@ -674,7 +674,8 @@ def test_people_names_who_has_connected_and_what_wakes_a_quiet_phone(monkeypatch
     assert "next" not in fresh and "next" not in body
     assert quiet["next"] == never["next"] and "Opening the Avibe App on it once" in quiet["next"]
     _code, empty, _ = run(monkeypatch, capsys, "vibe device health people", FakeService(health_people={"people": []}))
-    assert empty["people"] == [] and "vibe device health connect" in empty["next"]
+    assert empty["people"] == [] and empty["next"] == (
+        "Nobody has connected Health here. Each person connects their own; for the user: `vibe device health connect`.")
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -703,8 +704,8 @@ def test_a_refresh_by_name_is_decided_once(monkeypatch, capsys):
     (PersonError("health_person_ambiguous", candidates=[ANNA, {**ANNA, "id": "hp_b"}]),
      "hp_a (anna), hp_b (anna). Ask the user whom they mean", {"candidates": [ANNA, {**ANNA, "id": "hp_b"}]}),
     (PersonError("health_person_not_found"), "`vibe device health people` names who has", {}),
-    (PersonError("health_refresh_self_only", person=ANNA), "for anna, it last came 2026-11-01T06:47", {"person": ANNA}),
-    (PersonError("health_refresh_self_only", person={**ANNA, "last_contact_at": None}), "nothing has come yet",
+    (PersonError("health_refresh_self_only", person=ANNA), "anna's iPhone last reached Avibe at 2026-11-01T06:47", {"person": ANNA}),
+    (PersonError("health_refresh_self_only", person={**ANNA, "last_contact_at": None}), "anna's iPhone has not reached Avibe yet",
      {"person": {**ANNA, "last_contact_at": None}}),
     (PersonError("health_read_forbidden"), "may only view here", {}),
 ])
