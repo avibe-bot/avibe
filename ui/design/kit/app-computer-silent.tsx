@@ -4,6 +4,7 @@
 // computer, the scan stands in Retry's place, and the scanner; and the question before the App forgets
 // a computer. Static: no effects, tokens from ui/src/index.css only.
 import { CameraOff, WifiOff, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
@@ -94,16 +95,19 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
  *  list: the shipped ConfirmDialog with draft words. */
 export function ForgetComputerQuestion({ instance }: { instance: string }) {
   const t = useDraft();
+  const { language } = useTranslation().i18n;
   return (
     <ConfirmDialog
       open
       onOpenChange={noop}
       destructive
       title={t('忘记这台电脑？', 'Forget this computer?')}
-      description={t(
-        `之后要再打开「${instance}」，这台手机需要重新扫描电脑上的二维码，或作为新设备等待确认。`,
-        `To open ${instance} again, this phone will need to scan the code on that computer, or wait to be confirmed as a new device.`,
-      )}
+      description={language.startsWith('en')
+        ? `To open ${instance} again, this phone will need to scan the code on that computer, or wait to be confirmed as a new device.`
+        // Each phrase stays whole when the sentence breaks.
+        : [`之后要再打开「${instance}」，`, '这台手机需要', '重新扫描电脑上的二维码，', '或作为新设备等待确认。'].map((phrase) => (
+          <span key={phrase} className="inline-block">{phrase}</span>
+        ))}
       confirmLabel={t('忘记', 'Forget')}
       onConfirm={noop}
     />

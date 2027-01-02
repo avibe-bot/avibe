@@ -79,7 +79,7 @@ const list = (over: 'hold' | 'ask') => () => (
           onAdd={noop}
         />
       </SheetPanel>
-      {over === 'hold' && <GestureNote icon={<Hand className="size-3.5" />} zh="长按这一行" en="Touch and hold the row" className="right-8 top-[13.75rem]" />}
+      {over === 'hold' && <GestureNote icon={<Hand className="size-3.5" />} zh="长按一行" en="Touch and hold a row" className="right-14 top-[20.75rem]" />}
     </Underneath>
     {over === 'ask' && <ForgetComputerQuestion instance={NAME} />}
   </SheetLanguage>
