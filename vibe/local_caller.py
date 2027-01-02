@@ -155,9 +155,13 @@ def _is_connector(line: list[psutil.Process]) -> bool:
 def agent_at_terminal() -> bool:
     """Whether this very program, run at a terminal, descends from an Agent, or from the terminal of the pages, which opens from afar too.
 
-    Only Avibe's own App or service manager can speak for a detached program. A shared login cannot: he may have started Avibe
-    from that very terminal on a Mac. Linux without a directly managed service unit and Windows have no such mark either.
-    Losing the session leader (on Windows, the direct parent) leaves nobody to vouch for the terminal: raise CallerGone.
+    A lost session leader raises CallerGone. For detached programs with no other marks:
+    On macOS a shared terminal is not evidence. A same-user program launched separately by the system or as its own job
+    has its own responsible process and goes unrecognised. The responsible process for Avibe's login autostart is unverified.
+    On Linux only a recorded process started directly by systemd in a service unit supplies a mark. Avibe's own launchers
+    do not do this today, so only a lost session leader catches a detached program there.
+    Windows checks only for a lost direct parent. A program with a live parent passes as a person. If a shortcut or other
+    launcher exits without waiting, the command asks for a new terminal window.
     """
     return _terminal_descent(pages_are_local=False)
 
@@ -323,36 +327,33 @@ def _kept_at_terminal(pid: int, numbers: dict[Path, int | None]) -> bool:
     """A keeper specific to Avibe, not just the same terminal, editor or SSH login. Never count the CLI itself as a root."""
     from vibe.runtime import recorded_pid_matches
 
-    if sys.platform == 'darwin':
-        keeper = _responsible(pid)
-        if keeper is None:
-            return False
-        for path, root in numbers.items():
-            if not root or _responsible(root) != keeper or not recorded_pid_matches(path, root, require_readable=True):
-                continue
-            if keeper in (1, root):  # launchd or a job responsible for itself
-                return True
-            try:
-                if psutil.Process(keeper).exe().endswith('.app/Contents/MacOS/avibe-desktop'):
-                    return True
-            except (psutil.Error, OSError):
-                pass  # No evidence of an Avibe-specific keeper.
-    elif sys.platform == 'linux':
-        unit = _unit(pid)
-        if unit is None:
-            return False
-        for path, root in numbers.items():
-            if not root or _unit(root) != unit or not recorded_pid_matches(path, root, require_readable=True):
-                continue
-            try:
+    keeper = _responsible(pid) if sys.platform == 'darwin' else None
+    unit = _unit(pid) if sys.platform == 'linux' else None
+    if keeper is None and unit is None:
+        return False
+    for path, root in numbers.items():
+        if not root:
+            continue
+        try:
+            if keeper is not None:
+                if _responsible(root) != keeper:
+                    continue
+                if keeper != root and not psutil.Process(keeper).exe().endswith('.app/Contents/MacOS/avibe-desktop'):
+                    continue
+            else:
+                if _unit(root) != unit:
+                    continue
                 service = psutil.Process(root)
                 manager = service.parent()
                 # An orphan adopted by systemd can have the same parent. Only the process
                 # the manager actually started has its own number in SYSTEMD_EXEC_PID.
-                if manager and manager.name() == 'systemd' and service.environ().get('SYSTEMD_EXEC_PID') == str(root):
-                    return True
-            except (psutil.Error, OSError, ValueError):
-                pass
+                if not manager or manager.name() != 'systemd' or service.environ().get('SYSTEMD_EXEC_PID') != str(root):
+                    continue
+            # Only a keeper specific to Avibe warrants a look under the record lock.
+            if recorded_pid_matches(path, root):
+                return True
+        except (psutil.Error, OSError, ValueError, OverflowError):
+            continue  # A busy record or a root that went away tells us nothing about this login.
     return False
 
 

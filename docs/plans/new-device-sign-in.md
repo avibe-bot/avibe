@@ -86,10 +86,15 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
   answer with. An Agent never answers, at this computer neither; nothing that comes through the tunnel is the computer.
 - **Ways in**: the card on a confirmed device, the same card at the computer, `vibe remote allow` in its terminal, and his
   passkey (Part 3).
-  A detached program still held by Avibe's App or service manager is not taken for the person. A lost terminal session leader
-  (on Windows, a lost direct parent) means asking again in a new window. A persistent tmux or screen pane has its own leader.
-  This is a fence, not proof of presence. A shared login is not Avibe's: a manual start from a Mac terminal, Linux without a
-  directly managed service unit, and Windows have no separate keeper the command can rely on. Login and rebind keep their own rules.
+  A detached program still held by Avibe's App is not taken for the person. A lost terminal session leader means asking again
+  in a new window. A persistent tmux or screen pane has its own leader. Login and rebind keep their own rules.
+  This is a fence, not proof of presence. For detached programs with no other marks:
+  - On macOS a shared terminal is not evidence. A same-user program launched separately by the system or as its own job
+    has its own responsible process and goes unrecognised. The responsible process for Avibe's login autostart is unverified.
+  - On Linux only a recorded process started directly by systemd in a service unit supplies a mark. Avibe's own launchers
+    do not do this today, so only a lost session leader catches a detached program there.
+  - Windows checks only for a lost direct parent. A program with a live parent passes as a person. If a shortcut or other
+    launcher exits without waiting, the command asks for a new terminal window.
 - **A yes** holds for that browser and that account, for an hour until it is used: the device signs in once more through
   the ordinary door. A no wins, also when it comes later; then the device is signed out.
 - **What ends a yes**: signed out by itself, from elsewhere or by the mail's link; 400 days without a visit. A sign-in

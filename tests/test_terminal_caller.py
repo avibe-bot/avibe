@@ -76,7 +76,8 @@ def test_sharing_the_app_that_started_avibe_is_not_descent(monkeypatch, chain, s
 @POSIX
 @pytest.mark.parametrize('keeper, leader, pages, ours', [
     ('app', 'self', False, True), ('app', 'shell', True, True), ('app', 'separate', False, True),
-    ('launchd', 'self', True, True), ('root', 'self', False, True), ('terminal', 'self', False, False),
+    ('launchd', 'self', True, False), ('root', 'self', False, True), ('terminal', 'self', False, False),
+    ('gone', 'self', False, False),
     ('unavailable', 'self', False, False), ('different', 'shell', False, False), ('reused', 'self', False, False),
 ])
 def test_mac_detached_terminal(monkeypatch, keeper, leader, pages, ours):
@@ -90,8 +91,60 @@ def test_mac_detached_terminal(monkeypatch, keeper, leader, pages, ours):
          os.getpid() if leader == 'self' else shell, root, pages=pages, keeper=responsible, verified=keeper != 'reused')
     if keeper == 'different':
         monkeypatch.setattr(caller, '_responsible', lambda pid: app.pid if pid == root.pid else terminal.pid)
+    elif keeper == 'gone':
+        monkeypatch.setattr(caller, '_responsible', lambda pid: 72)  # No such process in the table.
     assert caller.agent_at_terminal() is ours
     assert not caller.an_agent_runs_this()
+
+
+@POSIX
+@pytest.mark.parametrize('fault', ['locked', 'damaged', 'zombie', 'exited'])
+def test_shared_terminal_never_needs_the_service_record(monkeypatch, fault):
+    """The numeric PID is readable; only the separate identity check would fail during a restart."""
+    import fcntl
+    from unittest.mock import Mock
+
+    matches = Mock(wraps=runtime.recorded_pid_matches)
+    terminal = process(70, 'Terminal', exe='/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal')
+    shell = process(80, 'zsh', terminal)
+    root = process(60, 'service', status=psutil.STATUS_ZOMBIE if fault == 'zombie' else psutil.STATUS_RUNNING)
+    tree(monkeypatch, 'darwin', [shell, terminal], shell, root, keeper=terminal)
+    monkeypatch.setattr(runtime, 'recorded_pid_matches', matches)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: 'original')
+    path = paths.get_runtime_pid_path()
+    runtime._write_runtime_pid(path, root.pid)
+    with path.with_suffix('.pid.lock').open('a') as lock:
+        if fault == 'locked':
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif fault == 'damaged':
+            path.with_suffix('.pid.json').write_text('{')
+        elif fault == 'zombie':
+            monkeypatch.setattr(runtime, 'process_start_token', lambda pid: None)
+        else:
+            def responsible(pid):
+                if pid == root.pid:
+                    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: None)
+                return terminal.pid
+            monkeypatch.setattr(caller, '_responsible', responsible)
+        assert not caller.agent_at_terminal()
+        matches.assert_not_called()
+
+
+@POSIX
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_an_unverifiable_keeper_is_no_evidence(monkeypatch, platform):
+    from storage.lock import MigrationLockTimeout
+
+    manager = process(1, 'systemd')
+    root = process(60, 'service', manager, env={'SYSTEMD_EXEC_PID': '60'})
+    tree(monkeypatch, platform, [], os.getpid(), root, keeper=root)
+    monkeypatch.setattr(caller, '_unit', lambda pid: '/system.slice/example.service')
+
+    def locked(*args, **kwargs):
+        raise MigrationLockTimeout('busy')
+
+    monkeypatch.setattr(runtime, 'recorded_pid_matches', locked)
+    assert not caller.agent_at_terminal()
 
 
 @POSIX
@@ -241,7 +294,7 @@ def test_windows_foreground_launchers_keep_a_live_parent(tmp_path, shell, entry,
 @pytest.mark.parametrize('source', ['pages', 'tool', 'task'])
 @pytest.mark.parametrize('keeper, expected', [('none', 'unknown'), pytest.param('root', 'program', marks=POSIX)])
 def test_real_child_without_its_launcher(tmp_path, source, keeper, expected):
-    """Lose the direct parent or session leader, or start a separate session still kept with the recorded root."""
+    """Real child and launcher exit; the POSIX keeper is stubbed as absent or the recorded root itself."""
     env = dict(probe_env(tmp_path), WAIT_FOR_EXIT='1', KEEPER=keeper, SERVICE=str(os.getpid()))
     if source == 'tool':
         env[AVIBE_SESSION_ID_ENV] = 'ses_test'
