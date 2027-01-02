@@ -197,9 +197,10 @@ def issuer(config, monkeypatch):
         peer.now, peer.word, peer.status, peer.body, peer.rtt = second, word, status, body, rtt
         return remote.sync_authorization_revision_once(monitor=peer.monitor)
 
-    def spawn(*_):
+    def spawn(*_, publish, **kwargs):
         peer.pids.add(72)
         remote._pid_path().write_text('72')
+        publish(72, None)
         return 72
 
     peer.poll = poll
