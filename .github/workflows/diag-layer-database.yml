@@ -1,0 +1,30 @@
+name: diag layer with a migration
+on: {push: {branches: [diag/layer-database]}}
+permissions: {contents: read, actions: read}
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: feat/layer-additive-database, path: src, fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: '3.12'}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with: {version: '0.13.7', enable-cache: false}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          mkdir -p "$RUNNER_TEMP/p/base" "$RUNNER_TEMP/p/wheel"
+          gh release download gh-v3.3.1rc10 -R avibe-bot/avibe -D "$RUNNER_TEMP/p/base" -p 'avibe_os-*.whl'
+          gh run download 53311262299 -R avibe-bot/avibe -n trial-3.3.1rc11-primary -D "$RUNNER_TEMP/p/wheel"
+          find "$RUNNER_TEMP/p" -name '*.whl' -exec sha256sum {} +
+          python make.py "$RUNNER_TEMP/p"
+      - run: |
+          sudo apt-get -qq install -y btrfs-progs >/dev/null; truncate -s 48G "$RUNNER_TEMP/disk.img"; mkfs.btrfs -q "$RUNNER_TEMP/disk.img"; mkdir "$RUNNER_TEMP/disk"
+          sudo mount -o loop "$RUNNER_TEMP/disk.img" "$RUNNER_TEMP/disk"; sudo chown "$USER" "$RUNNER_TEMP/disk"
+      - run: |
+          mkdir "$RUNNER_TEMP/sealed"; git -C src archive gh-v3.3.1rc10 desktop/program-layer | tar -x -C "$RUNNER_TEMP/sealed"; cd src; git log --oneline -1
+          python -I scripts/program_layer_check.py --plan "$RUNNER_TEMP/p/plan.json" --layer "$RUNNER_TEMP/p/layer.zip" --base-wheel "$RUNNER_TEMP/p/patched/"*.whl \
+            --sealed-loader "$RUNNER_TEMP/sealed/desktop/program-layer" --work "$RUNNER_TEMP/disk/check"
