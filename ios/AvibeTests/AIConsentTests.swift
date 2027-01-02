@@ -1,3 +1,4 @@
+import ActivityKit
 import Foundation
 import UserNotifications
 import XCTest
@@ -1616,7 +1617,7 @@ final class AIConsentTests: XCTestCase {
 
     private func makeConsentAppModel(
         discovery: StubAIServiceDiscovery,
-        healthAPI: StubHealthAccountAPI = StubHealthAccountAPI(),
+        healthAPI: StubHealthAccountAPI? = nil,
         healthSync: HealthSyncCoordinator? = nil,
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
@@ -1624,6 +1625,7 @@ final class AIConsentTests: XCTestCase {
         includeSharedInstance: Bool = false,
         onGranted: @escaping @MainActor (String, String) async -> Void = { _, _ in }
     ) async throws -> AppModel {
+        let healthAPI = healthAPI ?? StubHealthAccountAPI()
         let sharedJSON = includeSharedInstance
             ? """
                         ,
