@@ -207,6 +207,8 @@ export function usePendingSends(
     return sending.length === 0 ? EMPTY_STRING_SET : new Set(sending.map((entry) => entry.message.id));
   }, [shown]);
 
+  const sendingSpoken = useMemo(() => shown.some((entry) => !entry.answered && entry.message.metadata?.input === 'voice'), [shown]);
+
   return {
     /** The transcript as rendered: the live rows, then the sends still pending there. */
     rows,
@@ -220,6 +222,8 @@ export function usePendingSends(
     pendingIds,
     /** Those of them the server has not answered yet: they alone are drawn as sending. */
     sendingIds,
+    /** A spoken message of this chat is among them. */
+    sendingSpoken,
     add,
     answer,
     settle,

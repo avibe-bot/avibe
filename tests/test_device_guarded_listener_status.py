@@ -205,6 +205,7 @@ async def test_unstaged_waiting_home_reports_channel_zero_and_no_health_ack(
             version = version_resp.json()
             assert version['device_channel'] == 0
             assert version['hint'] == {
+                'key': 'device.storageWaiting',
                 'en': 'Restart Avibe once to use phone features.',
                 'zh': '重启一次 Avibe，手机功能就能用了。',
             }

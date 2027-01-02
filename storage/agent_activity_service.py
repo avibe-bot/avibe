@@ -58,6 +58,7 @@ from core.tool_activity import (
     object_value,
     project_response_summary,
 )
+from storage import archive_reads
 from storage import agent_events_service, context_visibility, messages_service, tool_activity_service
 from storage.agent_session_rows import is_bot_session, may_be_bot_session
 from storage.db import try_read_index
@@ -1452,6 +1453,7 @@ def _build_groups(items: list[dict[str, Any]], *, include_rows: bool) -> list[di
     return groups
 
 
+@archive_reads.session
 def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None) -> dict[str, Any]:
     """Summary of every activity group in the recent window: one entry per turn
     that produced ≥1 activity row, without the (potentially large) row text."""
@@ -1476,6 +1478,7 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
     return {"groups": groups}
 
 
+@archive_reads.session
 def private_steps(conn, session_id, context, turn_ids):
     """A marked partner's tool text belongs to the room owner, live and on expand.
 
@@ -1498,6 +1501,7 @@ def private_steps(conn, session_id, context, turn_ids):
     return conn.scalar(select(t.id).where(t.id.in_(ids), t.session_id == session_id, predicate).limit(1)) is not None
 
 
+@archive_reads.session
 def get_turn_group(
     conn,
     *,

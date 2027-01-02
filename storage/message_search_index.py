@@ -206,6 +206,10 @@ def _has_table(conn: Connection, name: str) -> bool:
 
 def _prepare_match_expression(conn: Connection, query: str) -> str | None:
     """Validate FTS5 readiness and build a safe trigram MATCH expression, or None."""
+    # The optional FTS ledger is hot-only. It cannot exclude a cold match.
+    from storage.session_archive import pointers
+    if pointers(conn.connection.driver_connection):
+        return None
     if len(query) < 3 or "\x00" in query or not _available(conn):
         return None
     if not _has_table(conn, "message_search_fts"):

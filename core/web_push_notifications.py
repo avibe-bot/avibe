@@ -1955,10 +1955,10 @@ def push_first_letter(text, letter, pending) -> None:
     threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
 
 
-def push_new_device(title, body, device, pending) -> bool | None:
-    """A device signed in for the first time: to the owner alone, and in no chat. A tap opens the list of devices."""
+def push_new_device(title, body, device, pending, *, but: str | None = None) -> bool | None:
+    """A device signed in for the first time: to the owner alone, and in no chat. A tap opens the list of devices. ``but``: not to this one."""
     payload = dict(title=title, body=body, tag=f"new-device:{device}", url="/settings/remote-access", session_id=WORKSPACE_NOTICE_SESSION_ID)
-    return _send_to_enabled_subscriptions(payload, pending)
+    return _send_to_enabled_subscriptions(payload, pending, but=but)
 
 
 def push_folder_alert(text, pending):
@@ -1968,7 +1968,7 @@ def push_folder_alert(text, pending):
 
 
 def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None, *, delay: float | None = None,
-                                   before_him: bool = True) -> bool | None:
+                                   before_him: bool = True, but: str | None = None) -> bool | None:
     """``before_him``: one that stands before somebody waits for him first. A message that moved has had that wait."""
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS if delay is None else delay)
     deadline = time.monotonic() + _ON_SCREEN_DELAY
@@ -1978,7 +1978,7 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None,
     if delay:
         time.sleep(delay)
 
-    attempt = _new_delivery_attempt(payload)
+    attempt = _new_delivery_attempt(payload) | ({"but": but} if but else {})
     try:
         _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unread)
     except Exception as exc:
@@ -2234,6 +2234,8 @@ def _try_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unr
                             continue
                         if not device:
                             _record_workspace_skip(attempt, "workspace_device_unlinked")
+                            continue
+                        if device == attempt.get("but"):
                             continue
                         linked_devices[endpoint] = device
                     seen_endpoints.add(endpoint)

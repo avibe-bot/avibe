@@ -1,5 +1,6 @@
 // What the Devices views decide from their data, kept apart from the markup so the containers can
 // ask the same questions (does this need a confirmation?) before they open one.
+import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
@@ -80,7 +81,12 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
     }
+    case 'passkeyCounts': {
+      const name = vaultPasskeyPlaceName(event.name, t);
+      return name ? t('devices.guard.activity.passkeyCounts', { name }) : t('devices.guard.activity.passkeyCountsPlain');
+    }
     case 'letIn':
+      if (event.passkey) return t('devices.guard.activity.letInPasskey', { device: device ?? t('devices.kindName.other') });
       return event.actor
         ? t('devices.guard.activity.letInBy', { device: device ?? t('devices.kindName.other'), actor: event.actor })
         : t('devices.guard.activity.letIn', { device: device ?? t('devices.kindName.other') });
@@ -153,6 +159,7 @@ export const recordYes = (t: TFunction, record: DeviceRecord): string | null => 
   const { yes } = record;
   if (!yes) return null;
   if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device ?? t('devices.kindName.other') });
+  if (yes.by === 'passkey') return t('devices.guard.yesBy.passkey');
   return t(yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
 };
 

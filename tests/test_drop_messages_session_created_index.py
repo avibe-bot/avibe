@@ -70,9 +70,13 @@ def test_drop_session_created_is_additive_and_round_trips(tmp_path: Path) -> Non
             assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(target,)]
             assert _schema(db) == (parent if target == _PARENT else after)
             if step == 0:
-                assert migrations._compatible_schema_problem(db) is None
                 db.execute(_INSERT, ("m2", "ses-1", "2027-01-02T00:00:00Z", "2027-01-02T00:00:00Z"))
             assert db.execute("SELECT id FROM messages ORDER BY created_at, id").fetchall() == [("m1",), ("m2",)] if step > 0 or target == _REVISION else [("m1",)]
+
+    # Asked at the head: on the way there a later revision's tables are still missing.
+    command.upgrade(cfg, "head")
+    with closing(sqlite3.connect(path)) as db:
+        assert migrations._compatible_schema_problem(db) is None
 
 
 def test_surviving_session_created_id_index_seeks_before_and_after_analyze(tmp_path: Path) -> None:

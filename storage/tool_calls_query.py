@@ -132,9 +132,12 @@ def sql_trace_owned(response_id, content, metadata, context_seq, trace_metadata)
     }, []))
 
 
+# Only the private Recall views may hydrate archived tool data. The functions
+# are registered on their connection, not exposed as archive query endpoints.
 TOOL_CALL_FUNCTIONS = (
     ("tool_projection_capable", 1, lambda value: capability(value) is not None),
     ("tool_response_steps", 3, sql_response_steps),
     ("tool_trace_owned", 5, sql_trace_owned),
     ("tool_result_payload", 4, hydrate_tool_result_from_blob),
 )
+TOOL_PROJECTION_NAMES = frozenset(name for name, _, _ in TOOL_CALL_FUNCTIONS)

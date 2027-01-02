@@ -222,7 +222,7 @@ class MessageHandler(BaseHandler):
             if (
                 durable_ingress_enabled
                 and not durable_delivery_owned
-                and self._is_duplicate_human_delivery(context)
+                and await asyncio.to_thread(self._is_duplicate_human_delivery, context)
             ):
                 return None
 
@@ -963,8 +963,11 @@ class MessageHandler(BaseHandler):
             if context.on_inbound_result is not None:
                 from core.vibe_agents import AgentUnavailableError
                 from modules.agents.model_hub import ModelSupplyRefusal
+                from storage.session_archive import ArchiveUnavailable
 
-                retryable = not isinstance(e, (AgentUnavailableError, ModelSupplyRefusal, _EmptyDelivery))
+                retryable = not isinstance(
+                    e, (AgentUnavailableError, ModelSupplyRefusal, _EmptyDelivery, ArchiveUnavailable)
+                )
             logger.error(f"Error processing user message: {e}", exc_info=True)
             # Clean up reaction on any exception
             try:
@@ -1023,6 +1026,7 @@ class MessageHandler(BaseHandler):
 
         from core.vibe_agents import AgentUnavailableError
         from modules.agents.model_hub import ModelSupplyRefusal
+        from storage.session_archive import ArchiveUnavailable
 
         if isinstance(error, AgentUnavailableError) and error.reason in {"disabled", "missing"}:
             agent = error.agent_name
@@ -1043,7 +1047,15 @@ class MessageHandler(BaseHandler):
                 cause=error,
             )
             return
-        if isinstance(error, ModelSupplyRefusal):
+        if isinstance(error, ArchiveUnavailable):
+            from vibe.archive_copy import archive_unavailable_human_message
+
+            error_text = archive_unavailable_human_message(
+                self._get_lang(),
+                affected_session_ids=error.affected_session_ids,
+                session_id=error.session_id,
+            )
+        elif isinstance(error, ModelSupplyRefusal):
             error_text = f"❌ {error}"
         else:
             detail = str(error)
@@ -1249,6 +1261,7 @@ class MessageHandler(BaseHandler):
             InputSender,
             admit_input,
         )
+        from core.runtime_work import land_step
         from core.session_turns import DeliveryRequest
         from storage import message_deliveries, message_quotes, messages_service
         from storage.agent_session_rows import reserve_write_lock
@@ -1260,8 +1273,6 @@ class MessageHandler(BaseHandler):
         display_text = message_deliveries.human_text(display_text)
         dispatch_text = message_deliveries.human_text(dispatch_text)
         author_name, channel = await self._input_names(context)
-        scope_id = None
-        request = None
 
         async def discard_unowned() -> None:
             if attachment_lease is not None:
@@ -1269,13 +1280,14 @@ class MessageHandler(BaseHandler):
             elif downloaded_attachment_paths:
                 await finish_attachment_cleanup(lambda: self._cleanup_unowned_attachment_paths(downloaded_attachment_paths))
 
-        duplicate_delivery_id = None
-        try:
-            prepared = await prepare_im_files(processed_files, attachment_lease)
+        def reserve(prepared, admission_context):
+            duplicate_delivery_id = request = None
             with get_cached_sqlite_engine().begin() as conn:
                 from core.message_mirror import _scope_id_for_session
+                from storage.archive_writes import rehydrate
 
                 reserve_write_lock(conn)
+                rehydrate(conn, session_id, reserved=True)
                 scope_id = _scope_id_for_session(conn, session_id)
                 platform = str(context.platform or "")
                 native_message_id = str(context.message_id or "").strip()
@@ -1394,12 +1406,22 @@ class MessageHandler(BaseHandler):
                         ),
                         message_kind=envelope.message_kind,
                     )
+            return duplicate_delivery_id, request
+
+        try:
+            prepared = await prepare_im_files(processed_files, attachment_lease)
+            # A cancelled waiter cannot stop SQLite. Land the whole transaction
+            # before deciding who owns the files, even during shutdown.
+            step, cancelled = await land_step(asyncio.to_thread(reserve, prepared, admission_context))
+            duplicate_delivery_id, request = step.result()
         except (Exception, asyncio.CancelledError):
             await discard_unowned()
             raise
 
         if duplicate_delivery_id is not None:
             await discard_unowned()
+            if cancelled:
+                raise asyncio.CancelledError
             if duplicate_delivery_id:
                 payload = dict(context.platform_specific or {})
                 payload["delivery_id"] = duplicate_delivery_id
@@ -1413,6 +1435,8 @@ class MessageHandler(BaseHandler):
         context.resolve_inbound(received=True)
         if attachment_lease is not None:
             await finish_attachment_cleanup(attachment_lease.release)
+        if cancelled:
+            raise asyncio.CancelledError
         result = await manager.deliver(request, context=context)
         await self._report_im_admission(context, result, session_id)
         return True
@@ -1501,6 +1525,8 @@ class MessageHandler(BaseHandler):
     def _is_duplicate_human_delivery(self, context: MessageContext) -> bool:
         """Reject a retried native event before pre-admission side effects."""
 
+        from storage.session_archive import ArchiveUnavailable
+
         if self._native_human_event_processed(context):
             return True
         platform = str(context.platform or "").strip()
@@ -1518,8 +1544,9 @@ class MessageHandler(BaseHandler):
             with get_cached_sqlite_engine().connect() as conn:
                 if platform != "avibe":
                     _, native_id = bot_im_identity(context)
-                    bot_key = message_deliveries.native_dedupe_key("avibe", native_id)
-                    if bot_key and message_deliveries.get_delivery_by_dedupe(conn, bot_key):
+                    if native_id and message_deliveries.get_delivery_by_native_identity(
+                        conn, platform='avibe', native_message_id=native_id, scope_id=None,
+                    ):
                         return True
                 if messages_service.native_message_exists(
                     conn,
@@ -1537,6 +1564,8 @@ class MessageHandler(BaseHandler):
                     )
                     is not None
                 )
+        except ArchiveUnavailable:
+            raise
         except Exception:
             logger.exception(
                 "Could not preflight native Message dedupe for %s:%s",

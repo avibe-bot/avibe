@@ -7,7 +7,7 @@ def _localized_hint(key: str | None) -> dict[str, str] | None:
         return None
     from vibe.i18n import t
 
-    return {lang: t(key, lang) for lang in ('en', 'zh')}
+    return {'key': key, **{lang: t(key, lang) for lang in ('en', 'zh')}}
 
 
 def restart_hint() -> dict[str, str] | None:

@@ -7,7 +7,7 @@ import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiCont
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
   AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
-  DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameRefusal, RetiredName,
+  DeviceStorageState, DirectState, HealthData, PasskeyWay, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameRefusal, RetiredName,
   SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
 
@@ -74,7 +74,7 @@ export function recordFromWire(raw: unknown): DeviceRecord | undefined {
     ip: text(row.ip),
     seen: row.via === 'direct' || row.via === 'tunnel' ? row.via : undefined,
     ...(row.recorded === false ? { recorded: false as const } : {}),
-    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' ? { yes: { by: yes.by } } : {}),
+    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' || yes.by === 'passkey' ? { yes: { by: yes.by } } : {}),
   };
 }
 
@@ -197,6 +197,12 @@ function deviceStorageFromWire(raw: unknown): DeviceStorageState | undefined {
   const next = typeof storage.next === 'string' && storage.next.trim().length > 0
     ? storage.next.trim()
     : undefined;
+  const key = state === 'waiting' && typeof storage.key === 'string' && storage.key.trim().length > 0
+    ? storage.key.trim()
+    : undefined;
+  if (state === 'waiting') {
+    return { state, ...(next ? { next } : {}), ...(key ? { key } : {}) };
+  }
   return next ? { state, next } : { state };
 }
 
@@ -295,6 +301,15 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   };
 }
 
+/** `/api/devices/passkeys`: how the owner's passkey stands. Null where there is no such way. */
+export function passkeyFromWire(body: Record<string, unknown>): PasskeyWay | null {
+  const state = (['none', 'counts', 'stopped', 'moved'] as const).find((each) => each === body.state);
+  return state ? {
+    state, keeper: text(body.keeper), stopped: text(body.stopped),
+    madeAt: typeof body.made_at === 'number' ? new Date(body.made_at * 1000).toISOString() : undefined,
+  } : null;
+}
+
 /** One entry of `/api/devices/activity`, with the device's name looked up where it is still known. */
 export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undefined) => string | null): DeviceActivity | null {
   const row = record(raw);
@@ -315,9 +330,12 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
     case 'guardOn':
     case 'guardOff': {
       const actor = text(row.actor_device_id);
+      if (row.kind === 'letIn' && actor === 'passkey') return { ...base, event: { kind: 'letIn', passkey: true } };
       if (row.kind === 'keptOut' && actor === 'link') return { ...base, event: { kind: 'keptOut', link: true } };
       return { ...base, event: { kind: row.kind, actor: actor ? nameOf(actor) : null } };
     }
+    case 'passkeyCounts':
+      return { ...base, event: { kind: 'passkeyCounts', name: text(row.name) ?? null } };
     case 'signedOut': {
       const actor = text(row.actor_device_id);
       if (actor === 'link') return { ...base, event: { kind: 'signedOut', link: true } };

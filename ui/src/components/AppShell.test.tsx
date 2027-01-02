@@ -98,6 +98,12 @@ const makeI18n = () => {
     language: 'en',
     // The Web UI's instance holds only the language it loaded (src/i18n/app.ts).
     options: { resources: { en: {} } },
+    getResource: (lng: string, _ns: string, key: string) => {
+      if (key !== 'errors.restart_to_link_phone_linked') return undefined;
+      if (lng === 'zh') return '<restart>重启一次 Avibe</restart>，手机功能就能用了。';
+      if (lng === 'en') return '<restart>Restart Avibe once</restart> to use phone features.';
+      return undefined;
+    },
     loadLanguages: vi.fn(async () => undefined),
     changeLanguage: vi.fn(async (code: string) => {
       instance.language = code;
@@ -574,6 +580,88 @@ describe('AppShell macOS login session notice', () => {
         unmount();
       }
     } finally {
+      setDeviceChannelRestartHint(null);
+      await i18n.changeLanguage('en');
+    }
+  });
+
+  it('links the restart phrase to Settings > Service only for device.storageWaiting and instance owners', async () => {
+    const waitingHint = {
+      key: 'device.storageWaiting',
+      en: 'Restart Avibe once to use phone features.',
+      zh: '重启一次 Avibe，手机功能就能用了。',
+    };
+    const lowSpaceHint = {
+      key: 'device.storageLowSpace',
+      en: 'Not enough disk space for phone features. Free up space, then restart Avibe once.',
+      zh: '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。',
+    };
+    const legacyWaitingHint = {
+      en: 'Restart Avibe once to use phone features.',
+      zh: '重启一次 Avibe，手机功能就能用了。',
+    };
+
+    try {
+      // Owner + device.storageWaiting -> link in both languages.
+      for (const [lang, label, full] of [
+        ['zh-CN', '重启一次 Avibe', waitingHint.zh],
+        ['en-US', 'Restart Avibe once', waitingHint.en],
+      ] as const) {
+        await i18n.changeLanguage(lang);
+        setDeviceChannelRestartHint(waitingHint);
+        const { unmount } = render(
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/" element={<div>workbench</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        );
+        const alert = await screen.findByRole('alert');
+        expect(alert.textContent).toBe(full);
+        const link = screen.getByRole('link', { name: label });
+        expect(link.getAttribute('href')).toBe('/settings/service#service-runtime');
+        unmount();
+      }
+
+      // Low space and older service (no key) stay plain text with no link.
+      await i18n.changeLanguage('zh-CN');
+      for (const hint of [lowSpaceHint, legacyWaitingHint]) {
+        setDeviceChannelRestartHint(hint);
+        const { unmount } = render(
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/" element={<div>workbench</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        );
+        const alert = await screen.findByRole('alert');
+        expect(alert.textContent).toBe(hint.zh);
+        expect(alert.querySelector('a')).toBeNull();
+        unmount();
+      }
+
+      // Non-owner sees plain text with no link even for device.storageWaiting.
+      instanceAuth.capabilities.is_instance_owner = false;
+      setDeviceChannelRestartHint(waitingHint);
+      const { unmount: unmountMember } = render(
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/" element={<div>workbench</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      const memberAlert = await screen.findByRole('alert');
+      expect(memberAlert.textContent).toBe(waitingHint.zh);
+      expect(memberAlert.querySelector('a')).toBeNull();
+      unmountMember();
+    } finally {
+      instanceAuth.capabilities.is_instance_owner = true;
       setDeviceChannelRestartHint(null);
       await i18n.changeLanguage('en');
     }

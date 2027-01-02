@@ -344,38 +344,43 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       }
     }
 
-    // A4 renders do in #message, why with a single mailto link in #hint, and hostile path verbatim on #origin.
+    // A4 renders do (with a single mailto link, no CLI command) in #message, why in #hint, and hostile path verbatim on #origin.
     const host = document.createElement('div');
     const card = mountBootstrapCard(host, '/logo.png');
     const hostilePath = '/Users/<mail>{{support}}</mail>/$&$1/vibe.sqlite';
-    applyBootstrapCardView(
-      card,
-      projectBootstrapCard(
-        status({
-          phase: 'failed',
-          origin: LOOPBACK_ORIGIN,
-          notice: { code: 'registry_recovery_files_present', path: hostilePath },
-          retryable: true,
-        }),
-        enCatalog,
-        { supportEmail: SUPPORT_EMAIL },
-      ),
-      enCatalog,
-    );
-    expect(card.messageEl.querySelectorAll('a')).toHaveLength(0);
-    expect(card.hintEl.hidden).toBe(false);
-    const links = card.hintEl.querySelectorAll('a');
-    expect(links).toHaveLength(1);
-    expect(links[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
-    expect(links[0]?.textContent).toBe(SUPPORT_EMAIL);
-    expect(card.originRowEl.hidden).toBe(false);
-    expect(card.originEl.textContent).toBe(hostilePath);
-    expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
+    for (const catalog of [enCatalog, zhCatalog]) {
+      applyBootstrapCardView(
+        card,
+        projectBootstrapCard(
+          status({
+            phase: 'failed',
+            origin: LOOPBACK_ORIGIN,
+            notice: { code: 'registry_recovery_files_present', path: hostilePath },
+            retryable: true,
+          }),
+          catalog,
+          { supportEmail: SUPPORT_EMAIL },
+        ),
+        catalog,
+      );
+      const links = card.messageEl.querySelectorAll('a.desktop-bootstrap__mail');
+      expect(links).toHaveLength(1);
+      expect(links[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
+      expect(links[0]?.textContent).toBe(SUPPORT_EMAIL);
+      expect(card.messageEl.querySelectorAll('span.desktop-bootstrap__command')).toHaveLength(0);
+      expect(card.messageEl.textContent).not.toContain('vibe status');
+      expect(card.hintEl.hidden).toBe(false);
+      expect(card.hintEl.querySelectorAll('a')).toHaveLength(0);
+      expect(card.hintEl.querySelectorAll('span.desktop-bootstrap__command')).toHaveLength(0);
+      expect(card.hintEl.textContent).not.toContain('vibe status');
+      expect(card.originRowEl.hidden).toBe(false);
+      expect(card.originEl.textContent).toBe(hostilePath);
+      expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
+    }
 
-    // Inline commands (`vibe status` in A4, A6, A7, device_recovery_failed) sit inside a nowrap element with an ordinary ASCII space.
+    // Inline commands (`vibe status` in A6, A7, device_recovery_failed) sit inside a nowrap element with an ordinary ASCII space.
     for (const catalog of [zhCatalog, enCatalog]) {
       for (const notice of [
-        { code: 'registry_recovery_files_present', path: '/Users/alex/.avibe/state/vibe.sqlite' },
         { code: 'registry_phase_unknown' },
         { code: 'partial_cut_record_conflict' },
         { code: 'device_recovery_failed' },

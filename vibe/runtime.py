@@ -1574,25 +1574,26 @@ def _service_entry_arg_from_argv(args: list[str]) -> str | None:
     return None
 
 
-def _command_looks_like_service_entry(
-    command: str | None,
-    *,
-    cwd: str | None = None,
-    include_scope_wrapper: bool = True,
-) -> bool:
+def _service_entry_path(command: str | None, *, include_scope_wrapper: bool = True) -> Path | None:
     if not command:
-        return False
+        return None
     try:
         args = shlex.split(command, posix=(os.name != "nt"))
     except ValueError:
-        return False
+        return None
     if not include_scope_wrapper and _systemd_scope_target_argv(args) is not None:
-        return False
-    current_main = _safe_resolve_path(get_service_main_path())
+        return None
     entry_arg = _service_entry_arg_from_argv(args)
-    if not entry_arg:
-        return False
-    path = Path(entry_arg)
+    return Path(entry_arg) if entry_arg else None
+
+
+def _command_looks_like_service_entry(command: str | None, *, cwd: str | None = None) -> bool:
+    path = _service_entry_path(command)
+    return path is not None and _matches_service_entry(path, cwd)
+
+
+def _matches_service_entry(path: Path, cwd: str | None) -> bool:
+    current_main = _safe_resolve_path(get_service_main_path())
     if not path.is_absolute():
         # Never substitute the inspector's working directory for an unreadable one.
         if not cwd or not Path(cwd).is_absolute() or (cwd_path := _safe_resolve_path(cwd)) is None:
@@ -1860,6 +1861,12 @@ def service_processes(*, include_unverified: bool = False) -> list[dict]:
         pid = info.get("pid")
         if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
             continue
+        # Both stop and start walk the whole table. Reject impossible commands
+        # from the collected fields before probing the OS or resolving files.
+        command = _process_command_from_info(proc)
+        path = _service_entry_path(command, include_scope_wrapper=False)
+        if path is None:
+            continue
         try:
             alive = pid_alive(pid)
         except Exception as exc:
@@ -1868,12 +1875,7 @@ def service_processes(*, include_unverified: bool = False) -> list[dict]:
         if not alive:
             continue
         session_leader = _process_is_service_session_leader(pid)
-        command = _process_command_from_info(proc)
-        if not _command_looks_like_service_entry(
-            command,
-            cwd=_process_cwd(proc),
-            include_scope_wrapper=False,
-        ):
+        if not _matches_service_entry(path, None if path.is_absolute() else _process_cwd(proc)):
             continue
         lock_owner = service_lock_held_by(pid)
         home_match = _process_home_matches_current(proc)

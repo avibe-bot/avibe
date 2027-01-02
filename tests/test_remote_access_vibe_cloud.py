@@ -4219,9 +4219,7 @@ def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, 
 
     with monkeypatch.context() as m:
         m.setattr(subprocess, "Popen", sleeper)
-        remote_access._spawn_connector(
-            config, 'http2', ['cloudflared', '-c', 'import time; time.sleep(60)'], publish=lambda *_: None,
-        )
+        remote_access._spawn_connector(config, "http2", ["cloudflared", "-c", "import time; time.sleep(60)"])
     with children[0] as process:
         waiter = threading.Thread(target=process.wait)
         waiter.start()

@@ -252,4 +252,57 @@ describe('DevicesPage scale & render isolation', () => {
     expect(keyAfter).not.toBe('');
     expect(keyBefore).not.toBe(keyAfter);
   });
+
+  it('hides the unbound kept-name line once the clock crosses releaseAt even when server payloads are unchanged', async () => {
+    const startMs = Date.UTC(2026, 11, 11, 12, 0, 0);
+    vi.setSystemTime(startMs);
+    const releaseAt = new Date(startMs + 60_000).toISOString();
+    vi.spyOn(devicesApi, 'devices').mockImplementation(() =>
+      Promise.resolve({
+        devices: [],
+        unlinkedHealth: [],
+        signedOut: [],
+        bulk: null,
+        deviceClearAction: null,
+        unbind: { state: 'unbound', host, releaseAt },
+      }),
+    );
+    vi.spyOn(devicesApi, 'status').mockImplementation(() =>
+      Promise.resolve({ ok: true, enabled: false, paired: false, running: false, public_url: null } as never),
+    );
+    vi.spyOn(devicesApi, 'activity').mockImplementation(() => Promise.resolve({ items: [], nextCursor: null }));
+
+    const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}>
+        <MemoryRouter initialEntries={['/settings/remote-access']}>
+          <Routes>
+            <Route path="/settings/remote-access" element={<DevicesPage />} />
+          </Routes>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/max-app\.avibe\.bot/)).toBeTruthy();
+
+    // Advance 30s (still before releaseAt): banner stays and DevicesPageView skips re-rendering.
+    counters.viewRenders = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(counters.viewRenders).toBe(0);
+    expect(screen.getByText(/max-app\.avibe\.bot/)).toBeTruthy();
+
+    // Advance 45s more (past releaseAt): timeDisplayKey flips and the kept-name line disappears.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45_000);
+    });
+    expect(counters.viewRenders).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/max-app\.avibe\.bot/)).toBeNull();
+  });
 });
