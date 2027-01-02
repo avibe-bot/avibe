@@ -449,28 +449,11 @@ def test_he_takes_it_away(install, monkeypatch, his):  # noqa: F811
     assert post(laptop, "/auth/new-device/passkey", {"answer": key.touched(asked)}).get_json() == {"state": "late"} and stands(laptop)["state"] == "waiting"
 
 
-def test_the_press_that_turns_it_on_asks_once(install, monkeypatch, his):  # noqa: F811
-    turn(his, False)
-    assert "touch" not in turn(his), "a page that cannot make one does not use it up"
-    turn(his, False)
-    assert turn(his, touch=True)["touch"] is True
-    turn(his, False)
-    assert "touch" not in turn(his, touch=True) and read(his) == {"state": "none"}, "skipped: the row offers it, nobody asks again"
+def test_off_and_on_keeps_it_and_he_reads_that_it_is_there(install, monkeypatch, his):  # noqa: F811
     makes(his, new_key())
     turn(his, False)
-    assert "touch" not in turn(his, touch=True) and read(his)["state"] == "counts", "off and on keeps it, and he reads that it is there"
-    assert put_guard(his, True, touch="yes").status_code == put_guard(his, True, more=True).status_code == 400
-
-
-def test_nobody_in_from_afar_reads_no_offer_and_uses_none_up(install, monkeypatch, his, here):  # noqa: F811
-    """The page draws no lines after the switch then. The row has the button, and the next press asks."""
-    turn(his, False)
-    sign_out(his, "sign-out-others")
-    assert his.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(his, ORIGIN), json={}).status_code == 200
-    assert put_guard(here(), True, base=HERE, touch=True).get_json() == {"guard": {"on": True, "can_change": True}, "known": 0}
-    put_guard(here(), False, base=HERE)
-    sign_in(monkeypatch, install, his)
-    assert turn(his, touch=True)["touch"] is True
+    turn(his)
+    assert read(his)["state"] == "counts"
 
 
 @pytest.mark.parametrize("how", ["from the list", "all others", "by a late no", "by the mail's link"])
@@ -611,8 +594,6 @@ def test_one_constant_takes_the_whole_way_out(install, monkeypatch, his, here): 
     for who, path, body in ((browser, "", asked), (laptop, "", signed), (laptop, "/ask", {})):
         assert post(who, "/auth/new-device/passkey" + path, body).get_json() == {"state": "none"}
     assert post(his, "/api/devices/passkeys/ask", {"do": "make"}).status_code == 409 and stands(laptop)["state"] == "waiting"
-    turn(his, False)
-    assert "touch" not in turn(his, touch=True)
 
 
 def test_not_for_an_organization(install, monkeypatch, his, here):  # noqa: F811

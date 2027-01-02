@@ -122,8 +122,8 @@ avibe.bot has no part in it.
   overwrites a key whose holder comes again, also where this Avibe did not take the new one. A store lists it as "Confirm new devices" with the
   address, and the row shows where it is kept, as far as the key says so, and the day it was made.
 - **He makes it where he is in**, on a confirmed device of the owner's own, and only while the switch is on: with it off, anybody signed
-  in as him could prepare one. The press that turns the switch on asks for it once in the life of a pairing; he may skip it, and the row
-  under the switch keeps the way. His other confirmed devices are told of a new one. No Agent makes, touches or removes it.
+  in as him could prepare one. The row under the switch
+  is there as long as the switch is on. His other confirmed devices are told of a new one. No Agent makes, touches or removes it.
 - **At the computer itself** the pages stand at 127.0.0.1, where no browser makes a passkey for a name. The browser beside it opens
   `/new-device/passkey#…` at this Avibe's own address, one button, without a sign-in. It can answer only what was asked at the
   computer a moment ago; the question stands behind the `#`, which no server and no log sees.

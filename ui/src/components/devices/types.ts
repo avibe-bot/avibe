@@ -100,11 +100,10 @@ export type DeviceRecord = {
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
 /** The owner's passkey as a way to let a new device in, as the row under the switch shows it. `none` yet; it `counts`; `stopped`
  *  by the sign-out of the device named there, until he touches it again; `moved`: made for an address this Avibe no longer has.
- *  `keeper`: where it is kept, as the Vault's keys say it. `ask`: the switch was turned on a moment ago and asks for one.
- *  `fresh`: it counts since a moment ago, by this page. `failed`: the last try came to nothing. */
+ *  `keeper`: where it is kept, as the Vault's keys say it. `fresh`: it counts since a moment ago, by this page. `failed`: the last try came to nothing. */
 export type PasskeyWay = {
   state: 'none' | 'counts' | 'stopped' | 'moved'; keeper?: string; madeAt?: string; stopped?: string;
-  ask?: boolean; fresh?: boolean; failed?: boolean; busy?: boolean;
+  fresh?: boolean; failed?: boolean; busy?: boolean;
 };
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };

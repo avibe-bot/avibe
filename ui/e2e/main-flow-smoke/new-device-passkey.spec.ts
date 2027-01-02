@@ -91,16 +91,17 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     }
   });
 
-  test('the press that turns the switch on asks for one, and he makes it where he stands', async () => {
+  test('the row is there with the switch, and he makes the key where he stands', async () => {
     owner = await open(paired);
     await owner.goto(`${ORIGIN}/settings/remote-access`);
     await owner.getByRole('switch', { name: guard.title }).click();
-    await expect(owner.locator('[data-guard-passkey-ask]')).toContainText(guard.passkey.ask);
+    await expect(owner.locator('[data-guard-just-on]')).toBeVisible();
+    await expect(row(owner, 'none')).toContainText(guard.passkey.title);
     // Nobody is told of a third way before there is one.
     const before = await knock();
     await expect(before.locator('[data-wait-way]')).toHaveCount(2);
     await before.context().close();
-    await owner.locator('[data-passkey-make]').click();
+    await row(owner, 'none').locator('[data-passkey-make]').click();
     await expect(row(owner, 'counts')).toBeVisible({ timeout: 30_000 });
     expect(owner.url()).toBe(`${ORIGIN}/settings/remote-access`);
     await keep(owner);

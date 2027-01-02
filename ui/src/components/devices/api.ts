@@ -224,11 +224,10 @@ export const devicesApi = {
     if (state === 'yes' || state === 'no' || state === 'expired' || state === 'gone') return state;
     throw new DevicesApiError(200, 'unknown_answer', {});
   },
-  /** How many devices count as confirmed from now, and whether this press asks for his passkey: once, so only a page
-   *  from which it can be made (`asks`) is told to. */
-  setGuard: async (on: boolean, asks = false): Promise<{ known: number; touch: boolean }> => {
-    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on, ...(on && asks ? { touch: true } : {}) }, signal }));
-    return { known: typeof body.known === 'number' ? body.known : 0, touch: body.touch === true };
+  /** Answers how many devices count as confirmed from now. */
+  setGuard: async (on: boolean): Promise<number> => {
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
+    return typeof body.known === 'number' ? body.known : 0;
   },
   /** The owner's passkey for letting in a new device. `askPasskey`: what the browser signs, or at the computer itself where the
    *  browser beside this page is to go for it. `answerPasskey`: whether it counts now. */

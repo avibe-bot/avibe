@@ -1,6 +1,6 @@
 // The owner's passkey as third way for a new device (docs/plans/new-device-sign-in.md, Part 3): 「新设备需要我确认」 is on, none of
 // his devices is with him and he is not at the computer. One key, made on this Avibe's own page and judged by this Avibe.
-//   on-*        the lines after turning the switch on ask for it once
+//   on-*        the lines after turning the switch on, and the row below them
 //   row-*       设置 › 设备, the row under the switch: none yet, the one that counts, taking it away, stopped by signing a device
 //               out, and made for an address this Avibe no longer has
 //   page-*      the page the browser beside the computer opens, at this Avibe's own address: one button
@@ -104,11 +104,10 @@ const designFrames = frames([
   waits('wait-ended-phone', '等待页 · 手机 · 第五次没有通过：这次不能再用', 'ended'),
   { name: 'in-phone', title: '等待页 · 手机 · 通过了：这一页直接变成他的 Avibe', ...PHONE, status: 'shipped', route: '/inbox', fixtures: inside, render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />) },
 
-  // The press that turns the switch on, on a confirmed phone and at the computer.
-  settings('on-ask-phone', '「设备」页 · 手机 · 刚打开开关：问一次，「知道了」就是跳过', 'phone', { state: 'none', ask: true }, JUST_ON),
-  settings('on-ask-desktop', '「设备」页 · 电脑上 · 刚打开开关：同样两行', 'host', { state: 'none', ask: true }, JUST_ON),
-  settings('on-done-phone', '「设备」页 · 手机 · 创建好了：那一行写着它在哪里，开关下面那句话也变了', 'phone', { ...KEPT, madeAt: at(0), fresh: true }, JUST_ON),
-  settings('on-missed-phone', '「设备」页 · 手机 · 中途取消了：一行字，按钮还在', 'phone', { state: 'none', ask: true, failed: true }, JUST_ON),
+  // Just turned on, on a confirmed phone and at the computer.
+  settings('on-none-phone', '「设备」页 · 手机 · 刚打开开关：下面那一行就在', 'phone', { state: 'none' }, JUST_ON),
+  settings('on-none-desktop', '「设备」页 · 电脑上 · 刚打开开关', 'host', { state: 'none' }, JUST_ON),
+  settings('on-done-phone', '「设备」页 · 手机 · 创建好了：那一行写着它在哪里', 'phone', { ...KEPT, madeAt: at(0), fresh: true }, JUST_ON),
 
   // The row under the switch.
   settings('row-none-phone', '那一行 · 手机 · 还没有创建', 'phone', { state: 'none' }),

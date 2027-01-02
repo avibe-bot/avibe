@@ -957,8 +957,6 @@
     "devices.unbind.thatComputer",
     "devices.guard.title",
     "devices.guard.lead",
-    "devices.guard.lastWay",
-    "devices.guard.lastWayPasskey",
     "devices.guard.desktopFirst",
     "devices.guard.justOn_one",
     "devices.guard.justOn_other",

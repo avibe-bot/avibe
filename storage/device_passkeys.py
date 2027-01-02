@@ -13,18 +13,16 @@ import secrets
 from typing import Any, Mapping
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, device_guard, known_devices
 from storage.models import remote_device_passkey_asks as asks
 from storage.models import remote_device_passkeys as keys
 from storage.models import remote_known_devices as known
-from storage.models import state_meta
 from storage.vault_webauthn import (
     WebAuthnRpContext, WebAuthnVerificationError, b64decode, b64encode, challenge_hash, passkey_provider, rp_context_from_origin, verify_assertion,
     verify_registration)
 
-# False takes the whole way out: the row, the question after the switch, the page beside the App and the waiting page. A key that was made stays, unused.
+# False takes the whole way out: the row, the page beside the App and the waiting page. A key that was made stays, unused.
 SHIPS = True
 MOST_WRONG = 5
 ASK_SECONDS = 300  # A store has to be unlocked, a code scanned, a PIN typed.
@@ -32,7 +30,6 @@ MOST_OPEN = 8  # Questions about one matter at a time: a page asks anew every mi
 # What a question in the settings is for. A question of a waiting device stands under that device's key.
 MAKE, TOUCH = "make", "touch"
 HOST = "host"  # Asked at this computer: the browser beside it brings the answer, from this Avibe's own address, where nobody need be signed in.
-_OFFERED = "new_device_passkey_offered"
 _BROKEN = (ValueError, TypeError, AttributeError, KeyError, RecursionError)
 
 
@@ -68,13 +65,6 @@ def standing(conn, binding: str, subject: str, at: WebAuthnRpContext) -> dict[st
     return said if key["stopped"] is None else {**said, "state": "stopped", "stopped": key["stopped"]}
 
 
-def offer(conn, binding: str, subject: str) -> bool:
-    """Whether the press that turns the switch on asks for one: once in the life of a pairing, where there is none."""
-    if _his(conn, binding, subject) is not None:
-        return False
-    return bool(conn.execute(insert(state_meta).values(key=_OFFERED, value_json=json.dumps(binding), updated_at="0").on_conflict_do_nothing()).rowcount)
-
-
 def which(conn, binding: str, subject: str | None) -> str:
     """Which key the browser is to ask for, by its identifier."""
     return text(b64decode(_his(conn, binding, subject)["credential_id"]))
@@ -107,7 +97,6 @@ def remove(conn, binding: str, subject: str) -> None:
 
 
 def retire(conn, binding: str) -> None:
-    conn.execute(state_meta.delete().where(state_meta.c.key == _OFFERED))
     conn.execute(asks.delete().where(asks.c.binding == binding))
     conn.execute(keys.delete().where(keys.c.binding == binding))
 

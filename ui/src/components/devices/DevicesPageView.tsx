@@ -569,10 +569,10 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       {/* Who gets in is said in one place: remote access above, and under it whether a new device needs his yes. */}
-      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} passkey={guard.on && reach.state === 'on' ? passkey : undefined} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} onMakePasskey={actions.onMakePasskey} />}
-      {/* The third way belongs to that gate: there while the gate is on. While the lines after the switch ask for the touch, they are its place. */}
+      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
+      {/* The third way belongs to that gate: there while the gate is on. */}
       {/* Without remote access there is no address to make it at: then only one that is there is shown. */}
-      {guard?.on && passkey && (reach.state === 'on' || passkey.state === 'counts') && !operate && !damaged && !(guard.justOn && passkey.ask) && <PasskeyRow passkey={passkey} onMake={actions.onMakePasskey} onRemove={actions.onRemovePasskey} />}
+      {guard?.on && passkey && (reach.state === 'on' || passkey.state === 'counts') && !operate && !damaged && <PasskeyRow passkey={passkey} onMake={actions.onMakePasskey} onRemove={actions.onRemovePasskey} />}
       <button
         type="button"
         onClick={actions.onOpenConnection}

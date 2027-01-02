@@ -67,20 +67,14 @@ export function RecordFacts({ device, className = '' }: { device: NewDevice; cla
 
 /** 「新设备需要我确认」 in the panel that says how this Avibe is reached, under the address and its switch. Turned
  *  on, the lines under it say what counts as known from now; they stay until he has looked. */
-export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDismiss, onMakePasskey }: {
+export function GuardRow({ guard, desktopFirst = false, onChange, onDismiss }: {
   guard: GuardState;
   desktopFirst?: boolean;
-  /** His passkey as the third way. Where it counts, the computer is no longer the only way left; where
-   *  he is asked for the first time, the lines after the switch ask. */
-  passkey?: PasskeyWay;
   onChange?: (on: boolean) => void;
   onDismiss?: () => void;
-  onMakePasskey?: () => void;
 }) {
   const { t } = useTranslation();
   const title = t('devices.guard.title');
-  const counts = passkey?.state === 'counts';
-  const asked = passkey?.ask ? passkey : null;
   return (
     <div data-guard="" className="border-t border-border">
       <div className="flex items-center gap-3.5 px-5 py-3.5">
@@ -88,7 +82,6 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
         <div className="min-w-0 flex-1">
           <div className="text-[13px] font-medium text-foreground">{title}</div>
           <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.lead')} /></div>
-          <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t(counts ? 'devices.guard.lastWayPasskey' : 'devices.guard.lastWay')} /></div>
           {desktopFirst && <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.desktopFirst')} /></div>}
         </div>
         <ToggleSwitch enabled={guard.on} disabled={guard.busy} onClick={() => onChange?.(!guard.on)} label={title} />
@@ -98,23 +91,10 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
       )}
       {guard.on && guard.justOn && (
         <div data-guard-just-on="" role="status" className="flex flex-col gap-2 border-t border-border bg-mint/[0.05] px-5 py-3 md:flex-row md:items-start md:gap-4">
-          <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] leading-relaxed text-foreground">
+          <div className="min-w-0 flex-1 text-[12px] leading-relaxed text-foreground">
             <p><KeptTail text={t('devices.guard.justOn', { count: guard.justOn.known })} /></p>
-            {/* Asked once, in the answer to the press that turned it on; 「知道了」 leaves it, and the row keeps the way. */}
-            {asked && <p data-guard-passkey-ask=""><KeptTail text={t('devices.guard.passkey.ask')} /></p>}
-            {/* Why one more passkey: a statement of its own, read before the press. */}
-            {asked && <p data-guard-passkey-why=""><KeptTail text={t('devices.guard.passkey.why')} /></p>}
-            {asked?.failed && <p role="alert" className="text-gold-ink">{t('devices.guard.failed')}</p>}
           </div>
-          <div className="flex shrink-0 items-center gap-2 self-start">
-            {asked && (
-              <Button variant="brand" size="xs" aria-disabled={asked.busy} data-passkey-make="" className={RESTING} onClick={() => { if (!asked.busy) onMakePasskey?.(); }}>
-                {asked.busy && <LoaderCircle className="motion-safe:animate-spin" />}
-                {t('devices.guard.passkey.createIt')}
-              </Button>
-            )}
-            <Button variant="secondary" size="xs" onClick={onDismiss}>{t('devices.guard.justOnDismiss')}</Button>
-          </div>
+          <Button variant="secondary" size="xs" className="shrink-0 self-start" onClick={onDismiss}>{t('devices.guard.justOnDismiss')}</Button>
         </div>
       )}
     </div>
@@ -467,11 +447,9 @@ export function PasskeyPage({ host, state, again = false, onMake }: { host: stri
         <div className="mb-5 font-mono text-[12px] text-muted">{host}</div>
         <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
         <h1 ref={said} tabIndex={-1} className="text-xl font-semibold text-foreground outline-none">
-          {t(state === 'done' && again ? 'devices.guard.passkey.page.doneAgain' : over ? over[0] : again ? 'devices.guard.passkey.enableIt' : 'devices.guard.passkey.createIt')}
+          {t(state === 'done' && again ? 'devices.guard.passkey.page.doneAgain' : over ? over[0] : again ? 'devices.guard.passkey.page.enable' : 'devices.guard.passkey.page.create')}
         </h1>
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">
-          {t(state === 'lost' && again ? 'devices.guard.passkey.page.lostLeadAgain' : over ? over[1] : 'devices.guard.passkey.why')}
-        </p>
+        {over && <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(state === 'lost' && again ? 'devices.guard.passkey.page.lostLeadAgain' : over[1])}</p>}
         {state === 'failed' && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>}
         {!over && (
           <Button variant="brand" aria-disabled={state === 'busy'} data-passkey-make="" className={cn('mt-6 w-full', RESTING)} onClick={() => { if (state !== 'busy') onMake?.(); }}>
@@ -485,8 +463,7 @@ export function PasskeyPage({ host, state, again = false, onMake }: { host: stri
 }
 
 /** 「通行密钥」 under the switch for new devices, in the form of 「连接方式」: none yet, the one that counts, one that a
- *  sign-out stopped, or one made for an address this Avibe no longer has. Not drawn while the lines after the switch ask.
- *  Without `onMake` this place cannot ask for it: the button's place says where it can be done. */
+ *  sign-out stopped, or one made for an address this Avibe no longer has. Without `onMake` this place cannot ask for it: the button's place says where it can be done. */
 export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay; onMake?: () => void; onRemove?: () => void }) {
   const { t, i18n } = useTranslation();
   const [removing, setRemoving] = useState(0);

@@ -16,8 +16,8 @@ import type { PasskeyWay } from './types';
 const READ_AGAIN_MS = 5_000;
 
 /** `may`: this viewer turns the switch for new devices; `on`: how it stands; `devices`: which there are, for one that is signed out stops the key.
- *  `asks`: the press that turned it on a moment ago asks for the key. `remote`: this page is not at the computer itself. */
-export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; on: boolean | undefined; devices: string; asks: boolean; remote: boolean }) {
+ *  `remote`: this page is not at the computer itself. */
+export function usePasskey({ may, on, devices, remote }: { may: boolean; on: boolean | undefined; devices: string; remote: boolean }) {
   const { t } = useTranslation();
   const { showToast } = useToast();
   const [stands, setStands] = useState<PasskeyWay | null>(null);
@@ -103,7 +103,6 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
 
   const passkey = useMemo<PasskeyWay | undefined>(() => (wanted && stands ? {
     ...stands, ...(busy ? { busy } : {}), ...(failed && stands.state !== 'counts' ? { failed } : {}), ...(fresh && stands.state === 'counts' ? { fresh } : {}),
-    ...(asks && able && stands.state === 'none' ? { ask: true } : {}),
-  } : undefined), [able, asks, busy, failed, fresh, stands, wanted]);
+  } : undefined), [busy, failed, fresh, stands, wanted]);
   return { passkey, onMakePasskey: able ? make : undefined, onRemovePasskey: remove };
 }

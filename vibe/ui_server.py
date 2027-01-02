@@ -12195,20 +12195,20 @@ def devices_waiting():
 
 @app.route('/api/devices/guard', methods=['PUT'])
 def devices_guard():
-    from storage import device_guard, device_health_registry, device_passkeys as passkeys
+    from storage import device_guard, device_health_registry
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe.remote_allow import remembered
 
     viewer = _device_viewer()
     body = request.json
-    if not isinstance(body, dict) or set(body) not in ({'on'}, {'on', 'touch'}) or any(type(each) is not bool for each in body.values()):
+    if not isinstance(body, dict) or set(body) != {'on'} or type(body['on']) is not bool:
         return jsonify({'error': 'invalid_device_guard'}), 400
     if not _his_own_answer(viewer):
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
     config = _load_remote_access_config()
-    named, known, pending, touch = remembered(config) if config and not viewer[3] else None, None, [], False
+    named, known, pending = remembered(config) if config and not viewer[3] else None, None, []
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
@@ -12219,14 +12219,11 @@ def devices_guard():
                 return jsonify({'error': 'not_for_an_organization'}), 409
             owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
-            # `touch`: this page can make the passkey, and asks for it once; he may skip it. With nobody in from afar it draws no lines to ask in.
-            his = device_guard.owner_of(conn) if body.get('touch') and known and _passkey_place(config) else None
-            touch = his is not None and passkeys.offer(conn, viewer[0], his)
         else:
             pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
     device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     _tell_devices_waiting()
-    return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {}), **({'touch': True} if touch else {})})
+    return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {})})
 
 
 @app.route('/api/devices/waiting/<key>', methods=['POST'])
