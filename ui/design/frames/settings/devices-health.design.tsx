@@ -60,7 +60,7 @@ const page = (name: string, title: string, others: Device[], size: { width: numb
 });
 
 const designFrames = frames([
-  page('owner-phone', '设备页 · 主人：谁连了 Apple 健康、最后一次什么时候来的，写在那个人的 iPhone 那一行', [max], IPHONE_17_PRO, true),
+  page('owner-phone', '设备页 · 所有者：谁连了 Apple 健康、最后一次什么时候来的，写在那个人的 iPhone 那一行', [max], IPHONE_17_PRO, true),
   page('owner-phone-quiet', '同上 · 好几天没有新的：日期自己变旧，不提醒', [quiet], IPHONE_17_PRO, true),
   page('owner-desktop', '同上 · 桌面', [max], { width: 1440, height: 900 }, false),
 ]);
