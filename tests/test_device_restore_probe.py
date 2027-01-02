@@ -8,7 +8,7 @@ from tests import test_device_session_e2e as session
 from tests.test_device_session_e2e import device_codec, device_home, published, voice_codec  # noqa: F401
 
 
-async def test_fixture_names_real_managed_bind_failure(device_codec, device_home, tmp_path, monkeypatch, published):
+async def test_fixture_names_real_managed_bind_failure(device_codec, device_home, tmp_path, monkeypatch, published, capsys):
     choose = session._port
     with socket.socket() as blocker:
         def collide():
@@ -27,4 +27,5 @@ async def test_fixture_names_real_managed_bind_failure(device_codec, device_home
             assert "listener_failed at device_listener.py:" in report
             assert "exit=1 diagnostics=['address_in_use']" in report
             assert "127.0.0.1" not in report and str(device_home) not in report
-            print("RESTORE-EVIDENCE:", report)
+            with capsys.disabled():
+                print("RESTORE-EVIDENCE:", report, flush=True)
