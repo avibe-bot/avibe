@@ -166,6 +166,11 @@ def test_read_only_query_timeout_hint_covers_views_step_limit_and_cache_cli(
     from storage.read_only_query import _interrupted_hint
     from vibe import cli_data_runs
 
+    digests_hint = _interrupted_hint("SELECT * FROM digests WHERE text LIKE '%foo%'")
+    assert "agent_name" in digests_hint
+    assert "session_id" in digests_hint
+    assert "Start from digests" not in digests_hint
+
     transcript_hint = _interrupted_hint("SELECT * FROM transcript WHERE text LIKE '%foo%'")
     assert "digests" in transcript_hint
     assert "session_id" in transcript_hint
@@ -225,8 +230,6 @@ def test_read_only_query_timeout_hint_covers_views_step_limit_and_cache_cli(
     from datetime import datetime, timedelta, timezone
 
     now_utc = datetime.now(timezone.utc)
-    # Pick a timestamp guaranteed >1h earlier on the same UTC date when past 01:05 UTC, else compare explicitly
-    # against an explicit reference timestamp so the test never flakes near UTC midnight.
     same_day_recent = "2026-06-15T15:30:00Z"
     same_day_earlier = "2026-06-15T13:00:00Z"
     with sqlite3.connect(real_db) as conn:

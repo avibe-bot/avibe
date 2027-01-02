@@ -495,7 +495,7 @@ recalls earlier work in this Session or any other.
 
 ```bash
 vibe data query --sql "select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc" --format text
-vibe data query --sql "select session_id, at, excerpt(text, 'watch list') from transcript where at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') and text like '%watch list%' order by at desc" --format text
+vibe data query --sql "select session_id, at, excerpt(text, 'watch list') from transcript where session_id = 'sesk8m4q2p7x' and text like '%watch list%' order by at desc" --format text
 vibe data query --sql "select session_id, at, role, text from transcript where number = 50431" --format text
 vibe data query --sql "select started_at, input, reply from turns where session_id = 'sesk8m4q2p7x' order by started_at" --format text
 vibe data query --sql "select session_id, title from sessions where parent_session_id = 'sesk8m4q2p7x'"

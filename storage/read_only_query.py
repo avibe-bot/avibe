@@ -633,6 +633,8 @@ def _interrupted_hint(statement: str) -> str:
     """Tell the caller how to narrow a query when it times out or hits the step cap."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
     hints: list[str] = []
+    if "digests" in tables:
+        hints.append("Narrow digests by agent_name = '...' or session_id = '...' (and add LIMIT).")
     if "transcript" in tables:
         hints.append(
             "Find the session_id by keyword in digests first, then query transcript with session_id = '...' "
