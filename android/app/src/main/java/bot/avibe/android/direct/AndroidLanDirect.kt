@@ -130,8 +130,15 @@ internal class AndroidLanDirect private constructor(
     }
 
     companion object {
+        /**
+         * Off until the App has an Iroh library without port mapping, as on iOS (packaging/iroh-apple). The published
+         * Android library looks for a router with every connection and asks it to open a port to the phone; it has no
+         * switch for that.
+         */
+        private const val ENABLED = false
+
         fun create(activity: Activity, selection: InstanceSelection?, browser: InstanceWebView): AndroidLanDirect? {
-            if (selection == null || selection.origin.scheme != "https" || selection.origin.port != 443 ||
+            if (!ENABLED || selection == null || selection.origin.scheme != "https" || selection.origin.port != 443 ||
                 !isManagedInstanceHost(selection.origin.host)
             ) return null
             val manager = activity.getSystemService(ConnectivityManager::class.java) ?: return null
