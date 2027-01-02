@@ -1096,6 +1096,7 @@ export function DevicesPageView({
   const self = effectiveDevices.find((each) => each.self);
   const selfKind: 'desktop' | 'phone' = self?.kind === 'iphone' ? 'phone' : 'desktop';
   const ownerReachShown = owner && unbind?.state !== 'unbinding' && problem !== 'restrictedFromAfar' && !((problem === 'offFromAfar' || problem === 'closedFromAfar') && reach.state === 'unknown');
+  const healthOffered = owner || operate;
   const operateReachShown = !owner && operate && (reach.state === 'on' || reach.state === 'paused');
   const hasReachBand = (ownerReachShown || operateReachShown) && on;
   const showStandaloneBand = !hasReachBand && Boolean(thisDeviceRoute) && unbind?.state !== 'unbinding'
@@ -1380,7 +1381,7 @@ export function DevicesPageView({
               <IconTile><HeartPulse size={18} /></IconTile>
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-medium text-foreground">{t('devices.capability.health')}</div>
-                <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.capability.healthOff')} /></div>
+                {healthOffered && <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.capability.healthOff')} /></div>}
               </div>
             </div>
             <Button
@@ -1405,7 +1406,7 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthOffered={owner || operate} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthOffered={healthOffered} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}

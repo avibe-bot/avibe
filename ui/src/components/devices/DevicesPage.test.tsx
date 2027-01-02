@@ -548,9 +548,28 @@ describe('DevicesPage · devices', () => {
     expect(screen.getByText('健康 · 今天 00:01 同步')).toBeTruthy();
 
     fireEvent.click(row);
+    expect((await screen.findByRole('dialog')).textContent).toContain('1月2日');
     expect(await screen.findAllByText('已开启')).toHaveLength(2); // notifications and Health, both only to read
     expect(screen.queryByRole('switch', { name: '健康' })).toBeNull();
     expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
+  it('clears the owner’s own days alone: somebody else’s line stays, also when the list cannot be read again', async () => {
+    const his: Device = {
+      ...iphone, id: 'his', group: 'others', name: 'iPhone 13', person: 'max@example.com', online: undefined,
+      functions: [{ kind: 'health', on: true, canChange: false, data: ['sleep'], syncedAt: new Date(new Date().setHours(0, 2, 0, 0)).toISOString() }],
+    };
+    // Old days and no Health of his own: a connected iPhone of somebody else does not take his way to clear them.
+    const off: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValueOnce(snapshot([macbook, off, his], { healthHistory: true })).mockRejectedValue(new Error('offline'));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockResolvedValue();
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+    expect(screen.getByText('健康 · 今天 00:02 同步')).toBeTruthy();
   });
 
   it('tells a member where to connect his own Health, and a viewer nothing', async () => {
@@ -564,6 +583,13 @@ describe('DevicesPage · devices', () => {
     mount('/settings/remote-access', 'guest');
     fireEvent.click(await screen.findByText('iPhone'));
     await screen.findByRole('dialog');
+    expect(screen.queryByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeNull();
+    cleanup();
+
+    // Somebody who was a member and has days here still: his way to clear them, and not a word about connecting.
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([off], { healthHistory: true }));
+    mount('/settings/remote-access', 'guest');
+    expect(await screen.findByRole('button', { name: '清空健康数据' })).toBeTruthy();
     expect(screen.queryByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeNull();
   });
 
@@ -1377,6 +1403,7 @@ describe('DevicesPageView · health update required line', () => {
 
     // 1. Flag true: replaces the stale sync text with plain muted text, no badge/red/button; switch and clear-link rules unchanged.
     const flagged = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" />);
+    expect(flagged.baseElement.querySelector('[data-device-health]')).toBeNull(); // nor in the row behind it
     const dialog = screen.getByRole('dialog');
     const detailNode = within(dialog).getByText(said(updateLine));
     expect(detailNode.textContent).toBe(updateLine);

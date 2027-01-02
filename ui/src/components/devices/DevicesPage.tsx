@@ -845,14 +845,15 @@ export function DevicesPage() {
       }
       return void act(async () => {
         await api.clearHealth();
+        // His own alone: what the list says of somebody else's iPhone still holds.
         setSnapshot((current) => ({
           ...current,
           healthHistory: false,
           unlinkedHealth: [],
-          devices: current.devices.map((each) => ({
+          devices: current.devices.map((each) => (each.group === 'mine' ? {
             ...each,
             functions: each.functions.filter((fn) => fn.kind !== 'health'),
-          })),
+          } : each)),
         }));
         showToast(t('devices.health.clearedToast'), 'success');
       });

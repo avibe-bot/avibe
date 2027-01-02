@@ -198,7 +198,7 @@ export type Reach =
 
 export type AddKind = 'iphone' | 'android' | 'computer';
 /** `health-off`: turn the open device's Health off.
- *  `health-clear`: disconnect Health on every phone and delete all Health history on this Avibe.
+ *  `health-clear`: stop the viewer's own Health sync and delete his own Health days on this Avibe.
  *  `storage-clear`: delete all device data on this Avibe and disconnect linked phones (unusable storage only).
  *  `remove-all-remote`: at the computer itself, every remote device. */
 export type DevicesConfirm = 'health-off' | 'health-clear' | 'storage-clear' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
