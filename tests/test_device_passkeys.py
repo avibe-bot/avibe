@@ -661,12 +661,13 @@ def test_why_the_browser_gave_none_is_in_the_log_and_nothing_a_stranger_makes_up
     monkeypatch.setattr(ui_server, "_oauth_diag_log_state", {})
     laptop = knock(install, monkeypatch)
     given = post(laptop, "/auth/new-device/passkey/ask").get_json()["state"] if "passkey" in stands(laptop) else "none"
-    refused = {"name": "NotAllowedError", "text": "Not associated with domain x.avibe.bot", "after": 41, "do": "make"}
-    for broken in (refused, refused, {"name": "Forged\nERROR", "text": "a\nERROR - root - %s \x1b[31m" + "z" * 400, "after": 10**12}):
+    refused = {"name": "NotAllowedError", "after": 41, "do": "make", "pressed": True}
+    for broken in (refused, refused, {**refused, "after": 8000}, {"name": "Forged\nERROR", "text": "a letter to his Agents", "after": 10**12, "pressed": False, "do": "touch"}):
         assert post(new_browser(), "/auth/new-device/passkey", {"broken": broken}).get_json() == {"state": "noted"}
-    first, second = [each.getMessage() for each in caplog.records if "a passkey for new devices was asked for" in each.getMessage()]
-    assert "NotAllowedError after 41 ms, making it" in first and "(Not associated with domain x.avibe.bot)" in first
-    assert ": other after -1 ms" in second and "Forged" not in second and "\n" not in second and "\x1b" not in second and "%" not in second and len(second) < 330
+    first, closed, made_up = [each.getMessage().split("not given: ")[1] for each in caplog.records if "a passkey for new devices was asked for" in each.getMessage()]
+    assert first.startswith("NotAllowedError after 41 ms, making it, on ")
+    assert closed.startswith("NotAllowedError after 8000 ms, "), "one he closed hides none that never came"
+    assert made_up.startswith("other after -1 ms, touching it, on ") and made_up.endswith(", too long after the press") and "Forged" not in made_up and "letter" not in made_up
     assert given == "none" and stands(laptop)["state"] == "waiting", "it changes nothing"
 
 

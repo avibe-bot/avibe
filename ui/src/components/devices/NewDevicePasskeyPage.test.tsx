@@ -33,7 +33,7 @@ beforeEach(async () => {
     return Response.json({ state: home.says });
   });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.__AVIBE_DESKTOP_SHELL__; delete window.avibeNative; window.history.replaceState(null, '', '/'); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.__AVIBE_DESKTOP_SHELL__; delete window.avibeNative; Reflect.deleteProperty(navigator, 'userActivation'); window.history.replaceState(null, '', '/'); });
 
 const asks = () => fetched.mock.calls.filter(([path]) => path === '/auth/new-device/passkey/ask').length;
 const sent = () => JSON.parse(fetched.mock.calls.find(([path]) => path === '/auth/new-device/passkey')![1].body);
@@ -88,8 +88,20 @@ it.each([['at once', 0, 'App 没能打开通行密钥。请用浏览器打开 Av
   fireEvent.click(press());
   expect((await screen.findByRole('alert', {}, { timeout: 3_000 })).textContent).toBe(words);
   const { broken } = JSON.parse(fetched.mock.calls.find(([path]) => path === '/auth/new-device/passkey')![1].body);
-  expect(broken).toMatchObject({ name: 'NotAllowedError', text: 'not associated', do: 'touch' });
+  expect(broken).toMatchObject({ name: 'NotAllowedError', do: 'touch' });
   expect(broken.after >= 700).toBe(wait > 0);
+});
+
+it('in the iPhone App a press that was too long ago is asked for again', async () => {
+  window.avibeNative = { capabilities: { homePasskey: 1 } } as never;
+  Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive: false } });
+  get.mockRejectedValueOnce(new DOMException('no press', 'NotAllowedError'));
+  render(<NewDeviceWaitPage />);
+  await screen.findByText('在这台设备上验证');
+  await waitFor(() => expect(asks()).toBe(1));
+  fireEvent.click(press());
+  expect((await screen.findByRole('alert')).textContent).toBe('没有完成，请再试一次。');
+  expect(JSON.parse(fetched.mock.calls.find(([path]) => path === '/auth/new-device/passkey')![1].body).broken.pressed).toBe(false);
 });
 
 it('offers it no more after the fifth wrong one', async () => {

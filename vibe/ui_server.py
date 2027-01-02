@@ -12458,10 +12458,12 @@ def _passkey_was_not_given():
         return False
     name = broken.get('name') if isinstance(broken.get('name'), str) and broken['name'] in _PASSKEY_BROKEN else 'other'
     after = broken.get('after') if type(broken.get('after')) is int and 0 <= broken['after'] <= 600_000 else -1
-    words = re.sub(r"[^A-Za-z0-9 .,:;()'/-]", '', broken['text'][:160]) if isinstance(broken.get('text'), str) else ''
+    do = 'making it' if broken.get('do') == 'make' else 'touching it'
     device = describe(request.headers)
-    _log_oauth_diag(f'passkey_broken:{name}:{device["kind"]}', 'a passkey for new devices was asked for and not given: %s after %d ms, %s, on %s %s (%s)',
-                    name, after, 'making it' if broken.get('do') == 'make' else 'touching it', device['display_name'] or device['kind'], device['app_version'] or '', words)
+    # A sheet that never came is not lost behind one he closed, and a stranger fills no log: sixteen lines a minute at most.
+    _log_oauth_diag(f'passkey_broken:{device["kind"]}:{do}:{0 <= after < 700}',
+                    'a passkey for new devices was asked for and not given: %s after %d ms, %s, on %s %s%s', name, after, do,
+                    device['display_name'] or device['kind'], device['app_version'] or '', ', too long after the press' if broken.get('pressed') is False else '')
     return True
 
 

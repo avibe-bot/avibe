@@ -61,14 +61,14 @@ const TOO_SOON_MS = 700;
  *  and this Avibe's log gets the browser's word for it. That word is often the same for a sheet he closed and for one that never came; the time tells them apart. */
 export async function touch(question: Question, name: string): Promise<Record<string, unknown>> {
   const began = performance.now();
+  const pressed = navigator.userActivation?.isActive;  // Where the question was late, a browser may refuse because the press is too long ago: the next one helps.
   try {
     return await asksHim(question, name);
   } catch (error) {
     const after = Math.round(performance.now() - began);
-    const said = error as Error | null;
     void apiFetch('/auth/new-device/passkey', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ broken: { name: String(said?.name), text: String(said?.message).slice(0, 160), after, do: question.do } }) }).catch(() => undefined);
-    throw window.avibeNative && after < TOO_SOON_MS ? new NeverAsked() : error;
+      body: JSON.stringify({ broken: { name: String((error as Error | null)?.name), after, do: question.do, pressed } }) }).catch(() => undefined);
+    throw window.avibeNative && after < TOO_SOON_MS && pressed !== false ? new NeverAsked() : error;
   }
 }
 
