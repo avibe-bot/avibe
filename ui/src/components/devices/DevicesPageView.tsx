@@ -717,9 +717,11 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, healthHistory, proposed, guardOn = false, answer, actions }: {
+function DeviceDetail({ device, account, member, healthOffered, healthHistory, proposed, guardOn = false, answer, actions }: {
   answer?: WaitingAnswer['answer'];
   device: Device; account?: string; member: boolean; healthHistory?: boolean | null; proposed?: ReactNode; actions: DevicesPageActions;
+  /** Whether this person may connect Health here: everybody who can chat, not a viewer. */
+  healthOffered: boolean;
   /** New devices need a yes, so signing in again does not bring this one back by itself. */
   guardOn?: boolean;
 }) {
@@ -761,7 +763,7 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
         ? t(member ? 'devices.detail.signOutMember' : 'devices.detail.signOutOwn', { account })
         : t('devices.detail.signOutPlain');
   const functions: DeviceFunction[] = (() => {
-    if (member || device.kind !== 'iphone' || device.group !== 'mine' || device.pushOnly
+    if (!healthOffered || device.kind !== 'iphone' || device.group !== 'mine' || device.pushOnly
         || device.functions.some((each) => each.kind === 'health')) {
       return device.functions;
     }
@@ -807,7 +809,8 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
             {functions.map((each) => {
               const FunctionIcon = functionIcon[each.kind];
               const name = t(functionKeys[each.kind]);
-              const showClearHealth = each.kind === 'health' && healthHistory !== undefined && ((each.on && each.canChange) || healthHistory === true);
+              // His own only: the days of somebody else's iPhone are that person's to clear.
+              const showClearHealth = each.kind === 'health' && device.group === 'mine' && healthHistory !== undefined && ((each.on && each.canChange) || healthHistory === true);
               return (
                 <div key={each.kind} className="px-6 py-2.5 max-md:px-5">
                   <div className="flex items-center gap-3">
@@ -1370,7 +1373,7 @@ export function DevicesPageView({
         />
       )}
 
-      {visibleHealthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {visibleHealthHistory === true && unlinkedHealth.length === 0 && !mine.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">
@@ -1402,7 +1405,7 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthOffered={owner || operate} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}

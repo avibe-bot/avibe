@@ -452,7 +452,7 @@ describe('DevicesPage · devices', () => {
     fireEvent.click(await screen.findByText('iPhone'));
     fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
     expect(clear).not.toHaveBeenCalled();
-    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+    expect(screen.getByText(said('你在这台 Avibe 上的健康数据会全部删除，同步也会停止。iPhone 里「健康」的记录不受影响。'))).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
@@ -490,7 +490,7 @@ describe('DevicesPage · devices', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
     expect(clear).not.toHaveBeenCalled();
-    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+    expect(screen.getByText(said('你在这台 Avibe 上的健康数据会全部删除，同步也会停止。iPhone 里「健康」的记录不受影响。'))).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
