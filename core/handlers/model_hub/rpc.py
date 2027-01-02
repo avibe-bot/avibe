@@ -86,7 +86,7 @@ async def dispatch_model_hub_rpc(
     operation: str,
     payload: dict[str, Any],
 ) -> Any:
-    if operation in _SAVES and (wait := getattr(service.adapter, "wait_out_routine_swap", None)) is not None:
+    if operation in _SAVES and (wait := getattr(getattr(service, "adapter", None), "wait_out_routine_swap", None)) is not None:
         await wait()
     if operation == "list_sources":
         if payload.get("include_model_health") is True:
