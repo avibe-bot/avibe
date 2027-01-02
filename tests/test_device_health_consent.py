@@ -153,7 +153,7 @@ def test_publication_reoffers_unapproved_same_phone_connect(phones, displayed):
     # consent replay, enqueue or upload has observed the publication yet.
     fresh = p.claim(rid if displayed else None,exclude=[winner['lease_token']])
     assert fresh['id'] == rid and fresh['session_id'] == 'second'
-    assert fresh['args'] == wire.health_args('health.connect',{},['steps'])
+    assert fresh['args'] == {**wire.health_args('health.connect',{},['steps']), 'notice': wire.HEALTH_NOTICE}  # a member's
     with store.transaction(read_only=True) as db:
         after = queue.lookup(db,p.epoch,rid)
         for key in ('operation','session_id','created','deadline','callback_run','continuation','waiter','waiter_until'):
