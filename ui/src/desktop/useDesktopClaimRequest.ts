@@ -2,10 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { desktopLocale, hasDesktopClient, presentDesktopClaim } from './bridge';
-import { DESKTOP_CLAIM_REFUSED_EVENT, type DesktopClaimPage } from './claimContract';
+import contract from './claimContract.json';
 
 /** How long a request the shell did not act on keeps the button from asking again. */
 const REQUEST_HOLD_MS = 3000;
+
+// claimContract.json: what the Workbench and the App's shell agree on, read by the tests of both
+// sides. `pages`: where 「开启远程访问」 stands; for any other page the shell opens nothing.
+// `refusedEvent`: the shell turned a page's request down; an older shell says nothing.
+type DesktopClaimPage = keyof typeof contract.pages;
 
 /**
  * 「开启远程访问」 in the Desktop's Workbench (Settings › Devices, Setup's optional step): asks the
@@ -13,8 +18,8 @@ const REQUEST_HOLD_MS = 3000;
  * returns to this same page. After a press the button is off until the page is shown again or a
  * moment passes, so requests never stack (native reviewer, 2026-11-23). The page learns the
  * result as it learns any binding: by reading the status again when it is shown.
- * `_page`: where the caller stands. The shell looks for itself; naming it here only makes sure that
- * it is a page the shell knows. `refused`: the shell said that it does not open the dialog for this
+ * `_page`: where the caller stands. The shell looks for itself; named here, a page that the contract
+ * lacks does not compile. `refused`: the shell said that it does not open the dialog for this
  * press; the next press clears it.
  */
 export function useDesktopClaimRequest(_page: DesktopClaimPage) {
@@ -30,8 +35,8 @@ export function useDesktopClaimRequest(_page: DesktopClaimPage) {
       setRequested(false);
       setRefused(true);
     };
-    window.addEventListener(DESKTOP_CLAIM_REFUSED_EVENT, turnedDown);
-    return () => window.removeEventListener(DESKTOP_CLAIM_REFUSED_EVENT, turnedDown);
+    window.addEventListener(contract.refusedEvent, turnedDown);
+    return () => window.removeEventListener(contract.refusedEvent, turnedDown);
   }, []);
   useEffect(() => {
     if (!requested) return;

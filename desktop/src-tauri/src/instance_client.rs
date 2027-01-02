@@ -2218,7 +2218,7 @@ fn claim_source_allowed(state: &Presentation, local: Option<&LoopbackOrigin>, so
 }
 
 /// The page whose request for the claim dialog is turned down is told, so its button does not seem dead.
-/// The event carries nothing, and grants nothing. The Workbench listens for it by the same name (`ui/src/desktop/claimContract.ts`).
+/// The event carries nothing, and grants nothing. The Workbench listens for it by the same name (`ui/src/desktop/claimContract.json`).
 const CLAIM_REFUSED_EVENT: &str = "avibe:desktop-claim-refused";
 fn claim_refused(app: &AppHandle, label: &str) {
     let (app, label) = (app.clone(), label.to_owned());
@@ -6149,19 +6149,15 @@ mod tests {
         let allows = |p: &Presentation| claim_source_allowed(p, Some(&local), &source);
         assert!(allows(&p));
         // What the Workbench counts on: its pages with the button, and the name of our refusal.
-        let agreed = include_str!("../../../ui/src/desktop/claimContract.ts");
-        let pages = agreed
-            .split("DESKTOP_CLAIM_PAGES = [")
-            .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .expect("pages");
-        let pages: Vec<_> = pages.split('\'').skip(1).step_by(2).collect();
-        assert!(pages.len() > 1, "{pages:?}");
-        for path in pages {
+        let agreed: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ui/src/desktop/claimContract.json")).unwrap();
+        let pages = agreed["pages"].as_object().unwrap();
+        assert!(!pages.is_empty());
+        for path in pages.values().map(|path| path.as_str().unwrap()) {
             let source = Url::parse(&format!("http://127.0.0.1:1984{path}")).unwrap();
             assert!(claim_source_allowed(&p, Some(&local), &source), "{path}");
         }
-        assert!(agreed.contains(&format!("'{CLAIM_REFUSED_EVENT}'")));
+        assert_eq!(agreed["refusedEvent"], CLAIM_REFUSED_EVENT);
         assert!(!claim_source_allowed(&p, None, &source));
         for url in [
             "http://127.0.0.1:1985/",

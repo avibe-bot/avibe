@@ -6,7 +6,7 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
-import { DESKTOP_CLAIM_PAGES, DESKTOP_CLAIM_REFUSED_EVENT } from './claimContract';
+import contract from './claimContract.json';
 import { useDesktopClaimRequest } from './useDesktopClaimRequest';
 import { DevicesPageView } from '../components/devices/DevicesPageView';
 import { SetupRemoteAccessView } from '../components/onboarding/SetupRemoteAccessView';
@@ -20,16 +20,16 @@ vi.mock('../components/Wizard', () => ({ SetupHeader: () => null }));
 const SENTENCE = en.devices.reach.dialogNotOpened;
 const i18n = createInstance();
 function Setup() {
-  const claim = useDesktopClaimRequest('/setup/remote-access');
+  const claim = useDesktopClaimRequest('setup');
   return <SetupRemoteAccessView surface="desktop" busy={claim.requested} refused={claim.refused} onTurnOn={claim.request} />;
 }
 function Devices() {
-  const claim = useDesktopClaimRequest('/settings/remote-access');
+  const claim = useDesktopClaimRequest('devices');
   return <DevicesPageView reach={{ state: 'off', surface: 'desktop', busy: claim.requested, refused: claim.refused }} devices={[]} onTurnOn={claim.request} />;
 }
 const open = (page: React.ReactNode) => render(<I18nextProvider i18n={i18n}><MemoryRouter>{page}</MemoryRouter></I18nextProvider>);
 const turnOn = () => screen.getByRole('button', { name: en.devices.reach.turnOn }) as HTMLButtonElement;
-const refuse = () => act(() => { window.dispatchEvent(new Event(DESKTOP_CLAIM_REFUSED_EVENT)); });
+const refuse = () => act(() => { window.dispatchEvent(new Event(contract.refusedEvent)); });
 
 beforeAll(async () => { await i18n.use(initReactI18next).init({ lng: 'en', resources: { en: { translation: en } }, interpolation: { escapeValue: false } }); });
 beforeEach(() => { vi.useFakeTimers(); vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1); });
@@ -71,5 +71,5 @@ it('says it also when the answer comes after the button was free again', () => {
 
 it('the pages that may ask are addresses of the Workbench', () => {
   // Its own test holds this list to the routes.
-  for (const page of DESKTOP_CLAIM_PAGES) expect(APPLICATION_ROUTE_PATHS).toContain(page);
+  for (const page of Object.values(contract.pages)) expect(APPLICATION_ROUTE_PATHS).toContain(page);
 });
