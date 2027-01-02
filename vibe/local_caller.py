@@ -155,13 +155,10 @@ def _is_connector(line: list[psutil.Process]) -> bool:
 def agent_at_terminal() -> bool:
     """Whether this very program, run at a terminal, descends from an Agent, or from the terminal of the pages, which opens from afar too.
 
-    A lost session leader raises CallerGone. For detached programs with no other marks:
-    On macOS a shared terminal is not evidence. A same-user program launched separately by the system or as its own job
-    has its own responsible process and goes unrecognised. The responsible process for Avibe's login autostart is unverified.
-    On Linux only a recorded process started directly by systemd in a service unit supplies a mark. Avibe's own launchers
-    do not do this today, so only a lost session leader catches a detached program there.
-    Windows checks only for a lost direct parent. A program with a live parent passes as a person. If a shortcut or other
-    launcher exits without waiting, the command asks for a new terminal window.
+    Raises CallerGone when the terminal session leader (on Windows: the direct parent) is gone or cannot be read.
+    Beyond the program's own ancestry a mark comes from: on macOS the responsible process (Avibe's App, or the recorded
+    process itself; a shared terminal is not evidence; unverified for login autostart); on Linux a recorded process that
+    systemd itself started in a service unit (Avibe's own launchers do not today); on Windows nothing.
     """
     return _terminal_descent(pages_are_local=False)
 
@@ -444,7 +441,7 @@ def _unit(pid: int) -> str | None:
     """The systemd service a process belongs to. Not a scope: a browser opened from the same terminal shares that one with us."""
     try:
         lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, ValueError):
         return None
     path = next((line.split(":", 2)[2] for line in lines if line.startswith("0::")), "")
     last = path.rstrip("/").rpartition("/")[2]
