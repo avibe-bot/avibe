@@ -231,6 +231,12 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
               tRef.current,
               parsed.fallback,
             );
+          } else if (parsed.code === 'archive_unavailable') {
+            const ids = (data as { affected_session_ids?: unknown } | undefined)?.affected_session_ids;
+            const count = Array.isArray(ids) ? ids.length : 1;
+            errorMessage = count > 1
+              ? tRef.current('errors.archive_unavailable_many', { count, defaultValue: parsed.fallback })
+              : tRef.current('errors.archive_unavailable', { defaultValue: parsed.fallback });
           } else {
             errorMessage = parsed.code
               ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })

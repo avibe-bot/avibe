@@ -1010,6 +1010,25 @@ def cmd_data_query(args):
         )
         return 0
     except ReadOnlyQueryError as exc:
+        if exc.code == "archive_unavailable":
+            from vibe.archive_copy import archive_unavailable_cli_details, archive_unavailable_cli_message
+
+            cli._print_task_error(
+                cli.TaskCliError(
+                    archive_unavailable_cli_message(
+                        affected_session_ids=getattr(exc, "affected_session_ids", ()),
+                        session_id=getattr(exc, "session_id", None),
+                    ),
+                    code=exc.code,
+                    details=archive_unavailable_cli_details(
+                        affected_session_ids=getattr(exc, "affected_session_ids", ()),
+                        session_id=getattr(exc, "session_id", None),
+                        recovery_action=getattr(exc, "recovery_action", None),
+                    ),
+                    help_command="vibe data query --help",
+                )
+            )
+            return 1
         cli._print_task_error(
             cli.TaskCliError(str(exc), code=exc.code, hint=exc.hint, help_command="vibe data query --help")
         )
@@ -1067,6 +1086,25 @@ def cmd_data_cache(args):
         cli._print_cli_payload("data_cache", **payload)
         return 0
     except ReadOnlyQueryError as exc:
+        if exc.code == "archive_unavailable":
+            from vibe.archive_copy import archive_unavailable_cli_details, archive_unavailable_cli_message
+
+            cli._print_task_error(
+                cli.TaskCliError(
+                    archive_unavailable_cli_message(
+                        affected_session_ids=getattr(exc, "affected_session_ids", ()),
+                        session_id=getattr(exc, "session_id", None),
+                    ),
+                    code=exc.code,
+                    details=archive_unavailable_cli_details(
+                        affected_session_ids=getattr(exc, "affected_session_ids", ()),
+                        session_id=getattr(exc, "session_id", None),
+                        recovery_action=getattr(exc, "recovery_action", None),
+                    ),
+                    help_command=help_command,
+                )
+            )
+            return 1
         cli._print_task_error(cli.TaskCliError(str(exc), code=exc.code, hint=exc.hint, help_command=help_command))
         return 1
     except Exception as exc:

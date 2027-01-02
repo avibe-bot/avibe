@@ -520,7 +520,7 @@ def _serving(record):
         return False
     body = json.loads(_metrics(record, '/ready'))
     lines = body.get('readyConnections')
-    if type(lines) is not int or lines < 0 or body.get('status') != (200 if lines else 503):
+    if type(lines) is not int or lines < 0 or body.get('status') not in (200, 503):
         raise _Retry
     return lines > 0
 
@@ -669,16 +669,11 @@ def _candidate(config, doc, request, active):
                         raise _Retry
                     try:
                         pid, url = remote._start_candidate_connector(config, binary, remote._initial_connector_protocol(config), renewal=True)
-                    except Exception as exc:
+                    except Exception:
                         # Only our spawn could have published a PID in the empty lane under L.
                         orphan = remote._read_pid_file(remote._candidate_pid_path())
                         if orphan and orphan != remote._read_pid():
                             remote._discard_candidate_connector(orphan)
-                        if isinstance(exc, remote.connector_policy.HandoverFailed):
-                            # A refused handover never reaches _trial. Count it
-                            # under the same admission; _sole_start still needs
-                            # a freshly confirmed zero-connection active line.
-                            _write(doc, {**doc['step'], 'misses': doc['step']['misses'] + 1})
                         raise
                     record = remote._state_connector('candidate')
             survivor, proved = _trial(config, active, record)

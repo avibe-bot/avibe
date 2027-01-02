@@ -102,7 +102,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, connector_delivery, switch_proof, ui_liveness
+from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
@@ -4562,10 +4562,6 @@ class _SetupNetworkMiddleware:
             finally:
                 ui_liveness.loopback.reset(token)
             return
-        # A visitor can be using this generation even if this computer
-        # cannot reach its own public address. This is not an admission check.
-        if scope.get('path') != '/health' or not conn.headers.get(connector_delivery.CHALLENGE):
-            await connector_delivery.observe(scope)
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
         # take locality, host, or a port from this scheme hint.
@@ -5137,7 +5133,14 @@ def handle_exception(e):
 
     from storage.session_archive import ArchiveUnavailable
     if isinstance(e, ArchiveUnavailable):
-        return _coded_error_response(e.code, e.code, 503, session_id=e.session_id,
+        from vibe.archive_copy import archive_unavailable_human_message
+
+        message = archive_unavailable_human_message(
+            _request_ui_language(),
+            affected_session_ids=e.affected_session_ids,
+            session_id=e.session_id,
+        )
+        return _coded_error_response(e.code, message, 503, session_id=e.session_id,
                                      affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
@@ -5200,9 +5203,6 @@ async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
-    challenge = request.headers.get(connector_delivery.CHALLENGE)
-    if challenge:
-        result.headers.update(await connector_delivery.answer(request._request.scope, challenge))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
