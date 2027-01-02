@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from storage.db import RegistryBinding
 
 from storage import session_archive
-from storage.gentle_unlink import gentle_unlink, gentle_unlink_at
+from storage.gentle_unlink import gentle_unlink, gentle_unlink_at, sweep_deleting_files
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 
 
@@ -1009,6 +1009,7 @@ def _clone_beside_open_connections(source_path: Path, destination_path: Path) ->
         for leftover in (destination_path, Path(f"{destination_path}-wal"), Path(f"{destination_path}-shm"),
                          staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
             gentle_unlink(leftover, rename_first=False)
+        sweep_deleting_files(destination_path.parent)
         logger.warning(
             "SQLite snapshot clone beside open connections unavailable (falling back to full-copy reserve): %s",
             exc,

@@ -368,3 +368,48 @@ def test_restore_sqlite_backup_recovers_wal_only_row_from_cloned_backup(tmp_path
     backups.restore_sqlite_backup(backup_dir, db_path)
     assert rows(db_path) == (2, 3, 3)
     assert not (backup_dir / "vibe.sqlite-shm").exists()
+
+
+def test_migration_backup_sweeps_deleting_remnants_when_live_clone_verify_fails(tmp_path, monkeypatch):
+    from storage import backups, gentle_unlink as gu
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "vibe.sqlite"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
+            "PRAGMA journal_mode = WAL;"
+            "CREATE TABLE alembic_version (version_num TEXT);"
+            "INSERT INTO alembic_version VALUES ('20261112_0087');"
+            "CREATE TABLE pairs (left INTEGER, right INTEGER);"
+            "INSERT INTO pairs VALUES (1, 1);"
+        )
+        conn.commit()
+
+    # Lower threshold so clone_live_database's finally renames staged to .deleting.* on failure.
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_THRESHOLD_BYTES", 1024)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_CHUNK_BYTES", 1024)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(daily_backup, "_clone_file", shutil.copyfile)
+    monkeypatch.setattr(backups, "_try_clone_sqlite_snapshot", lambda *_a, **_kw: False)
+
+    real_connect = daily_backup.sqlite3.connect
+    failed_once = [False]
+
+    def fail_ro_verify(target, *args, **kwargs):
+        if isinstance(target, str) and ".partial?mode=ro" in target and not failed_once[0]:
+            failed_once[0] = True
+            raise sqlite3.DatabaseError("injected read-only verify failure")
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(daily_backup.sqlite3, "connect", fail_ro_verify)
+    backup_dir = backups.create_sqlite_migration_backup(
+        db_path,
+        backups_dir=state_dir / "backups",
+        to_revisions=["20261112_0088"],
+        clone_first=True,
+        fallback_migration_space={"backup_bytes": 1, "working_bytes": 1},
+    )
+    assert failed_once == [True]
+    assert not list(backup_dir.glob(f"{gu.DELETING_PREFIX}*"))
+    assert sorted(p.name for p in backup_dir.iterdir()) == ["manifest.json", "vibe.sqlite"]
