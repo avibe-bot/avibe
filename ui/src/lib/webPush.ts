@@ -1401,7 +1401,6 @@ async function reconcileWebPushOnce(
           },
           true,
           intent,
-          android ? 'explicit_enable' : undefined,
         ));
         return { support, status: 'enabled' };
       }
@@ -1513,7 +1512,6 @@ async function reconcileWebPushOnce(
             keys: nativeState.keys,
             previousEndpoints,
             vapidPublicKey: publicKey,
-            ...(android ? { intent: 'explicit_enable' as const } : {}),
           },
           pendingRegistrationStore,
           undefined,

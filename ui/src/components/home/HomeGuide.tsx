@@ -71,8 +71,9 @@ export function HomeGuide({
   const open = (to: string) =>
     navigate(to, to.startsWith('/settings') ? { state: settingsOverlayContinuationState(location) } : undefined);
   // Android owns this device's one-time invitation independently of browser dismissals.
+  const showAndroidInvitation = loaded && gaps.androidNotifications && gaps.pending.includes('notifications');
   const pending = gaps.pending.filter((item) =>
-    (item === 'notifications' && gaps.androidNotifications) || !preferences.setup_not_needed.includes(item));
+    !(item === 'notifications' && gaps.androidNotifications) && !preferences.setup_not_needed.includes(item));
   const showSetup = loaded && pending.length > 0 && preferences.setup_later_on !== today;
 
   const available = TIP_IDS.filter((id): boolean => {
@@ -110,6 +111,14 @@ export function HomeGuide({
 
   return (
     <>
+      {showAndroidInvitation && (
+        <GettingStarted
+          pending={['notifications']}
+          name={name}
+          onAction={() => void gaps.enableNotifications()}
+          onNotNeeded={() => void gaps.dismissNotifications()}
+        />
+      )}
       {showSetup && (
         <GettingStarted
           pending={pending}
@@ -120,17 +129,8 @@ export function HomeGuide({
             if (path) open(path);
             else void gaps.enableNotifications();
           }}
-          onNotNeeded={(item) => {
-            if (item === 'notifications' && gaps.androidNotifications) void gaps.dismissNotifications();
-            else update({ setup_not_needed: [item] });
-          }}
-          onLater={() => {
-            if (gaps.androidNotifications && pending.includes('notifications')) {
-              void gaps.dismissNotifications();
-              if (pending.length === 1) return;
-            }
-            update({ setup_later_on: today });
-          }}
+          onNotNeeded={(item) => update({ setup_not_needed: [item] })}
+          onLater={() => update({ setup_later_on: today })}
         />
       )}
       {showTip && (

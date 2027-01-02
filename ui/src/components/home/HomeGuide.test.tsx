@@ -462,6 +462,7 @@ describe('Android once-only notification invitation', () => {
     push.enable.mockImplementation(async () => { expect(native.enable).toHaveBeenCalledOnce(); });
     const view = renderGuide({ owner: false });
     await waitFor(() => expect(items()).toEqual(['Turn on notifications']));
+    expect(screen.queryByRole('button', { name: en.workbench.home.setup.later })).toBeNull();
     await user.click(screen.getByRole('button', { name: en.workbench.home.setup.notifications.action }));
     await waitFor(() => expect(push.enable).toHaveBeenCalledOnce());
     expect(card()).toBeNull();
@@ -472,7 +473,7 @@ describe('Android once-only notification invitation', () => {
     expect(push.read).not.toHaveBeenCalled();
   });
 
-  it.each(['notNeeded', 'later'] as const)('permanently dismisses on %s without subscribing or saving an instance opt-out', async (action) => {
+  it('permanently dismisses on Not needed without subscribing or saving an instance opt-out', async () => {
     const user = userEvent.setup();
     // A browser's account-level dismissal must not hide this device's invitation.
     api.getHomePreferences.mockResolvedValue(prefs({ setup_not_needed: ['notifications'] }));
@@ -483,7 +484,8 @@ describe('Android once-only notification invitation', () => {
     });
     const view = renderGuide({ owner: false });
     await waitFor(() => expect(items()).toEqual(['Turn on notifications']));
-    await user.click(screen.getByRole('button', { name: en.workbench.home.setup[action] }));
+    expect(screen.queryByRole('button', { name: en.workbench.home.setup.later })).toBeNull();
+    await user.click(screen.getByRole('button', { name: en.workbench.home.setup.notNeeded }));
     await waitFor(() => expect(card()).toBeNull());
     expect(native.dismiss).toHaveBeenCalledOnce();
     expect(native.enable).not.toHaveBeenCalled();
@@ -493,6 +495,21 @@ describe('Android once-only notification invitation', () => {
     renderGuide({ owner: false });
     await waitFor(() => expect(native.status).toHaveBeenCalled());
     expect(card()).toBeNull();
+  });
+
+  it('keeps Later for other setup items without deferring or consuming the phone invitation', async () => {
+    const user = userEvent.setup();
+    api.getConfig.mockResolvedValue({ platforms: { enabled: [] } });
+    renderGuide();
+    await screen.findByText('Connect a chat app');
+    const invitationCard = screen.getByText('Turn on notifications').closest('section')!;
+    const otherCard = screen.getByText('Connect a chat app').closest('section')!;
+    expect(within(invitationCard).queryByRole('button', { name: en.workbench.home.setup.later })).toBeNull();
+    await user.click(within(otherCard).getByRole('button', { name: en.workbench.home.setup.later }));
+    await waitFor(() => expect(screen.queryByText('Connect a chat app')).toBeNull());
+    expect(screen.getByText('Turn on notifications')).toBeTruthy();
+    expect(api.updateHomePreferences).toHaveBeenCalledWith({ setup_later_on: today });
+    expect(native.dismiss).not.toHaveBeenCalled();
   });
 
   it('still honors the account-level notification dismissal in a browser', async () => {

@@ -532,7 +532,7 @@ describe('native shell bridge', () => {
     ]);
   });
 
-  it('waits for an Android compatibility bridge before acknowledging a valid tap', async () => {
+  it.each([1, 2])('waits for an Android compatibility bridge and respects push version %s tap ownership', async (version) => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
     const handler = vi.fn();
     const stop = onNativePushOpened(handler);
@@ -545,30 +545,34 @@ describe('native shell bridge', () => {
     });
     Object.defineProperty(window, 'avibeAndroidVoice', {
       configurable: true,
-      value: { contract: 1, platform: 'android', capabilities: { push: 1 }, call, on },
+      value: { contract: 1, platform: 'android', capabilities: { push: version }, call, on },
     });
     window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
     await confirmAndroidPush('endpoint');
     expect(handler).toHaveBeenCalledExactlyOnceWith('/chat/ses_1');
     expect(call.mock.calls).toEqual([
-      ['push.openedAck', { id: 'tap' }], ['push.openedReady', {}], ['push.confirm', { endpoint: 'endpoint' }],
+      ...(version === 1 ? [['push.openedAck', { id: 'tap' }], ['push.openedReady', {}]] : []),
+      ['push.confirm', { endpoint: 'endpoint' }],
     ]);
     stop();
     expect(off).toHaveBeenCalledOnce();
   });
 
-  it('normalizes same-origin native notification paths and rejects foreign origins', () => {
+  it.each([
+    ['ios', 1], ['ios', 2], ['android', 1], ['android', 2],
+  ] as const)('normalizes native paths on %s push:%s and leaves the handshake with its owner', (platform, version) => {
     const on = vi.fn((event: string, handler: (payload: unknown) => void) => {
       if (event === 'push.opened') {
-        handler({ url: '/chat/ses_1?from=push#latest' });
+        handler({ id: 'tap', url: '/chat/ses_1?from=push#latest' });
         handler({ url: 'https://avibe.bot/chat/ses_2' });
         handler({ url: '//evil.example/phish' });
         handler({ url: '/\\evil.example/phish' });
       }
       return () => undefined;
     });
-    installBridge({
-      capabilities: { push: 1 },
+    const call = installBridge({
+      platform,
+      capabilities: { push: version },
       on,
     });
 
@@ -577,6 +581,9 @@ describe('native shell bridge', () => {
 
     expect(handler).toHaveBeenCalledTimes(1);
     expect(handler).toHaveBeenCalledWith('/chat/ses_1?from=push#latest');
+    expect(call.mock.calls).toEqual(platform === 'android' && version === 1
+      ? [['push.openedAck', { id: 'tap' }], ['push.openedReady', {}]]
+      : []);
   });
 });
 

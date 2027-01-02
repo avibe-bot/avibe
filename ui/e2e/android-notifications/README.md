@@ -34,9 +34,10 @@ Native produces all fields; settings and the home consume them.
   `pushOptInRequired`. Missing fields never create an invitation on older shells.
 - `.enable` consumes the invitation even if subsequent push registration fails.
   `.dismissSetup` consumes it without opting in. Native persists this choice
-  across documents and instances. The existing home row's “Not needed” and
-  “Later” both consume this Android invitation; unrelated setup items keep
-  their existing behavior.
+  across documents and instances. The Android invitation offers only enable
+  and “Not needed”, with no “Later”. Other setup items keep their own card and
+  existing deferral behavior; account-level browser dismissals do not hide the
+  phone invitation.
 - `googleServicesMissing` is true only for missing/invalid services. A false
   legacy `googleServices` alone is insufficient to claim the phone lacks them.
 - `pushFailure` describes the current Workbench scope. Google reachability has
@@ -53,6 +54,13 @@ Web reconciliation runs on load, foreground, and Android `online`. An explicit
 home/settings press calls `.enable` before `enableWebPush`. Native failures
 retain local alerts and display the agreed limitation, without a retry button.
 The native side owns its startup/connectivity retry and persistent consent.
+Automatic reconciliation never creates an `explicit_enable` intent. A real
+enable press retains that intent through pending registration retries, while
+binding restoration continues to use `binding_repair`.
+
+Android `push: 2` means the injected bridge owns `push.openedReady` and
+`push.openedAck`; the UI only consumes the opened route. Android `push: 1`
+keeps the page-owned handshake for old shells. iOS is unchanged.
 
 ## Run the fixture
 

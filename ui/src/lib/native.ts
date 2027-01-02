@@ -1278,20 +1278,22 @@ export function onNativePushOpened(handler: (path: string) => void): () => void 
   const watch = watchNativeCompatibilityReady(() => {
     const native = bridgeForCapability('push');
     if (stop || !native || (native.capabilities.push ?? 0) < 1) return;
+    // Android push v2 owns the tap handshake in the injected bridge, including for old pages.
+    const pageOwnsHandshake = native.platform === 'android' && native.capabilities.push < 2;
     stop = native.on('push.opened', (payload) => {
       if (!payload || typeof payload !== 'object' || !('url' in payload) || typeof payload.url !== 'string') return;
       try {
         const parsed = new URL(payload.url, window.location.origin);
         if (parsed.origin !== window.location.origin) return;
         handler(parsed.pathname + parsed.search + parsed.hash);
-        if (native.platform === 'android' && 'id' in payload && typeof payload.id === 'string') {
+        if (pageOwnsHandshake && 'id' in payload && typeof payload.id === 'string') {
           void native.call('push.openedAck', { id: payload.id }).catch(() => {});
         }
       } catch {
         // Ignore malformed navigation payloads from the native shell.
       }
     });
-    if (native.platform === 'android') void native.call('push.openedReady', {}).catch(() => {});
+    if (pageOwnsHandshake) void native.call('push.openedReady', {}).catch(() => {});
   });
   return () => { watch?.(); stop?.(); };
 }
