@@ -2,6 +2,7 @@
 import json
 import time
 
+from core.mobile_health_contract import MobileError
 from storage import device_health_source as sources, device_health_data as data
 from storage.models import state_meta
 
@@ -9,28 +10,41 @@ from storage.models import state_meta
 PARTITION = 'device.health.partition.v1'
 
 
-def proposals(db, *, applied_only=True):
+def receipts(db, *, applied_only):
+    """A damaged receipt identifies only itself, not a person. Never hide a DB error."""
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_health_proposals'").fetchone():
         return
-    query = 'SELECT identity FROM channel_health_proposals' + (' WHERE applied=1' if applied_only else '')
-    seen, members, established = {}, set(), set()
-    for raw, in db.execute(query):
+    query = 'SELECT * FROM channel_health_proposals' + (' WHERE applied=1' if applied_only else '')
+    for proposal in db.execute(query):
         try:
-            g = sources.published_grant(dict(grant=json.loads(raw), replay=None))
-            proposal, _ = data.checked_proposal(db, g)
-        except (ValueError, TypeError, KeyError, RecursionError):
-            raise data.unavailable() from None
+            g = sources.published_grant(dict(grant=json.loads(proposal['identity']), replay=None))
+            if g.id != proposal['id']:
+                raise ValueError
+            data.checked_proposal(db, g)
+            if g.account != g.owner:
+                if proposal['mode'] not in ('new', 'expand'):
+                    raise ValueError
+                if proposal['applied'] and proposal['mode'] == 'new':
+                    row = db.execute('SELECT instance_id,credential_hash FROM devices WHERE id=?', (g.mobile,)).fetchone()
+                    if not row or row[0] not in (g.instance, data.private_key(g)) or row[1] != 'channel:' + g.id:
+                        raise ValueError
+        except (MobileError, ValueError, TypeError, KeyError, RecursionError):
+            g = None
+        yield g, proposal
+
+
+def proposals(db, *, applied_only=True):
+    seen, members, established = {}, set(), set()
+    for g, proposal in receipts(db, applied_only=applied_only):
+        if not g:
+            raise data.unavailable()
         identity = g.instance, g.owner, g.account
-        if (seen.setdefault(g.mobile, identity) != identity or
-                (g.owner != g.account and proposal['mode'] not in ('new', 'expand'))):
+        if seen.setdefault(g.mobile, identity) != identity:
             raise data.unavailable()
         if proposal['applied'] and g.account != g.owner:
             members.add(g.mobile)
-        if proposal['applied'] and g.account != g.owner and proposal['mode'] == 'new':
-            row = db.execute('SELECT instance_id,credential_hash FROM devices WHERE id=?', (g.mobile,)).fetchone()
-            if (not row or row[0] not in (g.instance, data.private_key(g)) or row[1] != 'channel:' + g.id):
-                raise data.unavailable()
-            established.add(g.mobile)
+            if proposal['mode'] == 'new':
+                established.add(g.mobile)
         yield g, proposal
     if members != established:
         raise data.unavailable()
