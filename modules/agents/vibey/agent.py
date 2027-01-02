@@ -3053,33 +3053,35 @@ class VibeyAgent(BaseAgent):
         ):
             self.prompt_snapshots.record_write(session_id, path, revision)
 
-    def _environment(self, session_id: str) -> dict[str, EnvironmentValue]:
+    def _environment_snapshot(self, session_id: str) -> tuple[str, str, bool, dict[str, EnvironmentValue]]:
         runtime = self._runtimes.get(session_id)
-        cwd = ((runtime.run.cwd if runtime.run is not None else "") or runtime.cwd) if runtime is not None else ""
-        fields = {"session": session_id, **current_environment(cwd, (), shell=self._tools().shell)}
+        run = runtime.run if runtime is not None else None
+        cwd = (run.cwd if run else "") or (runtime.cwd if runtime else "")
+        fields: dict[str, EnvironmentValue] = {"session": session_id}
         # The model this Session's next request uses: a rule that depends on the model (a GPT model asks first, say) can
         # only work if the Session is told. It is a field of the per-input block, not of the cached prefix; the block
         # carries it on the first input and again only when the Session is switched.
-        route = runtime.run.route if runtime is not None and runtime.run is not None else None
-        if route is not None and route.model:
-            fields["model"] = route.model
-        if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
-            fields["instructions"] = runtime.run.instructions_notice
-        return fields
+        if run is not None and run.route is not None and run.route.model:
+            fields["model"] = run.route.model
+        if run is not None and run.instructions_notice is not None:
+            fields["instructions"] = run.instructions_notice
+        return cwd, self._tools().shell, run is not None and run.slip, fields
+
+    def _environment(self, session_id: str) -> dict[str, EnvironmentValue]:
+        # Checkpoints omit all lists.
+        cwd, shell, _, fields = self._environment_snapshot(session_id)
+        return {**fields, **current_environment(cwd, (), shell=shell)}
 
     async def _input_environment(self, session_id: str) -> dict[str, EnvironmentValue]:
-        # Snapshot the live Turn before yielding. Checkpoints only need the core fields above.
-        fields = self._environment(session_id)
-        runtime = self._runtimes.get(session_id)
-        slip = runtime is not None and runtime.run is not None and runtime.run.slip
-        fields.update(await asyncio.to_thread(self._input_lists, session_id, slip))
-        return fields
+        cwd, shell, slip, fields = self._environment_snapshot(session_id)
 
-    def _input_lists(self, session_id: str, slip: bool) -> dict[str, EnvironmentValue]:
-        lists: dict[str, EnvironmentValue] = {"watches": tuple(self._watch_lines(session_id))}
-        if slip:
-            lists["matters"], lists["waits"] = self._matters(session_id)
-        return lists
+        def read() -> dict[str, EnvironmentValue]:
+            current = current_environment(cwd, self._watch_lines(session_id), shell=shell)
+            if slip:
+                current["matters"], current["waits"] = self._matters(session_id)
+            return current
+
+        return {**fields, **await asyncio.to_thread(read)}
 
     def _matters(self, session_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Names only, as for the Watches: after a checkpoint it must still know what it can change or end."""
