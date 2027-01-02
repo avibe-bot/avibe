@@ -253,6 +253,9 @@ def address_changed(conn, session_ids, *, binding: str, now: int) -> None:
     """Every session ended with the address. Nobody removed a device.
 
     A device that was not open then keeps its cookie at the old name. A cookie belongs to its address, so an hour later it counts for nothing."""
+    from storage import device_passkeys
+
+    device_passkeys.moved(conn, binding)
     conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
     conn.execute(known.update().where(known.c.binding == binding, known.c.standing.in_(CAME_IN), known.c.kind != EXTENSION,
                                       known.c.waits_until.is_(None)).values(waits_until=now + _MOVES_SECONDS))
@@ -267,7 +270,7 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
     An extension that waits goes along, for its link has ended with the others. Returns the extensions as they stood: they
     have no session by which the sign-out could tell of them.
 
-    The same passkey of his account may lie on a device that was let in here: it counts no more (`device_passkeys.stop`).
+    His passkey may lie on a device that was let in here: it counts no more until he touches it again (`device_passkeys.stop`).
     """
     from storage import device_passkeys
 

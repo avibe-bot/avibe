@@ -2168,18 +2168,18 @@ scenarios:
     supporting_tests:
       - tests/test_known_devices.py
   - id: AUTH-SETUP-973
-    name: The owner's passkey lets in the new device that asked, and no other
+    name: The owner's own passkey lets in a new device, and stops when a device is lost
     status: covered
     kind: authorization
     layer: scenario
     surface: web
     backend: remote-access
-    test: tests/scenarios/auth_setup/test_new_device_passkey_scenario.py::test_his_passkey_lets_a_new_device_in_and_nobody_borrows_it
+    test: tests/scenarios/auth_setup/test_new_device_passkey_scenario.py::test_his_passkey_lets_a_new_device_in_and_ends_with_a_lost_one
     reason: >-
-      Four browsers go through the real routes over the real store: the passkey of his avibe.bot account touched once at this
-      computer, a new device let in by it, a stranger's request brought to the owner's browser, and the passkey taken away at
-      avibe.bot. Every signature is a real one, by a key of software. confirm.avibe.bot itself is tested in its own repository, and what it brought back from a real browser
-      is checked in tests/test_device_passkeys.py.
+      The browsers go through the real routes over the real store: a passkey asked for at this computer and made at this Avibe's
+      own address, a new device let in by it, that device signed out from elsewhere, the passkey touched again and taken away.
+      Every signature is a real one, by a key of software; a real browser's own keys are used in
+      ui/e2e/main-flow-smoke/new-device-passkey.spec.ts.
     supporting_tests:
       - tests/test_device_passkeys.py
   - id: AUTH-SETUP-974

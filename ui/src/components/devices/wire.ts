@@ -6,7 +6,7 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
+  PasskeyWay,  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
   DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
   SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
@@ -295,15 +295,13 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   };
 }
 
-/** `/api/devices/passkeys`: how his passkey stands as a way in. `unread`: avibe.bot did not answer;
- *  `stopped`: this device of his was signed out last; `counted`: and with that one that counted was turned off. */
-export type PasskeySnapshot = { state: 'off' | 'unread' | 'none' | 'there' | 'counts'; names: Array<string | null>; stopped?: string; counted?: boolean };
-export function passkeyFromWire(body: Record<string, unknown>): PasskeySnapshot {
-  const state = (['none', 'there', 'counts', 'unread'] as const).find((each) => each === body.state) ?? 'off';
-  return {
-    state, names: (Array.isArray(body.names) ? body.names : []).map((each) => text(each) ?? null),
-    ...(typeof body.stopped === 'string' ? { stopped: body.stopped, counted: body.counted === true } : {}),
-  };
+/** `/api/devices/passkeys`: how the owner's passkey stands. Null where there is no such way. */
+export function passkeyFromWire(body: Record<string, unknown>): PasskeyWay | null {
+  const state = (['none', 'counts', 'stopped', 'moved'] as const).find((each) => each === body.state);
+  return state ? {
+    state, keeper: text(body.keeper), stopped: text(body.stopped),
+    madeAt: typeof body.made_at === 'number' ? new Date(body.made_at * 1000).toISOString() : undefined,
+  } : null;
 }
 
 /** One entry of `/api/devices/activity`, with the device's name looked up where it is still known. */

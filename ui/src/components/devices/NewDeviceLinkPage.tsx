@@ -3,11 +3,11 @@
 // history, log or report keeps it; a reload finds it in the tab's own history entry.
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { LoaderCircle } from 'lucide-react';
 
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { Button } from '../ui/button';
 import { StrikePage, type NewDevice, type StrikeState } from './NewDevice';
-import { LoadingPage } from './parts';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
 type Answer = { state: StrikeState; waiting: boolean; device: NewDevice | null; other?: boolean };
@@ -32,6 +32,21 @@ async function ask(path: string, token: string, unnamed: string): Promise<Answer
       : null,
     other: body.device?.other === true,
   };
+}
+
+/** Empty at first; that something is still coming is shown only when it takes a while. */
+function Loading() {
+  const { t } = useTranslation();
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSlow(true), 1_000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background">
+      {slow && <span role="status" aria-label={t('common.loading')}><LoaderCircle className="size-5 text-muted motion-safe:animate-spin" /></span>}
+    </main>
+  );
 }
 
 const kept = () => (window.history.state ?? {}) as Kept;
@@ -90,7 +105,7 @@ function LinkPage() {
       </main>
     );
   }
-  if (!answer) return <LoadingPage />;
+  if (!answer) return <Loading />;
   // Pressed here before, and the answer was lost on its way: it is out, and he reads that.
   const lost = answer.state === 'used' && kept().pressed === true;
   const state = lost ? 'done' : answer.state;

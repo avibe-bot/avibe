@@ -2133,6 +2133,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/auth/show-identity/callback"
         or path == "/auth/logout"
         or path in _NEW_DEVICE_LINK_PATHS
+        or path == "/.well-known/webauthn"
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
@@ -12194,7 +12195,7 @@ def devices_waiting():
 
 @app.route('/api/devices/guard', methods=['PUT'])
 def devices_guard():
-    from storage import device_guard, device_health_registry
+    from storage import device_guard, device_health_registry, device_passkeys as passkeys
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe.remote_allow import remembered
@@ -12207,7 +12208,7 @@ def devices_guard():
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
     config = _load_remote_access_config()
-    named, known, pending = remembered(config) if config and not viewer[3] else None, None, []
+    named, known, pending, touch = remembered(config) if config and not viewer[3] else None, None, [], False
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
@@ -12218,31 +12219,14 @@ def devices_guard():
                 return jsonify({'error': 'not_for_an_organization'}), 409
             owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
+            # `touch`: this page can make the passkey, and asks for it once; he may skip it. With nobody in from afar it draws no lines to ask in.
+            his = device_guard.owner_of(conn) if body.get('touch') and known and config and passkeys.place(config.remote_access.vibe_cloud.public_url) else None
+            touch = his is not None and passkeys.offer(conn, viewer[0], his)
         else:
             pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
     device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     _tell_devices_waiting()
-    # `touch`: this page can ask for it. With nobody in from afar it draws no lines to ask in.
-    touch = body['on'] and body.get('touch') and known and _asks_for_the_touch(config, viewer[0])
     return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {}), **({'touch': True} if touch else {})})
-
-
-def _asks_for_the_touch(config, binding):
-    """Once, in the press that turns the switch on: his account has a passkey, and one touch makes it the third way in. He may skip it."""
-    from storage import device_guard, device_passkeys as passkeys
-    from storage.db import get_cached_sqlite_engine
-    from vibe import owner_passkeys
-
-    if config is None or passkeys.address(config.remote_access.vibe_cloud.public_url) is None:
-        return False
-    with get_cached_sqlite_engine().connect() as conn:
-        owner = device_guard.owner_of(conn)
-    # The switch is on by now: this one may not keep him waiting for long.
-    if not (theirs := owner_passkeys.read(config, owner, timeout=4)):
-        return False
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.exec_driver_sql('BEGIN IMMEDIATE')
-        return device_guard.owner_of(conn) == owner and passkeys.offer(conn, binding, owner, theirs)
 
 
 @app.route('/api/devices/waiting/<key>', methods=['POST'])
@@ -12307,7 +12291,8 @@ def new_device_waits():
         state = device_guard.state_of(row, now)
         if state == 'none':
             return _new_device_link_answer({'state': state})
-        way = device_passkeys.way(conn, row) if device_passkeys.address(config.remote_access.vibe_cloud.public_url) else None
+        at = device_passkeys.place(config.remote_access.vibe_cloud.public_url)
+        way = device_passkeys.way(conn, row, at) if at else None
         return _new_device_link_answer({
             'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
             'invited': device_guard.of_another(conn, row['subject']), **({'passkey': way} if way else {}),
@@ -12315,37 +12300,37 @@ def new_device_waits():
                        'country': row['country'], 'via': row['via']}})
 
 
-def _passkey_page(word, name, ask, **more):
-    """The page where a passkey is touched. Everything stands behind the ``#``: no server and no log sees it."""
-    from storage.device_passkeys import PAGE
-
-    return f"{PAGE}/#{urlencode({'do': word, 'at': name, 'n': ask, **more})}"
-
-
 def _passkey_answer():
-    """What the touch gave, as the page brought it back. A few kilobytes; it is judged where the keys are kept."""
+    """What the browser gave for the touch. A few kilobytes; it is judged where the key is kept."""
     body = request.json
     answer = body['answer'] if isinstance(body, dict) and set(body) == {'answer'} else None
     return answer if isinstance(answer, dict) and len(json.dumps(answer)) <= 16384 else None
 
 
+@app.route('/.well-known/webauthn', methods=['GET'])
+def no_other_address_has_his_passkey():
+    """Here an address may lend its passkeys to others. This one never does, whatever page lies at it."""
+    return _new_device_link_answer({'error': 'not_found'}, 404)
+
+
 @app.route('/auth/new-device/passkey/ask', methods=['POST'])
 @app.route('/auth/new-device/passkey', methods=['POST'])
 def new_device_passkey():
-    """The third way in: the waiting browser asks for a question, and whichever browser it is brings the answer.
+    """The third way in: the browser that waits asks for a question and brings the touch.
 
-    An answer in a browser that did not ask is the one sign that somebody lured him: that request is ended before anything is said.
+    The answer to a question asked at the computer itself comes here as well: the browser beside it opened this Avibe's own
+    address, for only there is a passkey made, and need not be signed in. Who knows that question was handed it there.
     """
     from storage import device_guard, device_passkeys as passkeys, known_devices
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from vibe import owner_passkeys, remote_access
+    from vibe import remote_access
 
     if _auth_rate_limited(waits=True):
         return _auth_rate_limit_response()
     config = _load_remote_access_config()
-    name = passkeys.address(config.remote_access.vibe_cloud.public_url) if config is not None and _is_remote_access_request(config) else None
-    if name is None:
+    at = passkeys.place(config.remote_access.vibe_cloud.public_url) if config is not None and _is_remote_access_request(config) else None
+    if at is None:
         return _new_device_link_answer({'state': 'none'})
     asks = request.path.endswith('/ask')
     if not asks and (credential := _passkey_answer()) is None:
@@ -12353,87 +12338,104 @@ def new_device_passkey():
     ensure_sqlite_state()
     binding, now = remote_access.device_binding(config), int(time.time())
     browser = known_devices.browser_hash(token) if (token := _oauth_device_id()) else ''
+
+    def waits(conn):
+        row = device_guard.of_browser(conn, binding, browser) if browser else None
+        return row if row is not None and passkeys.way(conn, row, at) == 'ask' and row['waits_until'] > now else None
+
     # Anybody can send here: what changes nothing neither waits for the writer's place nor takes it, and wakes no page.
     with get_cached_sqlite_engine().connect() as conn:
-        if asks and (not browser or device_guard.of_browser(conn, binding, browser) is None):
-            return _new_device_link_answer({'state': 'none'})
-        if not asks and not passkeys.answers(conn, binding, credential):
-            return _new_device_link_answer({'state': passkeys.prove(conn, binding=binding, browser=browser, credential=credential, theirs=None, now=now)[0]})
-        owner = device_guard.owner_of(conn)
-    # Only for an answer to a question that stands: avibe.bot may have taken the passkey away meanwhile.
-    theirs = None if asks else owner_passkeys.read(config, owner)
+        if (waits(conn) if asks else passkeys.asked(conn, binding, credential)) is None:
+            return _new_device_link_answer({'state': 'none' if asks else 'late'})
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if asks:
-            row = device_guard.of_browser(conn, binding, browser) if browser else None
-            if row is None or passkeys.way(conn, row) != 'ask' or row['waits_until'] <= now:
+            if (row := waits(conn)) is None:
                 return _new_device_link_answer({'state': 'none'})
-            ask = passkeys.ask(conn, binding=binding, about=row['key'], name=name, browser=browser, now=now)
-            return _new_device_link_answer({'state': 'ask', 'go': _passkey_page(passkeys.PROVE, name, ask)})
-        if device_guard.owner_of(conn) != owner:
-            theirs = None
-        state, ended = passkeys.prove(conn, binding=binding, browser=browser, credential=credential, theirs=theirs, now=now)
+            asked = passkeys.ask(conn, binding=binding, about=row['key'], browser=browser, now=now)
+            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked}})
+        question = passkeys.asked(conn, binding, credential)
+        if question is not None and question['browser'] == passkeys.HOST:
+            owner = device_guard.owner_of(conn)
+            state = 'late' if owner is None else passkeys.settle(
+                conn, binding=binding, subject=owner, at=at, browser=passkeys.HOST, credential=credential, now=now)
+        else:
+            state = passkeys.prove(conn, binding=binding, at=at, browser=browser, credential=credential, now=now)
     _tell_devices_waiting()
-    # The name is a stranger's text on a page that warns: it is printable already (`device_metadata`), and here it is short.
-    return _new_device_link_answer({'state': state, **({'device': {
-        'name': said if len(said := ended['display_name'] or '') <= 40 else f'{said[:39]}…', 'kind': ended['kind'], 'account': ended['email'], 'at': ended['first_at'],
-        'country': ended['country'], 'via': ended['via']}} if ended else {})})
+    if state == 'made':
+        _tell_a_passkey_was_made(config)
+    return _new_device_link_answer({'state': state})
+
+
+def _tell_a_passkey_was_made(config, device=None, name=None):
+    """To his confirmed devices but the one it was made on (``device``; None: at this computer). Beside the answer, for it goes out to each."""
+    from datetime import datetime
+    from core.web_push_notifications import push_new_device
+    from vibe.i18n import t
+
+    title = t('newDevice.passkeyMade', config.language)
+    line = t('newDevice.linePlain', config.language, device=name or t('newDevice.unknown' if device else 'newDevice.host', config.language),
+             time=datetime.now().strftime('%H:%M'))
+
+    def tell():
+        try:
+            push_new_device(title, line, 'passkey', lambda: True, but=device)
+        except Exception:
+            logger.warning('the notice about a new passkey could not be sent', exc_info=True)
+
+    threading.Thread(target=tell, name='passkey-made', daemon=True).start()
 
 
 @app.route('/api/devices/passkeys', methods=['GET'])
 @app.route('/api/devices/passkeys/ask', methods=['POST'])
 @app.route('/api/devices/passkeys', methods=['POST'])
+@app.route('/api/devices/passkeys', methods=['DELETE'])
 def devices_passkeys():
-    """The passkey of the owner's avibe.bot account as the third way in: how it stands, and the touch from which on it counts.
+    """The owner's passkey for letting in a new device: how it stands, making it, touching it again after it was stopped, taking it away.
 
-    That touch is asked for by himself, at this computer or where he is in while the switch is on: then he is on a confirmed device."""
+    Asked for by himself, at this computer or where he is in while the switch is on: then he is on a confirmed device."""
     from storage import device_guard, device_passkeys as passkeys
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from vibe import owner_passkeys
 
     viewer, config, reads = _device_viewer(), _load_remote_access_config(), request.method == 'GET'
     if not viewer or not viewer[0] or config is None or not reads and not _his_own_answer(viewer):
         return jsonify({'error': 'device_access_forbidden'}), 403
-    asks = request.path.endswith('/ask')
-    if not reads and not asks and (credential := _passkey_answer()) is None:
+    asks, do, credential = request.path.endswith('/ask'), None, None
+    if asks:
+        body = request.json
+        do = body.get('do') if isinstance(body, dict) and set(body) == {'do'} else None
+        if do not in (passkeys.MAKE, passkeys.TOUCH):
+            return jsonify({'error': 'invalid_passkey_question'}), 400
+    elif request.method == 'POST' and (credential := _passkey_answer()) is None:
         return jsonify({'error': 'invalid_passkey_answer'}), 400
     ensure_sqlite_state()
-    binding, now = viewer[0], int(time.time())
-    name = passkeys.address(config.remote_access.vibe_cloud.public_url)
-    here = f'session:{viewer[3]}' if viewer[3] else 'host'  # Whoever asks brings the answer.
-
-    def owner(conn):
-        """Whose passkey it would be; None where there is no such way."""
-        if name is None or config.remote_access.vibe_cloud.instance_kind == 'organization' or not device_guard.is_on(conn):
-            return None
-        return device_guard.owner_of(conn)
-
-    with get_cached_sqlite_engine().connect() as conn:
-        conn.exec_driver_sql('BEGIN')
-        if not _guard_owner(conn, viewer):
+    binding, now, cloud = viewer[0], int(time.time()), config.remote_access.vibe_cloud
+    at = None if cloud.instance_kind == 'organization' else passkeys.place(cloud.public_url)
+    here = f'session:{viewer[3]}' if viewer[3] else passkeys.HOST  # Whoever asks brings the answer.
+    engine = get_cached_sqlite_engine()
+    with engine.connect() if reads else engine.begin() as conn:
+        conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
+        if not _guard_owner(conn, viewer) or viewer[3] and not device_guard.holds(conn, viewer[3]):
             return jsonify({'error': 'owner_required'}), 403
-        his = owner(conn)
-    if his is None:
-        return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
-    theirs = None if asks else owner_passkeys.read(config, his)
-    if not reads and not asks and theirs is None:
-        return jsonify({'error': 'account_unavailable'}), 503
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.exec_driver_sql('BEGIN IMMEDIATE')
-        # He may have been signed out, or no longer be confirmed, while avibe.bot was asked.
-        if not _guard_owner(conn, viewer) or owner(conn) != his or viewer[3] and not device_guard.holds(conn, viewer[3]):
-            return jsonify({'error': 'owner_required'}), 403
-        if theirs is not None:
-            passkeys.keep(conn, binding, his, theirs)
-        if reads:
-            return _passkeys_said(passkeys.standing(conn, binding, his, theirs))
+        his = device_guard.owner_of(conn) if at is not None and device_guard.is_on(conn) else None
+        if his is None:
+            return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
+        if request.method == 'DELETE':
+            passkeys.remove(conn, binding, his)
+        if reads or request.method == 'DELETE':
+            return _passkeys_said(passkeys.standing(conn, binding, his, at))
         if asks:
-            port = {} if viewer[3] else {'port': urlsplit(f'//{request.host}').port or 80}
-            ask = passkeys.ask(conn, binding=binding, about=passkeys.COUNT, name=name, browser=here, now=now)
-            return _passkeys_said({'go': _passkey_page(passkeys.COUNT, name, ask, **port)})
-        state = passkeys.count(conn, binding=binding, subject=his, browser=here, credential=credential, theirs=theirs, now=now)
-        return _passkeys_said({'state': state})
+            if do == passkeys.TOUCH and passkeys.standing(conn, binding, his, at)['state'] != 'stopped':
+                return jsonify({'error': 'no_passkeys_here'}), 409
+            question = {'do': do, 'n': passkeys.ask_him(conn, binding=binding, do=do, browser=here, now=now), 'user': passkeys.text(passkeys.holder(at))}
+            # At the computer itself the page is not at this Avibe's address. The browser beside it goes there, with the question behind the `#`.
+            return _passkeys_said({'question': question} if viewer[3] else {'go': f"{at.origin}/new-device/passkey#{'.'.join(question.values())}"})
+        state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)
+        device, name = _caller_device(conn, viewer)
+    if state == 'made':
+        _tell_a_passkey_was_made(config, device, name)
+    return _passkeys_said({'state': state})
 
 
 def _passkeys_said(body):

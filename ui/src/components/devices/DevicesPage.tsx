@@ -41,7 +41,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
-import { asksForTouch } from './passkeyWay';
+import { madeFromHere } from './passkeyWay';
 import { usePasskey } from './usePasskey';
 import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, connectorConfirmedStopped, connectorPresenceNotStopped, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
@@ -1078,7 +1078,7 @@ export function DevicesPage() {
   }, [load]);
   const handleGuardChange = useCallback((on: boolean) => {
     setGuardChange({ on, busy: true });
-    void api.setGuard(on, asksForTouch(remote)).then(
+    void api.setGuard(on, madeFromHere(remote)).then(
       async ({ known, touch }) => {
         await load();
         setGuardChange(on && known > 0 ? { on, justOn: { known }, touch } : null);
@@ -1121,9 +1121,8 @@ export function DevicesPage() {
     const known = lost && on && guardChange.on ? remoteDevices(snapshot.devices).filter((each) => !each.pushOnly).length : 0;
     return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
   }, [guardChange, snapshot.devices, snapshot.guard]);
-  const { passkey, onEnablePasskey } = usePasskey({
-    may: snapshot.guard?.canChange === true, on: snapshot.guard?.on, devices: remoteDevices(snapshot.devices).map((each) => each.id).sort().join(), known: guard?.justOn?.known, touch: guardChange?.touch === true, able: asksForTouch(remote),
-    onBack: useCallback((known: number) => setGuardChange({ on: true, justOn: { known }, touch: true }), []),
+  const { passkey, onMakePasskey, onRemovePasskey } = usePasskey({
+    may: snapshot.guard?.canChange === true, on: snapshot.guard?.on, devices: remoteDevices(snapshot.devices).map((each) => each.id).sort().join(), asks: guardChange?.touch === true, remote,
   });
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
@@ -1237,7 +1236,8 @@ export function DevicesPage() {
       onSignOutDevice={handleSignOutDevice}
       guard={guard}
       passkey={passkey}
-      onEnablePasskey={onEnablePasskey}
+      onMakePasskey={onMakePasskey}
+      onRemovePasskey={onRemovePasskey}
       answering={answering ?? undefined}
       guardOn={snapshot.guard?.on}
       onGuardChange={handleGuardChange}

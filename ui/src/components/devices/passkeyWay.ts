@@ -1,55 +1,74 @@
-// The passkey as third way in (docs/plans/new-device-sign-in.md, Part 3): what the pages here share about going to
-// confirm.avibe.bot and coming back.
+// The owner's passkey as third way in (docs/plans/new-device-sign-in.md, Part 3): where a page can ask for it, and the asking.
+// A passkey belongs to one address, and this one to this Avibe's own: it is made and touched on a page there and nowhere else.
+import { useCallback, useEffect, useRef } from 'react';
+
 import { isDesktopShell } from '@/lib/desktopShell';
 import { isStandalonePwa } from '@/lib/platform';
 
-/** Still here then, the page there did not open: a browser would have left, and the iPhone App keeps this page. */
-export const LEAVES_WITHIN_MS = 12_000;
-const NEXT_KEY = 'avibe-new-device-next';
+/** What this Avibe asks: to make the key, or to touch it. Good once and for two minutes. `user`: under whom a store keeps it. */
+export type Question = { do: 'make' | 'touch'; n: string; user?: string };
+const ASKED_ANEW_MS = 90_000;
 
-/** Whether this place can open that page and come back. The iPhone App says so itself; a page on the home screen has not been tried. */
-export function opensConfirmPage(): boolean {
-  if (window.avibeNative) return (window.avibeNative.capabilities.newDevicePasskey ?? 0) >= 1;
-  return !isStandalonePwa();
+/** Whether this page can ask for the passkey itself. The iPhone App has a word of its own for it, and may do so for addresses under avibe.bot only;
+ *  the Desktop app's window cannot, and a page on the home screen has not been tried. */
+export function touchesHere(): boolean {
+  if (window.location.protocol !== 'https:' || !('PublicKeyCredential' in window) || !navigator.credentials) return false;
+  if (window.avibeNative) return (window.avibeNative.capabilities.homePasskey ?? 0) >= 1 && window.location.hostname.endsWith('.avibe.bot');
+  return !isDesktopShell() && !isStandalonePwa();
 }
 
-/** Whether his touch in the settings can be asked for from this page. The Desktop app asks in the browser beside it, and only at the
- *  computer itself is that browser in. */
-export const asksForTouch = (remote: boolean): boolean => (isDesktopShell() ? !remote : opensConfirmPage());
+/** Whether it can be made from the settings on this page: at the computer itself the browser beside it opens this Avibe's own address. */
+export const madeFromHere = (remote: boolean): boolean => !remote || touchesHere();
 
-/** Where this device wanted to go: the way over that page carries nothing of it. */
-export function keepNext(next: string): void {
-  try {
-    window.sessionStorage.setItem(NEXT_KEY, next);
-  } catch { /* Then it opens at the start. */ }
+/** A question that is there before the press: Safari asks for a passkey only straight from one, and the way to this Avibe would lie in between.
+ *  `ask`: null while there is no button to press. */
+export function useQuestion<T>(ask: (() => Promise<T>) | null): () => Promise<T | null> {
+  const held = useRef<{ said: Promise<T>; at: number } | null>(null);
+  const fresh = useCallback((now = Date.now()) => held.current !== null && now - held.current.at < ASKED_ANEW_MS, []);
+  useEffect(() => {
+    if (!ask) return undefined;
+    const keep = () => {
+      if (document.visibilityState !== 'visible' || fresh()) return;
+      const said = ask();
+      said.catch(() => undefined);  // Said at the press, which asks once more.
+      held.current = { said, at: Date.now() };
+    };
+    keep();
+    const timer = window.setInterval(keep, 5_000);
+    document.addEventListener('visibilitychange', keep);
+    return () => {
+      held.current = null;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', keep);
+    };
+  }, [ask, fresh]);
+  return useCallback(async () => {
+    if (!ask) return null;
+    const { said } = fresh() && held.current ? held.current : { said: ask() };
+    return said.catch(ask);
+  }, [ask, fresh]);
 }
 
-export function wantedNext(): string {
-  const params = new URLSearchParams(window.location.search);
-  const asked = params.get('next');
-  if (asked) return asked;
-  try {
-    // He signed out here: who signs in next may be somebody else, and is not led to where he was going.
-    if (params.has('left')) window.sessionStorage.removeItem(NEXT_KEY);
-    return window.sessionStorage.getItem(NEXT_KEY) ?? '/';
-  } catch {
-    return '/';
+const bytes = (value: string) => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (each) => each.charCodeAt(0));
+const text = (raw: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(raw))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+
+/** The browser asks him for it, and what it gives is the answer this Avibe judges. `name`: how a store of his lists the key. Rejects where he breaks it off. */
+export async function touch(question: Question, name: string): Promise<Record<string, unknown>> {
+  const challenge = bytes(question.n);
+  const id = window.location.hostname;
+  if (question.do === 'make') {
+    const made = await navigator.credentials.create({ publicKey: {
+      challenge, rp: { id, name: 'Avibe' }, user: { id: bytes(question.user ?? ''), name, displayName: name }, attestation: 'none',
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+    } }) as PublicKeyCredential;
+    const said = made.response as AuthenticatorAttestationResponse;
+    return { rawId: text(made.rawId), type: made.type, response: {
+      clientDataJSON: text(said.clientDataJSON), attestationObject: text(said.attestationObject), transports: said.getTransports?.() ?? [] } };
   }
-}
-
-/** What the page there brought back behind the `#`, or null. It decides nothing here: this Avibe judges it. */
-export function readAnswer(hash: string): Record<string, unknown> | null {
-  try {
-    const bytes = Uint8Array.from(atob(hash.replace(/^#/, '').replaceAll('-', '+').replaceAll('_', '/')), (each) => each.charCodeAt(0));
-    const answer: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    return answer && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Only to the one page: whatever else an answer might say. */
-export function goConfirm(url: unknown, open: (url: string) => void = (to) => window.location.assign(to)): void {
-  if (typeof url !== 'string' || !url.startsWith('https://confirm.avibe.bot/#')) throw new Error('confirm page: unknown address');
-  open(url);
+  const key = await navigator.credentials.get({ publicKey: { challenge, rpId: id, userVerification: 'required' } }) as PublicKeyCredential;
+  const said = key.response as AuthenticatorAssertionResponse;
+  return { rawId: text(key.rawId), type: key.type, response: {
+    clientDataJSON: text(said.clientDataJSON), authenticatorData: text(said.authenticatorData), signature: text(said.signature),
+    ...(said.userHandle ? { userHandle: text(said.userHandle) } : {}) } };
 }

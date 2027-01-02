@@ -2453,31 +2453,30 @@ remote_new_device_mails = Table(
     Column("next_at", Integer, nullable=False, index=True),
 )
 
-# The passkeys of the owner's avibe.bot account that let in a new device here, public halves only. One stands here only after a
-# touch this Avibe has checked; what else the account has is asked for and not kept.
+# The owner's passkey for letting in a new device, the public half only: made on this Avibe's own page and judged here.
 remote_device_passkeys = Table(
     "remote_device_passkeys", metadata,
     Column("key", String, primary_key=True),
     Column("binding", String, nullable=False, index=True),
     Column("subject", String, nullable=False),  # The owner whose it is: it lets in devices of this account only.
+    Column("address", String, nullable=False),  # The name it was made for. At another address it counts for nothing.
     Column("credential_id", String, nullable=False),
     Column("public_key", String, nullable=False),
     Column("alg", Integer, nullable=False),
-    Column("sign_count", Integer, nullable=False),  # As this Avibe saw it; avibe.bot's sign-in counts on with the same passkey.
-    Column("name", String, nullable=False),
-    Column("counts_since", Integer, nullable=False),
+    Column("sign_count", Integer, nullable=False),
+    Column("keeper", String, nullable=False),  # Where it is kept, as far as the key says so (`passkey_provider`).
+    Column("made_at", Integer, nullable=False),
     Column("used_at", Integer),
+    Column("stopped", String),  # The device whose sign-out stopped it. Null: it counts.
 )
 
-# One question each: a waiting request (its key), or ``count`` in the settings. ``challenge``: what the touch has to sign, null once
-# answered; then it stands in ``spent``, so that the same answer once more is told the same.
+# One question each: a waiting request (its key), or one page of the settings. ``challenge``: what the touch has to sign, null once answered.
 remote_device_passkey_asks = Table(
     "remote_device_passkey_asks", metadata,
     Column("about", String, primary_key=True),
     Column("binding", String, nullable=False),
     Column("challenge", String),
-    Column("spent", String),
-    Column("browser", String),
+    Column("browser", String, nullable=False),
     Column("until", Integer, nullable=False),
     Column("wrong", Integer, nullable=False),
 )

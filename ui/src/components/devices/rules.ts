@@ -1,5 +1,6 @@
 // What the Devices views decide from their data, kept apart from the markup so the containers can
 // ask the same questions (does this need a confirmation?) before they open one.
+import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
@@ -80,8 +81,10 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
     }
-    case 'passkeyCounts':
-      return t('devices.guard.activity.passkeyCounts', { name: event.name || t('devices.guard.wait.passkey') });
+    case 'passkeyCounts': {
+      const name = vaultPasskeyPlaceName(event.name, t);
+      return name ? t('devices.guard.activity.passkeyCounts', { name }) : t('devices.guard.activity.passkeyCountsPlain');
+    }
     case 'letIn':
       if (event.passkey) return t('devices.guard.activity.letInPasskey', { device: device ?? t('devices.kindName.other') });
       return event.actor

@@ -10861,7 +10861,6 @@
         "passkeyAction": "使用通行密钥",
         "passkeyChecking": "正在确认…",
         "passkeyFailed": "验证没有通过，请再试一次。",
-        "passkeyUnopened": "确认页没有打开，请再试一次。",
         "passkeyEnded": "这次不能再用通行密钥。",
         "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
         "listening": "在等你确认",
@@ -10902,7 +10901,8 @@
         "letIn": "{{device}} 已确认",
         "letInBy": "{{device}} 已确认 · 由 {{actor}} 操作",
         "letInPasskey": "{{device}} 已由通行密钥确认",
-        "passkeyCounts": "通行密钥「{{name}}」可以确认新设备了",
+        "passkeyCounts": "{{name}} 里的通行密钥可以确认新设备了",
+        "passkeyCountsPlain": "通行密钥可以确认新设备了",
         "keptOut": "{{device}} 已被拒绝",
         "keptOutBy": "{{device}} 已被拒绝 · 由 {{actor}} 操作",
         "keptOutLink": "{{device}} 已被拒绝 · 由邮件里的链接操作",
@@ -10917,23 +10917,25 @@
         "signOutPerson": "只结束这台设备的访问。{{person}} 仍在访问名单里；这台设备再登录时，需要重新确认。",
         "signOutPersonPlain": "只结束这台设备的访问。对方仍在访问名单里；这台设备再登录时，需要重新确认。"
       },
-      "stray": {
-        "title": "这次确认不是这个浏览器要的，已经拒绝。",
-        "lead": "可能有人在用你的账号登录。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
-        "refused": "被拒绝的请求",
-        "devices": "查看所有设备"
-      },
       "passkey": {
         "title": "通行密钥",
-        "none": "账号里还没有",
-        "off": "未启用",
+        "none": "未创建",
+        "create": "创建",
+        "createIt": "创建通行密钥",
         "enable": "启用",
         "enableIt": "启用通行密钥",
-        "elsewhere": "在浏览器里启用",
-        "and": "、",
-        "ask": "你登录 avibe.bot 的通行密钥，也可以用来确认新设备。",
-        "stopped": "退出「{{device}}」以后停用了。那台要是丢了，先在 <go>avibe.bot</go> 换一把新的通行密钥，再启用。",
-        "signedOut": "你退出过「{{device}}」。那台要是丢了，先在 <go>avibe.bot</go> 换一把新的通行密钥，再启用。"
+        "ask": "手边没有其他设备时，可以用通行密钥确认新设备。",
+        "madeOn": "{{date}}创建",
+        "stopped": "退出「{{device}}」以后停用了。在这里验证一次，就能再用。",
+        "moved": "Avibe 的地址变了，需要重新创建。",
+        "removeAsk": "删除后，不能再用它确认新设备。",
+        "keptAs": "确认新设备 · {{host}}",
+        "page": {
+          "done": "好了",
+          "doneLead": "可以关掉这一页，回到 Avibe。",
+          "late": "这一页已经过期",
+          "lateLead": "回到 Avibe 的「设置 › 设备」，再点一次。"
+        }
       }
     }
   },

@@ -140,16 +140,6 @@ export class ManagedHarness {
     if (!res.ok) throw new Error(`Failed to set IdP mode (${res.status})`);
   }
 
-  /** What avibe.bot says of the owner's passkeys from now on. */
-  async setOwnerPasskeys(passkeys: Array<{ credential_id: string; public_key: string; name: string; created_at: string }>): Promise<void> {
-    const res = await fetch(`${this.info.control_url}/__control/owner-passkeys`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ passkeys }),
-    });
-    if (!res.ok) throw new Error(`Failed to set the owner's passkeys (${res.status})`);
-  }
-
   async setAgentMode(instanceTag: string, mode: 'reply' | 'error'): Promise<void> {
     const res = await fetch(`${this.info.control_url}/__control/agent-mode`, {
       method: 'POST',

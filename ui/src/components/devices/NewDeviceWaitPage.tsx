@@ -6,8 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { SignedOutPage } from './SignedOutPage';
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { WaitingPage, type NewDevice, type WaitPasskey, type WaitState } from './NewDevice';
-import { goConfirm, keepNext, LEAVES_WITHIN_MS, opensConfirmPage, wantedNext } from './passkeyWay';
-import { LoadingPage } from './parts';
+import { touch, touchesHere, useQuestion, type Question } from './passkeyWay';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
 type Stand = { state: WaitState; device: NewDevice; until?: string; known: boolean; invited: boolean; passkey?: 'offered' | 'ended' };
@@ -18,20 +17,24 @@ const ASK_MS = 3_000;
 const ASK_LATER_MS = 15_000;
 const SOON = 100;
 
-/** From the press on: home is asked where to go, then this page is leaving. Still here after a while, that one did not open. */
-type Tried = 'busy' | 'leaving' | 'failed' | 'missed' | 'unopened';
-const passkeyStands = (confirming: boolean, tried: Tried | null): WaitPasskey => (confirming || tried === 'leaving' ? 'busy' : tried ?? 'offered');
+const send = (path: string, body: object) => withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
+  const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
+  if (!response.ok) throw new Error(String(response.status));
+  return await response.json() as { state?: string; question?: Question };
+});
+const askForPasskey = async () => (await send('/auth/new-device/passkey/ask', {})).question ?? null;
 
-/** `confirming`: an answer by passkey is with this Avibe; until it has judged it, nothing here goes on by itself.
- *  `became`: it was not taken; `ended` stands also where the passkey is gone by now. */
-export function NewDeviceWaitPage({ confirming = false, became }: { confirming?: boolean; became?: 'failed' | 'missed' | 'ended' }) {
+export function NewDeviceWaitPage() {
   const { t } = useTranslation();
   const [stand, setStand] = useState<Stand | null>(null);
   const [offline, setOffline] = useState(false);
   // `?left`: he signed out in the page (`SignedOutPage`), and this device waits for nothing.
   const [left, setLeft] = useState(() => new URLSearchParams(window.location.search).has('left'));
   const [failed, setFailed] = useState(false);
-  const [passkey, setPasskey] = useState<Tried | null>(null);
+  /** From the press on his passkey: until it is judged, and then why it did not let him in. */
+  const [tried, setTried] = useState<WaitPasskey | null>(null);
+  const offered = stand?.state === 'waiting' && stand.passkey === 'offered' && !left;
+  const take = useQuestion(offered && tried !== 'busy' ? askForPasskey : null);
   // He pressed 「退出登录」: from then on nothing here signs in by itself, whatever the next answer is.
   const leaving = useRef(false);
   // Too many wait already: nothing was written down about this one, so there is nothing to ask after.
@@ -39,7 +42,8 @@ export function NewDeviceWaitPage({ confirming = false, became }: { confirming?:
   const unnamed = t('devices.kindName.other');
 
   const signIn = useCallback(() => {
-    window.location.replace(`/auth/login?${new URLSearchParams({ next: wantedNext() }).toString()}`);
+    const next = new URLSearchParams(window.location.search).get('next') ?? '/';
+    window.location.replace(`/auth/login?${new URLSearchParams({ next }).toString()}`);
   }, []);
 
   useEffect(() => {
@@ -57,13 +61,11 @@ export function NewDeviceWaitPage({ confirming = false, became }: { confirming?:
         });
         if (over) return;
         setOffline(false);
-        // His passkey's answer is still being judged here: what became of that is said first.
-        if (confirming && (body.state === 'in' || body.state === 'none')) return;
         const record = recordFromWire(body.device);
         if (record && (body.state === 'waiting' || body.state === 'in' || body.state === 'refused' || body.state === 'expired')) {
           setStand({
             state: body.state, known: body.known === true, invited: body.invited === true, until: typeof body.until === 'number' ? new Date(body.until * 1000).toISOString() : undefined,
-            passkey: opensConfirmPage() ? ({ ask: 'offered', spent: 'ended' } as const)[String(body.passkey)] : undefined,
+            passkey: touchesHere() ? ({ ask: 'offered', spent: 'ended' } as const)[String(body.passkey)] : undefined,
             device: { name: String(body.device?.name || unnamed), kind: deviceKindFromWire(body.device?.kind), account: '', record },
           });
           if (body.state === 'refused' || body.state === 'expired') return;
@@ -91,46 +93,25 @@ export function NewDeviceWaitPage({ confirming = false, became }: { confirming?:
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', again);
     };
-  }, [confirming, full, left, signIn, unnamed]);
+  }, [full, left, signIn, unnamed]);
 
-  // Come back to by the browser's own way, the page is as he left it.
-  useEffect(() => {
-    const back = (event: PageTransitionEvent) => { if (event.persisted) setPasskey(null); };
-    window.addEventListener('pageshow', back);
-    return () => window.removeEventListener('pageshow', back);
-  }, []);
-  useEffect(() => {
-    if (passkey !== 'leaving') return undefined;
-    const timer = window.setTimeout(() => setPasskey('unopened'), LEAVES_WITHIN_MS);
-    return () => window.clearTimeout(timer);
-  }, [passkey]);
   const confirm = async () => {
-    setPasskey('busy');
+    setTried('busy');
+    let said: string | undefined;
     try {
-      const said = await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
-        const response = await apiFetch('/auth/new-device/passkey/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal });
-        if (!response.ok) throw new Error(String(response.status));
-        return await response.json() as { state?: string; go?: string };
-      });
-      // Answered meanwhile, or no key any more: the next question says how it stands.
-      if (said.state !== 'ask') return setPasskey(null);
-      keepNext(wantedNext());
-      goConfirm(said.go);
-      setPasskey('leaving');
-    } catch {
-      setPasskey('unopened');
-    }
-    return undefined;
+      const question = await take();
+      if (!question) return setTried(null);  // Answered meanwhile, or no key any more: the next asking says how it stands.
+      said = (await send('/auth/new-device/passkey', { answer: await touch(question, '') })).state;
+    } catch { /* He broke it off, or the word of it was lost: then the next asking says how it stands. */ }
+    if (said === 'yes' && !leaving.current) return signIn();
+    return setTried(said === 'again' ? 'failed' : said === 'spent' ? 'ended' : 'missed');
   };
 
   const leave = async () => {
     setFailed(false);
     leaving.current = true;
     try {
-      await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
-        const response = await apiFetch('/auth/new-device/leave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal });
-        if (!response.ok) throw new Error(String(response.status));
-      });
+      await send('/auth/new-device/leave', {});
       setLeft(true);
     } catch {
       setFailed(true);  // It still waits, and somebody could still let it in.
@@ -141,9 +122,9 @@ export function NewDeviceWaitPage({ confirming = false, became }: { confirming?:
   if (left && !stand) return <SignedOutPage onAgain={signIn} />;
   if (!stand) {
     return (
-      <LoadingPage>
+      <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background px-6">
         {offline && <p role="alert" className="max-w-md rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2 text-[12px] leading-relaxed text-foreground">{t('devices.guard.wait.offline')}</p>}
-      </LoadingPage>
+      </main>
     );
   }
   return (
@@ -155,7 +136,7 @@ export function NewDeviceWaitPage({ confirming = false, became }: { confirming?:
       invited={stand.invited}
       failed={failed && !left}
       offline={offline}
-      passkey={stand.passkey === 'offered' ? passkeyStands(confirming, passkey ?? (became === 'ended' ? null : became ?? null)) : stand.passkey ?? (became === 'ended' ? became : undefined)}
+      passkey={stand.passkey === 'offered' ? tried ?? 'offered' : stand.passkey}
       onPasskey={() => void confirm()}
       onSignOut={() => void leave()}
       onAgain={signIn}

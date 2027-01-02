@@ -98,18 +98,14 @@ export type DeviceRecord = {
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
-/** The passkey of the owner's avibe.bot account as a way to let a new device
- *  in, as the row under the switch shows it. One counts once this Avibe has itself checked a touch with it, asked
- *  for here by the owner.
- *  `none`: the account has no passkey. `there`: it has one that does not count; `stopped`: because one of his own
- *  devices was signed out from elsewhere, with the name of the one signed out last; `ask`: the switch was turned on
- *  a moment ago and he has not been asked before. `counts`: the names he gave them at avibe.bot;
- *  `fresh`: he came back from the touch a moment ago.
- *  `failed`: the touch he came back from was not taken. `busy`: on the way to it, or what came back is being checked. */
-export type PasskeyWay =
-  | { state: 'none'; failed?: false; busy?: false }
-  | { state: 'there'; stopped?: { device: string; counted: boolean }; ask?: boolean; failed?: boolean; busy?: boolean }
-  | { state: 'counts'; names: string[]; fresh?: boolean; failed?: false; busy?: boolean };
+/** The owner's passkey as a way to let a new device in, as the row under the switch shows it. `none` yet; it `counts`; `stopped`
+ *  by the sign-out of the device named there, until he touches it again; `moved`: made for an address this Avibe no longer has.
+ *  `keeper`: where it is kept, as the Vault's keys say it. `ask`: the switch was turned on a moment ago and asks for one.
+ *  `fresh`: it counts since a moment ago, by this page. `failed`: the last try came to nothing. */
+export type PasskeyWay = {
+  state: 'none' | 'counts' | 'stopped' | 'moved'; keeper?: string; madeAt?: string; stopped?: string;
+  ask?: boolean; fresh?: boolean; failed?: boolean; busy?: boolean;
+};
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 
@@ -119,7 +115,7 @@ export type ActivityEvent =
   /** New devices that need a yes: let in or refused, by whom, by his passkey or by the mail's link; the switch itself; and the keys. */
   | { kind: 'letIn'; actor?: string | null; passkey?: boolean }
   | { kind: 'guardOn' | 'guardOff'; actor?: string | null }
-  /** His passkey lets in a new device from then on. `name`: as he called it at avibe.bot. */
+  /** His passkey lets in a new device from then on. `name`: where it is kept. */
   | { kind: 'passkeyCounts'; name: string | null }
   | { kind: 'keptOut'; actor?: string | null; link?: boolean }
   /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */

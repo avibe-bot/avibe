@@ -6,8 +6,7 @@ import i18n from '../../i18n';
 import { announceDevicesWaiting } from '../../lib/devicesWaiting';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
 import { DevicesApiError } from './api';
-import { NO_ANSWER_MS } from './NewDevice';
-import { NewDeviceAsk } from './NewDeviceAsk';
+import { NewDeviceAsk, NO_ANSWER_MS } from './NewDeviceAsk';
 import type { Device } from './types';
 
 const api = vi.hoisted(() => ({ waiting: vi.fn(), answerWaiting: vi.fn() }));

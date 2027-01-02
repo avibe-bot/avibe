@@ -1,5 +1,5 @@
 // Small pieces the Devices views share.
-import { useEffect, useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, LoaderCircle, Route, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -8,22 +8,6 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { KeptTail } from '../ui/kept-tail';
 import { optimizeNote } from './texts';
 import type { OptimizeState } from './types';
-
-/** A page of its own before it has anything to say. Empty at first; that something is still coming is shown only when it
- *  takes a while. `children`: why it takes so long. */
-export function LoadingPage({ children }: { children?: ReactNode }) {
-  const { t } = useTranslation();
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSlow(true), 1_000);
-    return () => window.clearTimeout(timer);
-  }, []);
-  return (
-    <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background px-6">
-      {children || (slow && <span role="status" aria-label={t('common.loading')}><LoaderCircle className="size-5 text-muted motion-safe:animate-spin" /></span>)}
-    </main>
-  );
-}
 
 /** Back to the Devices page, as other Settings sub-pages draw it; shown at every width. */
 export function BackToDevices({ onBack }: { onBack?: () => void }) {

@@ -213,7 +213,9 @@
     "signedIn": "一台新设备登录了",
     "line": "{device}，{country}，{time}",
     "linePlain": "{device}，{time}",
-    "unknown": "未知设备"
+    "unknown": "未知设备",
+    "passkeyMade": "创建了一把确认新设备的通行密钥",
+    "host": "运行 Avibe 的电脑"
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",

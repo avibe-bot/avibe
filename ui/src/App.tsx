@@ -1226,8 +1226,6 @@ const settingsRoute = () => (
     {/* 「设备」 keeps the old path: the claim's return and saved links point here. */}
     <Route path="remote-access" element={<DevicesPage />} />
     <Route path="remote-access/activity" element={<DevicesPage />} />
-    {/* Where confirm.avibe.bot comes back to with a key that was made: fixed in that page. */}
-    <Route path="devices/passkey" element={<DevicesPage />} />
     <Route path="remote-access/connection" element={<ConnectionPage />} />
     <Route path="remote-access/connection/address" element={<ConnectionPage />} />
     <Route path="backends" element={<SettingsBackendsPage />} />

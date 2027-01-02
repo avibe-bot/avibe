@@ -103,8 +103,9 @@ export type DevicesPageActions = {
   /** 「新设备需要我确认」, the lines after turning it on, and the answer to a device that waits. */
   onGuardChange?: (on: boolean) => void;
   onDismissGuardNote?: () => void;
-  /** The one touch that makes his passkey count, at the switch or from the row. */
-  onEnablePasskey?: () => void;
+  /** His passkey made or touched again, at the switch or from the row, and taken away. */
+  onMakePasskey?: () => void;
+  onRemovePasskey?: () => void;
   onAnswerWaiting?: (deviceId: string, yes: boolean) => void;
 };
 
@@ -200,9 +201,7 @@ export type DevicesPageViewProps = DevicesPageActions & {
   guard?: GuardState;
   /** Whether it is on, for everybody: what signing a device out means follows from it. */
   guardOn?: boolean;
-  /** His account's passkey as a way to confirm, for the owner of an Avibe under
-   *  avibe.bot. Absent where there is no such way (an organisation's Avibe, one under a domain of its own) and
-   *  while avibe.bot does not answer. */
+  /** His passkey as a way to confirm, for the owner. Absent where there is no such way (an organisation's Avibe). */
   passkey?: PasskeyWay;
   /** The waiting device answered in its detail a moment ago. */
   answering?: WaitingAnswer;
@@ -570,9 +569,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       {/* Who gets in is said in one place: remote access above, and under it whether a new device needs his yes. */}
-      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} passkey={guard.on ? passkey : undefined} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} onEnablePasskey={actions.onEnablePasskey} />}
+      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} passkey={guard.on ? passkey : undefined} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} onMakePasskey={actions.onMakePasskey} />}
       {/* The third way belongs to that gate: there while the gate is on. While the lines after the switch ask for the touch, they are its place. */}
-      {guard?.on && passkey && !operate && !damaged && !(guard.justOn && passkey.state === 'there' && passkey.ask) && <PasskeyRow passkey={passkey} onEnable={actions.onEnablePasskey} />}
+      {guard?.on && passkey && !operate && !damaged && !(guard.justOn && passkey.ask) && <PasskeyRow passkey={passkey} onMake={actions.onMakePasskey} onRemove={actions.onRemovePasskey} />}
       <button
         type="button"
         onClick={actions.onOpenConnection}

@@ -972,7 +972,6 @@
     "devices.guard.strike",
     "devices.guard.activity",
     "devices.guard.detail",
-    "devices.guard.stray",
     "devices.guard.passkey",
     "domainField",
     "intelligence.add",

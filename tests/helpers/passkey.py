@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import uuid
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -29,11 +30,15 @@ def _cbor(value) -> bytes:
     return head(5, len(value)) + b"".join(_cbor(key) + _cbor(each) for key, each in value.items())
 
 
-class Passkey:
-    """One key of an avibe.bot account. ``count``: a keeper that counts its touches; the ones of Apple and Google do not."""
+def holder(name: str) -> bytes:
+    return hashlib.sha256(f"avibe-new-device:{name}".encode()).digest()
 
-    def __init__(self, *, name="avibe.bot", count=0):
-        self.name, self.count = name, count
+
+class Passkey:
+    """One key as a browser and its keeper give it. ``count``: a keeper that counts its touches; the ones of Apple and Google do not."""
+
+    def __init__(self, *, name, count=0, keeper="bada5566-a7aa-401f-bd96-45619a55120d"):
+        self.name, self.count, self.keeper = name, count, uuid.UUID(keeper)
         self.id, self.private = os.urandom(20), ec.generate_private_key(ec.SECP256R1())
 
     @property
@@ -41,27 +46,19 @@ class Passkey:
         point = self.private.public_key().public_numbers()
         return _cbor({1: 2, 3: -7, -1: 1, -2: point.x.to_bytes(32, "big"), -3: point.y.to_bytes(32, "big")})
 
-    def touched(self, challenge: bytes, *, origin="https://confirm.avibe.bot", flags=0x05, **more):
+    def _said(self, kind, challenge, flags, origin, more):
         self.count += bool(self.count)
-        client = json.dumps({"type": "webauthn.get", "challenge": text(challenge), "origin": origin, "crossOrigin": False, **more}).encode()
-        data = hashlib.sha256(self.name.encode()).digest() + bytes([flags]) + self.count.to_bytes(4, "big")
+        client = json.dumps({"type": kind, "challenge": text(challenge), "origin": origin or f"https://{self.name}", "crossOrigin": False, **more}).encode()
+        return client, hashlib.sha256(self.name.encode()).digest() + bytes([flags]) + self.count.to_bytes(4, "big")
+
+    def made(self, challenge: bytes, *, origin=None, flags=0x5D, transports=("internal", "hybrid"), **more):
+        client, data = self._said("webauthn.create", challenge, flags, origin, more)
+        data += self.keeper.bytes + len(self.id).to_bytes(2, "big") + self.id + self.public
+        return {"rawId": text(self.id), "type": "public-key", "response": {
+            "clientDataJSON": text(client), "attestationObject": text(_cbor({"fmt": "none", "attStmt": {}, "authData": data})), "transports": list(transports)}}
+
+    def touched(self, challenge: bytes, *, origin=None, flags=0x1D, user=None, **more):
+        client, data = self._said("webauthn.get", challenge, flags, origin, more)
         signature = self.private.sign(data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
         return {"rawId": text(self.id), "type": "public-key", "response": {
-            "clientDataJSON": text(client), "authenticatorData": text(data), "signature": text(signature)}}
-
-
-class Account:
-    """What avibe.bot says of an owner's passkeys. ``down``: it does not answer."""
-
-    def __init__(self, owner="owner"):
-        self.owner, self.held, self.down, self.asked = owner, {}, False, 0
-
-    def add(self, *keys, name="1Password"):
-        self.held.update({key.id: {"credential_id": text(key.id), "public_key": text(key.public), "name": name, "created_at": "2026-11-07T04:00:00.000Z"} for key in keys})
-        return keys[0]
-
-    def answer(self):
-        self.asked += 1
-        if self.down:
-            raise RuntimeError("resource_acl_device_unavailable")
-        return {"owner_subject": self.owner, "passkeys": list(self.held.values())}
+            "clientDataJSON": text(client), "authenticatorData": text(data), "signature": text(signature), "userHandle": text(user or holder(self.name))}}

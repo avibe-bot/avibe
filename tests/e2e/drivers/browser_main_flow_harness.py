@@ -342,7 +342,6 @@ class LoopbackOIDCProvider:
         self._codes: dict[str, dict[str, Any]] = {}
         self._mode = "normal"
         self._consent_ui = False
-        self.owner_passkeys: list[dict[str, Any]] = []
         self._authorize_count = 0
         self._token_exchange_count = 0
         self._token_exchange_succeeded_count = 0
@@ -413,11 +412,6 @@ class LoopbackOIDCProvider:
                 if parsed.path.startswith("/api/v1/instances/"):
                     if parsed.path.endswith("/authorization-revision"):
                         self._send_json(200, {"authorization_revision": 1})
-                        return
-                    if parsed.path.endswith("/owner-passkeys"):
-                        instance = parsed.path.split("/")[4]
-                        owner = next(each.subject for each in provider._clients.values() if each.instance_id == instance)
-                        self._send_json(200, {"owner_subject": owner, "passkeys": provider.owner_passkeys})
                         return
                     self._send_json(200, {"ok": True})
                     return
@@ -1419,10 +1413,6 @@ class BrowserMainFlowHarness:
                         consent_ui=bool(consent_ui) if consent_ui is not None else None,
                     )
                     self._send_json(200, {"ok": True, "mode": body.get("mode", "normal")})
-                    return
-                if parsed.path == "/__control/owner-passkeys":
-                    harness.idp.owner_passkeys = list(body["passkeys"])
-                    self._send_json(200, {"ok": True})
                     return
                 if parsed.path == "/__control/agent-mode":
                     tag = str(body.get("instance", "a"))

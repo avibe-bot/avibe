@@ -7,12 +7,14 @@ import { useTranslation } from 'react-i18next';
 import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { devicesApi, DevicesApiError } from './api';
 import { deviceName } from './format';
-import { KnockCard, KnockPlace, NO_ANSWER_MS, type KnockAnswer } from './NewDevice';
+import { KnockCard, KnockPlace, type KnockAnswer } from './NewDevice';
 import { knockTitle } from './rules';
 import type { Device } from './types';
 
 /** How long 「已确认。」 stands before the card leaves by itself. What was refused stays until it is read. */
 const LET_IN_STANDS_MS = 2_600;
+/** The card comes by itself, maybe under a finger that is on its way to something else: no answer is taken so soon. */
+export const NO_ANSWER_MS = 700;
 /** Who waits could not be read: asked again until it can, for nobody else says it a second time. A refusal is an answer. */
 const READ_AGAIN_MS = 3_000;
 const READ_AGAIN_LATER_MS = 60_000;
