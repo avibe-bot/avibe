@@ -40,6 +40,8 @@ export interface ConfirmDialogProps {
    * holds focus. See windowChords.ts `data-window-owner-id`.
    */
   windowOwnerId?: string;
+  /** Optional Radix DialogContent close-focus handler (e.g. return focus to a popover trigger). */
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 /**
@@ -61,6 +63,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   onConfirm,
   dataTheme,
   windowOwnerId,
+  onCloseAutoFocus,
 }) => {
   const { t } = useTranslation();
   const [remaining, setRemaining] = React.useState(0);
@@ -106,7 +109,12 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         if (!busy) onOpenChange(next);
       }}
     >
-      <DialogContent className="max-w-md" data-theme={dataTheme} data-window-owner-id={windowOwnerId}>
+      <DialogContent
+        className="max-w-md"
+        data-theme={dataTheme}
+        data-window-owner-id={windowOwnerId}
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           {description ? <DialogDescription>{description}</DialogDescription> : null}

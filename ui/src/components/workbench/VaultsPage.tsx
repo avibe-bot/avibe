@@ -811,6 +811,15 @@ export const VaultsPage: React.FC = () => {
   // Keep each dialog's payload in state while its close animation finishes (open -> false);
   // bump `seq` on each new open so reopening the same source/entry starts fresh.
   const opDialogSeqRef = useRef(0);
+  const opReturnFocusRef = useRef<HTMLButtonElement | null>(null);
+  const onOpDialogCloseAutoFocus = useCallback((event: Event) => {
+    const trigger = opReturnFocusRef.current;
+    opReturnFocusRef.current = null;
+    if (trigger?.isConnected) {
+      event.preventDefault();
+      trigger.focus({ preventScroll: true });
+    }
+  }, []);
   const [opReplaceDialog, setOpReplaceDialog] = useState<{ open: boolean; seq: number; sourceId: string } | null>(null);
   const [opDisconnectDialog, setOpDisconnectDialog] = useState<{ open: boolean; sourceId: string; vaults: string[] } | null>(null);
   const [opEntryDialog, setOpEntryDialog] = useState<{ open: boolean; seq: number; secret: VaultSecret; vaultTitle: string } | null>(null);
@@ -1155,9 +1164,16 @@ export const VaultsPage: React.FC = () => {
       return;
     }
     setSyncingSources(true);
+    let syncFailed = false;
     try {
-      await api.syncVaultSources({ force: true }).catch(() => {});
+      try {
+        const syncRes = await api.syncVaultSources({ force: true });
+        if (!syncRes?.ok) syncFailed = true;
+      } catch {
+        syncFailed = true;
+      }
       await refresh({ cache: false });
+      if (syncFailed && mountedRef.current) setListFailed(true);
     } finally {
       if (mountedRef.current) setSyncingSources(false);
     }
@@ -1352,11 +1368,15 @@ export const VaultsPage: React.FC = () => {
     } else if (step.kind === 'edit') {
       if (isOnePasswordSecret(secret)) {
         opDialogSeqRef.current += 1;
+        const resolvedVaultTitle = secret.onepassword
+          ? vaultDisplayTitlesRef.current.get(`${secret.onepassword.source_id}:${secret.onepassword.vault_id}`) ??
+            secret.onepassword.vault_title
+          : '';
         setOpEntryDialog({
           open: true,
           seq: opDialogSeqRef.current,
           secret,
-          vaultTitle: secret.onepassword?.vault_title ?? '',
+          vaultTitle: resolvedVaultTitle,
         });
       } else if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
         setEditTarget(secret);
@@ -1456,6 +1476,7 @@ export const VaultsPage: React.FC = () => {
     return grouped;
   }, [visibleSecrets]);
   const vaultDisplayTitles = useMemo(() => displayVaultTitles(sources), [sources]);
+  const vaultDisplayTitlesRef = useLatestRef(vaultDisplayTitles);
   const listResetKey = `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`;
 
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
@@ -1482,20 +1503,29 @@ export const VaultsPage: React.FC = () => {
     [localVisibleSecrets, renderedSecretCount],
   );
   const onOpenOpEntry = useCallback(
-    (entry: VaultSecret) => {
+    (entry: VaultSecret, trigger?: HTMLButtonElement | null) => {
       const vaultTitle = entry.onepassword
         ? vaultDisplayTitles.get(`${entry.onepassword.source_id}:${entry.onepassword.vault_id}`) ??
           entry.onepassword.vault_title
         : '';
+      opReturnFocusRef.current = trigger ?? null;
       opDialogSeqRef.current += 1;
       setOpEntryDialog({ open: true, seq: opDialogSeqRef.current, secret: entry, vaultTitle });
     },
     [vaultDisplayTitles],
   );
-  const onOpenOpReplace = useCallback((sourceId: string) => {
+  const onOpenOpReplace = useCallback((sourceId: string, trigger?: HTMLButtonElement | null) => {
+    opReturnFocusRef.current = trigger ?? null;
     opDialogSeqRef.current += 1;
     setOpReplaceDialog({ open: true, seq: opDialogSeqRef.current, sourceId });
   }, []);
+  const onOpenOpDisconnect = useCallback(
+    (sourceId: string, vaults: string[], trigger?: HTMLButtonElement | null) => {
+      opReturnFocusRef.current = trigger ?? null;
+      setOpDisconnectDialog({ open: true, sourceId, vaults });
+    },
+    [],
+  );
   const activeDeleteTarget = deleteTarget && secretsByName.has(deleteTarget.name) ? deleteTarget : null;
   const activeEditSecret = editTarget
     ? secretsByName.get(editTarget.name) ?? editTarget
@@ -2113,7 +2143,13 @@ export const VaultsPage: React.FC = () => {
           {hasActiveFilter ? <Button variant="ghost" size="sm" onClick={clearFilters}>{t('vaults.filter.clearAll')}</Button> : null}
         </div>
       </div>
-      {listFailed ? <ReadFailed older={listed} busy={loading} onRetry={refresh} /> : null}
+      {listFailed ? (
+        <ReadFailed
+          older={listed}
+          busy={loading || syncingSources}
+          onRetry={() => { void handleManualRefresh(); }}
+        />
+      ) : null}
       {!listed ? (
         listFailed ? null : (
           <div className="flex items-center gap-2 px-1 text-sm text-muted">
@@ -2230,18 +2266,12 @@ export const VaultsPage: React.FC = () => {
                   const badgeCount = hasActiveFilter
                     ? groupEntries.length
                     : groupEntries.length || vaultItem.active_items;
-                  const vaultState: 'active' | 'gone' | 'too_large' =
-                    vaultItem.state === 'gone'
-                      ? 'gone'
-                      : vaultItem.state === 'too_large' || vaultItem.last_code === 'too_large'
-                        ? 'too_large'
-                        : 'active';
                   return (
                     <VaultOnePasswordGroup
                       key={vaultItem.id}
                       vaultLabel={vaultLabel}
                       count={badgeCount}
-                      state={vaultState}
+                      state={vaultItem.state}
                       dim={accountState !== 'ok'}
                       entries={groupEntries}
                       listResetKey={listResetKey}
@@ -2254,13 +2284,9 @@ export const VaultsPage: React.FC = () => {
                       onOpenEntry={onOpenOpEntry}
                       canManage={canManageOnePassword}
                       canReplace={canConnectOnePassword}
-                      onReplace={() => onOpenOpReplace(source.source_id)}
-                      onDisconnect={() =>
-                        setOpDisconnectDialog({
-                          open: true,
-                          sourceId: source.source_id,
-                          vaults: allSourceVaultLabels,
-                        })
+                      onReplace={(trigger) => onOpenOpReplace(source.source_id, trigger)}
+                      onDisconnect={(trigger) =>
+                        onOpenOpDisconnect(source.source_id, allSourceVaultLabels, trigger)
                       }
                     />
                   );
@@ -2413,6 +2439,7 @@ export const VaultsPage: React.FC = () => {
               onConnected={() => {
                 void refresh({ cache: false });
               }}
+              onCloseAutoFocus={onOpDialogCloseAutoFocus}
             />
           )}
         />
@@ -2432,6 +2459,7 @@ export const VaultsPage: React.FC = () => {
                 setOpDisconnectDialog((prev) => (prev ? { ...prev, open: false } : null));
                 void refresh({ cache: false });
               }}
+              onCloseAutoFocus={onOpDialogCloseAutoFocus}
             />
           )}
         />
@@ -2456,6 +2484,7 @@ export const VaultsPage: React.FC = () => {
             showToast(t('vaults.saved', { name }), 'success');
             void refresh({ cache: false });
           }}
+          onCloseAutoFocus={onOpDialogCloseAutoFocus}
         />
       ) : null}
       {canUseVaultSecrets ? (

@@ -35,6 +35,7 @@ describe('vaultOnePassword helpers', () => {
     expect(accountStateFromCode('cannot_open')).toBe('cannot-open');
     expect(accountStateFromCode('helper_unavailable')).toBe('error');
     expect(accountStateFromCode('agent_required')).toBe('error');
+    expect(accountStateFromCode('too_large')).toBe('error');
     expect(accountStateFromCode('busy')).toBe('error');
   });
 
@@ -86,6 +87,7 @@ describe('vaultOnePassword helpers', () => {
 
   it('maps place-specific error sentences for account (A), opened entry (C), and connect (D) and ignores Error.message (Finding 2)', () => {
     // A. Account banner
+    expect(onePasswordAccountErrorMessage(fakeT, 'too_large')).toBe('vaults.onepassword.errors.list_too_large');
     expect(onePasswordAccountErrorMessage(fakeT, 'helper_unavailable')).toBe('vaults.onepassword.errors.helper_unavailable');
     expect(onePasswordAccountErrorMessage(fakeT, 'agent_required')).toBe('vaults.onepassword.errors.agent_required');
     expect(onePasswordAccountErrorMessage(fakeT, 'busy')).toBe('vaults.onepassword.noticeFailed');
@@ -106,6 +108,7 @@ describe('vaultOnePassword helpers', () => {
     // D. Connect & replace dialog
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'token_refused' })).toBe('vaults.onepassword.tokenRefused');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'too_many_vaults' })).toBe('vaults.onepassword.errors.too_many_vaults');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'too_large' })).toBe('vaults.onepassword.errors.list_too_large');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'busy' })).toBe('vaults.onepassword.errors.busy');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'unreachable' })).toBe('vaults.onepassword.connectUnreachable');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'failed' })).toBe('vaults.onepassword.connectFailed');

@@ -160,6 +160,7 @@ export function onePasswordAccountErrorMessage(
   t: TFunction,
   code: string | null | undefined,
 ): string {
+  if (code === 'too_large') return t('vaults.onepassword.errors.list_too_large');
   if (code === 'helper_unavailable') return t('vaults.onepassword.errors.helper_unavailable');
   if (code === 'agent_required') return t('vaults.onepassword.errors.agent_required');
   if (code === 'avault_authorization_required') {
@@ -232,6 +233,8 @@ export function onePasswordConnectErrorMessage(
       return t('vaults.onepassword.tokenRefused');
     case 'too_many_vaults':
       return t('vaults.onepassword.errors.too_many_vaults');
+    case 'too_large':
+      return t('vaults.onepassword.errors.list_too_large');
     case 'limit': {
       const until = formatRetryUntil(error?.retry_after_secs, t, nowMs);
       return until

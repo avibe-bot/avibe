@@ -1,6 +1,6 @@
 // Shipped 1Password account wrapper & vault groups for the Vaults page
 // (ui/design: vault/onepassword/groups*, not-reachable, limit-reached-phone, refused, vault-gone, moved-home).
-import { memo, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -166,10 +166,11 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
   selectedTags: string[];
   canEdit: boolean;
   onToggleTag: (tag: string) => void;
-  onOpenEntry: (entry: VaultSecret) => void;
+  onOpenEntry: (entry: VaultSecret, trigger?: HTMLButtonElement | null) => void;
 }) {
   const { t, i18n } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const hosts = proxyHosts(entry);
   const title = entry.onepassword?.title || entry.description || '';
   const usageText = entry.last_used_at
@@ -229,7 +230,13 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
         <div className="shrink-0">
           <Popover open={menuOpen} onOpenChange={setMenuOpen}>
             <PopoverTrigger asChild>
-              <Button variant="ghost" size="icon" aria-label={t('vaults.rowActions')} aria-haspopup="menu">
+              <Button
+                ref={triggerRef}
+                variant="ghost"
+                size="icon"
+                aria-label={t('vaults.rowActions')}
+                aria-haspopup="menu"
+              >
                 <MoreHorizontal className="size-4" />
               </Button>
             </PopoverTrigger>
@@ -239,7 +246,7 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
                 role="menuitem"
                 onClick={() => {
                   setMenuOpen(false);
-                  onOpenEntry(entry);
+                  onOpenEntry(entry, triggerRef.current);
                 }}
                 className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
               >
@@ -257,9 +264,9 @@ const OnePasswordEntryRow = memo(function OnePasswordEntryRow({
 export type VaultOnePasswordGroupProps = {
   /** Vault label shown after `1Password · ` (disambiguated as `Avibe · 2` across accounts). */
   vaultLabel: string;
-  /** Number shown in the group header badge (omitted when `state` is `gone` or `too_large`). */
+  /** Number shown in the group header badge (omitted when `state === 'gone'`). */
   count: number;
-  state: 'active' | 'gone' | 'too_large';
+  state: 'active' | 'gone';
   /** True when the parent account is in trouble; dims entries without deleting them. */
   dim?: boolean;
   entries: VaultSecret[];
@@ -273,13 +280,13 @@ export type VaultOnePasswordGroupProps = {
   /** Whether the current user may edit Vault entries (shows row 「⋯」 -> Edit). */
   canEdit: boolean;
   onToggleTag: (tag: string) => void;
-  onOpenEntry: (entry: VaultSecret) => void;
+  onOpenEntry: (entry: VaultSecret, trigger?: HTMLButtonElement | null) => void;
   /** Whether the current user may manage this connection (shows the group 「⋯」 menu). */
   canManage: boolean;
   /** Whether replacing the token is currently available (helper supported + owner). */
   canReplace: boolean;
-  onReplace: () => void;
-  onDisconnect: () => void;
+  onReplace: (trigger?: HTMLButtonElement | null) => void;
+  onDisconnect: (trigger?: HTMLButtonElement | null) => void;
 };
 
 /** One 1Password vault group rendered below Avibe's own secret list. */
@@ -304,6 +311,7 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
 }: VaultOnePasswordGroupProps) {
   const { t } = useTranslation();
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const groupMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const heading = t('vaults.onepassword.groupHeading', { vault: vaultLabel });
 
   const minVisibleCount = useMemo(() => {
@@ -326,12 +334,12 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
 
   const handleReplace = useCallback(() => {
     setGroupMenuOpen(false);
-    onReplace();
+    onReplace(groupMenuTriggerRef.current);
   }, [onReplace]);
 
   const handleDisconnect = useCallback(() => {
     setGroupMenuOpen(false);
-    onDisconnect();
+    onDisconnect(groupMenuTriggerRef.current);
   }, [onDisconnect]);
 
   return (
@@ -345,6 +353,7 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
           <Popover open={groupMenuOpen} onOpenChange={setGroupMenuOpen}>
             <PopoverTrigger asChild>
               <Button
+                ref={groupMenuTriggerRef}
                 variant="ghost"
                 size="icon"
                 aria-label={t('vaults.onepassword.groupActionsLabel')}
@@ -382,10 +391,6 @@ export const VaultOnePasswordGroup = memo(function VaultOnePasswordGroup({
       {state === 'gone' ? (
         <p role="status" className="rounded-xl border border-edge bg-surface px-4 py-3 text-sm text-muted">
           {t('vaults.onepassword.vaultGone')}
-        </p>
-      ) : state === 'too_large' ? (
-        <p role="status" className="rounded-xl border border-edge bg-surface px-4 py-3 text-sm text-muted">
-          {t('vaults.onepassword.errors.list_too_large')}
         </p>
       ) : renderedEntries.length > 0 ? (
         <>

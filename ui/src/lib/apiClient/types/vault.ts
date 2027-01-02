@@ -41,8 +41,7 @@ export type VaultOnePasswordMeta = {
 export type VaultSourceVaultSummary = {
   id: string;
   title: string;
-  state: 'active' | 'gone' | 'too_large';
-  last_code?: string | null;
+  state: 'active' | 'gone';
   content_version: number | null;
   active_items: number;
 };
