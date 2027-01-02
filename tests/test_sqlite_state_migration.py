@@ -2826,7 +2826,7 @@ def test_run_migrations_creates_initial_schema(tmp_path: Path) -> None:
         assert "ix_messages_session_created_id" in message_indexes
         assert "ix_messages_session_transcript_id" in message_indexes
         assert "ix_messages_session_type_created_id" in message_indexes
-        assert "ix_messages_platform_session_created_id" in message_indexes
+        assert "ix_messages_platform_session_created_id" not in message_indexes
         assert "ix_messages_unread_session" in message_indexes
         assert "ix_messages_mark_read" in message_indexes
         assert "ix_messages_inbox_activity" in message_indexes
@@ -4220,7 +4220,6 @@ def test_run_migrations_repairs_head_indexes_before_stamping_head(tmp_path: Path
         conn.execute("drop index if exists ix_run_definitions_resident")
         conn.execute("drop index if exists ix_messages_session_created_id")
         conn.execute("drop index if exists ix_messages_session_type_created_id")
-        conn.execute("drop index if exists ix_messages_platform_session_created_id")
         conn.execute("drop index if exists ix_messages_unread_session")
         conn.execute("drop index if exists ix_messages_mark_read")
         conn.execute("drop index if exists ix_messages_inbox_activity")
@@ -4260,7 +4259,7 @@ def test_run_migrations_repairs_head_indexes_before_stamping_head(tmp_path: Path
     assert "ix_messages_vibey_recovery_input" in message_indexes
     assert "ix_messages_session_created_id" in message_indexes
     assert "ix_messages_session_type_created_id" in message_indexes
-    assert "ix_messages_platform_session_created_id" in message_indexes
+    assert "ix_messages_platform_session_created_id" not in message_indexes
     assert "ix_messages_unread_session" in message_indexes
     assert "ix_messages_mark_read" in message_indexes
     assert "ix_messages_inbox_activity" in message_indexes
