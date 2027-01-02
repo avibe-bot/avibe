@@ -1,4 +1,4 @@
-"""Retire two redundant indexes on messages in one migration (0167).
+"""Retire two redundant indexes on messages in one migration (0169).
 
 - ix_messages_session_created (session_id, created_at): strict left-prefix
   duplicate of ix_messages_session_created_id (session_id, created_at, id).
@@ -12,8 +12,8 @@
 
 from alembic import op
 
-revision = "20270102_0167"
-# Chains after 20270102_0168 (waiting_since); 0166 is reserved by PR #7403.
+revision = "20270102_0169"
+# Chains after 20270102_0168 (waiting_since); installed_head requires revision > parent.
 down_revision = "20270102_0168"
 branch_labels = None
 depends_on = None

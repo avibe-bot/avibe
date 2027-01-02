@@ -491,7 +491,7 @@ pairs are permitted, without a schema or dialect options:
   use `ix_messages_unread_scope` and `ix_messages_unread_session`.
   `ix_messages_scope_created` keeps both `_scope_has_history` and the
   `scopes.id` delete cascade indexed by `scope_id`.
-- 0167 drops two redundant indexes on `messages` in one migration:
+- 0169 drops two redundant indexes on `messages` in one migration:
   `ix_messages_session_created` (`session_id`, `created_at`), a strict
   left-prefix duplicate of `ix_messages_session_created_id`
   (`session_id`, `created_at`, `id`), and

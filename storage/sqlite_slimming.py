@@ -157,7 +157,7 @@ def _is_sqlite_interrupted(exc: BaseException) -> bool:
     return isinstance(orig, sqlite3.OperationalError) and "interrupted" in str(orig).lower()
 
 # Keep the public name list, but check each index's owner before reporting or
-# dropping it. ix_messages_session_created is now retired by migration 0167
+# dropping it. ix_messages_session_created is now retired by migration 0169
 # (v3.3.0+ uses ix_messages_session_created_id in cache_window.py).
 ORPHAN_LEGACY_INDEXES: tuple[str, ...] = tuple(name for _, name in LEGACY_BACKGROUND_INDEXES)
 

@@ -73,7 +73,7 @@ _ENVELOPE_INDEXES = {
     'ix_session_envelopes_asks': (['session_id', 'created_at', 'message_id'],
                                  "closed_at IS NULL AND answered_at IS NULL AND expects='reply'"),
 }
-# Frozen 0127/0167 redundant message indexes. ix_messages_scope_created still serves history and FK cascades;
+# Frozen 0127/0169 redundant message indexes. ix_messages_scope_created still serves history and FK cascades;
 # ix_messages_session_created is a strict left-prefix duplicate of ix_messages_session_created_id, and
 # ix_messages_platform_session_created_id is unused (session/platform lookups are covered by surviving indexes).
 REDUNDANT_MESSAGE_INDEXES = frozenset({

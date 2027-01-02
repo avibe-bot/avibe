@@ -1,4 +1,4 @@
-"""0167 retires redundant ix_messages_session_created and ix_messages_platform_session_created_id."""
+"""0169 retires redundant ix_messages_session_created and ix_messages_platform_session_created_id."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from tests.test_unread_counts_and_mark_read_perf import _seed_ui_session
 pytestmark = pytest.mark.no_sqlite_template
 
 _PARENT = "20270102_0168"
-_REVISION = "20270102_0167"
+_REVISION = "20270102_0169"
 _RETIRED = {
     "ix_messages_session_created": (
         "CREATE INDEX ix_messages_session_created ON messages (session_id, created_at)"
