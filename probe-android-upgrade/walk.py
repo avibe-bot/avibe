@@ -30,7 +30,7 @@ NEW = (os.environ.get("NEW_VERSION", ""), os.environ.get("NEW_CODE", ""))
 
 
 def adb(*args: str, check: bool = True, text: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
-    res = subprocess.run(["adb", *args], capture_output=True, text=text, timeout=timeout)
+    res = subprocess.run(["adb", *args], capture_output=True, text=text, errors="replace" if text else None, timeout=timeout)
     if check and res.returncode != 0:
         raise RuntimeError(f"adb {' '.join(args)} failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
     return res
@@ -105,6 +105,21 @@ def screenshot(name: str) -> Path:
     return out
 
 
+def close_foreign_box(root: ET.Element) -> bool:
+    """The emulator's own launcher sometimes stops answering right after the boot, and its box covers the App.
+    Only boxes that name another program are closed; one that names Avibe stays and fails the walk."""
+    texts = visible_texts(root)
+    title = next((t for t in texts if re.search(r"(isn.t responding|keeps stopping|has stopped)$", t)), None)
+    if title is None or title.startswith("Avibe"):
+        return False
+    button = find_node(root, text="Close app") or find_node(root, text="Wait")
+    print(f"[kit] a box of another program: {title!r}, closed: {button is not None}", flush=True)
+    if button is not None:
+        tap_node(button, "the box of another program")
+        time.sleep(1.5)
+    return button is not None
+
+
 def dump_ui() -> ET.Element:
     remote = "/data/local/tmp/ui_dump.xml"
     last_err = ""
@@ -115,7 +130,10 @@ def dump_ui() -> ET.Element:
         xml_text = xml_res.stdout.strip()
         if xml_text.startswith("<?xml") or xml_text.startswith("<hierarchy"):
             try:
-                return ET.fromstring(xml_text)
+                root = ET.fromstring(xml_text)
+                if not close_foreign_box(root):
+                    return root
+                last_err = "a box of another program lay over the App"
             except ET.ParseError as exc:
                 last_err = str(exc)
         else:
