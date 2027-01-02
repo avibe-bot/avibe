@@ -40,6 +40,7 @@ _SQLITE_MANIFEST_LIMIT = 64 * 1024
 _PRUNING_MANIFEST = "manifest.json.pruning"
 _PRUNING_SUFFIX = ".pruning"
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+_COLD_FILES = tuple('archive.sqlite' + suffix for suffix in (*_SQLITE_SIDECARS, ''))
 _COPY_FILES = tuple(
     name + suffix for name in ("vibe.sqlite.tmp", "vibe.sqlite") for suffix in (*_SQLITE_SIDECARS, "")
 ) + (
@@ -91,6 +92,7 @@ class _BackupCandidate:
     #: it backwards.
     sequence: int | None = None
     directory_identity: tuple[int, int] | None = None
+    archive_unavailable: bool = False
 
     @property
     def position_key(self) -> tuple[str, str]:
@@ -235,7 +237,8 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
         if _plain_file(database) is None and (require_database or os.path.lexists(database)):
             return None
         if 'archive_generations' in manifest and _plain_file(path / 'archive.sqlite') is None:
-            return None
+            if require_database or os.path.lexists(path / 'archive.sqlite'):
+                return None
         kind = "sqlite"
 
     timestamp = _parse_timestamp(match.group("timestamp"))
@@ -249,6 +252,7 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
         position=_manifest_position(manifest),
         sequence=_manifest_sequence(manifest),
         directory_identity=identity,
+        archive_unavailable=manifest.get('archive_unavailable') is True,
     )
 
 
@@ -393,6 +397,7 @@ def find_restorable_backup(backups_dir: Path, *, written_at_or_after: int) -> Pa
         candidate
         for candidate in _managed_candidates(backups_dir)
         if candidate.kind == "sqlite"
+        and not candidate.archive_unavailable
         and candidate.sequence is not None
         and candidate.sequence >= written_at_or_after
     ]
@@ -479,9 +484,9 @@ def _finish_sqlite_directory(
         # receipt until the copy is durably gone so a restart can finish it.
         # An older manifest does not own an arbitrary file named archive.sqlite.
         retirement = _read_manifest(path / _PRUNING_MANIFEST, limit=_SQLITE_MANIFEST_LIMIT) or {}
-        if failed_creation or 'archive_generations' in retirement:
-            for suffix in (*_SQLITE_SIDECARS, ''):
-                unlink_regular('archive.sqlite' + suffix)
+        if failed_creation or 'archive_generations' in retirement or regular_info(_PRUNING_MANIFEST) is None:
+            for name in _COLD_FILES:
+                unlink_regular(name)
         for name in _COPY_FILES:
             unlink_regular(name)
         sync()
@@ -625,8 +630,12 @@ def _sqlite_prune_remnant(path: Path) -> tuple[str, tuple[int, int] | None] | No
         # fingerprint of unlabelled directories from a previous release.
         if os.name == "nt" or stat.S_IMODE(info.st_mode) != 0o700:
             return None
+        # Capture creates the cold copy only after publishing vibe.sqlite inside
+        # the private folder; cleanup removes the cold family first. A cold file
+        # alone could instead be unowned debris beside an older retired point.
+        allowed = _COPY_FILES + _COLD_FILES if _plain_file(path / 'vibe.sqlite') is not None else _COPY_FILES
         with os.scandir(path) as entries:
-            if all(entry.name in _COPY_FILES and _plain_file(path / entry.name) is not None for entry in entries):
+            if all(entry.name in allowed and _plain_file(path / entry.name) is not None for entry in entries):
                 return ("directory", (info.st_dev, info.st_ino))
     elif path.name.endswith(_PRUNING_SUFFIX):
         original = path.name.removesuffix(_PRUNING_SUFFIX)
@@ -1141,12 +1150,12 @@ def _create_sqlite_migration_backup_locked(
         temp_db.replace(backup_db)
         from storage import archive_backup
 
-        generations = archive_backup.capture(source_path, backup_db, backup_dir / 'archive.sqlite',
-                                             clone=_clone_file if cloned else None)
+        companion = archive_backup.capture(source_path, backup_db, backup_dir / 'archive.sqlite',
+                                           clone=_clone_file if cloned else None)
         if binding is not None:
             binding.check()
         # A durable receipt may name only files whose directory entries are already durable.
-        if generations is not None:
+        if companion:
             _fsync_directory(backup_dir)
         position = _normalized_position(from_revisions)
         manifest = {
@@ -1166,8 +1175,7 @@ def _create_sqlite_migration_backup_locked(
             "copy_method": "filesystem_clone" if cloned else "sqlite_online_backup",
             "verification": verification,
         }
-        if generations is not None:
-            manifest['archive_generations'] = generations
+        manifest.update(companion)
         manifest_path = backup_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         _fsync_file(manifest_path)
@@ -1803,7 +1811,7 @@ def _restore_refusal(backup_dir: Path, error: Exception, *, retry_same: bool = F
                 continue
             manifest = _read_manifest(candidate.root / "manifest.json") or {}
             verification = manifest.get("verification")
-            if isinstance(verification, dict) and verification.get("status") == "failed":
+            if candidate.archive_unavailable or (isinstance(verification, dict) and verification.get("status") == "failed"):
                 continue
             older.append(candidate)
     if older:
@@ -1977,7 +1985,8 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
         # OperationalError (FULL, BUSY, CANTOPEN, IOERR) and target fsync/chmod
         # failures are not evidence against this backup. Do not hide a healthy
         # recent copy from later suggestions because staging ran out of space.
-        corrupt = type(error) is sqlite3.DatabaseError
+        corrupt = type(error) is sqlite3.DatabaseError or (
+            isinstance(error, session_archive.ArchiveUnavailable) and error.damaged)
         status = "passed" if check_passed else ("failed" if corrupt else "incomplete")
         message = _restore_refusal(source_db.parent, error, retry_same=not corrupt and source_db.is_file())
         try:

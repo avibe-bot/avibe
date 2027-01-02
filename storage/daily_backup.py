@@ -25,8 +25,11 @@ from pathlib import Path
 
 from config import paths
 from storage import archive_backup, session_archive
-from storage.backups import _clone_file, _fsync_directory, _fsync_file, _read_manifest, _write_backup_metadata
+from storage.backups import (
+    BackupCopySpaceUnavailableError, _clone_file, _fsync_directory, _fsync_file, _read_manifest, _write_backup_metadata,
+)
 from storage.lock import MigrationFileLock
+from storage.migration_space import MigrationSpaceCheckError
 from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
 
 logger = logging.getLogger(__name__)
@@ -84,10 +87,12 @@ def _copies(directory: Path) -> list[tuple[tuple[str, str], bool, Path]]:
     return sorted(found)
 
 
-def _receipt(target: Path) -> str | None:
+def _receipt(target: Path) -> dict:
     value = _read_manifest(target.with_suffix('.archive'), limit=1024) or {}
+    if value.get('archive_unavailable') is True:
+        return value
     digest = value.get('archive_generations')
-    return digest if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) else None
+    return value if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) else {}
 
 
 def _complete(target: Path) -> bool:
@@ -96,7 +101,10 @@ def _complete(target: Path) -> bool:
     companion = target.with_suffix('.archive.sqlite')
     if not os.path.lexists(target.with_suffix('.archive')):
         return not os.path.lexists(companion)
-    return _receipt(target) is not None and companion.is_file() and not companion.is_symlink()
+    note = _receipt(target)
+    if note.get('archive_unavailable'):
+        return not os.path.lexists(companion)
+    return bool(note) and companion.is_file() and not companion.is_symlink()
 
 
 def has_copy_of(day: date) -> bool:
@@ -116,17 +124,19 @@ def _clone_pair(source: Path, target: Path) -> None:
             binding.check()
             clone_live_database(binding.path, staged)
             _fsync_file(staged)
-            generations = archive_backup.capture(binding.path, staged, cold, clone=_clone_file)
+            receipt = archive_backup.capture(binding.path, staged, cold, clone=_clone_file, daily=True)
             binding.check()
         if os.path.lexists(note) or os.path.lexists(companion):
             raise DailyBackupError('Unidentified daily archive companion')
-        if generations is not None:
-            _write_backup_metadata(note, {'archive_generations': generations})
-            cold.replace(companion)
+        if receipt:
+            _write_backup_metadata(note, receipt)
+            if 'archive_generations' in receipt:
+                cold.replace(companion)
         _fsync_directory(target.parent)
         staged.replace(target)
         _fsync_directory(target.parent)
-    except (OSError, sqlite3.Error, IncompatibleDatabaseRevisionError) as exc:
+    except (OSError, sqlite3.Error, IncompatibleDatabaseRevisionError,
+            BackupCopySpaceUnavailableError, MigrationSpaceCheckError) as exc:
         raise DailyBackupError(f'{type(exc).__name__}: {exc}') from exc
     finally:
         staged.unlink(missing_ok=True)
@@ -136,8 +146,9 @@ def _clone_pair(source: Path, target: Path) -> None:
 def _drop(path: Path) -> None:
     path.unlink(missing_ok=True)
     _fsync_directory(path.parent)
-    if _receipt(path):
-        path.with_suffix('.archive.sqlite').unlink(missing_ok=True)
+    if note := _receipt(path):
+        if 'archive_generations' in note:
+            path.with_suffix('.archive.sqlite').unlink(missing_ok=True)
         path.with_suffix('.archive').unlink(missing_ok=True)
 
 
@@ -194,6 +205,12 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
     with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
         for left in directory.glob(".*.partial*"):
             left.unlink(missing_ok=True)  # Of a copy that was cut off: it holds the blocks of a whole database.
+        for left in directory.glob('.*.archive.*'):
+            # mkstemp's private note, not a published archive or a user's unrelated file.
+            stem, _, suffix = left.name[1:].rpartition('.archive.')
+            if (_NAME_RE.fullmatch(stem + '.sqlite') and re.fullmatch(r'[A-Za-z0-9_]+', suffix)
+                    and not left.is_symlink() and left.is_file()):
+                left.unlink(missing_ok=True)
         for note in directory.glob('*.archive'):
             hot = note.with_suffix('.sqlite')
             if _NAME_RE.fullmatch(hot.name) and not os.path.lexists(hot) and _receipt(hot):

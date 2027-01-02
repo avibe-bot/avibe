@@ -40,12 +40,19 @@ CREATE INDEX ix_archived_message_loc_chunk ON archived_message_loc(session_id, c
 _NAME = 'archive.sqlite'
 _PREFIX = 'archive.live:'
 _MAX_BYTES = 64 * 1024 * 1024
-_KINDS = {'messages', 'agent_events', 'session_turns', 'agent_runs', 'message_deliveries', 'message_revisions',
-          'session_turn_replies'}
+_TIMES = {
+    'messages': 'created_at', 'agent_events': 'created_at', 'session_turns': 'created_at', 'agent_runs': 'created_at',
+    'message_deliveries': 'submitted_at', 'message_revisions': 'at', 'session_turn_replies': 'updated_at',
+}
 
 
 class ArchiveUnavailable(sqlite3.DatabaseError):
     """Never turn a failed lookup of an authoritative generation into an empty chat."""
+
+    @property
+    def damaged(self) -> bool:
+        # A busy file or failed read/write is not evidence against the snapshot.
+        return not isinstance(self.__cause__, (OSError, sqlite3.OperationalError))
 
 
 def _require(ok):
@@ -93,6 +100,8 @@ def reader(path: Path) -> Iterator[sqlite3.Connection]:
             db.execute('PRAGMA trusted_schema = OFF')
             db.execute('BEGIN')
             _require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
+            _require(db.execute("""SELECT count(*) FROM sqlite_schema WHERE type='table'
+                AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone() == (3,))
             yield db
     except ArchiveUnavailable:
         raise
@@ -125,7 +134,7 @@ def _verify_event(row, refs):
             skill_catalogs.hydrate_content(body, row['event_type'], row['visibility'], refs['skill_catalogs'][ref])
 
 
-def _unpack(data, size, sha, sid, generation, kind, idx, count):
+def _unpack(data, size, sha, sid, generation, kind, idx, count, previous):
     _require(type(size) is int and 0 < size <= _MAX_BYTES)
     decoder = zlib.decompressobj()
     raw = decoder.decompress(data, size + 1)
@@ -137,8 +146,14 @@ def _unpack(data, size, sha, sid, generation, kind, idx, count):
     _require(isinstance(columns, list) and columns and all(isinstance(c, str) for c in columns))
     _require(len(set(columns)) == len(columns) and isinstance(refs, dict))
     _require(isinstance(values, list) and len(values) == count)
+    # Hidden rowids are witnesses to the original insertion order, not keys
+    # to reuse in a newer database. Check across chunk boundaries as well.
+    rowids = doc['rowids']
+    _require(isinstance(rowids, list) and len(rowids) == count)
     rows = []
-    for cells in values:
+    for rowid, cells in zip(rowids, values):
+        _require(type(rowid) is int and -(2**63) <= rowid < 2**63 and (previous is None or rowid > previous))
+        previous = rowid
         _require(isinstance(cells, list) and len(cells) == len(columns))
         row = dict(zip(columns, map(_cell, cells)))
         if kind not in ('message_revisions', 'session_turn_replies'):
@@ -146,7 +161,16 @@ def _unpack(data, size, sha, sid, generation, kind, idx, count):
         if kind == 'agent_events':
             _verify_event(row, refs)
         rows.append(row)
-    return rows, refs
+    return rows, refs, previous
+
+
+def time_bounds(kind: str, rows: list[dict]) -> tuple[str, str]:
+    """Cover both the raw creation time and the delivered transcript time."""
+    times = [row[_TIMES[kind]] for row in rows]
+    if kind == 'messages':
+        times.extend(row['delivered_at'] for row in rows if row.get('delivered_at') is not None)
+    _require(all(isinstance(at, str) and at for at in times))
+    return min(times), max(times)
 
 
 def chunks(db: sqlite3.Connection, sid: str, pointer: str) -> Iterator[tuple[str, list[dict], dict]]:
@@ -161,15 +185,16 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str) -> Iterator[tuple[str
         FROM archived_chunks WHERE session_id=? ORDER BY kind,chunk_idx''', (sid,)).fetchall()
     encoded = json.dumps([1, sid, generation, manifest], separators=(',', ':')).encode()
     _require(manifest and hashlib.sha256(encoded).hexdigest() == digest)
-    indices = {}
+    indices, last = {}, {}
     messages = 0
     for kind, idx, low, high, count, size, codec, sha in manifest:
-        _require(kind in _KINDS and idx == indices.get(kind, 0) and low <= high and codec == 'zlib')
+        _require(kind in _TIMES and idx == indices.get(kind, 0) and codec == 'zlib')
         _require(type(count) is int and 1 <= count <= 100)
         indices[kind] = idx + 1
         data, = db.execute('''SELECT CASE WHEN length(data) <= ? THEN data END FROM archived_chunks
             WHERE session_id=? AND kind=? AND chunk_idx=?''', (_MAX_BYTES + 1024 * 1024, sid, kind, idx)).fetchone()
-        rows, refs = _unpack(data, size, sha, sid, generation, kind, idx, count)
+        rows, refs, last[kind] = _unpack(data, size, sha, sid, generation, kind, idx, count, last.get(kind))
+        _require(time_bounds(kind, rows) == (low, high))
         if kind == 'messages':
             located = db.execute('SELECT message_id FROM archived_message_loc WHERE session_id=? AND chunk_idx=?',
                                  (sid, idx)).fetchall()
@@ -189,9 +214,12 @@ def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
         pointers = []
         if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").fetchone():
             pointers = db.execute("SELECT key,value_json FROM state_meta WHERE key GLOB 'archive.live:*'").fetchall()
+    try:
         if not present(cold):
             _require(not pointers)
             return None
+    except OSError as exc:
+        raise ArchiveUnavailable('Session archive cannot be inspected') from exc
     with reader(cold) as archive:
         if deep:
             _require(archive.execute('PRAGMA quick_check').fetchone() == ('ok',))

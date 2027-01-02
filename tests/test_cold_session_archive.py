@@ -3,12 +3,16 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 import zlib
 
@@ -27,19 +31,23 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def archive(folder, generation='first'):
-    """Independent one-row v1 image; the writer is not part of reader rollout."""
-    wire = {'v': 1, 'sid': 's', 'generation': generation, 'kind': 'messages', 'idx': 0,
-            'columns': ['id', 'session_id', 'created_at', 'content_text'], 'rows': [['m', 's', AT, TEXT]], 'refs': {}}
-    raw = json.dumps(wire, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode()
-    meta = ['messages', 0, AT, AT, 1, len(raw), 'zlib', digest(raw)]
-    bundle = digest(json.dumps([1, 's', generation, [meta]], separators=(',', ':')).encode())
+def archive(folder, generation='first', *, order=((11,),), low=AT, high=AT):
+    """Independent v1 image; the writer is not part of reader rollout."""
     path = folder / 'archive.sqlite'
+    manifest = []
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(session_archive.SCHEMA)
+        for idx, rowids in enumerate(order):
+            rows = [[f'm{idx}-{n}' if idx or n else 'm', 's', AT, TEXT] for n in range(len(rowids))]
+            wire = {'v': 1, 'sid': 's', 'generation': generation, 'kind': 'messages', 'idx': idx, 'rowids': rowids,
+                    'columns': ['id', 'session_id', 'created_at', 'content_text'], 'rows': rows, 'refs': {}}
+            raw = json.dumps(wire, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode()
+            meta = ['messages', idx, low, high, len(rows), len(raw), 'zlib', digest(raw)]
+            manifest.append(meta)
+            db.execute('INSERT INTO archived_chunks VALUES (?,?,?,?,?,?,?,?,?,?)', ('s', *meta, zlib.compress(raw)))
+            db.executemany("INSERT INTO archived_message_loc VALUES (?,'s',?)", [(row[0], idx) for row in rows])
+        bundle = digest(json.dumps([1, 's', generation, manifest], separators=(',', ':')).encode())
         db.execute('INSERT INTO archived_sessions VALUES (?,?,?,1,?)', ('s', generation, AT, bundle))
-        db.execute('INSERT INTO archived_chunks VALUES (?,?,?,?,?,?,?,?,?,?)', ('s', *meta, zlib.compress(raw)))
-        db.execute("INSERT INTO archived_message_loc VALUES ('m','s',0)")
     return json.dumps({'generation': generation, 'bundle_sha256': bundle})
 
 
@@ -118,7 +126,14 @@ def test_daily_pair_is_published_last_and_pruned_together(pair, monkeypatch):
     link = hot.parent.parent / 'vibe.sqlite'
     link.symlink_to(hot)
     monkeypatch.setattr(daily_backup, '_clone_file', shutil.copyfile)
+    directory = daily_backup.daily_backup_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    residue = directory / '.2027-01-01.archive.92_r5t4a'
+    unrelated = directory / '.mine.archive.92_r5t4a'
+    residue.touch()
+    unrelated.touch()
     one = daily_backup.make_copy(source=link, now=DAY)
+    assert not residue.exists() and unrelated.exists()
     cold = one.with_suffix('.archive.sqlite')
     assert cold.read_bytes() == hot.with_name('archive.sqlite').read_bytes()
     daily_backup.make_copy(source=link, now=DAY + timedelta(days=1))
@@ -126,9 +141,9 @@ def test_daily_pair_is_published_last_and_pruned_together(pair, monkeypatch):
     assert not one.exists() and not cold.exists()
     hot.with_name('archive.sqlite').unlink()
     later = DAY + timedelta(days=3)
-    with pytest.raises(daily_backup.DailyBackupError):
-        daily_backup.make_copy(source=link, now=later)
-    assert not daily_backup.has_copy_of(later.date())
+    degraded = daily_backup.make_copy(source=link, now=later)
+    assert json.loads(degraded.with_suffix('.archive').read_text()) == {'archive_unavailable': True}
+    assert daily_backup.has_copy_of(later.date())
     assert not hot.with_name('archive.sqlite').exists()
 
 
@@ -137,6 +152,7 @@ def test_mismatched_or_damaged_copy_cannot_replace_live_pair(pair, damage, monke
     hot, pointer = pair
     publish(hot, pointer)
     monkeypatch.setattr(backups, '_try_clone_sqlite_snapshot', lambda *a, **kw: False)
+    older = backups.create_sqlite_migration_backup(hot)
     point = backups.create_sqlite_migration_backup(hot)
     cold = point / 'archive.sqlite'
     assert cold.is_file()
@@ -153,12 +169,15 @@ def test_mismatched_or_damaged_copy_cannot_replace_live_pair(pair, damage, monke
                 'trailing': "UPDATE archived_chunks SET data=CAST(data || X'00' AS BLOB)",
             }[damage])
     before = hot.read_bytes(), hot.with_name('archive.sqlite').read_bytes()
-    with pytest.raises((OSError, sqlite3.DatabaseError), match='(?i)archive'):
+    with pytest.raises((OSError, sqlite3.DatabaseError), match='(?i)archive') as raised:
         backups.restore_sqlite_backup(point, hot)
+    assert str(older) in str(raised.value)
+    assert json.loads((point / 'manifest.json').read_text())['verification']['status'] == 'failed'
     assert before == (hot.read_bytes(), hot.with_name('archive.sqlite').read_bytes())
 
 
-def test_interrupted_pair_swap_requires_offline_retry(pair, monkeypatch):
+@pytest.mark.parametrize('fault', ['remount', 'two_cuts'])
+def test_interrupted_pair_swap_requires_offline_retry(pair, monkeypatch, fault):
     hot, pointer = pair
     publish(hot, pointer)
     point = backups.create_sqlite_migration_backup(hot)
@@ -166,6 +185,8 @@ def test_interrupted_pair_swap_requires_offline_retry(pair, monkeypatch):
     live.unlink()
     newer = archive(hot.parent, 'second')
     with closing(sqlite3.connect(hot)) as db, db:
+        if fault == 'two_cuts':
+            assert db.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
         db.execute('UPDATE state_meta SET value_json=?', (newer,))
     replace = os.replace
 
@@ -181,18 +202,186 @@ def test_interrupted_pair_swap_requires_offline_retry(pair, monkeypatch):
     with pytest.raises(IncompatibleDatabaseRevisionError, match='restore'):
         RegistryBinding(hot)
     assert backups.prune_sqlite_startup_backups(hot) == 'not_due'
-    # Even retry cannot override device evidence installed in the meantime.
-    mobile = hot.parent / 'mobile'
-    mobile.mkdir(exist_ok=True)
-    seal = mobile / 'device-v1.sqlite3'
-    seal.touch()
-    with pytest.raises(IncompatibleDatabaseRevisionError, match='device update'):
-        backups.restore_sqlite_backup(point, hot)
-    seal.unlink()
-    displaced = backups.restore_sqlite_backup(point, hot)
+    if fault == 'two_cuts':
+        # The live evidence check opens a WAL-mode main after the first try unlinked its sidecars.
+        check = backups._check_restore_boundaries
+
+        def second_cut(*args, **kwargs):
+            check(*args, **kwargs)
+            raise OSError('second power cut')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backups, '_check_restore_boundaries', second_cut)
+            with pytest.raises(OSError, match='second power cut'):
+                backups.restore_sqlite_backup(point, hot)
+    else:
+        # Even retry cannot override device evidence installed in the meantime.
+        mobile = hot.parent / 'mobile'
+        mobile.mkdir(exist_ok=True)
+        seal = mobile / 'device-v1.sqlite3'
+        seal.touch()
+        with pytest.raises(IncompatibleDatabaseRevisionError, match='device update'):
+            backups.restore_sqlite_backup(point, hot)
+        seal.unlink()
+    original = Path.stat
+
+    def remounted(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if path.is_relative_to(hot.parent) and path.name not in ('.archive.lock', 'migration.lock'):
+            return os.stat_result((*info[:2], info.st_dev + 17, *info[3:]))
+        return info
+
+    with monkeypatch.context() as patch:
+        if fault == 'remount':
+            patch.setattr(Path, 'stat', remounted)
+        displaced = backups.restore_sqlite_backup(point, hot)
     RegistryBinding(hot).check()
     for db_path, expected in ((hot, 'first'), (displaced, 'second')):
         with closing(sqlite3.connect(db_path.with_name('archive.sqlite'))) as db:
             assert db.execute('SELECT generation FROM archived_sessions').fetchone() == (expected,)
         with closing(sqlite3.connect(db_path)) as db:
             assert json.loads(db.execute('SELECT value_json FROM state_meta').fetchone()[0])['generation'] == expected
+
+
+@pytest.mark.parametrize('invalid', [dict(order=((22, 11),)), dict(order=((11,), (11,))),
+                                    dict(low='1990'), dict(high='2099')])
+def test_even_matching_digests_cannot_authorize_bad_order_or_time_bounds(tmp_path, invalid):
+    pointer = archive(tmp_path, **invalid)
+    with pytest.raises(session_archive.ArchiveUnavailable), session_archive.reader(tmp_path / 'archive.sqlite') as db:
+        list(session_archive.chunks(db, 's', pointer))
+
+
+@pytest.mark.parametrize('damage', ['missing', 'corrupt'])
+def test_hot_upgrade_copy_survives_unavailable_archive_but_cannot_restore_it_alone(restore_state_dir, damage):
+    from storage.migrations import run_migrations
+
+    hot = restore_state_dir / 'vibe.sqlite'
+    run_migrations(hot, revision='20260806_0047')
+    pointer = archive(hot.parent)
+    publish(hot, pointer)
+    cold = hot.with_name('archive.sqlite')
+    saved = cold.read_bytes()
+    if damage == 'missing':
+        cold.unlink()
+    else:
+        cold.write_bytes(b'damaged')
+    run_migrations(hot, revision='20260811_0051')
+    with closing(sqlite3.connect(hot)) as live:
+        assert live.execute('SELECT version_num FROM alembic_version').fetchall() == [('20260811_0051',)]
+    point, = (hot.parent / 'backups').glob('avibe-sqlite-migration-*')
+    assert json.loads((point / 'manifest.json').read_text())['archive_unavailable'] is True
+    assert backups.find_restorable_backup(point.parent, written_at_or_after=0) is None
+    if damage == 'missing':
+        assert not cold.exists()
+    else:
+        assert cold.read_bytes() == b'damaged'
+    with closing(sqlite3.connect(point / hot.name)) as copy:
+        assert copy.execute("SELECT value_json FROM state_meta WHERE key='archive.live:s'").fetchone() == (pointer,)
+    with pytest.raises(sqlite3.DatabaseError, match='(?i)archive'):
+        backups.restore_sqlite_backup(point, hot)
+    archive(point, 'wrong')
+    with pytest.raises(sqlite3.DatabaseError, match='(?i)archive'):
+        backups.restore_sqlite_backup(point, hot)
+    (point / cold.name).write_bytes(saved)
+    backups.restore_sqlite_backup(point, hot)
+    assert session_archive.verify_pair(hot, cold, deep=True)
+
+
+def test_busy_archive_does_not_invalidate_a_healthy_rollback_point(pair, monkeypatch):
+    hot, pointer = pair
+    publish(hot, pointer)
+    point = backups.create_sqlite_migration_backup(hot)
+    connect = sqlite3.connect
+
+    def busy(path, *args, **kwargs):
+        if path == (point / 'archive.sqlite').as_uri() + '?mode=ro':
+            raise sqlite3.OperationalError('database is locked')
+        return connect(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, 'connect', busy)
+        with pytest.raises(sqlite3.DatabaseError, match='retry this same backup'):
+            backups.restore_sqlite_backup(point, hot)
+    assert json.loads((point / 'manifest.json').read_text())['verification']['status'] != 'failed'
+    backups.restore_sqlite_backup(point, hot)
+
+
+@pytest.mark.parametrize('daily', [False, True])
+def test_capture_recovers_a_hot_cold_journal_without_publishing_uncommitted_changes(pair, daily, monkeypatch):
+    hot, pointer = pair
+    publish(hot, pointer)
+    cold = hot.with_name('archive.sqlite')
+    # Dirty enough pages to spill the uncommitted change to the database, then die without SQLite close.
+    program = '''import os, signal, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('PRAGMA cache_size=2')
+conn.execute('BEGIN IMMEDIATE')
+conn.execute("UPDATE archived_sessions SET generation='uncommitted'")
+conn.execute('UPDATE archived_chunks SET data=zeroblob(1048576)')
+if hasattr(signal, 'SIGKILL'):
+    os.kill(os.getpid(), signal.SIGKILL)
+os._exit(19)
+'''
+    result = subprocess.run([sys.executable, '-I', '-c', program, str(cold)], timeout=15)
+    assert result.returncode == (-signal.SIGKILL if hasattr(signal, 'SIGKILL') else 19)
+    journal = cold.with_name(cold.name + '-journal')
+    assert journal.stat().st_size > 512
+    if daily:
+        monkeypatch.setattr(daily_backup, 'sys', SimpleNamespace(platform='linux'))
+        monkeypatch.setattr(daily_backup, 'has_room', lambda: True)
+        monkeypatch.setattr(daily_backup, '_clone_file', shutil.copyfile)
+        copied = daily_backup.make_copy(source=hot, now=DAY)
+        companion = copied.with_suffix('.archive.sqlite')
+    else:
+        point = backups.create_sqlite_migration_backup(hot)
+        copied, companion = point / hot.name, point / cold.name
+    assert not journal.exists()
+    assert session_archive.verify_pair(copied, companion, deep=True)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='0700 fingerprint requires POSIX mode bits')
+def test_startup_collects_unpublished_pair_not_unowned_siblings(pair):
+    hot, _ = pair
+    root = hot.parent / 'backups'
+    orphan = root / 'avibe-sqlite-migration-20270101T000000Z'
+    orphan.mkdir(mode=0o700, parents=True)
+    (orphan / 'archive.sqlite').touch()
+    for n in (1, 2):
+        folder = root / f'avibe-sqlite-migration-20270101T000000Z-{n}'
+        folder.mkdir(mode=0o700, parents=True)
+        for name in ('vibe.sqlite', 'archive.sqlite', 'archive.sqlite-journal'):
+            (folder / name).touch()
+    (folder / 'mine').touch()
+    backups.prune_sqlite_startup_backups(hot)
+    assert set(root.iterdir()) == {folder, orphan}
+    assert all((kept / 'archive.sqlite').is_file() for kept in (folder, orphan))
+
+
+def test_nocow_fallback_checks_free_space_and_copies_just_the_cold_file(pair, monkeypatch):
+    hot, pointer = pair
+    publish(hot, pointer)
+    copied = []
+
+    def clone(source, target):
+        copied.append(source.name)
+        if source.name == 'archive.sqlite':
+            raise OSError(errno.EINVAL, 'different COW flags')
+        shutil.copyfile(source, target)
+
+    monkeypatch.setattr(backups, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(backups, '_clone_file', clone)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, 'disk_usage', lambda path: SimpleNamespace(free=0))
+        with pytest.raises(backups.BackupCopySpaceUnavailableError):
+            backups.create_sqlite_migration_backup(hot, clone_first=True, fallback_migration_space=True)
+    copied.clear()
+    point = backups.create_sqlite_migration_backup(hot, clone_first=True, fallback_migration_space=True)
+    assert copied == ['vibe.sqlite', 'archive.sqlite']
+    assert session_archive.verify_pair(point / hot.name, point / 'archive.sqlite', deep=True)
+    # The generation is intact. Only deep verification of the fallback will
+    # notice the bad payload before this point is advertised for restoration.
+    with closing(sqlite3.connect(hot.with_name('archive.sqlite'))) as db, db:
+        db.execute("UPDATE archived_chunks SET data=X'0011'")
+    degraded = backups.create_sqlite_migration_backup(hot, clone_first=True, fallback_migration_space=True)
+    assert json.loads((degraded / 'manifest.json').read_text())['archive_unavailable'] is True
+    assert not (degraded / 'archive.sqlite').exists()

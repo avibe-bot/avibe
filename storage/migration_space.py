@@ -238,7 +238,16 @@ def plan_space(
         journals = _file_size(source.with_name(source.name + "-wal")) + _file_size(source.with_name(source.name + "-journal"))
         logical_db_bytes = main + journals
         # Only the backup role duplicates the independent DELETE-mode archive.
-        backup = 0 if clone_backed else logical_db_bytes + _file_size(source.with_name('archive.sqlite'))
+        backup = 0 if clone_backed else logical_db_bytes
+        if not clone_backed and source.name != 'archive.sqlite':
+            # Missing or inaccessible cold data cannot participate in a copy;
+            # capture records its unavailability without blocking hot startup.
+            try:
+                sibling = source.with_name('archive.sqlite')
+                if not sibling.is_symlink():
+                    backup += _file_size(sibling)
+            except OSError:
+                pass
         database_workspace, temporary = journals, 0
         rows = None
         temporary_dir = None
