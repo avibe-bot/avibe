@@ -372,7 +372,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 the face of a partner on another Avibe, for whoever may read his Contacts (GET /api/mail/face), under the check of the friends.
     # + 4 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
     # + 1 self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
-    assert len(endpoints) == 557
+    # + 1 clearing one's own Health at an address that older versions, which clear everybody's, refuse (POST /api/devices/self/health-clear).
+    assert len(endpoints) == 558
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
                                ("PUT", "/api/devices/guard", "owner"), ("GET", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys", "owner"),
                                ("DELETE", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys/ask", "owner")):
@@ -568,6 +569,7 @@ def test_complete_registered_api_management_inventory():
         "POST /api/devices/waiting/example": "viewer",
         "POST /api/devices/storage/clear": "editor",
         "POST /api/devices/health/clear": "viewer",
+        "POST /api/devices/self/health-clear": "viewer",
         "POST /api/devices/example/health/revoke": "viewer",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",

@@ -17,6 +17,8 @@ day reducer could pick a different phone for each day of one person's series.
   a viewer cannot read, but retains the right to stop or clear their own data.
   Local commands act for the owner. Every member and the owner connect their own, by command or on the
   iPhone; a viewer does not.
+  The App clears a non-owner's data at `POST /api/devices/self/health-clear` alone:
+  a version that still deletes everybody's days refuses it (403).
 * Keep disconnect distinct from clear. Record a durable personal decision before
   private cleanup, scoped to the selected store. Recovery cannot consume a new
   enrollment. Only full-store reset, unbind and transfer operate on everybody.

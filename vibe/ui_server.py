@@ -11821,6 +11821,9 @@ async def device_storage_clear(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+# Both clear the caller's own Health. For somebody who is not the owner the App uses the first alone: older versions,
+# whose second address deletes everybody's days, refuse it.
+@app.post('/api/devices/self/health-clear', include_in_schema=False)
 @app.post('/api/devices/health/clear', include_in_schema=False)
 async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():

@@ -628,7 +628,7 @@ _VIEWER_HTTP_MUTATION_RULES = (
     ("PUT", re.compile(r"^/api/sessions/[^/]+/messages/[^/]+/keep$")),
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
-    ("POST", re.compile(r"^/api/devices/(?:health/clear|[^/]+/health/revoke)$")),
+    ("POST", re.compile(r"^/api/devices/(?:health/clear|self/health-clear|[^/]+/health/revoke)$")),
     # His own new device; the handler asks whose it is, and an Agent never answers.
     ("POST", re.compile(r"^/api/devices/waiting/[^/]+$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
