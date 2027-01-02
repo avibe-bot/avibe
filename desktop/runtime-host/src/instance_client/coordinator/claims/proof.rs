@@ -280,6 +280,12 @@ impl RereadOrigin {
         }
         Ok(())
     }
+    /// The account now holds the jar this review came back with. Checked before it was taken over.
+    pub(super) fn renewed(&self, c: &Coordinator, inner: &super::super::Inner) {
+        if let Some(jar) = inner.account.session.factor_cookies() {
+            c.binding.lock().expect("ordinary binding").renewed(self.id, jar);
+        }
+    }
 }
 pub(super) struct RereadFailed<'a> {
     c: &'a Coordinator,

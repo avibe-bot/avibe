@@ -909,6 +909,9 @@ impl Coordinator {
             ReplyBody::Conflict(revision, value, Arc::downgrade(&self.inner))
         } else {
             inner.account.session = flow.session;
+            if let Some(origin) = reread {
+                origin.renewed(self, &inner);
+            }
             ReplyBody::Review(revision, value)
         };
         borrow.returned = true;

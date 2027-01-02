@@ -99,5 +99,5 @@ pub(super) async fn auto(c: &Arc<Coordinator>, hosted: &Hosted, memory: &save::M
     );
     let bytes = memory.read("fixture-a").unwrap().unwrap();
     let stored = NativeSession::restore_account(c.transport.clone(), &bytes).unwrap();
-    assert_eq!(stored.cookie_value("ordinary").as_deref(), Some("new"));
+    assert_eq!(stored.plain_value("ordinary").as_deref(), Some("new"));
 }
