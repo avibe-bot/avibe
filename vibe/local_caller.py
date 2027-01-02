@@ -382,9 +382,19 @@ def _roots() -> set[int]:
 
 def _session(process: psutil.Process) -> str | None:
     try:
-        return process.environ().get(AVIBE_SESSION_ID_ENV) or None
+        session = process.environ().get(AVIBE_SESSION_ID_ENV) or None
     except (psutil.Error, OSError, ValueError):
         return None  # macOS does not show it for its own programs.
+    return None if session and _opened_for_the_user(process) else session
+
+
+def _opened_for_the_user(process: psutil.Process) -> bool:
+    """Our App, which an Agent had macOS open: at its window sits the user. It drops the mark at once, yet the system goes on showing it."""
+    try:
+        return (sys.platform == "darwin" and process.exe().endswith(".app/Contents/MacOS/avibe-desktop")
+                and _responsible(process.pid) == process.pid)
+    except (psutil.Error, OSError):
+        return False
 
 
 def _leader_is_ours(pid: int, roots: set[int]) -> bool:
