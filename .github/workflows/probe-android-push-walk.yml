@@ -70,6 +70,14 @@ jobs:
           python3 walk/probe-android-push/partner.py install
           python3 walk/probe-android-push/partner.py start
           python3 walk/probe-android-push/partner.py try
+      - name: How the two look on a small screen, in a dry run only
+        if: env.WALK_MODE == 'dry'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pictures"
+          for port in 15123 15223; do
+            timeout 60 google-chrome --headless=new --disable-gpu --user-data-dir="$RUNNER_TEMP/chrome-$port" --window-size=500,1000 \
+              --virtual-time-budget=15000 --screenshot="$RUNNER_TEMP/pictures/home-$port.png" "http://127.0.0.1:$port/" > /dev/null 2>&1 || echo "no picture of $port"
+          done
       - name: A key for this run alone; what opens the code stays on this machine
         run: |
           set -eo pipefail; umask 077
@@ -77,6 +85,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/public"; openssl pkey -in "$RUNNER_TEMP/walk.pem" -pubout -out "$RUNNER_TEMP/public/pubkey.pem"
           echo "the public key $(sha256sum "$RUNNER_TEMP/public/pubkey.pem" | cut -d' ' -f1)"
           (cd walk && sha256sum .github/workflows/probe-android-push-walk.yml probe-android-push/*)
+          # The one thing that is uploaded from a run with an account: this file, a public key, and nothing beside it.
+          [ "$(ls -A "$RUNNER_TEMP/public")" = pubkey.pem ] && [ ! -L "$RUNNER_TEMP/public/pubkey.pem" ]
+          [ "$(grep -c . "$RUNNER_TEMP/public/pubkey.pem")" = 11 ] && openssl pkey -pubin -in "$RUNNER_TEMP/public/pubkey.pem" -noout
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-push-pubkey-${{ github.run_id }}

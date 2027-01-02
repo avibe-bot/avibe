@@ -34,6 +34,7 @@ from config.v2_config import V2Config
 c = V2Config.create_default() if hasattr(V2Config, "create_default") else V2Config.default()
 c.ui.setup_port = int(sys.argv[1]); c.ui.open_browser = False
 c.update.auto_update = False; c.update.check_interval_minutes = 0
+c.setup_completed = True  # Else the phone meets the first setup in place of the partner's chat.
 c.save(Path(os.environ["AVIBE_HOME"]) / "config" / "config.json")
 """
 
@@ -89,6 +90,8 @@ def start() -> None:
             request = urllib.request.Request(base + path, method=method, data=data, headers={"Content-Type": "application/json", "X-Vibe-CSRF-Token": token, "Origin": base})
             return json.load(opener.open(request, timeout=150))
 
+        if ask("GET", "/api/config")["setup_state"]["needs_setup"] is not False:
+            raise SystemExit(f"{home} would show the first setup")
         ask("POST", "/api/models/runtime/start")
         source = ask("POST", "/api/models/sources", dict(kind="api_key", vendor="custom", display_name="Made up", key="made-up-key-0001",
                                                          base_url=f"http://127.0.0.1:{facts['model']}/v1", protocol="openai_chat"))["source"]
