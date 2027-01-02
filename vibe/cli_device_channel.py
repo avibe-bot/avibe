@@ -343,7 +343,7 @@ HEALTH_METRICS = ("steps", "activity", "workouts", "sleep", "heart_rate", "resti
 
 
 def _add_person(parser) -> None:
-    parser.add_argument("--person", metavar="NAME", help="Whose Health: a name or id from `vibe device health people`. "
+    parser.add_argument("--person", metavar="NAME", help="A name or id from `vibe device health people`. "
                         "Default: the user")
 
 
@@ -389,18 +389,16 @@ def _health_verbs(verbs) -> None:
                           still arriving. history_unreadable: the iPhone could
                           not read it and it will not come.
             A null value or sleep part is missing data, never zero. An empty day never
-            replaces a stored day: if the user turns off read access in iOS, earlier
-            days stay and new days are empty; a day deleted in Apple Health stays here
-            until disconnect --erase.
+            replaces a stored one: with read access turned off in iOS, earlier days
+            stay. A day deleted in Apple Health stays here until disconnect --erase.
             heart_rate: min_bpm, average_bpm, max_bpm. resting_heart_rate: bpm, the
             day's latest estimate. hrv: sdnn_ms, mean SDNN (not RMSSD). Without an
             Apple Watch, heart data is usually empty.
             Say how old the data is (queried_at). person says whose it is.
 
             Examples:
-              vibe device health read --metric sleep,steps --period last7d
               vibe device health read --metric steps --period today --refresh
-              vibe device health read --metric resting_heart_rate --from 2026-01-01 --to 2026-11-29 --by month
+              vibe device health read --metric hrv --from 2026-01-01 --to 2026-11-29 --by month
               vibe device health read --person anna --metric sleep,heart_rate --period last7d
             """
         ),
@@ -420,10 +418,10 @@ def _health_verbs(verbs) -> None:
         "--by",
         choices=("day", "week", "month"),
         help="Default: day up to 30 days, week up to 90, month beyond. Week and month give sum, mean, min, "
-        "max and days with data; the output names the grouping",
+        "max and days with data",
     )
     read.add_argument("--max-age", metavar="AGE", help="Mark data older than this stale, e.g. 6h")
-    read.add_argument("--refresh", action="store_true", help="Ask the user's iPhone for newer data first; not with somebody else's --person")
+    read.add_argument("--refresh", action="store_true", help="Ask the user's own iPhone for newer data first")
     read.add_argument(
         "--wait", type=float, default=DEFAULT_WAIT, metavar="S",
         help=f"With --refresh: waits up to S seconds while Avibe is open on the iPhone (default {DEFAULT_WAIT:g})",
