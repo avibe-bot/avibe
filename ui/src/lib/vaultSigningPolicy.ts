@@ -2,6 +2,7 @@
 // the frozen wire is _tmp/vault-policy-enable-only/later-policy-contract-v1.1.md). The backend
 // issues an exact `context`; the pinned sandbox shows it and returns a WebAuthn assertion over it;
 // the backend verifies and applies only the bound true→false change.
+import { refusedWindowReason } from './vaultBrowserHandoff';
 import {
   factorForAssertion,
   type PolicyDowngradeContext,
@@ -23,6 +24,8 @@ export {
 export type PolicyTurnOffFailure =
   | 'cancelled' // the user closed the popup or the Passkey prompt: nothing to say
   | 'popup_blocked'
+  | 'app_unavailable'
+  | 'passkey_refused'
   | 'passkey_wrong_credential'
   | 'passkey_uv_missing'
   | 'passkey_prf_mismatch'
@@ -61,6 +64,8 @@ const SANDBOX_REASONS: Record<string, PolicyTurnOffFailure> = {
   passkey_prf_mismatch: 'passkey_prf_mismatch',
   sandbox_reset: 'cancelled',
   authorization_popup_blocked: 'popup_blocked',
+  sandbox_app_unavailable: 'app_unavailable',
+  passkey_refused_in_app: 'passkey_refused',
   // The window never connected in time: the neutral timed-out line, as for an expired context.
   authorization_window_timeout: 'expired',
   policy_context_expired: 'expired',
@@ -101,7 +106,7 @@ export async function turnOffAskBeforeSigning<S>(
   authorizationWindow: string | undefined,
 ): Promise<PolicyTurnOffOutcome<S>> {
   // The confirmation lives only in its own top-level window; never ask the sandbox inline instead.
-  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+  if (!authorizationWindow) return { ok: false, reason: refusedWindowReason() };
   const challenge = await api.createVaultSigningPolicyChallenge(
     target.name,
     target.account === undefined ? { always_ask: false } : { always_ask: false, account: target.account },

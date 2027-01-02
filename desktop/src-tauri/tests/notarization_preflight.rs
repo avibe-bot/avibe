@@ -100,7 +100,9 @@ fn the_bundle_declares_why_it_uses_the_microphone() {
         "the microphone and the local network are the only privacy usages the bundle declares"
     );
     // Besides it, the plist carries exactly the "Ask Vibey" Service that
-    // receives explicitly selected text, URLs and files, and nothing else.
+    // receives explicitly selected text, URLs and files, and the transport
+    // exception for the Vault sandbox's host, and nothing else. An exception
+    // for every host (`NSAllowsArbitraryLoads`) must never join it.
     assert_eq!(
         keys,
         [
@@ -112,11 +114,16 @@ fn the_bundle_declares_why_it_uses_the_microphone() {
             "NSPortName",
             "NSSendTypes",
             "NSMicrophoneUsageDescription",
-            "NSLocalNetworkUsageDescription"
+            "NSLocalNetworkUsageDescription",
+            "NSAppTransportSecurity",
+            "NSExceptionDomains",
+            "sandbox.avibe.bot",
+            "NSExceptionAllowsInsecureHTTPLoads"
         ]
         .map(str::to_owned)
         .to_vec(),
-        "Info.plist carries only its localizations, the Ask Vibey Service and its two usage descriptions"
+        "Info.plist carries only its localizations, the Ask Vibey Service, its two usage descriptions and \
+         the transport exception for the one host whose page the app serves itself (`vault_page.rs`)"
     );
     let description = plist
         .split_once("<key>NSMicrophoneUsageDescription</key>")

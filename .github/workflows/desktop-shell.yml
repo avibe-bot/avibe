@@ -372,6 +372,11 @@ jobs:
             probe active --set AVIBE_VAULT_WINDOW_PROBE_FOCUS=1
             probe inactive
             probe shipping --set AVIBE_VAULT_WINDOW_PROBE_SHIPPING=1
+            # The sandbox's real name, with its page out of the app. `used` takes a
+            # store that has the network's page and another one from before.
+            probe page --set AVIBE_VAULT_WINDOW_PROBE_PAGE=carried
+            probe no-page --set AVIBE_VAULT_WINDOW_PROBE_PAGE=none
+            probe used-store --set AVIBE_VAULT_WINDOW_PROBE_PAGE=used
           ) &
           probes=$!
           gate_examples=(

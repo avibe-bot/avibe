@@ -82,6 +82,10 @@ mod macos_title_bar;
 mod macos_vault_window;
 #[cfg(acceptance_web_inspector)]
 mod macos_web_inspector;
+#[cfg(target_os = "macos")]
+mod store_routes;
+#[cfg(target_os = "macos")]
+mod vault_page;
 
 use avibe_runtime_host::deep_link::{DeepLinkNavigation, DeepLinks};
 #[cfg(not(feature = "bundled-runtime"))]

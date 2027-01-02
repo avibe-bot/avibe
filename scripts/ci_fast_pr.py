@@ -78,6 +78,7 @@ DESKTOP_PYTHON_CONTRACT_FILES = frozenset({
     'desktop/src-tauri/src/lib.rs',
     'desktop/src-tauri/src/main.rs',
     'desktop/src-tauri/src/updater.rs',
+    'desktop/src-tauri/src/vault_page.rs',
     'desktop/src-tauri/src/updater/activity.rs',
     'desktop/src-tauri/src/update_install.rs',
     'desktop/src-tauri/src/update_windows.ps1',
@@ -100,6 +101,7 @@ DESKTOP_PYTHON_CONTRACT_PREFIXES = (
     'desktop/src-tauri/binaries/',
     'desktop/src-tauri/resources/',
     'desktop/src-tauri/tests/native_update/',
+    'desktop/src-tauri/vault-pages/',
 )
 
 # Exact external paths outside ui/ that ui-checks or ui-tests read.

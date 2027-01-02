@@ -62,6 +62,26 @@ describe('unsupported Vault entries', () => {
     expect(window.open).toHaveBeenCalledOnce();
   });
 
+  // A Mac app that serves the sandbox itself. What it cannot open it says in one sentence, without the
+  // address advice, a retry or a browser, none of which would help.
+  it.each([
+    ['app', [], 'sandbox_app_unavailable'],
+    ['app_outdated', ['0'.repeat(64)], 'sandbox_app_outdated'],
+  ] as const)('says what is wrong with the app itself: %s', async (issue, pages, code) => {
+    origin('http://127.0.0.1:5123');
+    vi.stubGlobal('__AVIBE_DESKTOP_SHELL__', true);
+    vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PASSKEY__', true);
+    vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PAGES__', pages);
+    expect(vaultEntryIssue()).toBe(issue);
+    render(<I18nextProvider i18n={i18n}><MemoryRouter><VaultApprovalCard request={request} onResolved={vi.fn()} /></MemoryRouter></I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toBe(en.errors[code]);
+    expect((screen.getByRole('button', { name: en.vaults.approval.approve }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { await Promise.resolve(); });
+    expect(window.open).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(api.createVaultAgentBindingsBatch).not.toHaveBeenCalled();
+  });
+
   // Moved from the private capability helper to the production assessment boundary.
   // Restoring only WebCrypto clears a browser failure, but never legitimizes LAN HTTP.
   it.each([
