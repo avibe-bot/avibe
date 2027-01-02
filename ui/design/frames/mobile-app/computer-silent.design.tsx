@@ -5,13 +5,13 @@
 // card and on the screen, and opens the scanner. Forgetting a computer: a long press on its row in
 // the App's list (the shipped page, nothing new on its surface) asks one question. Both languages:
 // `npm run design:shot -- mobile-app/computer-silent --lang en`.
-import { Hand } from 'lucide-react';
 import { InstanceSheetPage } from '@/mobile/MobileOnboarding';
 import type { MobileInstance } from '@/mobile/bridge';
 import { frames } from '../../frame';
 import { CodeScanner, ForgetComputerQuestion, KeptPageCard, NothingKeptScreen, type ScanState } from '../../kit/app-computer-silent';
-import { GestureNote, SheetLanguage, SheetPanel, Underneath } from '../../kit/mobile-instance-sheet';
+import { SheetPanel, Underneath } from '../../kit/mobile-instance-sheet';
 import { IOS_APP_CAPABILITIES, IPHONE_17_PRO } from '../../shell/fixtures';
+import { TouchPoint } from '../../shell/TouchPoint';
 import { agentsApi, mainRunningFixtures } from '../../shell/teamFixtures';
 import { agentSays, CHAT_ID, chatFixtures, chatPhone, chatRoute, userSays } from '../chat/fixtures';
 import { settingsConfig } from '../settings/fixtures';
@@ -64,8 +64,9 @@ const listFixtures = workbenchFixtures({
   '/api/session': { remote: true, authenticated: true, email: account.email },
   ...config,
 }, { ...mainRunningFixtures, nativeShell: { ...IOS_APP_CAPABILITIES, instancePresentation: 1 }, nativeInstanceName: NAME });
+const [, held] = instances;
 const list = (over: 'hold' | 'ask') => () => (
-  <SheetLanguage lang={isEn ? 'en' : 'zh'}>
+  <>
     <Underneath>
       <SheetPanel>
         <InstanceSheetPage
@@ -79,10 +80,10 @@ const list = (over: 'hold' | 'ask') => () => (
           onAdd={noop}
         />
       </SheetPanel>
-      {over === 'hold' && <GestureNote icon={<Hand className="size-3.5" />} zh="长按一行" en="Touch and hold a row" className="right-14 top-[20.75rem]" />}
     </Underneath>
-    {over === 'ask' && <ForgetComputerQuestion instance={NAME} />}
-  </SheetLanguage>
+    {/* The finger rests on the second instance's row. */}
+    {over === 'hold' ? <TouchPoint top={347} left={262} /> : <ForgetComputerQuestion instance={held.name} />}
+  </>
 );
 
 const base = { ...IPHONE_17_PRO, status: 'proposed' as const };
