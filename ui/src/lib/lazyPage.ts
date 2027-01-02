@@ -2,6 +2,7 @@ import { createElement, use } from 'react';
 import type { ComponentType } from 'react';
 
 import { isChunkLoadError } from './chunkLoadError';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { whenLineStands } from './unansweredReads';
 
 /** A component whose code is its own chunk, fetched by `preload` or on first render. */
@@ -29,6 +30,14 @@ const LEAVING_MS = 30_000;
 let leavingAt = -Infinity;
 globalThis.addEventListener?.('beforeunload', () => { leavingAt = Date.now(); });
 
+/** The wait for the line ends when the reader changes. The next one may stand on the same page: it is tried
+ *  again for him. After a sign-out nobody waits for it. */
+const anotherReaderIsHere = (ended: unknown): true => {
+  if (getLocalSnapshotPrincipal() === null) throw ended;
+  return true;
+};
+const wasEnded = (error: unknown) => error instanceof DOMException && error.name === 'AbortError';
+
 /**
  * Loads a page a render waits for, with one quiet second try. From the start of a
  * reload until the next document arrives, WebKit answers every import with an error
@@ -46,8 +55,7 @@ async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean, 
     } catch (error) {
       if (!awaited() || !isChunkLoadError(error)) throw error;
       const leaving = Date.now() - leavingAt < LEAVING_MS;
-      // Its wait ends without an answer when the reader changes: then it just tries again.
-      if (waitsForLine && !leaving && await whenLineStands().catch(() => true)) {
+      if (waitsForLine && !leaving && await whenLineStands().catch(anotherReaderIsHere)) {
         tries = 0;
         continue;
       }
@@ -81,7 +89,11 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
         return component;
       },
       (error) => {
-        if (usedSuspense) {
+        if (wasEnded(error)) {
+          // Not a failure of the page: its next opening starts anew.
+          pending = null;
+          usedSuspense = false;
+        } else if (usedSuspense) {
           failed = true;
           failedPages.add(reset);
         } else {

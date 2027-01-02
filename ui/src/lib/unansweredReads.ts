@@ -273,6 +273,7 @@ export async function untilAnswered(
  * It is a waiting read like any other, and ends like one: rejects when its `signal` is aborted, or the reader changes.
  */
 export async function whenLineStands(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) throw abortReasonOf(signal);
   let away = false;
   const ask = async () => {
     if (!await askForTheLine()) throw new TypeError('No line');

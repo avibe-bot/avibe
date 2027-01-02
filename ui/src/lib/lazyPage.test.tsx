@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { lazyPage, routePage } from './lazyPage';
+import { setLocalSnapshotPrincipal } from './localSnapshots';
 
 // Routed pages and the chat composer's editor load on demand (lazyPage). What
 // the reader must not see from it: a page whose code is already here flashing
@@ -257,6 +258,43 @@ describe('lazyPage', () => {
       expect(screen.getByText('page 0')).toBeTruthy();
       expect(load).toHaveBeenCalledTimes(2);
     } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops asking for the line after a sign-out, and its next opening starts anew', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 7_200_000); // the document is not being left any more
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    setLocalSnapshotPrincipal('remote:alice');
+    let away = true;
+    const health = vi.fn(async () => {
+      if (away) throw new TypeError('Load failed');
+      return Response.json({ status: 'ok' });
+    });
+    vi.stubGlobal('fetch', health);
+    const load = vi.fn(async () => {
+      if (away) throw new TypeError('Importing a module script failed.');
+      return Counter;
+    });
+    const Page = routePage<{ label: string }>(load);
+    const open = () => mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
+    try {
+      await open();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      cleanup();
+      setLocalSnapshotPrincipal(null);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const asked = health.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(health).toHaveBeenCalledTimes(asked);
+      expect(load).toHaveBeenCalledTimes(1);
+      away = false;
+      await open();
+      expect(screen.getByText('page 0')).toBeTruthy();
+    } finally {
+      errorSpy.mockRestore();
       vi.unstubAllGlobals();
       vi.useRealTimers();
     }

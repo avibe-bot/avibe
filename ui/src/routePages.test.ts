@@ -54,6 +54,22 @@ describe('the pages fetched in idle time', () => {
     expect(health).toHaveBeenCalledTimes(asked);
   });
 
+  it('ask for no line when the one on its way is cut after the shell is gone', async () => {
+    vi.useFakeTimers();
+    const health = vi.fn(async () => Response.json({ status: 'ok' }));
+    vi.stubGlobal('fetch', health);
+    let cut: (error: Error) => void = () => {};
+    const onItsWay = { preload: vi.fn(() => new Promise((_, reject) => { cut = reject; })) };
+    const queue = [onItsWay];
+    const stop = prefetchInTurn(queue);
+    await vi.advanceTimersByTimeAsync(10_000);
+    stop();
+    cut(new TypeError('Importing a module script failed.'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queue).toEqual([onItsWay]);
+    expect(health).not.toHaveBeenCalled();
+  });
+
   it('do not stand still at one that is gone', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })));
