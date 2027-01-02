@@ -57,8 +57,9 @@ def enter() -> None:
 
 
 def run(home: str, *args: str, stdin: str | None = None, timeout: int = 240) -> subprocess.CompletedProcess:
+    """In the fence, and in a session of its own: in the walk's own group worker.sh suffers nobody without the walk's mark."""
     return subprocess.run([str(ROOT / home / "venv/bin" / args[0]), *args[1:]], env=env(home), input=stdin, text=True, capture_output=True, timeout=timeout,
-                          preexec_fn=enter)
+                          start_new_session=True, preexec_fn=enter)
 
 
 def rows(home: str, query: str, *values: object) -> list[tuple]:
@@ -174,6 +175,15 @@ def bind(home: str, key: str) -> bool:
     return run(home, "vibe", "remote", "pair", "--json", stdin=key + "\n", timeout=300).returncode == 0
 
 
+def waits_for_key(home: str, seconds: float) -> bool:
+    """Of a dry run: the program that binds lives for SECONDS and waits for its key. Then it gets none, and calls nobody."""
+    asked = subprocess.Popen([str(ROOT / home / "venv/bin/vibe"), "remote", "pair", "--json"], env=env(home), text=True, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=enter)
+    time.sleep(seconds)
+    lives = asked.poll() is None
+    return lives and json.loads(asked.communicate("", timeout=60)[0]).get("error") == "missing_pairing_key"
+
+
 def status(home: str) -> dict:
     """What it says of itself, or nothing: only a command that ended well, with one answer of its kind and no field twice."""
     done = run(home, "vibe", "remote", "status", "--json")
@@ -198,6 +208,11 @@ def reachable(home: str, seconds: int = 180) -> bool:
             return True
         time.sleep(4)
     return False
+
+
+def said(home: str) -> list[tuple[str, str]]:
+    """What the partner has said in the walk, as its chat shows it now: id and words."""
+    return rows(home, "select id, content_text from messages where session_id='ses_main' and author='agent' and content_text like 'PUSHWALK %'")
 
 
 def phones(home: str) -> int:

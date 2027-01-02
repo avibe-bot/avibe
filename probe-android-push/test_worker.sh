@@ -33,5 +33,8 @@ fresh; echo 0123456789abcdef0123456789abcdef > "$RUNNER_TEMP/walk.mark"; w end; 
 fresh; setsid sleep 600 & stranger=$!; sleep 0.5
 echo 0123456789abcdef0123456789abcdef > "$RUNNER_TEMP/walk.mark"; ps -o pgid= -p "$stranger" | tr -d ' ' > "$RUNNER_TEMP/walk.group"
 w end; is $? 1 "a stranger under the old number is red"; alive "$stranger"; is $? 0 "a stranger is not signalled"; kill "$stranger"
+fresh; w start bash -c "env -i setsid sleep 600 & sleep 5; touch '$RUNNER_TEMP/signals/one'; sleep 600"; w until one; is $? 0 "a program of the walk without its mark, in a group of its own, is let through"; ended "such a walk" "ended with TERM"
+fresh; w start bash -c "env -i sleep 600 & sleep 600"; g=$(cat "$RUNNER_TEMP/walk.group"); sleep 1; w until one; is $? 1 "a stranger that was started in the walk's group is still caught"; says "ended before one" "the stranger in the group: it says so"
+w end; is $? 1 "the stranger in the group: the end is red"; alive "-$g"; is $? 0 "the stranger in the group: nothing is signalled"; kill -KILL -- "-$g"
 fresh; w start sleep 600; w start sleep 600; is $? 1 "no second walk beside the first"; ended "the first" "ended with TERM"
 exit $bad

@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -20,6 +21,7 @@ from rows import SUM, write as row
 
 PACKAGE = "bot.avibe.android"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
+posted_by = [PACKAGE]  # Whose notifications are counted. In a dry run a stand-in posts them.
 LISTED = os.environ.get("WALK_CURRENT", "")  # In a rehearsal. In the walk itself the names come sealed, with the keys.
 CODES_MAX = int(os.environ["WALK_CODES"])
 SIGNALS = Path(os.environ["WALK_SIGNALS"])
@@ -113,6 +115,13 @@ def start() -> None:
     adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", ACTIVITY)
 
 
+def picture(name: str) -> None:
+    """Of a dry run only, which knows no account."""
+    if sys.argv[1] in ("dry", "first"):
+        with open(Path(os.environ["RUNNER_TEMP"]) / "pictures" / f"{name}.png", "wb") as file:
+            subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=file, timeout=60)
+
+
 def first_page() -> dict:
     """The button that begins. Now and then uiautomator sees an empty WebView, and a fresh start of the App cures it;
     each such start is counted. A picture is kept in a dry run only, which knows no account."""
@@ -126,9 +135,7 @@ def first_page() -> dict:
             time.sleep(1)
         front = re.search(rf"ResumedActivity.*{re.escape(PACKAGE)}", adb("shell", "dumpsys", "activity", "activities"))
         row("note", "start {count}: no first page, the App is in front" if front else "start {count}: no first page, the App is NOT in front", attempt)
-        if sys.argv[1] in ("dry", "first"):
-            with open(Path(os.environ["RUNNER_TEMP"]) / "pictures" / f"start-{attempt}.png", "wb") as picture:
-                subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=picture, timeout=60)
+        picture(f"start-{attempt}")
         adb("shell", "am", "force-stop", PACKAGE)
         start()
     raise Stop("the first page did not show at four starts")
@@ -218,13 +225,13 @@ def closed_by_the_system() -> None:
         raise Stop("the App still runs after the system was asked to close it")
 
 
-def shown(package: str = PACKAGE) -> dict[int, tuple[float, int]]:
+def shown(package: str = "") -> dict[int, tuple[float, int]]:
     """Number of the message -> (seconds since 1970 when it was sent, how many notifications carry it)."""
     dump = adb("shell", "dumpsys", "notification", "--noredact", timeout=60)
     dump = dump.split("Notification List:", 1)[-1].split("Snoozed notifications", 1)[0]
     found: dict[int, tuple[float, int]] = {}
     for record in dump.split("NotificationRecord(")[1:]:
-        if f"pkg={package} " not in record:
+        if f"pkg={package or posted_by[0]} " not in record:
             continue
         if text := re.search(r"android\.text=\S+ \(PUSHWALK (\d+) (\d+)", record):
             number = int(text[1])
@@ -272,11 +279,21 @@ def rings(home: str, numbers: list[int], what: str) -> int:
 
 
 def tap(number: int) -> None:
+    """Android lays four and more of one App in a bundle, and a press on it may only open the bundle: then the message is
+    pressed again, as a person would."""
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
     adb("shell", "wm", "dismiss-keyguard")
     time.sleep(1)
     adb("shell", "cmd", "statusbar", "expand-notifications")
-    press(wait(rf"PUSHWALK {number} ", 30, "the message in the notifications"))
+    for presses in range(1, 4):
+        picture(f"shade-{number}-{presses}")
+        press(wait(rf"PUSHWALK {number} ", 30, "the message in the notifications"))
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            if in_front():
+                return row("note", "the App opened at press {count}", presses)
+            time.sleep(1)
+    raise Stop("three presses on the message open nothing")
 
 
 def leads_to(number: int, what: str) -> None:
@@ -384,6 +401,27 @@ def rehearsal() -> None:
         check(bool(find("Invalid or expired code")), "the sealed code was opened and typed, and the page refused it")
 
 
+def stand_in() -> None:
+    """Of a dry run: in place of Google the phone's own shell posts what the partners really say, each message under its id.
+    So everything that says, waits, counts and presses is tried from inside the walk; only the road through Google is not."""
+    posted_by[0] = "com.android.shell"
+    there: dict[str, str] = {}
+
+    def post() -> None:
+        while True:
+            for home in partner.HOMES:
+                try:
+                    for which, words in partner.said(home):
+                        if there.get(which) != words and re.fullmatch(r"[A-Za-z0-9_-]+ PUSHWALK \d+ \d+", f"{which} {words.strip()}"):
+                            adb("shell", stdin=f"cmd notification post -t Partner -c activity {ACTIVITY} {which} '{words.strip()}'\n")
+                            there[which] = words
+                except Exception:  # noqa: BLE001  # The base was busy, or adb: the next round does it.
+                    pass
+            time.sleep(1)
+
+    threading.Thread(target=post, daemon=True).start()
+
+
 def dry() -> None:
     """Sends no mail: the phone, the first page, the field, the button, the box."""
     address = account()
@@ -394,6 +432,8 @@ def dry() -> None:
     question = Pairing("walnut")
     ready("key1", "for a made-up key, and nothing is bound with it")
     check(bool(pairing(question)), "a sealed key that came after the question was opened")
+    check(partner.waits_for_key("walnut", 7), "the program that binds lived beside the walk, and the watchman let it")
+    check(not partner.is_called("walnut", "madeup01") and not partner.reachable("walnut", 1), "and nobody is bound")
     start()
     press(first_page())
     press(wait("", 30, "the field for the address", "EditText"))
@@ -404,10 +444,14 @@ def dry() -> None:
     closed_by_the_system()
     check(True, "the App can be closed as the system does it")
     word("go", 10)
-    sent = int(time.time())
-    adb("shell", stdin=f"cmd notification post -t Partner walk 'PUSHWALK 7 {sent}'\n")
-    time.sleep(3)
-    check(shown("com.android.shell") == {7: (float(sent), 1)}, "a notification is found and counted by its number")
+    stand_in()
+    last = rings("walnut", list(range(1, 11)), "a stand-in for Google, ten messages")
+    tap(10)
+    closed_by_the_system()
+    check(partner.change("walnut", last, "PUSHWALK 11"), "the partner has changed message 10")
+    check(hears(11, 60) is not None, "the changed message is seen")
+    rings("hazel", [21, 22, 23], "a stand-in for Google, the Avibe on 3.3.0")
+    check(partner.phones("walnut") == 0 and partner.phones("hazel") == 0, "no device stands in either Avibe")
     request = Request(CODES_MAX)
     ready("code1", "for a made-up code, and no mail was asked for")
     check(bool(code(request)), "a sealed code that came after the question was opened")

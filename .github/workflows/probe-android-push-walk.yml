@@ -10,10 +10,10 @@ permissions:
 
 env:
   APP_SHA: '055254cd0c03645c97f9ea392401d41f99fb778a'         # The commit the App is built from.
-  WALK_MODE: whole  # rehearsal | whole
+  WALK_MODE: dry  # rehearsal | whole
   WALK_API: '35'
   WALK_CURRENT: none    # The name an Avibe of the account must have in a rehearsal. In the walk the names come sealed.
-  WALK_CODES: '2'
+  WALK_CODES: '1'
   WALK_BOX: probe/android-push-box
 
 jobs:
