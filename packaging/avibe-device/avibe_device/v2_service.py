@@ -15,7 +15,7 @@ import time
 
 from . import listener_log
 from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
-from .v2_server import _lifecycle_checkpoint, check_bind, listener, stop_v2
+from .v2_server import _lifecycle_checkpoint, _ready_listener, check_bind, listener, stop_v2
 
 API_VERSION = 2
 SESSION_BINDING_VERSION = 1
@@ -84,8 +84,13 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
     child = launch(root, bind=bind, port=port, source=source)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if listener(root) is not None:
-            return status(root)  # Ours, or a concurrent start that won the lease.
+        ready = _ready_listener(root)
+        if ready is not None:
+            # A slower child could otherwise claim the lease after a subsequent stop.
+            winner_pid, _ = ready
+            if winner_pid != child.pid:
+                _retire_contender(child, deadline)
+            return status(root)
         if child.poll() is not None and not _another_listener_may_start(root):
             raise PairingError("listener_failed")
         time.sleep(0.05)
@@ -98,6 +103,21 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
         child.kill()
         child.wait(timeout=5)
     raise PairingError("listener_failed")
+
+
+def _retire_contender(child: subprocess.Popen, deadline: float) -> None:
+    """Only our Popen, never a PID from disk. Don't report success until it has exited."""
+    if child.poll() is not None:
+        return
+    try:
+        child.terminate()
+        try:
+            child.wait(timeout=min(1, max(0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=max(0, deadline - time.monotonic()))
+    except (OSError, subprocess.TimeoutExpired):
+        raise PairingError("listener_failed") from None
 
 
 def _another_listener_may_start(root: Path) -> bool:

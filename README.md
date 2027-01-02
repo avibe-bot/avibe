@@ -169,7 +169,7 @@ The same `vibe` command-line install works on macOS with the command above. On W
 irm https://avibe.bot/install.ps1 | iex
 ```
 
-The Desktop App is the recommended way to run Avibe on both. On Windows it matters more: with the command-line install there, Vibey cannot run commands yet.
+The Desktop App is the recommended way to run Avibe on both.
 </details>
 
 ## Also inside

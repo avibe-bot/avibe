@@ -431,7 +431,13 @@ def _records_agree(owner, record) -> bool:
 
 
 def listener(root) -> dict | None:
-    """The address of a v2 listener serving right now, or None. Never touches the lease lock.
+    """The address of a v2 listener serving right now, or None. Never touches the lease lock."""
+    ready = _ready_listener(root)
+    return ready[1] if ready is not None else None
+
+
+def _ready_listener(root) -> tuple[int, dict] | None:
+    """The PID and address from the same validated readiness record.
 
     Readiness is proven by the live process, not by a file: the record (written only after the
     socket is bound) must name the process the current lease owner stamped into serve.lock, with
@@ -444,7 +450,7 @@ def listener(root) -> dict | None:
         record = json.loads((root / "listener.json").read_text())
         if not _records_agree(owner, record) or not _alive(record):
             return None
-        return {"host": str(record["host"]), "port": int(record["port"])}
+        return int(record["pid"]), {"host": str(record["host"]), "port": int(record["port"])}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
