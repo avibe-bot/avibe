@@ -856,7 +856,7 @@ describe('InboxPage third tab and bar permissions', () => {
     const { rerender } = render(
       <I18nextProvider i18n={i18n}>
         <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
-          <TodoMarks messageId="m1" />
+          <MemoryRouter><TodoMarks messageId="m1" /></MemoryRouter>
         </TodosContext.Provider>
       </I18nextProvider>,
     );
@@ -866,7 +866,7 @@ describe('InboxPage third tab and bar permissions', () => {
     rerender(
       <I18nextProvider i18n={i18n}>
         <TodosContext.Provider value={contextFor(store, { canManageTodos: false })}>
-          <TodoMarks messageId="m1" />
+          <MemoryRouter><TodoMarks messageId="m1" /></MemoryRouter>
         </TodosContext.Provider>
       </I18nextProvider>,
     );

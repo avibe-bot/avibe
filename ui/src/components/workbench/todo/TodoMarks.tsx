@@ -1,10 +1,12 @@
 // What a message shows of 待办 and 收藏: quiet signs under its bubble and the actions in its bar.
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 import { Bookmark, CircleDashed, CircleDashedCheck } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { WorkbenchMessage } from '../../../context/ApiContext';
+import { seekTodo } from '../../../lib/inboxFilterMemory';
 import { Button } from '../../ui/button';
 import { useTodos, useTodosContext } from './TodosContext';
 import { optimisticLineFromText } from './todoStore';
@@ -35,6 +37,7 @@ export interface TodoChatPlace {
 /** Under a bubble: waits in 待办 (shown to managers) and/or saved in 收藏 (shown only to this reader). */
 export function TodoMarks({ messageId, className }: { messageId: string; className?: string }) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { todos, keeps, todosStatus } = useTodos();
   const { canManageTodos } = useTodosContext();
   const showTodos = canManageTodos && todosStatus !== 'forbidden';
@@ -44,9 +47,8 @@ export function TodoMarks({ messageId, className }: { messageId: string; classNa
   // If any passage or whole-message to-do on this message still waits, show active 待办 first.
   const activeTodo = messageTodos.find((each) => !each.answered_at);
   const todo = activeTodo ?? messageTodos[0];
-  const waits = Boolean(todo);
   const keepsMessage = keeps.some((each) => each.message_id === messageId);
-  if (!waits && !keepsMessage) return null;
+  if (!todo && !keepsMessage) return null;
 
   const answeredLabel = todo?.answered_by?.kind === 'owner'
     ? t('todo.answeredByOwner')
@@ -61,14 +63,20 @@ export function TodoMarks({ messageId, className }: { messageId: string; classNa
       data-todo-marks=""
       className={clsx('inline-flex shrink-0 select-none items-center gap-2 whitespace-nowrap text-[11px] leading-none', className)}
     >
-      {waits ? (
-        <span
+      {todo ? (
+        // Opens the list with this row in sight (owner, 2027-01-02). The finger's share is larger than the words.
+        <button
+          type="button"
           data-todo-mark=""
-          className={clsx('inline-flex items-center gap-1', todo?.answered_at ? 'text-muted' : 'font-medium text-foreground/80')}
+          onClick={() => navigate('/inbox', { state: seekTodo(todo.id) })}
+          className={clsx(
+            'relative inline-flex cursor-pointer items-center gap-1 rounded-sm before:absolute before:-inset-x-1.5 before:-top-1 before:-bottom-2.5 before:content-[""] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            todo.answered_at ? 'text-muted' : 'font-medium text-foreground/80',
+          )}
         >
           <CircleDashed className="size-3 shrink-0" aria-hidden="true" />
-          {todo?.answered_at ? answeredLabel : t('todo.add')}
-        </span>
+          {todo.answered_at ? answeredLabel : t('todo.add')}
+        </button>
       ) : null}
       {keepsMessage ? (
         <span data-kept-mark="" role="img" aria-label={t('todo.keptHeading')} className="inline-flex text-muted">

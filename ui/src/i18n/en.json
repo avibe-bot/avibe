@@ -5343,8 +5343,8 @@
       "pendingRequestCount_other": "{{count}} pending requests",
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
       "navQuiet": "Inbox, unread with notifications off",
-      "navTodos_one": "Inbox, {{count}} to-do",
-      "navTodos_other": "Inbox, {{count}} to-dos"
+      "navTodos_one": "Inbox, {{count}} urgent to-do",
+      "navTodos_other": "Inbox, {{count}} urgent to-dos"
     },
     "notifications": {
       "title": "Notifications",
