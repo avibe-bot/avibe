@@ -1,0 +1,45 @@
+name: a Show Page whose line is cut
+on:
+  push:
+    branches: [scratch/show-line-cut]
+permissions:
+  contents: read
+  actions: read
+env:
+  AVIBE_HOME: /tmp/avibe-home
+  VIBE: /tmp/venv/bin/vibe
+jobs:
+  cut:
+    name: "${{ matrix.source }} ${{ matrix.engine }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+        source: [pr, rc10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: The early wheel of rc10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"
+          gh run download 53293707126 -R avibe-bot/avibe -n trial-3.3.1rc10-primary -D /tmp/early
+          W="$(find /tmp/early -name 'avibe_os-3.3.1rc10-py3-none-any.whl' | head -1)"; sha256sum "$W" | grep 2f35fbdea1ccde57
+          uv venv --python 3.12 /tmp/venv; uv pip install --python /tmp/venv/bin/python "$W"
+      - if: matrix.source == 'pr'
+        run: cd "$(/tmp/venv/bin/python -c 'import vibe,os;print(os.path.dirname(os.path.dirname(vibe.__file__)))')" && patch -p1 < "$GITHUB_WORKSPACE/scripts/show-line.patch"
+      - run: cd ui && npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.engine }}
+      - run: |
+          mkdir -p "$AVIBE_HOME"; "$VIBE" start --no-open-browser; "$VIBE" runtime prepare --strict --json | tail -c 600
+          for i in $(seq 1 60); do curl -fs http://127.0.0.1:5123/health && break; sleep 2; done
+      - run: cd ui && node show-line-cut.mjs ${{ matrix.engine }}
+      - if: always()
+        run: grep -ri "__vite_hmr\|Show Runtime" "$AVIBE_HOME/logs" 2>/dev/null | tail -25 | cut -c1-260

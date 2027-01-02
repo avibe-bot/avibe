@@ -1,0 +1,133 @@
+diff --git a/vibe/ui_server.py b/vibe/ui_server.py
+index cae21f9773..8c7e0b7ae0 100644
+--- a/vibe/ui_server.py
++++ b/vibe/ui_server.py
+@@ -22270,16 +22270,19 @@ def _show_page_content_stamp(session_id: str) -> str | None:
+ 
+ 
+ # Vite's HMR client reloads the page whenever its socket closes and the server
+-# answers a ping again. A phone drops every socket when the App or browser goes
+-# to the background, so each return reloaded an already-loaded Show Page and
+-# lost its state. This wraps only the `vite-hmr` socket: a drop after the page
+-# has been hidden reconnects quietly, so Vite never sees it. A drop while the
+-# page stayed visible (a runtime restart), or a reconnect that does not open,
+-# still reaches Vite, which then pings and reloads as before. After a quiet
+-# reconnect the page reloads once only if its source changed while it was
+-# away (see _show_page_content_stamp), so an Agent's edit is not missed. Runs
+-# before the page's first module script, so it is in place when Vite opens
+-# its socket.
++# answers a ping again. A Show Page loses its socket when a phone goes to the
++# background, when the line from outside is changed and when the runtime
++# restarts, and each time lost the reader's place and what he had typed. This
++# wraps only the `vite-hmr` socket: once it has opened, a drop reconnects
++# quietly and Vite never sees it. After the reconnect the page reloads only if
++# its source changed meanwhile (see _show_page_content_stamp), so an Agent's
++# edit is not missed. A reconnect that does not open asks for the page's own
++# document: refused or sent to the sign-in, the page reloads, so its reader
++# stands there and not on a dead page; the source unchanged, the socket is
++# tried again with the token of the runtime that runs now; no answer, it waits.
++# A page without a stamp keeps the older rule: only a drop around a trip to the
++# background is quiet, any other is Vite's. Runs before the page's first module
++# script, so it is in place when Vite opens its socket.
+ _SHOW_HMR_RESUME_SCRIPT = """
+ (function(){
+   var Native=globalThis.WebSocket;
+@@ -22323,15 +22326,58 @@ _SHOW_HMR_RESUME_SCRIPT = """
+     self.close=function(code,reason){closedByPage=true;if(current)current.close(code,reason);};
+     var show=globalThis.__AVIBE_SHOW__||{};
+     var baselineTimer=null;
+-    function withSourceStamp(run){
+-      if(!show.contentStamp||!show.basePath||typeof fetch!=='function')return;
+-      fetch(show.basePath,{cache:'no-store',credentials:'same-origin'})
+-        .then(function(response){return response.ok?response.text():'';})
+-        .then(function(html){
+-          var match=/"contentStamp":"([^"]*)"/.exec(html);
+-          if(match)run(match[1]);
++    function canAsk(){return !!(show.contentStamp&&show.basePath&&typeof fetch==='function');}
++    function read(path){
++      var stop=typeof AbortController==='function'?new AbortController():null;
++      var timer=setTimeout(function(){if(stop)stop.abort();},10000);
++      function done(answer){clearTimeout(timer);return answer;}
++      // Not followed: a sign-in elsewhere would only look like no answer.
++      return fetch(path,{cache:'no-store',credentials:'same-origin',redirect:'manual',signal:stop?stop.signal:undefined})
++        .then(function(response){
++          if(!response.ok)return {status:response.type==='opaqueredirect'?302:response.status,text:''};
++          return response.text().then(function(text){return {status:200,text:text};});
+         })
+-        .catch(function(){});
++        .then(done,function(){return done({status:0,text:''});});
++    }
++    // The stamp of the source now; 'gone' when this page is no longer given to
++    // its reader, null when nobody answers.
++    function askSource(run){
++      if(!canAsk())return;
++      read(show.basePath).then(function(answer){
++        var match=/"contentStamp":"([^"]*)"/.exec(answer.text);
++        var refused=[200,302,401,403,404,410].indexOf(answer.status)>=0;
++        run(match?match[1]:refused?'gone':null);
++      });
++    }
++    function withSourceStamp(run){
++      askSource(function(stamp){if(stamp&&stamp!=='gone')run(stamp);});
++    }
++    function later(wait,run){
++      function go(){clearTimeout(timer);window.removeEventListener('online',go);run();}
++      var timer=setTimeout(go,wait);
++      window.addEventListener('online',go);
++    }
++    // A runtime that was started again takes only its own token.
++    function renewToken(run){
++      read(show.basePath+'@vite/client').then(function(answer){
++        var match=/const wsToken = "([^"]+)"/.exec(answer.text);
++        if(match)url=String(url).replace(/([?&]token=)[^&]*/,function(_,key){return key+match[1];});
++        run();
++      });
++    }
++    // The line is cut, or the runtime away: stay as we are until we know more.
++    function retry(lost,wait){
++      function mine(){return current===lost&&!closedByPage;}
++      later(wait,function(){whenVisible(function(){
++        if(!mine())return;
++        var next=Math.min(wait*2,15000);
++        askSource(function(stamp){
++          if(!mine())return;
++          if(stamp===null){retry(lost,next);return;}
++          if(stamp!==show.contentStamp){location.reload();return;}
++          renewToken(function(){if(mine())connect(true,next);});
++        });
++      });});
+     }
+     function reloadIfSourceChanged(){
+       withSourceStamp(function(stamp){if(stamp!==show.contentStamp)location.reload();});
+@@ -22346,13 +22392,15 @@ _SHOW_HMR_RESUME_SCRIPT = """
+         });
+       },300);
+     }
+-    function connect(reconnecting){
++    function connect(reconnecting,wait){
+       var socket=new Native(url,protocols);
+       var opened=false;
++      var openedAt=0;
+       var hidesAtOpen=hides;
+       current=socket;
+       socket.addEventListener('open',function(){
+         opened=true;
++        openedAt=Date.now();
+         hidesAtOpen=hides;
+         var queued=pending;pending=[];
+         queued.forEach(function(data){socket.send(data);});
+@@ -22372,9 +22420,12 @@ _SHOW_HMR_RESUME_SCRIPT = """
+         clearTimeout(baselineTimer);
+         // A background drop arrives while hidden or right after the return.
+         // A reconnect that a second trip away dropped before it opened gets
+-        // another try; any other drop is Vite's to handle.
++        // another try. One that did not open, or not for long, asks first, with
++        // a pause that grows.
+         var away=hidden()||(hides!==hidesAtOpen&&Date.now()-shownAt<10000);
+-        if((opened||reconnecting)&&!closedByPage&&away){
++        var brief=!opened||Date.now()-openedAt<5000;
++        if(reconnecting&&brief&&!closedByPage&&!away&&canAsk()){retry(socket,wait||1000);return;}
++        if((opened||reconnecting)&&!closedByPage&&(away||canAsk())){
+           whenVisible(function(){if(current===socket)connect(true);});
+           return;
+         }
