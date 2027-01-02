@@ -203,6 +203,26 @@ describe('ApiProvider expected error codes', () => {
     expect(showToast).toHaveBeenCalledExactlyOnceWith(message, 'error');
   });
 
+  const spoken = { input: 'voice' };
+  const pet = { input_surface: 'mini' };
+  it.each([
+    [{ error: 'service_unavailable' }, 503, undefined, 'chat.queue.sendFailed'],
+    [null, 502, undefined, 'chat.queue.sendFailed'],
+    // The card of a spoken message says it already; a reason is still told.
+    [{ error: 'service_unavailable' }, 503, spoken, null],
+    [null, 502, spoken, null],
+    [{ error: { code: 'x_y', message: 'The file is too large.' } }, 413, spoken, 'The file is too large.'],
+    // The pet says itself that it does not know whether it arrived; a refusal it does not explain.
+    [{ error: 'service_unavailable' }, 503, pet, null],
+    [{ error: 'x_y' }, 409, { ...spoken, ...pet }, 'chat.queue.sendFailed'],
+  ])('tells in words, and once, that a message was not sent: %j %i %j', async (body, status, metadata, words) => {
+    const api = await mountApi();
+    apiFetch.mockResolvedValueOnce(body ? Response.json(body, { status }) : new Response('<html>', { status }));
+    await expect(api.sendSessionMessage('ses1', { text: 'hello', metadata })).rejects.toBeInstanceOf(ApiError);
+    if (words) expect(showToast).toHaveBeenCalledExactlyOnceWith(words, 'error');
+    else expect(showToast).not.toHaveBeenCalled();
+  });
+
   it('handles 200, silent 404 not_found, and transient 503 on single-definition Harness GETs', async () => {
     const api = await mountApi();
 

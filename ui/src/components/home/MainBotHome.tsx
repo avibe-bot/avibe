@@ -8,7 +8,7 @@ import { useBots } from '../../context/BotsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useOpenNewSessionSheet } from '../../context/NewSessionSheetContext';
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
-import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
+import { isBareCode, parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
 import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
 import { isChunkLoadError } from '../../lib/chunkLoadError';
@@ -191,12 +191,10 @@ export function MainBotHome() {
         if (localized) {
           setError(localized.message);
         } else {
-          const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
-          setError(
-            parsed
-              ? parsed.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed.fallback
-              : `HTTP ${response.status}`,
-          );
+          const parsed = body ? selectApiErrorFields(body, '') : null;
+          const reason = parsed?.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed?.fallback;
+          // Without a reason a person can read: the draft is back in the box, and a spoken message's card says it itself.
+          setError(reason && !isBareCode(reason) ? reason : metadata?.input === 'voice' ? null : t('chat.compose.sendFailed'));
         }
         return false;
       }

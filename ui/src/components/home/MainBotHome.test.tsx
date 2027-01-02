@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { type ComponentType } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -31,7 +31,7 @@ vi.mock('../../lib/apiFetch', () => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
@@ -267,5 +267,25 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
       text: 'Spoken home',
       metadata: { input: 'voice' },
     });
+  });
+
+  it.each([
+    [{ error: 'bad_request_shape' }, undefined, 'chat.compose.sendFailed'],
+    [null, undefined, 'chat.compose.sendFailed'],
+    [{ error: { code: 'x_y', message: 'The file is too large.' } }, { input: 'voice' }, 'The file is too large.'],
+    // The card of a spoken message says it itself.
+    [{ error: 'bad_request_shape' }, { input: 'voice' }, null],
+  ])('says in words that a message was refused, never the name the program has for it: %j %j', async (body, metadata, words) => {
+    mocks.loadHomeGuide.mockResolvedValueOnce(() => null);
+    mocks.apiFetch.mockResolvedValue(body ? Response.json(body, { status: 400 }) : new Response('<html>', { status: 404 }));
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <RouteSurfaceActiveContext.Provider value><MainBotHome /></RouteSurfaceActiveContext.Provider>
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await expect(mocks.composerProps!.onSend('Hello main', [], undefined, metadata)).resolves.toBe(false);
+    });
+    expect(screen.queryByRole('alert')?.textContent ?? null).toBe(words);
   });
 });

@@ -8,7 +8,7 @@ import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } 
 import { ArrowLeft, UploadCloud, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
-import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
+import { isBareCode, parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
@@ -292,9 +292,6 @@ const serverUnreachable = (error: unknown): boolean => {
   const status = (error as { status?: unknown } | null)?.status;
   return typeof status !== 'number' || status >= 500;
 };
-
-/** A name of the program (`service_unavailable`), not a sentence for a person. */
-const isBareCode = (reason: string): boolean => /^[a-z0-9]+([_-][a-z0-9]+)*$/i.test(reason);
 
 // The server answered that this chat is not there for the reader: deleted, or
 // outside what they may read.

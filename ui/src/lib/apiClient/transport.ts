@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import {
   archivedConflictSessionId,
+  isBareCode,
   parseServerLocalizedRejection,
   selectApiErrorFields,
 } from '../../context/apiErrorParse';
@@ -66,6 +67,9 @@ export type ApiRequestOptions = {
   /** Reject as always, without a toast: the caller says it in its own place. */
   quiet?: boolean;
   expectedCodes?: readonly string[];
+  /** Where the answer gives no reason a person can read, only a name of the program or nothing: the key of the
+   *  sentence the toast shows instead, or null for none. */
+  unnamed?: (status: number) => string | null;
 };
 
 export type ApiGetOptions = {
@@ -113,7 +117,7 @@ export type ApiTransport = {
   postJson: <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
+    opts?: Omit<ApiRequestOptions, 'clearCache'>,
   ) => Promise<T>;
   deleteJson: <T = ApiJsonPayload>(
     path: string,
@@ -195,8 +199,10 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const handleApiError = async (
     res: Response,
     path: string,
-    { expectedCodes, quiet = false }: { expectedCodes?: readonly string[]; quiet?: boolean } = {},
+    { expectedCodes, quiet = false, unnamed }: Pick<ApiRequestOptions, 'expectedCodes' | 'quiet' | 'unnamed'> = {},
   ): Promise<never> => {
+    // Whether the answer holds a reason a person can read.
+    let named = false;
     let errorMessage = `Request failed: ${path} (${res.status})`;
     let errorCode: string | null = null;
     let errorBody: Record<string, unknown> | null = null;
@@ -210,9 +216,11 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       if (localized) {
         errorCode = localized.code;
         errorMessage = localized.message;
+        named = true;
       } else {
         const parsed = selectApiErrorFields(data, errorMessage);
         if (parsed) {
+          const unread = errorMessage;
           // Localize by code, falling back to the server-provided message so we never render a
           // key like ``errors.[object Object]``.
           errorCode = parsed.code;
@@ -228,6 +236,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
               ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
               : parsed.fallback;
           }
+          named = errorMessage !== unread && !isBareCode(errorMessage);
         }
       }
     } catch {
@@ -248,7 +257,11 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       });
 
       // Show toast to user
-      if (!quiet) showToast(errorMessage, 'error');
+      if (!quiet && (named || !unnamed)) showToast(errorMessage, 'error');
+      else if (!quiet) {
+        const key = unnamed?.(res.status);
+        if (key) showToast(tRef.current(key), 'error');
+      }
     }
 
     // Archive is TERMINAL, so this particular refusal is not a failure to retry
@@ -445,11 +458,12 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       handleError = true,
       quiet = false,
       expectedCodes,
+      unnamed,
     }: ApiRequestOptions = {},
   ): Promise<{ res: Response; payloadJson: T }> => {
     const res = await apiFetch(path, init);
     if (!res.ok && (handleError || quiet)) {
-      await handleApiError(res, errorPath, { expectedCodes, quiet });
+      await handleApiError(res, errorPath, { expectedCodes, quiet, unnamed });
     }
     const payloadJson = (await res.json().catch(() => ({}))) as T;
     if (res.ok && clearCache) {
@@ -461,7 +475,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const postJson = async <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
+    opts?: Omit<ApiRequestOptions, 'clearCache'>,
   ): Promise<T> => {
     const { payloadJson } = await requestJson<T>(
       path,

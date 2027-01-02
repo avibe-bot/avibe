@@ -96,6 +96,9 @@ export const selectApiErrorFields = (
   return { code: typeof code === 'string' ? code : null, fallback };
 };
 
+/** A name of the program (`service_unavailable`), not a sentence for a person. */
+export const isBareCode = (reason: string): boolean => /^[a-z0-9]+([_-][a-z0-9]+)*$/i.test(reason);
+
 /** Which session an error response says is archived, or ``null`` if it says no such
  *  thing. The WHOLE decision — the code guard and the id lookup — so it is testable
  *  without a DOM (this repo has no DOM test environment; same reason
