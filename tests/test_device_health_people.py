@@ -104,6 +104,26 @@ def test_upgrade_preserves_published_member_and_does_not_reinstate_an_ended_owne
     assert count(invocation()) == 111 and count(_asks(member)) == 333
 
 
+def test_viewer_http_stop_then_clear_can_touch_only_the_callers_phone(phones, install, monkeypatch):
+    # A direct URL must enforce the same account as the command, including
+    # after demotion. The legacy HTTP fixtures have no second enrollment.
+    from tests.fixtures.device_serving_origin import serving_paired_origin
+    from tests.test_device_health_clear import clear, client, login, mock_device_access, sign_out
+    store, add = phones
+    owner, member = add('owner', 'a').enroll(), add('member', 'b').enroll()
+    send_count(owner, owner.setup(['steps'])[2], 111)
+    send_count(member, member.setup(['steps'])[2], 222)
+    before = retained(store, 'owner')
+    mock_device_access(monkeypatch, {'member': ('viewer', 'email')})
+    viewer = client(login(install, 'member', 'viewer', installation='b'))
+    with serving_paired_origin(monkeypatch, install):
+        assert sign_out(viewer, owner.device + '/health/revoke').status_code == 403
+        assert sign_out(viewer, member.device + '/health/revoke').status_code == 200
+        assert retained(store, 'member') and retained(store, 'owner') == before
+        assert clear(viewer).status_code == 200
+    assert not retained(store, 'member') and retained(store, 'owner') == before
+
+
 def retained(store, account):
     with store.transaction(read_only=True) as db:
         grants = [tuple(r) for r in db.execute('SELECT * FROM channel_health_proposals ORDER BY id')
@@ -145,6 +165,10 @@ def test_replacement_and_interrupted_clear_leave_the_other_person_unchanged(phon
         ctx = _asks(second, 'viewer')
     assert devices.disconnect_health(ctx)['disconnected']
     assert retained(store, mine) and retained(store, other) == before
+    with store.transaction(read_only=True) as db:
+        ids = [json.loads(r[0])['mobile'] for r in db.execute(
+            'SELECT identity FROM channel_health_proposals WHERE id IN (?,?)', (grant, replacement))]
+        assert len(set(ids)) == 2
     order = []
     with monkeypatch.context() as patch:
         def crash(expected, **kwargs):
@@ -156,6 +180,11 @@ def test_replacement_and_interrupted_clear_leave_the_other_person_unchanged(phon
     assert retained(store, mine) and retained(store, other) == before
     recover_paired(None)
     assert not retained(store, mine) and retained(store, other) == before
+    with store.transaction(read_only=True) as db:
+        for table in ('devices', 'metric_sync', 'health_days', 'health_history', 'health_history_gaps', 'accesses'):
+            column = 'id' if table == 'devices' else 'device_id'
+            assert not db.execute(f'SELECT 1 FROM {table} WHERE {column} IN (?,?)', ids).fetchone()
+        assert not db.execute('SELECT 1 FROM channel_health_recent WHERE grant_id IN (?,?)', (grant, replacement)).fetchone()
     send_count(second, second.setup(['steps'])[2], 456)
     personal.finish(order[0], open_source=ctx.open_source)
     assert count(invocation() if clear_owner else _asks(second)) == 456

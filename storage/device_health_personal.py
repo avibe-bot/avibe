@@ -52,7 +52,7 @@ def order(reg, owner, account, source, *, caller, session=None):
         subject = account or owner.subject
         c = links.links.c
         reg.execute(links.links.update().where(c.instance_id == owner.instance, c.subject == subject)
-                    .values(grant_id=None, grant_revision=c.grant_revision + 1))
+                    .values(grant_id=None, health_device_id=None, grant_revision=c.grant_revision + 1))
         c = links.codes.c
         reg.execute(links.codes.update().where(c.instance_id == owner.instance, c.subject == subject,
                     c.kind == 'consent').values(digest=None))
@@ -63,7 +63,7 @@ def order(reg, owner, account, source, *, caller, session=None):
 
 def _mine(g, intent):
     if intent['account'] is None:
-        return g.account == g.owner
+        return g.account == g.owner and (not intent['scope'] or g.owner == intent['scope'][1])
     return [g.instance, g.owner] == intent['scope'] and g.account == intent['account']
 
 
@@ -71,10 +71,12 @@ def _purge(db, store, intent):
     account, scope = intent['account'], intent['scope']
     if intent['queue']:
         queue.require_incarnation(db, intent['queue'])
-    mobiles, protected, grants = set(), set(), []
+    mobiles, protected, grants, requests = set(), set(), [], []
     for g, proposal in partition.proposals(db, applied_only=False):
         if _mine(g, intent):
             grants.append(g.id)
+            if proposal['request_id']:
+                requests.append(proposal['request_id'])
             if proposal['applied']:
                 mobiles.add(g.mobile)
         elif proposal['applied']:
@@ -99,6 +101,9 @@ def _purge(db, store, intent):
         if scope:
             db.execute("DELETE FROM channel_requests WHERE instance_id=? AND subject=? "
                        "AND operation IN ('health.connect','health.refresh')", (scope[0], account or scope[1]))
+        if requests:
+            db.execute(f"DELETE FROM channel_requests WHERE id IN {selected} "
+                       "AND operation IN ('health.connect','health.refresh')", (data.encode(requests),))
         if grants:
             ids = (data.encode(grants),)
             db.execute(f'DELETE FROM channel_health_recent WHERE grant_id IN {selected}', ids)
@@ -118,9 +123,16 @@ def finish(expected, *, open_source):
         try:
             intent = json.loads(raw)
             scope, account = intent['scope'], intent['account']
+            if scope is not None and (not isinstance(scope, list) or len(scope) != 2
+                                      or not all(isinstance(s, str) and s for s in scope)):
+                raise ValueError
             owner = links.Owner('', scope[0], scope[1], '') if scope else None
-            if (not links.usable_epoch(intent['nonce']) or intent['queue'] != retire._queue_id(reg)
-                    or account is not None and (not owner or not account or account == owner.subject)
+            if (set(intent) != {'scope', 'account', 'file', 'nonce', 'queue', 'at', 'caller', 'session'}
+                    or not links.usable_epoch(intent['nonce']) or datetime.fromisoformat(intent['at']).tzinfo is None
+                    or not isinstance(intent['caller'], str) or not intent['file']
+                    or intent['session'] is not None and not isinstance(intent['session'], str)
+                    or intent['queue'] is not None and intent['queue'] != retire._queue_id(reg)
+                    or account is not None and (not owner or not isinstance(account, str) or not account or account == owner.subject)
                     or key != sources.person_key(sources.CLEAR_PERSON, owner, account)):
                 raise ValueError
         except (KeyError, ValueError, TypeError, IndexError, RecursionError):

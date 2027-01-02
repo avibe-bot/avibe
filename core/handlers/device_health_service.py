@@ -59,13 +59,15 @@ def _session(reg, ctx):
     schedule._session(reg, ctx.session_id, ctx.authority)
 
 
-def _preflight(ctx, *, connect=False, device=None, expected=None, open_source=None):
+def _preflight(ctx, *, connect=False, device=None, expected=None, open_source=None, person=None):
     with config_file_lock(), devices._preflight_read() as reg:
         if expected is not None:
             _check_scope(expected, devices._scope(V2Config.load()))
         _session(reg, ctx)
         intent = retire.pending(reg)
-        withdrawal = retire.pending_withdrawal(reg)
+        # Do not make a member or a named read settle another phone's debt.
+        # The selected producer's own fence is checked in sources.current.
+        withdrawal = retire.pending_withdrawal(reg) if person is None and ctx.authority.owns_instance else None
         if connect:
             scope = devices._scope(V2Config.load())
             if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
@@ -210,7 +212,7 @@ class LiveRead:
 
 
 def _read(ctx, operation, expected, *, status=False, open_source=None, person=None):
-    _preflight(ctx, expected=expected, open_source=open_source)
+    _preflight(ctx, expected=expected, open_source=open_source, person=person)
     def cached_read(store, admission):
         instance, pairing, binding = admission.record['scope']
         _check_scope(expected, (instance,binding,pairing))

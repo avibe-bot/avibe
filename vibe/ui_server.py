@@ -11915,11 +11915,11 @@ def device_function(device_id):
             from storage.device_cutover import CutoverNotReady, open_paired_source
             from core.mobile_health_contract import MobileError
             from core.handlers.device_health_transaction import changed
-            if channel_writer and kind == 'health' and not viewer[2]:
+            if channel_writer and kind == 'health' and not _request_authorization_context().owns_instance:
                 from core.handlers import devices, device_health_service as health
                 from vibe.device_storage_state import current_state, recheck_state
                 sampled = current_state()
-                with _device_health_access(viewer) as (live, conn, _):
+                with _device_health_access(viewer, clearing=True) as (live, conn, _):
                     if not live.is_remote or conn is None or recheck_state(sampled, conn).state != 'ready':
                         raise DeviceError('device_access_forbidden', 403)
                     scope = devices._scope(_load_remote_access_config())
@@ -11935,9 +11935,12 @@ def device_function(device_id):
                         raise DeviceError('device_access_forbidden', 403)
                 try:
                     retire.finish_withdrawal(obligation, key=key, open_source=open_paired_source)
+                except (OSError, sqlite3.Error, CutoverNotReady):
+                    raise DeviceError('private_storage_unavailable',503) from None
                 except MobileError as exc:
                     raise DeviceError(exc.code, exc.status) from None
-                changed()
+                finally:
+                    changed()
                 return jsonify({'function': {'kind':'health','on':False,'data':[],'can_change':False}})
             with _paired_device_catalog(viewer, write=channel_writer, require_health=True) as (conn, viewer, identity, source, scope):
                 now = int(time.time())

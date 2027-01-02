@@ -148,6 +148,9 @@ def finish_cleanup(*, open_source=None):
                     if not proposal:
                         deferred = True
                         continue  # One missing proposal cannot retire another phone or stall its work.
+                    if source is not None and g.account != g.owner:
+                        from storage.device_health_partition import split
+                        split(reg, db, _queue_id(reg))
                     where, args = sources.data._live_row(g, g.mobile, source)
                     if db.execute('SELECT 1 FROM devices WHERE ' + where, args).fetchone():
                         store.revoke_locked(db, device_id=g.mobile,caller='device_sign_out')
