@@ -59,7 +59,7 @@ const page = (name: string, title: string, size: Size, props: Partial<DevicesPag
   name,
   title,
   ...size,
-  status: 'approved' as const,
+  status: 'shipped' as const,
   themes: ['light' as const],
   route: '/settings/remote-access',
   fixtures: settingsFixtures(
