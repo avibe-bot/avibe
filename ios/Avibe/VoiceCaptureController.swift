@@ -698,20 +698,24 @@ final class VoiceCaptureController {
         stopObservingInterruptions()
         maximumDurationTask?.cancel()
         maximumDurationTask = nil
-        // Request the background task before deactivating the audio session so
-        // UIKit grants it while the `audio` background mode still keeps this
-        // process alive (non-intent stops such as the 5-minute cap, incoming
-        // calls, and lost input have no AppIntent assertion). Never clobber an
-        // existing hold owned by a running outbox pass.
-        var ownsHold = false
-        if send, deliverHold == nil {
-            deliverHold = environment.holdWhileDelivering()
-            ownsHold = true
+        // Request a background task per send before deactivating the audio
+        // session so UIKit grants it while the `audio` background mode still
+        // keeps this process alive (non-intent stops such as the 5-minute cap,
+        // incoming calls, and lost input have no AppIntent assertion). Keying
+        // each hold by its own UUID prevents an earlier finish unwinding after
+        // an account transition or overlapping take from releasing a newer hold.
+        let holdID: UUID?
+        if send {
+            let id = UUID()
+            deliverHolds[id] = environment.holdWhileDelivering()
+            holdID = id
+        } else {
+            holdID = nil
         }
         var handedToPass = false
         defer {
-            if ownsHold && !handedToPass {
-                releaseDeliverHold()
+            if let holdID, !handedToPass {
+                releaseDeliverHold(holdID)
             }
         }
         let duration = take.audio.stop()
@@ -728,11 +732,13 @@ final class VoiceCaptureController {
             // Earlier takes are still on their way: this one waits its
             // turn behind them, and is never sent before them.
             await keep(take, reason: .offline, automatic: true, queued: true)
-            // A pass that is running sends it in its turn; keep the delivery
-            // hold alive until that pass finishes and arms any retry hold.
+            // A pass that is running sends it in its turn; keep this hold
+            // alive until that pass finishes and arms any retry hold.
             if askRunningPass(.byItself) {
-                handedToPass = true
-                releaseDeliverHoldAfterPass = true
+                if let holdID {
+                    handedToPass = true
+                    passDeliverHolds.insert(holdID)
+                }
             } else {
                 await sendKept(.byItself)
             }
@@ -827,7 +833,7 @@ final class VoiceCaptureController {
         islandTask = nil
         releaseRetryHold?()
         releaseRetryHold = nil
-        releaseDeliverHold()
+        releaseAllDeliverHolds()
         // What an account's presses left is not another account's, and
         // neither are its takes that are not sent yet: all go at once.
         environment.dropEarlier(environment.earlier())
@@ -1593,15 +1599,28 @@ final class VoiceCaptureController {
     /// island (tests await them).
     private(set) var retryTask: Task<Void, Never>?
     private(set) var islandTask: Task<Void, Never>?
-    private var deliverHold: (() -> Void)?
-    private var releaseDeliverHoldAfterPass = false
+    private var deliverHolds: [UUID: () -> Void] = [:]
+    private var passDeliverHolds: Set<UUID> = []
     private var releaseRetryHold: (() -> Void)?
 
-    private func releaseDeliverHold() {
-        let release = deliverHold
-        deliverHold = nil
-        releaseDeliverHoldAfterPass = false
-        release?()
+    private func releaseDeliverHold(_ id: UUID) {
+        passDeliverHolds.remove(id)
+        deliverHolds.removeValue(forKey: id)?()
+    }
+
+    private func releasePassDeliverHolds() {
+        let ids = passDeliverHolds
+        passDeliverHolds.removeAll()
+        for id in ids {
+            deliverHolds.removeValue(forKey: id)?()
+        }
+    }
+
+    private func releaseAllDeliverHolds() {
+        let holds = Array(deliverHolds.values)
+        deliverHolds.removeAll()
+        passDeliverHolds.removeAll()
+        for release in holds { release() }
     }
 
     /// How long after a failed send the next one is tried by itself: 2, 5,
@@ -1868,9 +1887,7 @@ final class VoiceCaptureController {
         draining = false
         scheduleRetry()
         updateUnsentNotice()
-        if releaseDeliverHoldAfterPass {
-            releaseDeliverHold()
-        }
+        releasePassDeliverHolds()
         let waiters = passWaiters
         passWaiters = []
         waiters.forEach { $0.resume() }

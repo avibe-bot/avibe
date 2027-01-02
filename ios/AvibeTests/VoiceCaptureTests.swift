@@ -3073,7 +3073,8 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(shortWorld.deliverHolds, 0)
         XCTAssertEqual(shortWorld.deliverHoldReleases, 1)
 
-        // Account transition releases an in-flight delivery hold at once and never double-releases.
+        // Account transition releases an in-flight delivery hold at once, and a
+        // stale finish unwinding later must not release a newer capture's hold.
         let world = World()
         world.instance.holdPost = true
         let controller = world.controller()
@@ -3088,10 +3089,23 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(world.deliverHolds, 0)
         XCTAssertEqual(world.deliverHoldReleases, 1)
 
+        // Start a second capture whose delivery acquires a new hold while the first is still unwinding.
+        let secondStarted = await controller.toggle()
+        XCTAssertEqual(secondStarted, .started)
+        world.audio?.duration = 3
+        let secondFinish = Task { await controller.finish(send: true, cause: "max") }
+        await world.instance.untilHolding(count: 2)
+        XCTAssertEqual(world.deliverHolds, 1)
+
+        // Release the stale first finish (FIFO) and let it unwind; the second hold must stay active.
         world.instance.release()
         _ = await finish.value
+        XCTAssertEqual(world.deliverHolds, 1, "unwinding an earlier finish must not release a newer capture's hold")
+
+        world.instance.release()
+        _ = await secondFinish.value
         XCTAssertEqual(world.deliverHolds, 0)
-        XCTAssertEqual(world.deliverHoldReleases, 1)
+        XCTAssertEqual(world.deliverHoldReleases, 2)
     }
 
     func testFinishQueuedBehindRunningPassKeepsDeliverHoldUntilPassEnds() async {
@@ -3376,7 +3390,7 @@ private final class FakeInstance: VoiceCaptureInstance {
     var captures: [String?] = []
     var closed = false
     var log: (String) -> Void = { _ in }
-    private var held: CheckedContinuation<Void, Never>?
+    private var held: [CheckedContinuation<Void, Never>] = []
 
     var statusCalls = 0
 
@@ -3384,7 +3398,7 @@ private final class FakeInstance: VoiceCaptureInstance {
         statusCalls += 1
         log("status")
         if holdStatus {
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         let status = try statusResult.get()
         dedupeWindow = status.dedupeWindow
@@ -3399,7 +3413,7 @@ private final class FakeInstance: VoiceCaptureInstance {
 
     func transcribe(audio: Data, name: String, mime: String) async throws -> String {
         if holdTranscribe {
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         transcribed += 1
         if !transcripts.isEmpty { return transcripts.removeFirst() }
@@ -3407,18 +3421,17 @@ private final class FakeInstance: VoiceCaptureInstance {
     }
 
     func release() {
-        held?.resume()
-        held = nil
+        if !held.isEmpty { held.removeFirst().resume() }
     }
 
     /// Whether a request is suspended, waiting for `release()`.
-    var isHolding: Bool { held != nil }
+    var isHolding: Bool { !held.isEmpty }
 
-    /// Waits for a request to be held (a hold that never comes fails the
-    /// test instead of hanging it).
-    func untilHolding(file: StaticString = #filePath, line: UInt = #line) async {
-        for _ in 0..<400 where held == nil { try? await Task.sleep(for: .milliseconds(5)) }
-        if held == nil { XCTFail("no request is held", file: file, line: line) }
+    /// Waits for at least `count` requests to be held (a hold that never comes
+    /// fails the test instead of hanging it).
+    func untilHolding(count: Int = 1, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<400 where held.count < count { try? await Task.sleep(for: .milliseconds(5)) }
+        if held.count < count { XCTFail("expected \(count) held request(s), saw \(held.count)", file: file, line: line) }
     }
 
     func mainBotMessagesPath() async throws -> String {
@@ -3444,7 +3457,7 @@ private final class FakeInstance: VoiceCaptureInstance {
         earliers.append(earlier)
         spokenAts.append(spokenAt)
         if holdPost {
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         // Never made (no document to make it in): nothing reached the instance.
         if let postError, postError as? VoiceCaptureInstanceClient.Failure == .notSent { throw postError }
