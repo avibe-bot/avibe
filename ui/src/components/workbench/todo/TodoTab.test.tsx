@@ -861,6 +861,7 @@ describe('InboxPage third tab and bar permissions', () => {
       </I18nextProvider>,
     );
     expect(document.querySelector('[data-todo-mark]')?.textContent).toContain('待办');
+    expect(screen.getByRole('button', { name: '待办，打开列表' })).toBeTruthy();
     expect(document.querySelector('[data-kept-mark]')).toBeTruthy();
 
     rerender(

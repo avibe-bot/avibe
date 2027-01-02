@@ -11787,6 +11787,7 @@
     "answeredByOwner": "The owner answered",
     "answeredByOther": "Somebody else answered",
     "answeredByPerson": "{{name}} answered",
+    "openList": "{{mark}}, open the list",
     "add": "To-do",
     "keep": "Save",
     "unkeep": "Unsave",
