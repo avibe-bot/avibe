@@ -1,6 +1,41 @@
 # Bounded retries for worker-thread SQLite writes
 
-Status: implemented by `fix/sqlite-turn-write-retries`.
+## Transcript exception: wait for the writer, not in a worker
+
+The three-attempt budget below proved too short for a Vibey Turn. For its
+transcript, keep the Session lock but release the worker and connection between
+whole, rolled-back attempts. Bound contention by two minutes of monotonic time;
+keep the exact BUSY classifier. Never rerun a model call, tool or notification.
+A Stop or service shutdown can end the wait, but cannot abandon an in-flight
+transaction. Once the run is stopped, allow its cleanup writes one shared
+50 ms retry for a race with the Stop receipt, then leave them to recovery.
+Retry only the transcript, not admission or terminal settlement.
+
+The old tests cover three immediate misses, not a Turn whose answer would be
+lost on the third miss. Hold a real second connection beyond 15 seconds on a
+fake clock; verify one response, one provider call, Stop and shutdown, deadline,
+and unrelated work getting a worker while twenty Sessions wait. Keep the
+failed-COMMIT rollback and same-Session order tests.
+
+## Harness admission: wait before the first statement
+
+A scheduled submission can already own a marked Run when `BEGIN IMMEDIATE`
+meets another writer. Keep that one submission pending, including its Run ID,
+claim and original input. Try the reservation without blocking. Only a BUSY
+at that reservation, before reading or changing anything, can request another
+attempt. Return the connection and worker before backing off on the loop. Cap
+the delay, not the attempt count: failing or restarting the Run would lose or
+repeat work done before this handoff. Stop can cancel the wait; cancellation
+inside an attempt still joins the transaction and honors a transferred owner.
+Restart uses the existing durable claim recovery, not another queue.
+
+Check a marked letter against a real second writer through repeated misses,
+then one binding and one delivery on release. The old off-loop check frees the
+writer inside SQLite's timeout and cannot see a failed reservation. Distinguish
+cancellation between attempts from cancellation inside the binding, and reject
+LOCKED and errors after reservation rather than replaying an admission.
+
+## Original shared policy (unchanged for other writers)
 
 ## Background
 

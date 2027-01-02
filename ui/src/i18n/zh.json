@@ -6299,7 +6299,7 @@
       "endOrphan": "杀进程",
       "confirmEnd": "确认",
       "endedToast": "已结束",
-      "endedQuotaWaitToast": "已断开。额度恢复后会自动继续。",
+      "endedQuotaWaitToast": "已断开，恢复以后自己接着做。",
       "stopUnconfirmedToast": "没能确认它已停下，可以再点一次。",
       "endFailedToast": "没有停下，再试一次。",
       "pidShared": "（共享）"
@@ -7432,6 +7432,8 @@
       "cancelFailed": "没能取消，可以再点一次。"
     },
     "quotaNotice": {
+      "away": "连不上 {{source}}。",
+      "awayWaiting": "连不上 {{source}}，恢复以后自己接着做。",
       "plain": "{{source}} 额度已用完。",
       "writeAgain": "{{line}}你的消息还没有得到回答，恢复后再发一次。",
       "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
@@ -10915,6 +10917,7 @@
         "stopped": "退出「{{device}}」后已停用。设备丢失时，请删除并重新创建。",
         "moved": "Avibe 的地址变了，需要重新创建。",
         "removeAsk": "删除后，不能再用它确认新设备。",
+        "neverAsked": "App 没能打开通行密钥。请用浏览器打开 Avibe 再试。",
         "keptAs": "确认新设备 · {{host}}",
         "page": {
           "create": "创建新设备通行密钥",
@@ -11667,6 +11670,7 @@
         "keyReplaced": "没送到：对方换了钥匙。",
         "keyChanged": "没寄出：对方换了钥匙。",
         "expired": "14 天没有确认。",
+        "avibeGone": "没有确认：对方那台 Avibe 在 avibe.bot 上已经删掉了。",
         "notSent": "没寄出。",
         "unknown": "不知道有没有寄到。"
       },

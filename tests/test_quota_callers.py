@@ -414,6 +414,18 @@ def test_wait_stop_rolls_back_the_group_before_a_second_stop(callers, claimed):
         assert not quota.pending(conn, "sesB")
 
 
+def test_who_gave_the_work_hears_of_a_provider_that_was_away_and_of_no_quota(callers):
+    h = callers
+    run = dispatch(h)
+    turn = _accept(h, run, finish=False)
+    cut(h, turn, away=True)
+    waiting, = events(h, "waiting")
+    assert ": Fixture was not available. It continues by itself when its route is available again." in waiting.prompt
+    told = cancel_as(h, run.id, "sesA")
+    assert "was stopped by you while it waited for its provider and will not continue." in told
+    assert "quota" not in waiting.prompt + told
+
+
 def test_only_the_session_that_stopped_it_reads_you(callers):
     h = callers
     first, second = dispatch(h), dispatch(h, "sesC")

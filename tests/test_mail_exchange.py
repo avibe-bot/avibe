@@ -1871,6 +1871,85 @@ def test_late_refusal_refines_local_expiry_without_another_notice(homes):
         assert not mail_failures.count(conn, "alice")
 
 
+def test_a_letter_that_was_deleted_with_its_addressee_is_not_said_to_have_arrived(homes, monkeypatch):
+    """The devices lead, 01-02: whoever hands a computer on deletes its entry. For fourteen days the sender read "left at avibe.bot", and then "may have arrived"."""
+    from vibe.mail_cli import OUTCOME_SENTENCES
+
+    homes.start()
+    sent, relay = homes.send(), homes.relay
+    homes.tick("One", restart=True)
+    relay.calls.clear()
+    relay.delete("Two")
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", sent.letter_id) == "accepted" and not relay.calls["gone"]  # Of a minute ago nobody asks.
+    relay.advance(601)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", sent.letter_id) == Outcome.AVIBE_GONE and relay.calls["gone"] == 1
+    with homes.store("One").store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1  # Its partner is told.
+    assert "deleted at avibe.bot" in OUTCOME_SENTENCES["avibe_gone"] and "arrived" not in OUTCOME_SENTENCES["avibe_gone"]
+    relay.advance(3601)
+    homes.tick("One")
+    assert relay.calls["gone"] == 1  # Nothing is unconfirmed any more.
+
+
+def test_an_addressee_that_only_sleeps_or_has_closed_its_mailbox_is_not_gone(homes):
+    homes.start()
+    sent = homes.send()
+    homes.relay.registered.pop("Two", None)
+    for n in range(3):
+        homes.relay.advance(3601)
+        homes.tick("One")
+    assert homes.outcome("One", sent.letter_id) == "accepted" and homes.relay.calls["gone"] == 3  # Once an hour.
+
+
+def test_an_avibe_bot_that_does_not_know_the_question_stops_no_mail(homes):
+    homes.start()
+    homes.send()
+    homes.relay.override["gone"] = 404, b"<html>"
+    homes.relay.advance(601)
+    assert homes.tick("One") == State.READY and homes.relay.calls["gone"] == 1
+    second = homes.send()
+    homes.tick("Two")
+    homes.tick("One")
+    assert homes.outcome("One", second.letter_id) == "taken" and len(homes.received()) == 2
+
+
+def test_who_is_unconfirmed_is_read_in_pages_by_the_index(homes):
+    from sqlalchemy import select
+
+    homes.start()
+    for _ in range(3):
+        homes.send()
+        homes.relay.advance(1)
+    store = homes.store("One")
+    assert store.unconfirmed_at("", 2) == ([], "")  # Of a minute ago nobody asks.
+    homes.relay.advance(601)
+    (ids, after), c = store.unconfirmed_at("", 2), models.mail_outbox.c
+    assert ids == ["Two"] and after and store.unconfirmed_at(after, 9) == (["Two"], "")
+    asked = []
+    with store.store.engine.begin() as conn:
+        last = conn.scalars(select(c.row_id).order_by(c.accepted_at.desc())).first()
+        conn.execute(c.row_id.table.update().where(c.row_id == last).values(accepted_at=after, target_id="Four"))  # In the very moment in which the page ends.
+    assert "Four" in store.unconfirmed_at("", 2)[0] + store.unconfirmed_at(after, 9)[0] and store.unconfirmed_at(after, 9)[0] == ["Four", "Two"]
+    with store.store.engine.begin() as conn:
+        conn.execute(models.mail_outbox.update().values(stranger=True))
+    event.listen(store.store.engine, "before_cursor_execute", lambda conn, cursor, sql, args, *_: asked.append((sql, args)) if "FROM mail_outbox" in sql else None)
+    assert store.unconfirmed_at("", 2)[0] == []  # Of a stranger's nothing more is ever told.
+    with store.store.engine.connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + asked[0][0], asked[0][1])]
+    assert len(plan) == 1 and "SEARCH" in plan[0] and "ix_mail_outbox_accepted" in plan[0]  # No sorting, and nothing older than the page.
+
+
+def test_an_answer_about_somebody_else_closes_nothing(homes):
+    homes.start()
+    sent = homes.send()
+    homes.relay.override["gone"] = 200, {"gone": ["Three"]}
+    homes.relay.advance(601)
+    homes.tick("One")
+    assert homes.outcome("One", sent.letter_id) == "accepted"
+
+
 def test_receipt_must_fit_one_letter_and_cannot_be_replayed_for_another(homes):
     homes.start()
     first, second = homes.send(), homes.send()

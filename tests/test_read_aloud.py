@@ -654,3 +654,34 @@ async def test_soon_opens_the_line_and_sends_nothing_over_it(talk, here, publish
     monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user: None)
     assert (await asyncio.to_thread(owner, "POST", route, payload={"soon": True})).status_code == 403
     assert len(opened) == 1
+
+
+async def test_a_way_out_that_is_dead_is_said_soon_and_the_next_press_goes_another(talk, here, published, cloud, monkeypatch):  # noqa: F811
+    from vibe import ui_read_aloud_routes as routes
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, words=WORDS)
+    monkeypatch.setattr(routes, "_FIRST_SOUND_SECONDS", .3)
+    cloud.slow = 3
+    began = time.monotonic()
+    refused = await _aloud(owner, here, said["id"], stream=True)
+    assert (refused.status_code, refused.get_json()["code"]) == (502, "voice_failed")
+    assert time.monotonic() - began < 2 and len(cloud.asked) == 1
+    # The way is back. A later piece is waited for: what has sounded goes on.
+    cloud.slow = 0
+    assert (await _aloud(owner, here, said["id"], stream=True)).status_code == 200
+    cloud.slow = .6
+    assert (await _aloud(owner, here, said["id"], 1, stream=True)).status_code == 200
+
+
+async def test_after_a_call_without_an_answer_no_open_line_is_trusted(lines):
+    from core.cloud_line import CloudLine
+
+    line = CloudLine()
+    await line.open(lines.url)
+    await _call(line, lines.url)
+    assert lines.opened == 1
+    line.distrust()
+    await _call(line, lines.url)
+    assert lines.opened == 2
+    await line.close()

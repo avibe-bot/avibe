@@ -6299,7 +6299,7 @@
       "endOrphan": "Kill process",
       "confirmEnd": "Confirm",
       "endedToast": "Ended",
-      "endedQuotaWaitToast": "Disconnected. It continues by itself when the quota returns.",
+      "endedQuotaWaitToast": "Disconnected. It goes on by itself as soon as it can.",
       "stopUnconfirmedToast": "Couldn't confirm that it stopped. You can press again.",
       "endFailedToast": "It didn't stop. Try again.",
       "pidShared": "(shared)"
@@ -7432,6 +7432,8 @@
       "cancelFailed": "Couldn't cancel. You can try again."
     },
     "quotaNotice": {
+      "away": "Can't reach {{source}}.",
+      "awayWaiting": "Can't reach {{source}}. This goes on by itself when it's back.",
       "writeAgain": "{{line}} Your message has no answer yet. Send it again once it is back.",
       "plain": "{{source}} quota used up.",
       "plainReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}.",
@@ -10915,6 +10917,7 @@
         "stopped": "Off since “{{device}}” was signed out. If that device is lost, delete this passkey and create a new one.",
         "moved": "The address of this Avibe has changed. Create a new one.",
         "removeAsk": "Once deleted, it can no longer confirm new devices.",
+        "neverAsked": "The app could not open the passkey. Open Avibe in a browser and try again.",
         "keptAs": "Confirm new devices · {{host}}",
         "page": {
           "create": "Create a passkey for new devices",
@@ -11667,6 +11670,7 @@
         "keyReplaced": "Not delivered: the other side changed its key.",
         "keyChanged": "Not sent: the other side changed its key.",
         "expired": "Not confirmed within 14 days.",
+        "avibeGone": "Not confirmed: that Avibe has been deleted at avibe.bot.",
         "notSent": "Not sent.",
         "unknown": "Not known whether it arrived."
       },

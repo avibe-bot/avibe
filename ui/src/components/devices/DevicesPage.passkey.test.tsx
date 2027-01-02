@@ -87,15 +87,16 @@ it('makes it where he stands: asked before the press, and the row says where it 
 });
 
 it.each([
-  ['he breaks it off', () => touch.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'))],
-  ['it is not taken', () => vi.mocked(devicesApi.answerPasskey).mockResolvedValueOnce(false)],
-])('says so and lets him press again, with a question of its own (%s)', async (_how, goesWrong) => {
+  ['he breaks it off', () => touch.mockRejectedValueOnce(new DOMException('', 'NotAllowedError')), '没有完成，请再试一次。'],
+  ['it is not taken', () => vi.mocked(devicesApi.answerPasskey).mockResolvedValueOnce(false), '没有完成，请再试一次。'],
+  ['the App never asked him', () => touch.mockRejectedValueOnce(new way.NeverAsked()), 'App 没能打开通行密钥。请用浏览器打开 Avibe 再试。'],
+])('says so and lets him press again, with a question of its own (%s)', async (_how, goesWrong, words) => {
   goesWrong();
   await mount();
   await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledTimes(1));
   button(/^创建$/).focus();
   fireEvent.click(button(/^创建$/));
-  await waitFor(() => expect(row()?.querySelector('[role="alert"]')?.textContent).toBe('没有完成，请再试一次。'));
+  await waitFor(() => expect(row()?.querySelector('[role="alert"]')?.textContent).toBe(words));
   expect(document.activeElement, 'the focus stays on it').toBe(button(/^创建$/));
   await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledTimes(2));
   fireEvent.click(button(/^创建$/));
