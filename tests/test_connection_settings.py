@@ -30,7 +30,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(ra, '_is_cloudflared_pid', lambda pid: pid == active['pid'])
     monkeypatch.setattr(ra, '_read_pid', lambda: active['pid'])
     monkeypatch.setattr(ra, '_cloudflared_pid_state', lambda pid: 'cloudflared' if pid else 'dead')
-    monkeypatch.setattr(ra, '_connector_lane_reserved_locked', lambda: False)
+    monkeypatch.setattr(ra, '_connector_lane_reserved_locked', lambda **kw: False)
     monkeypatch.setattr(cr.direct_lifecycle, 'notify_config_changed', lambda cfg: None)
     req = ra._connector_requested_path()
     req.parent.mkdir(parents=True, exist_ok=True)
@@ -544,7 +544,7 @@ def test_pin_outage_survives_ordinary_candidates_without_stealing_the_lane(rig, 
     candidate = {'pid': 222, 'started_at': 2, 'metrics_url': 'fixture-candidate'}
     records = {'active': rig.active}
     monkeypatch.setattr(ra, '_state_connector', records.get)
-    monkeypatch.setattr(ra, '_connector_lane_reserved_locked', lambda: any(records.get(k) for k in ('candidate', 'draining')))
+    monkeypatch.setattr(ra, '_connector_lane_reserved_locked', lambda **kw: any(records.get(k) for k in ('candidate', 'draining')))
     secondary_count = 0
     monkeypatch.setattr(cr, '_registered', lambda url: secondary_count)
     rig.cfg.remote_access.vibe_cloud.transport_protocol = 'quic'
@@ -714,7 +714,7 @@ def test_owner_edit_preempts_attribution_without_retiring_active(rig, monkeypatc
                 assert cr.prepare(rig.actor, field, cs.value(rig.cfg, field)) is None
                 with pytest.raises(cs.ConnectionError, match='binding_changed'):
                     cr.prepare(cs.Actor('wrong-pair'), field, cs.AUTOMATIC[field])
-                monkeypatch.setattr(ra, '_connector_lane_reserved_locked', lambda: bool(fleet.slots.get('candidate') or fleet.slots.get('draining')))
+                monkeypatch.setattr(ra, '_connector_lane_reserved_locked', lambda **kw: bool(fleet.slots.get('candidate') or fleet.slots.get('draining')))
                 owner.append(cr.prepare(rig.actor, field, cs.AUTOMATIC[field]))
         return int(record['requested_protocol'] == 'http2' and not record['outbound'] and age >= 5)
     fleet.sample = sample

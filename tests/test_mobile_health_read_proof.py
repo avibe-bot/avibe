@@ -104,12 +104,17 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
     from storage import remote_access_authorization_service as binding
     cloud = V2Config.load().remote_access.vibe_cloud
     assert binding.binding_is_ready_for_pairing(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)
-    answers = []
     for role in ('owner', 'member', 'viewer'):
         account = AuthorizationContext(is_remote=True, instance_role=role, subject=role, instance_id=cloud.instance_id)
         with invocation_authority(account):
-            answers.append(devices.health_status(devices.invocation()))
-    assert answers[0]['connected'] and answers[1:] == answers[:1] * 2 and not calls
+            if role == 'viewer':
+                with pytest.raises(MobileError, match='health_read_forbidden'):
+                    devices.health_status(devices.invocation())
+            else:
+                status = devices.health_status(devices.invocation())
+                assert status['read_allowed'] and status['connected'] is (role == 'owner')
+                assert ('device' in status) is (role == 'owner')
+    assert not calls
     with store.transaction(read_only=True) as db:
         previous = list(db.execute('SELECT id FROM accesses'))
     other = AuthorizationContext(is_remote=True, instance_role='owner', subject='owner', instance_id='previous')

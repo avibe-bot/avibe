@@ -1,9 +1,8 @@
 """Health admission checks that an invocation belongs to this installation.
 
-Every account that uses this instance may read Health: any recognized instance
-role is admitted and all of them are equivalent, as is standalone local
-execution (``instance_owner_context()``). Connecting, stopping and clearing are
-the owner's (``require_health_owner``). Refused: a context with no or an
+Any recognized account may stop or clear its own Health. Reading requires a
+member or owner, and connecting requires the owner. Standalone local execution
+(``instance_owner_context()``) acts as the owner. Refused: a context with no or an
 unknown role (remote or not), a declared remote caller without valid claims,
 or one whose claims name another instance, binding or instance kind than this
 installation's current ready binding. Session or Agent labels never count.
@@ -54,10 +53,7 @@ def require_health_authority(context: AuthorizationContext | None) -> None:
         raise _refused() from None
 
 
-#: One Avibe holds one person's Health: a second connection ends the first and is read as the same person, and a
-#: clear takes everything. Until everybody has his own, these are the owner's. The code of each refusal:
-HEALTH_OWNER_ONLY = {'connect': 'health_connect_owner_only', 'stop': 'health_stop_owner_only',
-                     'clear': 'health_clear_owner_only'}
+HEALTH_OWNER_ONLY = {'connect': 'health_connect_owner_only'}
 
 
 def require_health_owner(context: AuthorizationContext | None, action: str) -> None:

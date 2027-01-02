@@ -4159,7 +4159,7 @@ struct RehearsalSendTraceScheduler: Equatable {
 /// Pure-Foundation stability timer and shared-deadline gate used directly by `open_instance`'s
 /// main wait loop (extractable for Darwin fixture tests without XCTest).
 struct RehearsalOpenInstanceStability {
-    let deadline: TimeInterval
+    private(set) var deadline: TimeInterval
     let requiredStableSeconds: TimeInterval
     private(set) var stableLanding: String?
     private(set) var stableSince: TimeInterval?
@@ -4167,6 +4167,13 @@ struct RehearsalOpenInstanceStability {
     init(deadline: TimeInterval, requiredStableSeconds: TimeInterval) {
         self.deadline = deadline
         self.requiredStableSeconds = requiredStableSeconds
+    }
+
+    /// Extends the wait deadline so time spent on the native AI-service consent sheet
+    /// is never counted as a slow opening.
+    mutating func extendDeadline(by seconds: TimeInterval) {
+        guard seconds.isFinite, seconds > 0, deadline.isFinite else { return }
+        deadline += seconds
     }
 
     /// Returns `true` strictly before `deadline`.
@@ -5783,6 +5790,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var workbench = false
         let beforeIssues = issueCount
         _ = awaitCondition(60) {
+            if acceptAIConsentIfPresent(in: app, captureScreenshot: false) {
+                stableSince = nil
+                signInSince = nil
+                return false
+            }
             let screen = classifyRehearsalScreen(in: app)
             guard issueCount == beforeIssues else { return false }
             let now = ProcessInfo.processInfo.systemUptime
@@ -5806,6 +5818,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private enum OpenInstanceSample {
         case error
+        case aiConsent
         case consent
         case regular(screen: OpenScreenState, awaiting: Bool, loading: Bool)
     }
@@ -5817,6 +5830,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     ) -> (value: OpenInstanceSample?, discardedByAXIssue: Bool, hadStrictIssue: Bool) {
         runOpenInstancePageSample(axIssues: &axIssues) { tracker -> OpenInstanceSample? in
             let keepGoing = { tracker.shouldContinue }
+            if withOpenIssueCallsite(.pageClassify, { shows("ai-consent-agree", in: app) }) {
+                return .aiConsent
+            }
+            guard keepGoing() else { return nil }
             let screen = withOpenIssueCallsite(.pageClassify) {
                 classifyOpenInstanceScreen(in: app, web: web, shouldContinue: keepGoing)
             }
@@ -5891,6 +5908,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             case .error:
                 stability.reset()
                 terminal = true
+            case .aiConsent:
+                // Native "Before you start" AI-service consent sheet: accept it outside
+                // AX-tolerance and exclude its dwell time from `open_instance` stability.
+                stability.reset()
+                signInSince = nil
+                let sheetStart = ProcessInfo.processInfo.systemUptime
+                _ = acceptAIConsentIfPresent(in: app, captureScreenshot: false)
+                stability.extendDeadline(by: ProcessInfo.processInfo.systemUptime - sheetStart)
             case .consent:
                 stability.reset()
                 signInSince = nil
@@ -6022,6 +6047,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             switch sample {
             case .error:
+                stability.reset()
+                return nil
+            case .aiConsent:
                 stability.reset()
                 return nil
             case .consent:

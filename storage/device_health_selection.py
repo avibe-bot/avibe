@@ -154,7 +154,8 @@ class Selection:
 
     def for_history(self, reg, subject, email):
         from storage.device_health_history_owner import HistoryOwner
-        return replace(self, history_owner=HistoryOwner.capture(reg, self.instance, subject, email))
+        history = HistoryOwner.capture(reg, self.instance, subject, email)
+        return replace(self, history_owner=replace(history, account=self.grant.account if self.grant else subject))
 
     @classmethod
     def published(cls, source, reg, producer):
@@ -182,9 +183,14 @@ class Selection:
 
     def device(self, db):
         self.source.mobile_store()._check_transaction(db)
-        row = exact_device(db,self.instance,self.mobile) if self.grant is not None else incumbent(db,self.instance,time.time(),subject=self.subject)
+        row = (exact_device(db, data.private_key(self.grant), self.mobile) if self.grant is not None
+               else incumbent(db, self.instance, time.time(), subject=self.subject))
         if self.queue_id is not None:
             queue.require_incarnation(db, self.queue_id)
+        if row is None and self.grant and self.grant.account != self.grant.owner:
+            # Read-only status can precede partitioning. The exact publication
+            # and its applied receipt below still have to name this enrollment.
+            row = exact_device(db, self.instance, self.mobile)
         if row is None or row['id'] != self.mobile or (self.digest is not None and row['credential_hash'] != self.digest):
             raise unavailable()
         if self.grant is not None:

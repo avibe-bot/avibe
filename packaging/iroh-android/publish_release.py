@@ -92,6 +92,18 @@ class GitHubReleaseClient:
                 return items
             page += 1
 
+    def compare_commits(self, base: str, head: str) -> dict:
+        url = f"{self.api_root}/repos/{self.repository}/compare/{base}...{head}?per_page=1"
+        data = self.request_json("GET", url, expected_status=200)
+        require(isinstance(data, dict), "invalid compare response")
+        return data
+
+    def get_release(self, release_id: int) -> dict:
+        url = f"{self.api_root}/repos/{self.repository}/releases/{release_id}"
+        data = self.request_json("GET", url, expected_status=200)
+        require(isinstance(data, dict), "invalid release lookup response")
+        return data
+
     def get_tag_ref(self, tag: str) -> dict:
         quoted = urllib.parse.quote(tag, safe="")
         url = f"{self.api_root}/repos/{self.repository}/git/ref/tags/{quoted}"
@@ -133,6 +145,7 @@ class GitHubReleaseClient:
         base = upload_url_template.split("{", 1)[0]
         url = f"{base}?name={urllib.parse.quote(path.name, safe='')}"
         data = path.read_bytes()
+        local_sha = hashlib.sha256(data).hexdigest()
         req = urllib.request.Request(
             url,
             data=data,
@@ -149,8 +162,21 @@ class GitHubReleaseClient:
             raise PublishError(f"asset upload failed for {path.name} (HTTP {exc.code}): {detail}") from None
         require(status == 201, f"asset upload for {path.name} returned HTTP {status}, expected 201")
         parsed = json.loads(raw)
-        require(isinstance(parsed, dict) and parsed.get("name") == path.name,
-                f"unexpected asset upload response for {path.name}")
+        require(
+            isinstance(parsed, dict)
+            and type(parsed.get("id")) is int
+            and parsed["id"] > 0
+            and parsed.get("name") == path.name
+            and parsed.get("state") == "uploaded"
+            and parsed.get("size") == len(data),
+            f"unexpected asset upload receipt for {path.name}",
+        )
+        digest_field = parsed.get("digest")
+        if digest_field is not None:
+            require(
+                digest_field == f"sha256:{local_sha}",
+                f"uploaded asset digest mismatch for {path.name}: {digest_field!r} != sha256:{local_sha}",
+            )
         return parsed
 
     def finalize_release(self, release_id: int) -> dict:
@@ -193,21 +219,70 @@ def verified_upload_files(directory: Path, manifest: dict) -> list[Path]:
     return upload_paths
 
 
+def _verify_remote_assets(remote_assets: object, receipts: dict[str, dict], *, context: str) -> None:
+    require(isinstance(remote_assets, list), f"{context} has invalid assets list")
+    by_name: dict[str, dict] = {}
+    for item in remote_assets:
+        require(isinstance(item, dict) and isinstance(item.get("name"), str),
+                f"{context} contains invalid asset entry")
+        name = item["name"]
+        require(name not in by_name, f"{context} contains duplicate asset name: {name}")
+        by_name[name] = item
+    require(
+        set(by_name.keys()) == set(receipts.keys()),
+        f"{context} asset set differs: got {sorted(by_name.keys())}, expected {sorted(receipts.keys())}",
+    )
+    for name, expected in receipts.items():
+        actual = by_name[name]
+        require(
+            type(actual.get("id")) is int and actual["id"] == expected["id"],
+            f"{context} asset id mismatch for {name}: {actual.get('id')!r} != {expected['id']!r}",
+        )
+        require(
+            actual.get("state") == "uploaded",
+            f"{context} asset {name} is not in uploaded state: {actual.get('state')!r}",
+        )
+        require(
+            actual.get("size") == expected["size"],
+            f"{context} asset size mismatch for {name}: {actual.get('size')!r} != {expected['size']!r}",
+        )
+        actual_digest = actual.get("digest")
+        if expected["digest"] is not None or actual_digest is not None:
+            want_digest = f"sha256:{expected['sha256']}"
+            require(
+                actual_digest == want_digest,
+                f"{context} asset digest mismatch for {name}: {actual_digest!r} != {want_digest!r}",
+            )
+
+
 def publish_release(
     client: GitHubReleaseClient,
     directory: Path,
     tag: str,
     env: dict[str, str],
+    *,
+    source_sha: str | None = None,
 ) -> dict:
     release.publication_context(env, tag)
-    source_sha = env.get("GITHUB_SHA", "")
-    require(len(source_sha) == 40 and all(ch in "0123456789abcdef" for ch in source_sha), "invalid GITHUB_SHA")
+    workflow_sha = env.get("GITHUB_SHA", "")
+    require(len(workflow_sha) == 40 and all(ch in "0123456789abcdef" for ch in workflow_sha), "invalid GITHUB_SHA")
+    target_sha = source_sha or workflow_sha
+    require(len(target_sha) == 40 and all(ch in "0123456789abcdef" for ch in target_sha), "invalid source_sha")
+    if target_sha != workflow_sha:
+        comparison = client.compare_commits(target_sha, workflow_sha)
+        merge_base = comparison.get("merge_base_commit")
+        require(
+            comparison.get("status") in {"ahead", "identical"}
+            and isinstance(merge_base, dict)
+            and merge_base.get("sha") == target_sha,
+            f"source_sha {target_sha} is not an ancestor of master {workflow_sha}",
+        )
 
     manifest_path = directory / release.RELEASE_NAME
     manifest = release.read_json(manifest_path)
     require(manifest.get("release_state") == "published", "preflight must mark manifest published before upload")
     require(manifest.get("release_tag") == tag, "manifest release_tag mismatch")
-    require(manifest.get("source_commit") == source_sha, "manifest source_commit mismatch")
+    require(manifest.get("source_commit") == target_sha, "manifest source_commit mismatch")
 
     upload_paths = verified_upload_files(directory, manifest)
 
@@ -217,11 +292,11 @@ def publish_release(
 
     # Atomically reserve refs/tags/<tag> at the exact proven commit; GitHub returns
     # HTTP 422 if another writer created the tag concurrently.
-    created_ref = client.create_tag_ref(tag, source_sha)
+    created_ref = client.create_tag_ref(tag, target_sha)
     ref_obj = created_ref.get("object") or {}
     require(
-        created_ref.get("ref") == f"refs/tags/{tag}" and ref_obj.get("sha") == source_sha,
-        f"created ref does not match {tag} @ {source_sha}",
+        created_ref.get("ref") == f"refs/tags/{tag}" and ref_obj.get("sha") == target_sha,
+        f"created ref does not match {tag} @ {target_sha}",
     )
 
     # Recheck no release/draft raced in between list and ref creation.
@@ -237,7 +312,7 @@ def publish_release(
     )
     draft = client.create_draft_release(
         tag=tag,
-        sha=source_sha,
+        sha=target_sha,
         name=f"Avibe iroh Android binary {tag}",
         body=body,
     )
@@ -248,18 +323,53 @@ def publish_release(
     require(draft.get("draft") is True and draft.get("tag_name") == tag, "created release is not a matching draft")
     require(not draft.get("assets"), "fresh draft release unexpectedly already has assets")
 
+    receipts: dict[str, dict] = {}
     for path in upload_paths:
-        client.upload_asset(upload_url, path)
+        local_bytes = path.read_bytes()
+        local_sha = hashlib.sha256(local_bytes).hexdigest()
+        receipt = client.upload_asset(upload_url, path)
+        require(
+            isinstance(receipt, dict)
+            and type(receipt.get("id")) is int
+            and receipt["id"] > 0
+            and receipt.get("name") == path.name
+            and receipt.get("state") == "uploaded"
+            and receipt.get("size") == len(local_bytes),
+            f"invalid upload receipt for {path.name}",
+        )
+        receipt_digest = receipt.get("digest")
+        if receipt_digest is not None:
+            require(
+                receipt_digest == f"sha256:{local_sha}",
+                f"upload receipt digest mismatch for {path.name}: {receipt_digest!r} != sha256:{local_sha}",
+            )
+        receipts[path.name] = {
+            "id": receipt["id"],
+            "size": len(local_bytes),
+            "sha256": local_sha,
+            "digest": receipt_digest,
+        }
 
-    # Recheck ref immutability and uniqueness before finalizing this exact release_id.
+    # Recheck ref immutability, single-release uniqueness, draft status, and exact
+    # remote draft asset inventory before making this release public.
     live_ref = client.get_tag_ref(tag)
     live_obj = live_ref.get("object") or {}
-    require(live_obj.get("sha") == source_sha, f"tag ref {tag} moved before finalization")
+    require(live_obj.get("sha") == target_sha, f"tag ref {tag} moved before finalization")
     matching = [item for item in client.list_releases() if item.get("tag_name") == tag]
     require(
-        len(matching) == 1 and matching[0].get("id") == release_id,
-        f"unexpected concurrent release for tag {tag} before finalization",
+        len(matching) == 1
+        and matching[0].get("id") == release_id
+        and matching[0].get("draft") is True,
+        f"unexpected concurrent or non-draft release for tag {tag} before finalization",
     )
+    live_draft = client.get_release(release_id)
+    require(
+        live_draft.get("id") == release_id
+        and live_draft.get("draft") is True
+        and live_draft.get("tag_name") == tag,
+        f"live release {release_id} is no longer a matching draft before finalization",
+    )
+    _verify_remote_assets(live_draft.get("assets"), receipts, context="pre-finalize draft")
 
     finalized = client.finalize_release(release_id)
     require(
@@ -268,10 +378,7 @@ def publish_release(
         and finalized.get("tag_name") == tag,
         "finalized release identity mismatch",
     )
-    uploaded_names = {asset["name"] for asset in (finalized.get("assets") or [])}
-    expected_names = {path.name for path in upload_paths}
-    require(uploaded_names == expected_names,
-            f"finalized asset set differs: got {sorted(uploaded_names)}, expected {sorted(expected_names)}")
+    _verify_remote_assets(finalized.get("assets"), receipts, context="finalized release")
     return finalized
 
 
@@ -279,12 +386,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--tag", required=True)
+    parser.add_argument("--source-sha", default="")
     args = parser.parse_args(argv)
     env = dict(os.environ)
     token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or ""
     client = GitHubReleaseClient(release.REPOSITORY, token)
     try:
-        finalized = publish_release(client, args.directory, args.tag, env)
+        finalized = publish_release(
+            client, args.directory, args.tag, env, source_sha=args.source_sha or None,
+        )
     except (PublishError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

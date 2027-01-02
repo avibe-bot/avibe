@@ -1,11 +1,15 @@
 name: iroh Android binary gate
-run-name: Android API 26 iroh binary qualification (no portmapper, 16 KB aligned)
+run-name: ${{ inputs.source_sha && format('Android API 26 iroh binary qualification ({0})', inputs.source_sha) || 'Android API 26 iroh binary qualification (no portmapper, 16 KB aligned)' }}
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
         description: "Optional pinned iroh-android-v<upstream>-<revision> tag (owner approval required)"
+        type: string
+        default: ""
+      source_sha:
+        description: "Optional full lowercase 40-char SHA of a proven master commit; empty uses master head"
         type: string
         default: ""
       dry_run:
@@ -25,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iroh-android-gate-${{ github.event.pull_request.number || github.ref }}
+  group: iroh-android-gate-${{ github.event.pull_request.number || inputs.source_sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -37,11 +41,70 @@ jobs:
     name: Android API 26 qualified iroh binary gate
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
     steps:
       - name: Check out Avibe
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve and validate source commit
+        id: source
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          refuse() { echo "::error::source_sha $1"; exit 1; }
+          if [[ -n "$INPUT_SOURCE_SHA" ]]; then
+            [[ "$EVENT_NAME" = "workflow_dispatch" && "$REPO" = "avibe-bot/avibe" && "$REF" = "refs/heads/master" ]] ||
+              refuse 'is allowed only on manual dispatch from avibe-bot/avibe master.'
+            [[ "$INPUT_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+              refuse 'must be a full lowercase 40-character commit SHA.'
+            git merge-base --is-ancestor "$INPUT_SOURCE_SHA" "$WORKFLOW_SHA" ||
+              refuse 'is not an ancestor of master.'
+            # Keep build/release/notice inputs identical between the trusted master head and source_sha.
+            git diff --quiet "$INPUT_SOURCE_SHA" "$WORKFLOW_SHA" -- \
+              packaging/iroh-android \
+              packaging/iroh-apple/license-sources.json \
+              android/licenses/iroh-rust-policy-overlay.json \
+              scripts/cargo_notices.py ||
+              refuse 'differs from master in iroh-android build, notice, or release inputs; pick a newer proven master commit.'
+            # GitHub refuses GITHUB_TOKEN a release on a commit whose workflow files differ from master.
+            [[ "$DRY_RUN" = "true" || -z "$RELEASE_TAG" ]] ||
+              git diff --quiet "$INPUT_SOURCE_SHA" "$WORKFLOW_SHA" -- .github/workflows ||
+              refuse 'differs from master in .github/workflows, so GITHUB_TOKEN could be refused release creation; pick a newer proven master commit.'
+          fi
+          source_sha=${INPUT_SOURCE_SHA:-$WORKFLOW_SHA}
+          if [[ "$source_sha" != "$WORKFLOW_SHA" ]]; then
+            source_dir="$RUNNER_TEMP/avibe-source"
+            git worktree add --detach "$source_dir" "$source_sha"
+            echo "SOURCE_WORKSPACE=$source_dir" >> "$GITHUB_ENV"
+          else
+            echo "SOURCE_WORKSPACE=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Require exact full master backstop upfront for tagged or source-pinned runs
+        if: github.event_name == 'workflow_dispatch' && (inputs.release_tag != '' || inputs.source_sha != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: >-
+          python3 -ES scripts/ci_release_backstop.py
+          --repository "$RELEASE_REPOSITORY"
+          --source-sha "$RELEASE_SHA"
 
       - name: Test ELF checker and publication refusals offline
         run: python3 -m unittest discover -s packaging/iroh-android -p 'test_release.py'
@@ -136,13 +199,13 @@ jobs:
           set -euo pipefail
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
-          npm ci --prefix ui
-          bash "$IROH_GATE_DIR/test-android-runtime.sh" "$GITHUB_WORKSPACE" "$IROH_OUTPUT"
+          npm ci --prefix "$SOURCE_WORKSPACE/ui"
+          bash "$IROH_GATE_DIR/test-android-runtime.sh" "$SOURCE_WORKSPACE" "$IROH_OUTPUT"
 
       - name: Upload qualified Android artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: iroh-android-gate-${{ github.sha }}
+          name: iroh-android-gate-${{ steps.source.outputs.source_sha }}
           if-no-files-found: error
           path: |
             ${{ runner.temp }}/iroh-android-artifacts/iroh-android-1.2.0-1.aar
@@ -162,7 +225,7 @@ jobs:
       - name: Upload redistribution notice support bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: iroh-android-support-${{ github.sha }}
+          name: iroh-android-support-${{ steps.source.outputs.source_sha }}
           path: ${{ runner.temp }}/iroh-android-artifacts/iroh-android-support.zip
           if-no-files-found: error
 
@@ -179,21 +242,22 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: iroh-android-gate-${{ github.sha }}
+          name: iroh-android-gate-${{ needs.gate.outputs.source_sha }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: iroh-android-support-${{ github.sha }}
+          name: iroh-android-support-${{ needs.gate.outputs.source_sha }}
           path: dist
       - name: Validate same-run candidate and requested tag
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
         run: |
-          python3 "$IROH_GATE_DIR/release.py" prepare --directory dist --tag "$RELEASE_TAG"
+          python3 "$IROH_GATE_DIR/release.py" prepare --directory dist --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: iroh-android-release-candidate-${{ github.sha }}
+          name: iroh-android-release-candidate-${{ needs.gate.outputs.source_sha }}
           path: dist/iroh-android-release.json
           if-no-files-found: error
 
@@ -220,23 +284,25 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: iroh-android-gate-${{ github.sha }}
+          name: iroh-android-gate-${{ needs.gate.outputs.source_sha }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: iroh-android-support-${{ github.sha }}
+          name: iroh-android-support-${{ needs.gate.outputs.source_sha }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: iroh-android-release-candidate-${{ github.sha }}
+          name: iroh-android-release-candidate-${{ needs.gate.outputs.source_sha }}
           path: dist
       - name: Require exact-SHA master backstop and refuse mismatched or existing release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: python3 "$IROH_GATE_DIR/release.py" preflight --directory dist --tag "$RELEASE_TAG"
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: python3 "$IROH_GATE_DIR/release.py" preflight --directory dist --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"
       - name: Publish only this run's verified artifacts via create-only API (never latest)
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: python3 "$IROH_GATE_DIR/publish_release.py" --directory dist --tag "$RELEASE_TAG"
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: python3 "$IROH_GATE_DIR/publish_release.py" --directory dist --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"

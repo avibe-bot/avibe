@@ -44,6 +44,8 @@ def _pool_owner(db):
             proposal, _ = sources.data.checked_proposal(db, grant)
             if proposal['applied'] != 1 or not _subject(grant.owner):
                 return None
+            applied[sources.data.private_key(grant), grant.mobile] = grant.owner
+            # A pairing may arrive before Health has partitioned an older enrollment.
             applied[grant.instance, grant.mobile] = grant.owner
             accounts.add(grant.owner)
     for instance, mobile, subject in db.execute('SELECT instance_id,id,owner_subject FROM devices'):

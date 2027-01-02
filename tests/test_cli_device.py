@@ -640,25 +640,96 @@ def test_every_code_the_service_raises_to_the_cli_has_its_own_next():
             assert_filled(text)
 
 
-@pytest.mark.parametrize("line,command,code,sentence", [
-    ("vibe device health connect", "create_request", "health_connect_owner_only",
-     "For now, only the owner of this Avibe can connect Apple Health."),
-    ("vibe device health disconnect", "disconnect_health", "health_stop_owner_only",
-     "For now, only the owner of this Avibe can stop Health syncing."),
-    ("vibe device health disconnect --erase", "erase_health", "health_clear_owner_only",
-     "For now, only the owner of this Avibe can clear Health data."),
-])
-def test_what_is_the_owners_alone_says_so_in_one_sentence(monkeypatch, capsys, line, command, code, sentence):
+def test_connecting_is_the_owners_alone_and_says_so_in_one_sentence(monkeypatch, capsys):
     from core.mobile_health_authority import require_health_owner
     from core.mobile_health_contract import MobileError
     from vibe.authorization import AuthorizationContext
 
     with pytest.raises(MobileError) as refused:
-        require_health_owner(AuthorizationContext(instance_role="member", subject="sub", is_remote=True),
-                             code.split("_")[1])
-    _code, body, _ = run(monkeypatch, capsys, line, FakeService(**{command: refused.value}))
-    assert (body["ok"], body["code"], body["error"]) == (False, code, sentence)
+        require_health_owner(AuthorizationContext(instance_role="member", subject="sub", is_remote=True), "connect")
+    _code, body, _ = run(monkeypatch, capsys, "vibe device health connect", FakeService(create_request=refused.value))
+    assert (body["ok"], body["code"]) == (False, "health_connect_owner_only")
+    assert body["error"] == "For now, only the owner of this Avibe can connect Apple Health."
     assert body["next"] == "Nothing was done. Tell the user this; do not try another way."
+
+
+ANNA = {"id": "hp_a", "name": "anna", "self": False, "phone": "iPhone 13", "last_contact_at": "2026-11-01T06:47:00+00:00"}
+
+
+class PersonError(Exception):
+    def __init__(self, code, **details):
+        super().__init__(code)
+        self.code, self.details = code, details
+
+
+def test_people_names_who_has_connected_and_what_wakes_a_quiet_phone(monkeypatch, capsys):
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
+    service = FakeService(health_people={"people": [
+        {**ANNA, "self": True, "last_contact_at": now}, ANNA, {**ANNA, "id": "hp_b", "last_contact_at": None}]})
+    code, body, _ = run(monkeypatch, capsys, "vibe device health people", service)
+    fresh, quiet, never = body["people"]
+    assert code == 0 and body["kind"] == "health_people" and service.calls == [("health_people", (), {})]
+    assert "next" not in fresh and "next" not in body
+    assert quiet["next"] == never["next"] and "Opening the Avibe App on it once" in quiet["next"]
+    _code, empty, _ = run(monkeypatch, capsys, "vibe device health people", FakeService(health_people={"people": []}))
+    assert empty["people"] == [] and empty["next"] == (
+        "Nobody has connected Health here. Each person connects their own; for the user: `vibe device health connect`.")
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_a_person_is_named_only_when_asked_for(monkeypatch, capsys, named):
+    """Without --person the service decides, and it takes the user."""
+
+    tail, given = (" --person anna", {"person": "anna"}) if named else ("", {})
+    service = FakeService(health_status={"connected": True}, health_read={"metrics": {}, "person": ANNA})
+    run(monkeypatch, capsys, "vibe device health status" + tail, service)
+    _code, body, _ = run(monkeypatch, capsys, "vibe device health read --metric sleep" + tail, service)
+    assert service.calls == [("health_status", (), given),
+                             ("health_read", (["sleep"],), {"period": "today", "by": None, "max_age": None, **given})]
+    assert body["person"] == ANNA  # whose data it is stands beside it
+
+
+def test_a_refresh_by_name_is_decided_once(monkeypatch, capsys):
+    done = request(capability="health", operation="health.refresh", state="done", notified=False)
+    service = FakeService(create_request=done, health_read={"metrics": {}})
+    run(monkeypatch, capsys, "vibe device health read --metric sleep --person me --refresh --wait 0", service)
+    (asked, arguments, _), (read, _, kwargs) = service.calls
+    assert (asked, arguments) == ("create_request", ("health.refresh", {"metrics": ["sleep"], "person": "me"}))
+    assert read == "health_read" and "person" not in kwargs
+
+
+@pytest.mark.parametrize("error, says, shown", [
+    (PersonError("health_person_ambiguous", candidates=[ANNA, {**ANNA, "id": "hp_b"}]),
+     "hp_a (anna), hp_b (anna). Ask the user whom they mean", {"candidates": [ANNA, {**ANNA, "id": "hp_b"}]}),
+    (PersonError("health_person_not_found"), "`vibe device health people` names who has", {}),
+    (PersonError("health_refresh_self_only", person=ANNA), "anna's iPhone last reached Avibe at 2026-11-01T06:47", {"person": ANNA}),
+    (PersonError("health_refresh_self_only", person={**ANNA, "last_contact_at": None}), "anna's iPhone has not reached Avibe yet",
+     {"person": {**ANNA, "last_contact_at": None}}),
+    (PersonError("health_read_forbidden"), "may only view here", {}),
+])
+def test_a_refused_person_is_told_in_plain_words(monkeypatch, capsys, error, says, shown):
+    service = FakeService(health_read=error, create_request=error)
+    line = "vibe device health read --metric sleep --person anna" + (" --refresh" if "refresh" in error.code else "")
+    code, body, _ = run(monkeypatch, capsys, line, service)
+    assert (code, body["code"]) == (1, error.code) and says in body["next"]
+    assert_filled(body["next"])
+    assert {key: body[key] for key in ("candidates", "person") if key in body} == shown
+
+
+@pytest.mark.parametrize("answer, says", [
+    ({"connected": False}, "anna is not connected now. Only they can connect"),
+    ({"connected": True, "metrics": {"hrv": {"confirmation_required": True}}}, "Only anna can add them"),
+    ({"read_allowed": False, "diagnostic": {"code": "health_approved_waiting_for_phone"}}, "anna approved Health"),
+])
+def test_what_somebody_else_has_to_do_is_not_said_to_the_user_as_his(monkeypatch, capsys, answer, says):
+    _code, body, _ = run(monkeypatch, capsys, "vibe device health status --person anna",
+                         FakeService(health_status={**answer, "person": ANNA}))
+    assert says in body["next"] and "vibe device health connect" not in body["next"]
+    _code, own, _ = run(monkeypatch, capsys, "vibe device health status",
+                        FakeService(health_status={**answer, "person": {**ANNA, "self": True}}))
+    assert "anna" not in own["next"]
 
 
 def test_device_channel_not_ready_is_one_text_for_every_command():

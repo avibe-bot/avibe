@@ -28,10 +28,88 @@ export type SigningAddresses = {
 
 export type VaultFieldType = 'secret' | 'totp';
 
+export type VaultOnePasswordMeta = {
+  source_id: string;
+  vault_id: string;
+  vault_title: string;
+  item_id: string;
+  title: string;
+  category: string;
+  fields_known: boolean;
+};
+
+export type VaultSourceVaultSummary = {
+  id: string;
+  title: string;
+  state: 'active' | 'gone' | 'too_large';
+  last_code?: string | null;
+  content_version: number | null;
+  active_items: number;
+};
+
+export type VaultSourceSummary = {
+  source_id: string;
+  last_look: number | null;
+  last_code: string | null;
+  retry_after_secs?: number;
+  vaults: VaultSourceVaultSummary[];
+};
+
+export type VaultSourceChallengeResult = {
+  ok: boolean;
+  public_key?: string;
+  fingerprint?: string;
+  nonce?: string;
+  expires_at_unix?: number;
+  code?: string;
+  message?: string;
+  retry_after_secs?: number;
+};
+
+export type VaultSourceConnectPayload = {
+  source_id: string;
+  replace_source_id?: string;
+  blind_box: VaultBlindBox;
+  approval: {
+    nonce: string;
+    expires_at_unix: number;
+  };
+};
+
+export type VaultSourceConnectResult = {
+  ok: boolean;
+  source?: VaultSourceSummary;
+  code?: string;
+  message?: string;
+  retry_after_secs?: number;
+};
+
+export type VaultSourceSyncResult = {
+  ok: boolean;
+  sources?: VaultSourceSummary[];
+  code?: string;
+  message?: string;
+  retry_after_secs?: number;
+};
+
+export type VaultSourceItemResult = {
+  ok: boolean;
+  secret?: VaultSecret;
+  code?: string;
+  message?: string;
+  retry_after_secs?: number;
+};
+
+export type VaultSourceDisconnectResult = {
+  ok: boolean;
+  code?: string;
+  message?: string;
+};
+
 export type VaultSecret = {
   name: string;
-  /** Absent on legacy servers; the default record is always the bare secret name. */
-  default_field?: string;
+  /** Absent on legacy servers; null on external source entries with no default field. */
+  default_field?: string | null;
   fields?: string[];
   /** Non-default per-field types (e.g. `{ totp: 'totp' }`). Absent when every field is a regular secret. */
   field_types?: Record<string, VaultFieldType>;
@@ -59,6 +137,8 @@ export type VaultSecret = {
   accounts?: VaultHdAccount[];
   account_limit?: number;
   source: string;
+  /** External 1Password reference metadata (`source: 'op-reference'`). */
+  onepassword?: VaultOnePasswordMeta;
   description?: string | null;
   policy: Record<string, unknown>;
   last_used_at: string | null;
@@ -620,6 +700,8 @@ export type VaultWebAuthnRegistrationPayload = {
 export type VaultCapabilities = {
   totp_standard?: boolean;
   totp_protected?: boolean;
+  onepassword?: boolean;
+  onepassword_manage?: boolean;
 };
 
 export type VaultCreatePayload = {

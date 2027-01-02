@@ -94,18 +94,35 @@ On hosted GitHub Actions `ubuntu-24.04` runners:
 reject pending pins.
 
 A manual `workflow_dispatch` on `master` in `avibe-bot/avibe` may supply
-`release_tag=iroh-android-v1.2.0-1`. `dry_run` defaults to `true`. Tagged dry
-runs and publication preflight both require an exact-SHA passing full master
-`lint.yml` backstop (`scripts/ci_release_backstop.py --source-sha`) and refuse
-any existing tag or release (including drafts).
+`release_tag=iroh-android-v1.2.0-1` and an optional `source_sha` (full lowercase
+40-character SHA of a proven `master` ancestor commit; empty defaults to
+`GITHUB_SHA`, mirroring `.github/workflows/android-release.yml`). `dry_run`
+defaults to `true`.
 
-Only an explicit `dry_run=false` dispatch on `master` enters `publish`. After
-`release.py preflight`, `publish_release.py` performs create-only publication
-via the GitHub REST API: it rejects any unexpected file in `dist/`, atomically
-reserves `refs/tags/<tag>` at the proven `GITHUB_SHA` (failing closed on HTTP
-422 conflict), creates a fresh draft release, uploads only the exact verified
-manifest asset set plus `iroh-android-release.json`, rechecks ref immutability
-and release uniqueness, and finalizes only that release ID with
+- **Qualification and backstop checks:** Any tagged dispatch (`release_tag != ""`)
+  or source-pinned dispatch (`source_sha != ""`) requires an exact-SHA passing
+  full master `lint.yml` + `ios-gate.yml` backstop
+  (`scripts/ci_release_backstop.py --source-sha`) for the resolved `source_sha`.
+  When `source_sha` is supplied, the workflow also requires build/notice/release
+  inputs to match `master` head and runs the Android App/UI runtime proof from
+  that commit.
+- **Tag collision and workflow equality checks:** Refusing any existing tag or
+  release (including drafts) runs when `release_tag` is explicitly supplied
+  (both tagged dry runs and publication preflight), not on untagged
+  qualification runs. Requiring `.github/workflows` to match `master` head
+  applies specifically to tagged publication (`release_tag != ""` and
+  `dry_run == false`), where `GITHUB_TOKEN` creates the tag and release.
+
+Only an explicit tagged `dry_run=false` dispatch on `master` enters `publish`.
+After `release.py preflight`, `publish_release.py` performs create-only
+publication via the GitHub REST API: it rejects any unexpected file in `dist/`,
+verifies `source_sha` ancestry against `GITHUB_SHA` when they differ,
+atomically reserves `refs/tags/<tag>` at the resolved `source_sha` (defaulting
+to `GITHUB_SHA`, failing closed on HTTP 422 conflict), creates a fresh draft
+release, uploads only the exact verified manifest asset set plus
+`iroh-android-release.json`, rechecks ref immutability, release uniqueness,
+draft status, and the live draft's exact asset IDs, states, sizes, and SHA-256
+digests against upload receipts before finalizing only that release ID with
 `make_latest: "false"` and `<!-- avibe:update-notification=none -->`. Owner
 approval is required before running `publish`. After publication, download and
 independently hash every asset before promoting `release.json` to `published`

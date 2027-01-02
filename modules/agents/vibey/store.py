@@ -1,6 +1,6 @@
 """The ``TranscriptStore`` the loop writes through, over ``SQLiteTranscriptStore``.
 
-Two adapter rules live at this boundary, where the loop consumes an input:
+Adapter rules at the boundary where the loop consumes an input:
 
 * the environment block (C-7 tools.md section 8) is rendered into the input as
   it is consumed, with the fields the projected context does not already show
@@ -11,7 +11,7 @@ Two adapter rules live at this boundary, where the loop consumes an input:
   that started it;
 * a steered input's ``messages`` row is inserted by the Delivery manager right
   after the backend accepts the steer. The loop can reach that input first, so
-  consumption waits, bounded, for the row to exist.
+  the loop checks readiness before it commits to consuming the input.
 
 Each committed response is handed to ``on_response`` once, with the loop's
 decision whether it replies, for the run that owns it; nothing here keeps
@@ -49,12 +49,8 @@ EnvironmentSource = Callable[[str], Awaitable[Mapping[str, EnvironmentValue]]]
 ResponseObserver = Callable[[str, str, AssistantMessage, Optional[bool]], None]
 ResponseMetadata = Callable[[str, AssistantMessage], Mapping[str, Any]]
 
-#: How long consumption waits for an accepted steer's row before failing the run.
-INPUT_ROW_TIMEOUT_S = 10.0
-
-
-class InputRowMissing(RuntimeError):
-    """An accepted input's ``messages`` row did not appear in time."""
+#: Grace for a receipt in flight before leaving the steer for the next boundary.
+INPUT_ROW_TIMEOUT_S = 0.1
 
 
 class AdapterTranscriptStore:
@@ -142,7 +138,6 @@ class AdapterTranscriptStore:
         return await self._store.load_cache_attempts(session_id)
 
     async def consume_input(self, session_id: str, message_id: str, message: UserMessage) -> ContextEntry:
-        await self._await_input_row(session_id, message_id)
         previous = self._env_state.get(session_id)
         if previous is None:
             # What the model still sees: the inputs the projected context keeps. After a checkpoint the
@@ -281,14 +276,18 @@ class AdapterTranscriptStore:
 
     # --- implementation ------------------------------------------------------
 
-    async def _await_input_row(self, session_id: str, message_id: str) -> None:
+    async def input_ready(self, session_id: str, message_id: str) -> bool:
+        # Give a receipt already on its way a chance to land. A reservation
+        # that outlives this boundary stays pending, not a failed model call.
         deadline = time.monotonic() + self._input_row_timeout_s
         delay = 0.01
         while not await asyncio.to_thread(self._input_row_exists, session_id, message_id):
-            if time.monotonic() >= deadline:
-                raise InputRowMissing(f"input {message_id} of Session {session_id} was never materialized")
-            await asyncio.sleep(delay)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(delay, remaining))
             delay = min(delay * 2, 0.25)
+        return True
 
     def _with_fork_notice(self, session_id: str, message: UserMessage) -> UserMessage:
         with self._engine.connect() as conn:

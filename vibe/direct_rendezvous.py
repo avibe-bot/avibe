@@ -6,7 +6,7 @@ addresses it can be reached on. Contract: ``docs/plans/remote-direct-rendezvous.
 
 The answer is public endpoint information for one authenticated session. It is
 not a credential: a client that connects still passes the strict ingress and the
-ordinary remote authentication. Nothing here holds or returns a key.
+ordinary remote authentication. Nothing here holds or returns a private key.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 from vibe.connection_settings import suspend_elapsed
+from vibe.home_statement import Statement
 
 logger = logging.getLogger(__name__)
 # Publication reasons may originate in sidecar messages. Never log an arbitrary string.
@@ -882,6 +883,7 @@ class DirectRendezvous:
         self._clock = clock
         self._lock = threading.RLock()
         self._publisher: object | None = None
+        self._statement: tuple[Statement, dict[str, str]] | None = None
         # Key by authenticated caller, never by its freely replaceable endpoint key.
         self._log_callers: OrderedDict[str, tuple[tuple, float, int]] = OrderedDict()
         # Distinguishes this process's generations from any earlier process's.
@@ -957,6 +959,7 @@ class DirectRendezvous:
             if current_policy not in (None, PUBLIC_TRIAL) or (endpoint and endpoint.relay_origin is not None and (current_policy != PUBLIC_TRIAL or endpoint.relay_origin not in PUBLIC_TRIAL_RELAYS)):
                 raise ValueError("invalid relay publication")
             if previous_id != current_id or previous_policy != current_policy:
+                self._statement = None
                 if self._admission_listener:
                     for key in self._admissions:
                         self._admission_listener(key, 0, 0)
@@ -1004,6 +1007,9 @@ class DirectRendezvous:
                 with suppress(Exception):  # Observations must not cost a ready answer.
                     self._first_writes.offered(
                         client_endpoint_id, direct_ingress=direct_ingress, generation=response.get("generation"))
+                if self._statement and self._statement[0].instance_id == instance_id:
+                    if statement := self.home_statement():
+                        response['home_statement'] = statement
                 if self._name_lasting(client_endpoint_id, subject, session, session_kind, lasting):
                     response["client"]["lasting"] = True
             summary = self._log_summary(response, self._generation)
@@ -1073,6 +1079,21 @@ class DirectRendezvous:
                 **({"sign_in": sign_in_tag(session)} if session else {}),
             },
         }
+
+    def publish_statement(self, publication: tuple[Statement, dict[str, str]] | None, *, publisher: object) -> None:
+        with self._lock:
+            if publisher is self._publisher:
+                self._statement = publication
+
+    def home_statement(self, *, peer: str | None = None) -> dict[str, str] | None:
+        with self._lock:
+            if not self._statement or not self._endpoint or not key_limited_ttl(self._retire_at, 1):
+                return None
+            fields, wire = self._statement
+            if (fields.endpoint_id != self._endpoint.endpoint_id or not fields.issued_at <= self._clock() < fields.expires_at
+                    or (peer is not None and not self.is_admitted(peer))):
+                return None
+            return wire.copy()
 
     def confirms(self, nonce: bytes, proof: str) -> bool | None:
         """Whether the published endpoint is the one the asker remembers.
@@ -1395,3 +1416,8 @@ def unavailable(*, instance_id: str, hostname: str, reason: str) -> dict[str, An
 # The one rendezvous of this process. The Web UI server process owns both the
 # transport and this state.
 rendezvous = DirectRendezvous()
+
+
+def current_home_statement(*, peer: str | None = None) -> dict[str, str] | None:
+    """Read the process's current publication. Direct readers supply their ingress peer."""
+    return rendezvous.home_statement(peer=peer)
