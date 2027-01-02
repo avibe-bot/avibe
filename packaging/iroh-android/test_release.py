@@ -682,11 +682,107 @@ class ReleaseTests(unittest.TestCase):
             publish_release.publish_release(stray_client, self.directory, self.tag, self.env)
         self.assertEqual(stray_client.calls, [])
 
+    def test_source_sha_ancestor_support_and_refusals(self):
+        ancestor_sha = "c" * 40
+        pins = self.fixture()
+        with patch.object(release, "pins", return_value=pins), \
+             patch.dict(release.os.environ, self.env, clear=True), \
+             patch.object(
+                 sys, "argv",
+                 ["release.py", "prepare", "--directory", str(self.directory), "--tag", self.tag, "--source-sha", ancestor_sha],
+             ), \
+             patch.object(release, "gh_json", return_value=[[]]), \
+             patch.object(release.subprocess, "run") as backstop:
+            release.main()
+        backstop.assert_called_once_with([
+            sys.executable,
+            str(release.ROOT / "scripts/ci_release_backstop.py"),
+            "--repository", "avibe-bot/avibe", "--source-sha", ancestor_sha,
+        ], check=True)
+        candidate = release.read_json(self.directory / release.RELEASE_NAME)
+        self.assertEqual(candidate["source_commit"], ancestor_sha)
+        candidate["release_state"] = "published"
+        (self.directory / release.RELEASE_NAME).write_text(json.dumps(candidate, indent=2), encoding="utf-8")
+
+        class AncestorClient:
+            def __init__(self, *, is_ancestor: bool):
+                self.is_ancestor = is_ancestor
+                self.calls = []
+                self.uploaded = []
+                self.draft_created = False
+                self._next_id = 200
+
+            def compare_commits(self, base, head):
+                self.calls.append(("compare_commits", base, head))
+                if not self.is_ancestor:
+                    return {"status": "diverged", "merge_base_commit": {"sha": "d" * 40}}
+                return {"status": "ahead", "merge_base_commit": {"sha": base}}
+
+            def list_releases(self):
+                if self.draft_created:
+                    return [{"id": 77, "tag_name": "iroh-android-v1.2.0-1", "draft": True, "assets": list(self.uploaded)}]
+                return []
+
+            def get_release(self, release_id):
+                return {"id": release_id, "tag_name": "iroh-android-v1.2.0-1", "draft": True, "assets": list(self.uploaded)}
+
+            def create_tag_ref(self, tag, sha):
+                self.calls.append(("create_tag_ref", tag, sha))
+                return {"ref": f"refs/tags/{tag}", "object": {"sha": sha}}
+
+            def create_draft_release(self, tag, sha, name, body):
+                self.calls.append(("create_draft_release", tag, sha))
+                self.draft_created = True
+                return {
+                    "id": 77,
+                    "tag_name": tag,
+                    "draft": True,
+                    "assets": [],
+                    "upload_url": "https://uploads.github.com/repos/avibe-bot/avibe/releases/77/assets{?name,label}",
+                }
+
+            def upload_asset(self, upload_url, path):
+                data = path.read_bytes()
+                self._next_id += 1
+                receipt = {
+                    "id": self._next_id,
+                    "name": path.name,
+                    "state": "uploaded",
+                    "size": len(data),
+                    "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
+                }
+                self.uploaded.append(receipt)
+                return dict(receipt)
+
+            def get_tag_ref(self, tag):
+                return {"ref": f"refs/tags/{tag}", "object": {"sha": ancestor_sha}}
+
+            def finalize_release(self, release_id):
+                self.calls.append(("finalize_release", release_id))
+                return {"id": release_id, "tag_name": "iroh-android-v1.2.0-1", "draft": False, "assets": list(self.uploaded)}
+
+        bad_client = AncestorClient(is_ancestor=False)
+        with self.assertRaisesRegex(publish_release.PublishError, "not an ancestor"):
+            publish_release.publish_release(bad_client, self.directory, self.tag, self.env, source_sha=ancestor_sha)
+        self.assertEqual(bad_client.calls, [("compare_commits", ancestor_sha, self.sha)])
+
+        good_client = AncestorClient(is_ancestor=True)
+        finalized = publish_release.publish_release(
+            good_client, self.directory, self.tag, self.env, source_sha=ancestor_sha,
+        )
+        self.assertEqual(finalized["id"], 77)
+        self.assertIn(("compare_commits", ancestor_sha, self.sha), good_client.calls)
+        self.assertIn(("create_tag_ref", self.tag, ancestor_sha), good_client.calls)
+
     def test_workflow_upload_paths_are_explicit_without_globs(self):
         workflow_text = (release.ROOT / ".github/workflows/iroh-android-gate.yml").read_text(encoding="utf-8")
         self.assertNotIn("iroh-android-*.aar", workflow_text)
         self.assertNotIn("feature-graph-*.txt", workflow_text)
         self.assertNotIn("softprops/action-gh-release", workflow_text)
+        self.assertNotIn("iroh-android-gate-${{ github.sha }}", workflow_text)
+        self.assertNotIn("iroh-android-support-${{ github.sha }}", workflow_text)
+        self.assertNotIn("iroh-android-release-candidate-${{ github.sha }}", workflow_text)
+        self.assertIn("needs.gate.outputs.source_sha", workflow_text)
         self.assertIn(self.aar, workflow_text)
         for target in release.ANDROID_TARGETS:
             self.assertIn(f"feature-graph-{target}.txt", workflow_text)
