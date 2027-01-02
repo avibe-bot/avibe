@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from storage.db import RegistryBinding
 
 from storage import session_archive
+from storage import gentle_unlink
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 
 
@@ -410,9 +411,16 @@ def find_restorable_backup(backups_dir: Path, *, written_at_or_after: int) -> Pa
 
 def _unlink_regular(path: Path) -> bool:
     if _plain_file(path) is not None:
-        path.unlink(missing_ok=True)
+        gentle_unlink.retire_for_deletion(path)
         return True
     return False
+
+
+def sweep_discarded(db_path: Path, cancel_event=None) -> None:
+    """Free what pruning, expiry and restores have set aside. Never under the migration lock, which a start waits for."""
+    for directory in (db_path.parent / "backups", db_path.parent):
+        if _plain_directory(directory):
+            gentle_unlink.sweep_deleting_files(directory, cancel_event=cancel_event)
 
 
 def _rmdir_if_empty(path: Path) -> None:
@@ -447,9 +455,17 @@ def _finish_sqlite_directory(
         return info if stat.S_ISREG(info.st_mode) else None
 
     def unlink_regular(name: str) -> None:
-        if regular_info(name) is None:
+        info = regular_info(name)
+        if info is None:
             return
-        if fd is None:
+        if info.st_nlink == 1 and info.st_size >= gentle_unlink.GENTLE_UNLINK_THRESHOLD_BYTES:
+            # Only out of this directory. Its blocks are freed later, outside the lock (`sweep_discarded`).
+            discard = path.parent / gentle_unlink.discarded_name(f"{path.name}.{name}")
+            if fd is None:
+                os.rename(path / name, discard)
+            else:
+                os.rename(name, discard, src_dir_fd=fd)
+        elif fd is None:
             (path / name).unlink(missing_ok=True)
         else:
             try:
@@ -1009,8 +1025,10 @@ def _clone_beside_open_connections(source_path: Path, destination_path: Path) ->
     try:
         clone_live_database(source_path, destination_path)
     except (DailyBackupError, OSError, AttributeError, subprocess.SubprocessError) as exc:
-        for leftover in (destination_path, staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
-            leftover.unlink(missing_ok=True)
+        for leftover in (destination_path, Path(f"{destination_path}-wal"), Path(f"{destination_path}-shm"),
+                         staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
+            gentle_unlink.gentle_unlink(leftover, rename_first=False)
+        gentle_unlink.sweep_deleting_files(destination_path.parent)
         logger.warning(
             "SQLite snapshot clone beside open connections unavailable (falling back to full-copy reserve): %s",
             exc,
@@ -1155,20 +1173,40 @@ def _create_sqlite_migration_backup_locked(
                 ).require()
             except InsufficientMigrationSpaceError as exc:
                 raise BackupCopySpaceUnavailableError(exc.plan) from exc
-        with closing(sqlite3.connect(temp_db)) as destination:
-            if not cloned:
+        if cloned:
+            copy_seconds = time.monotonic() - copy_started
+            check_started = time.monotonic()
+            # Keep any cloned WAL beside the copy without replaying it or syncing
+            # the whole multi-GB clone; read-only open verifies the pair cleanly.
+            verification = {"stage": "creation", "status": "deferred"}
+            with closing(sqlite3.connect(f"{temp_db.as_uri()}?mode=ro", uri=True)) as destination:
+                from_revisions = _stamped_revisions(destination)
+            Path(f"{temp_db}-shm").unlink(missing_ok=True)
+            logger.info(
+                "SQLite rollback copy: method=%s copy_seconds=%.3f verification=%s verification_seconds=%.3f",
+                "filesystem clone",
+                copy_seconds, verification["status"], time.monotonic() - check_started,
+            )
+            os.chmod(temp_db, 0o600)
+            temp_wal = Path(f"{temp_db}-wal")
+            backup_wal = Path(f"{backup_db}-wal")
+            if temp_wal.exists():
+                os.chmod(temp_wal, 0o600)
+                _fsync_file(temp_wal)
+                temp_wal.replace(backup_wal)
+            else:
+                backup_wal.unlink(missing_ok=True)
+            temp_db.replace(backup_db)
+            _fsync_directory(backup_dir)
+        else:
+            with closing(sqlite3.connect(temp_db)) as destination:
                 if binding is not None:
                     binding.check()
                 with closing(sqlite3.connect(f"{source_path.as_uri()}?mode=ro", uri=True)) as source:
                     source.backup(destination)
-            copy_seconds = time.monotonic() - copy_started
-            check_started = time.monotonic()
-            destination.execute("PRAGMA journal_mode = DELETE")
-            # The exclusively locked, checkpointed COW clone preserves the source
-            # bytes. Scan it only if it is actually restored; the online backup
-            # path still verifies its newly assembled copy before publication.
-            verification = {"stage": "creation", "status": "deferred"}
-            if not cloned:
+                copy_seconds = time.monotonic() - copy_started
+                check_started = time.monotonic()
+                destination.execute("PRAGMA journal_mode = DELETE")
                 check = destination.execute("PRAGMA quick_check").fetchone()
                 if check != ("ok",):
                     raise sqlite3.DatabaseError(f"SQLite backup quick_check failed: {check!r}")
@@ -1176,19 +1214,20 @@ def _create_sqlite_migration_backup_locked(
                     "stage": "creation", "status": "passed", "method": "quick_check",
                     "checked_at": datetime.now(timezone.utc).isoformat(),
                 }
-            from_revisions = _stamped_revisions(destination)
-        logger.info(
-            "SQLite rollback copy: method=%s copy_seconds=%.3f verification=%s verification_seconds=%.3f",
-            "filesystem clone" if cloned else "SQLite online backup",
-            copy_seconds, verification["status"], time.monotonic() - check_started,
-        )
-        os.chmod(temp_db, 0o600)
-        _fsync_file(temp_db)
-        temp_db.replace(backup_db)
+                from_revisions = _stamped_revisions(destination)
+            logger.info(
+                "SQLite rollback copy: method=%s copy_seconds=%.3f verification=%s verification_seconds=%.3f",
+                "SQLite online backup",
+                copy_seconds, verification["status"], time.monotonic() - check_started,
+            )
+            os.chmod(temp_db, 0o600)
+            _fsync_file(temp_db)
+            temp_db.replace(backup_db)
         from storage import archive_backup
 
         companion = archive_backup.capture(source_path, backup_db, backup_dir / 'archive.sqlite',
                                            clone=_clone_file if cloned else None)
+        Path(f"{backup_db}-shm").unlink(missing_ok=True)
         if binding is not None:
             binding.check()
         # A durable receipt may name only files whose directory entries are already durable.
@@ -1565,19 +1604,24 @@ def expire_sqlite_migration_backups(
                     continue
                 # Restored/displaced data and user-added files are not temporary
                 # upgrade copies. Never remove them through the new age policy.
-                expected = {'manifest.json', 'vibe.sqlite'}
+                required = {'manifest.json', 'vibe.sqlite'}
                 if 'archive_generations' in manifest:
-                    expected.add('archive.sqlite')
+                    required.add('archive.sqlite')
+                allowed = required | ({'vibe.sqlite-wal'} if manifest.get('copy_method') == 'filesystem_clone' else set())
                 with os.scandir(candidate.root) as entries:
-                    names = {entry.name for _, entry in zip(range(len(expected) + 1), entries)}
-                if names != expected:
+                    names = {entry.name for _, entry in zip(range(len(allowed) + 1), entries)}
+                if not (required <= names <= allowed):
                     continue
                 if candidate.root.name == proof_name and removal_failed:
                     return {"status": "deferred", "removed": removed}
                 if budget == 0:
                     return {"status": "more", "removed": removed}
                 budget -= 1
-                logical_bytes = sum((candidate.root / name).lstat().st_size for name in expected if name.endswith('.sqlite'))
+                logical_bytes = sum(
+                    (candidate.root / name).lstat().st_size
+                    for name in names
+                    if name.endswith(('.sqlite', '.sqlite-wal'))
+                )
                 if _remove_candidate(candidate):
                     removed.append(candidate.root.name)
                     logger.info(
@@ -2001,7 +2045,10 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
                          for name in ('vibe.sqlite', 'archive.sqlite') for suffix in (*_SQLITE_SIDECARS, ''))
 
     for stale in staged_paths:
-        stale.unlink(missing_ok=True)
+        gentle_unlink.retire_for_deletion(stale)
+    # Restore runs offline without the controller's background sweep thread; reclaim
+    # discarded staging files before allocating a new full replacement copy.
+    gentle_unlink.sweep_deleting_files(target.parent)
     check_passed = False
     try:
         with closing(sqlite3.connect(f"{source_db.as_uri()}?mode=ro", uri=True)) as source:
@@ -2011,13 +2058,22 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
                 check = destination.execute("PRAGMA quick_check").fetchone()
                 if check != ("ok",):
                     raise sqlite3.DatabaseError(f"SQLite rollback point quick_check failed: {check!r}")
+        Path(f"{source_db}-shm").unlink(missing_ok=True)
         archive_backup.stage(source_db, staged)
         check_passed = True
         os.chmod(staged, 0o600)
         _fsync_file(staged)
     except (sqlite3.Error, OSError) as error:
+        Path(f"{source_db}-shm").unlink(missing_ok=True)
         for stale in staged_paths:
-            stale.unlink(missing_ok=True)
+            try:
+                gentle_unlink.retire_for_deletion(stale)
+            except OSError:
+                pass
+        try:
+            gentle_unlink.sweep_deleting_files(target.parent)
+        except OSError:
+            pass
         # SQLITE_CORRUPT/NOTADB and our non-ok check result use DatabaseError;
         # OperationalError (FULL, BUSY, CANTOPEN, IOERR) and target fsync/chmod
         # failures are not evidence against this backup. Do not hide a healthy

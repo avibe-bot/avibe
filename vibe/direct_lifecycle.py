@@ -129,8 +129,9 @@ def _check_lasting(config: V2Config, sessions: list[tuple[str, tuple, dict[str, 
     """Worker-only: ask the session check about each lasting key's session. A look, never a use."""
     from vibe import remote_access
 
+    # Each key's own admission is what its session is asked for: it counts there as on that key's road.
     return {
-        key: (asked, *remote_access.session_counts_without_asking(config, identity))
+        key: (asked, *remote_access.session_counts_without_asking(config, {**identity, remote_access.SESSION_ROAD_KEY: key}))
         for key, asked, identity in sessions
     }
 

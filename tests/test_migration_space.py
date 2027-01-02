@@ -542,7 +542,7 @@ def test_clone_first_migrates_beside_open_external_reader_and_captures_wal(tmp_p
     assert len(manifests) == 1
     assert json.loads(manifests[0].read_text())["copy_method"] == "filesystem_clone"
     backup_db = manifests[0].parent / "vibe.sqlite"
-    assert sorted(p.name for p in manifests[0].parent.iterdir()) == ["manifest.json", "vibe.sqlite"]
+    assert sorted(p.name for p in manifests[0].parent.iterdir()) == ["manifest.json", "vibe.sqlite", "vibe.sqlite-wal"]
     with closing(sqlite3.connect(f"file:{backup_db}?mode=ro", uri=True)) as bconn:
         assert bconn.execute("SELECT value_json FROM state_meta WHERE key='wal-only'").fetchone() == ('"present"',)
         assert bconn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0087",)

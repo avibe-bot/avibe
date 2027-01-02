@@ -221,6 +221,13 @@ describe('TodoTab and CrossedRow', () => {
     );
     expect(screen.getByRole('alert').textContent).toContain('读不到待办。');
     expect(screen.getByText('定下两步验证方案')).toBeTruthy();
+
+    // The same for a list that was empty when it was last read: nobody knows now that all is done.
+    act(() => store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true, todosRefreshFailed: true }));
+    expect(screen.getByRole('alert').textContent).toContain('读不到待办。');
+    expect(screen.queryByText('都办完了。')).toBeNull();
+    act(() => store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true, todosRefreshFailed: false }));
+    expect(screen.getByText('都办完了。')).toBeTruthy();
   });
 
   it('renders urgent word alone, answered-by labels (you / person / owner), and crossed rows (no 放回来 on ended)', () => {

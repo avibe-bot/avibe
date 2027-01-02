@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from './apiFetch';
 import { invalidateInFlightGets } from './inFlightGets';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
-import { abandonUnansweredReads } from './unansweredReads';
+import { abandonUnansweredReads, whenLineStands } from './unansweredReads';
 
 type Said = 'cut' | 'half' | Response | (() => Response);
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -122,6 +122,33 @@ describe('a read nobody answers', () => {
     expect(read.value).toBe(200);
   });
 
+  it.each([504, 524])('takes the second %s for the answer: the instance may still be at work on the first', async (status) => {
+    script = Array.from({ length: 200 }, () => () => page(status));
+    const seen = follow(apiFetch('/api/models').then((answer) => answer.status));
+    await wait(0);
+    expect(seen.value).toBeUndefined();
+    await wait(60_000);
+    expect(seen.value).toBe(status);
+    expect(reads('/api/models')).toBe(2);
+  });
+
+  it('goes on after one that took too long, also when it was shared with somebody who had come later', async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(answerLine).mockImplementationOnce((input, init) => {
+      void answerLine(input, init);
+      return new Promise((resolve) => { answer = resolve; });
+    });
+    script = ['cut'];
+    const first = follow(apiFetch('/api/models').then((response) => response.json()));
+    await wait(300);
+    const second = follow(apiFetch('/api/models').then((response) => response.json()));
+    await wait(0);
+    script = [json({ late: 1 }), json({ late: 1 })];
+    answer(page(504));
+    await wait(5_000);
+    expect([first, second]).toEqual([{ value: { late: 1 } }, { value: { late: 1 } }]);
+  });
+
   it('takes Cloudflare\'s own JSON for no answer, and Avibe that starts for one that follows', async () => {
     script = [json({ error_code: 1033, error_name: 'argo_tunnel_error' }, 530), json({ error: { code: 'database_migrating' }, code: 'database_migrating' }, 503), json({ ok: 1 })];
     const read = follow(apiFetch('/api/todos').then((answer) => answer.status));
@@ -180,10 +207,10 @@ describe('a read nobody answers', () => {
   });
 
   it('asks soon for who comes late to a long pause', async () => {
-    script = Array.from({ length: 200 }, () => () => page(504));
+    script = Array.from({ length: 200 }, () => () => page(502));
     follow(apiFetch('/api/todos'));
     await wait(40_000);
-    script = [page(504), json({ late: 1 })];
+    script = [page(502), json({ late: 1 })];
     const late = follow(apiFetch('/api/todos').then((answer) => answer.json()));
     await wait(400);
     expect(late.value).toEqual({ late: 1 });
@@ -288,7 +315,7 @@ describe('a read nobody answers', () => {
   });
 
   it('keeps its pauses for one read nobody answers while the line stands', async () => {
-    script = Array.from({ length: 200 }, () => () => page(504));
+    script = Array.from({ length: 200 }, () => () => page(502));
     follow(apiFetch('/api/slow'));
     await wait(60_000);
     expect(reads('/api/slow')).toBeLessThanOrEqual(9);
@@ -305,6 +332,47 @@ describe('a read nobody answers', () => {
     const once = follow(apiFetch('/api/todos', { unanswered: 'fail' }));
     await wait(0);
     expect(once.error).toBeInstanceOf(TypeError);
+  });
+
+  it('tells when the line is back, also to a page that came back without the focus', async () => {
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    line.away = true;
+    const seen = follow(whenLineStands());
+    await wait(5_000);
+    hidden.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(60_000);
+    line.away = false;
+    hidden.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(20_000);
+    expect(seen.value).toBe(true);
+    vi.restoreAllMocks();
+    expect(await whenLineStands()).toBe(false);
+  });
+
+  it('has one question for the line out at a time, however often the page comes back', async () => {
+    line.away = true;
+    follow(whenLineStands());
+    await wait(2_000);
+    for (let i = 0; i < 5; i += 1) { window.dispatchEvent(new Event('online')); await wait(10); }
+    asked.length = 0;
+    await wait(10_000);
+    // The small question a second, and the wait's own one at its longest pause.
+    expect(reads('/health')).toBeLessThanOrEqual(12);
+  });
+
+  it('asks for no line any more once the reader has changed', async () => {
+    line.away = true;
+    const seen = follow(whenLineStands());
+    await wait(5_000);
+    abandonUnansweredReads();
+    await wait(0);
+    expect(seen.error).toMatchObject({ name: 'AbortError' });
+    asked.length = 0;
+    await wait(60_000);
+    expect(asked).toEqual([]);
   });
 
   it('lets the reader\'s own session read fail as before', async () => {

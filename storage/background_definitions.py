@@ -19,7 +19,6 @@ from sqlalchemy.exc import OperationalError
 from core.read_attribution import count_logical, track_read_op
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import try_read_index
-from storage.definition_invalidation import DefinitionWriter
 from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.models import agent_runs, agent_sessions, command_failure_incidents, run_definitions
 from storage.pagination import PageRequest, PageResult
@@ -752,8 +751,6 @@ class _BackgroundDefinitionsMixin:
         bg = _background()
 
         with self.engine.begin() as conn:
-            writer = conn.connection.driver_connection
-            changes = writer.total_changes if isinstance(writer, DefinitionWriter) and not writer.in_transaction else None
             if expected_enabled_agent_id is not None or expected_reference_agent_id is not None:
                 reserve_write_lock(conn)
             if expected_enabled_agent_id is not None:
@@ -776,7 +773,6 @@ class _BackgroundDefinitionsMixin:
                 extra_predicates=extra_predicates,
             )
             if written:
-                after_upsert = writer.total_changes if changes is not None else None
                 if reset_clock:
                     if values["schedule_type"] == "cron" and values["enabled"]:
                         reset_cron_clock(conn, values["id"])
@@ -785,10 +781,6 @@ class _BackgroundDefinitionsMixin:
                 _reconcile_browser_successors(conn, values["id"])
                 if receipt is not None:
                     receipt.capture(conn, values["id"])
-                    if changes is not None and after_upsert is not None:
-                        delta = after_upsert - changes
-                        if delta == 1 or (delta == 2 and receipt.revision is not None):
-                            writer.note_definition_write(values["id"], changes, expected_changes=after_upsert)
             return written
 
     def upsert_watch_with_queued_run(
