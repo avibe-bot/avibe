@@ -14,8 +14,8 @@ env:
   ANDROID_BUILD_TOOLS: '35.0.0'
   NEW_VERSION: '0.1.4'
   NEW_CODE: '5'
-  # Commit the new App and the served Workbench are built from. Master with #7720, #7764, #7765 and #7775.
-  NEW_SHA: 'b34a1c99e87f7e17292b7677de7a354479bc21f2'
+  # Commit the new App and the served Workbench are built from. Master with #7720, #7764, #7765, #7775, #7805 and #7789.
+  NEW_SHA: '764685e2b24327661d7bf87f0fdf106908d9d384'
   # Empty: rehearsal, both Apps built from source with one throwaway key. Else the signed file of that run over the public ones.
   RELEASE_RUN_ID: ''
   SIGNED_NEW_SHA256: ''
@@ -28,8 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: from-0.1.3, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
-          - { leg: from-0.1.3-compat, apis: '34', compat: '1', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: '' }
+          - { leg: from-0.1.3, apis: '35', compat: '', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: 'f46aef3f7c6ea022a9b478c6f3381c7121b2b9913fe7d2f2413331511d948774' }
+          - { leg: from-0.1.3-compat, apis: '34', compat: '1', old: '0.1.3', code: '4', old_sha: '244f1eba5c6f811f1bab369142d370c8ba5e3545', old_file: 'f46aef3f7c6ea022a9b478c6f3381c7121b2b9913fe7d2f2413331511d948774' }
           - { leg: from-0.1.2, apis: '35', compat: '', old: '0.1.2', code: '3', old_sha: '9658b53238eec69e34addeb147080e687f301948', old_file: '53955dbf28de3c15b7c3b7ba0e3afdc28786f586297a46c1e8ebfae25968f010' }
     env:
       OLD_VERSION: ${{ matrix.old }}
