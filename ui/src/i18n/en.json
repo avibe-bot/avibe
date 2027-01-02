@@ -10484,7 +10484,7 @@
       "healthClearBody": "All your Health data on this Avibe is deleted and sync stops. Records in the Health app on your iPhone stay.",
       "healthClearAction": "Clear",
       "storageClearTitle": "Clear device data?",
-      "storageClearBody": "This deletes your phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.",
+      "storageClearBody": "This deletes everyone's phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.",
       "storageClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",

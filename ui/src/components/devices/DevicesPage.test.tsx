@@ -1703,7 +1703,7 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
       const view = mount();
       fireEvent.click(await screen.findByRole('button', { name: 'Clear device data' }));
       expect(await screen.findByRole('dialog')).toBeTruthy();
-      expect(screen.getByText(said('This deletes your phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.'))).toBeTruthy();
+      expect(screen.getByText(said('This deletes everyone\'s phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.'))).toBeTruthy();
 
       fireEvent(document, new Event('visibilitychange'));
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
