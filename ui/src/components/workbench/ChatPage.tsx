@@ -4236,7 +4236,7 @@ export const ChatPage: React.FC = () => {
           if (place !== 'transcript') setSentRowFollow((n) => n + 1);
           if (!historicalWindowRef.current) void reconcile({ force: true });
         }
-      } catch (err) {
+      } catch {
         if (!fixedClientId && !metadataClientId) uncertainSendsRef.current.set(sessionId, { same: sameSend, clientId, at: Date.now(), known });
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
