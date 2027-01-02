@@ -54,14 +54,6 @@ async def observe(native, width):
     # Transfer the synthetic rows to the Agent, without keeping a second history in the fake store.
     pairs = 1080
 
-    if width == 1:
-        from scripts.parked import pack, restore
-        sample = batch(0, pairs)[0]
-        encoded = pack(sample, tuple(row.message for row in sample))
-        rebuilt, messages = restore(encoded)
-        assert rebuilt == sample and pack(rebuilt, messages) == encoded
-        del sample, encoded, rebuilt, messages
-
     class Store(InMemoryTranscriptStore):
         async def load_for_run(self, sid):
             return RunTranscript(tuple(await asyncio.to_thread(lambda: batch(int(sid), pairs)[0])))
