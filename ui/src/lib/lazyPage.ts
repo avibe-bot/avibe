@@ -2,6 +2,7 @@ import { createElement, use } from 'react';
 import type { ComponentType } from 'react';
 
 import { isChunkLoadError } from './chunkLoadError';
+import { whenLineStands } from './unansweredReads';
 
 /** A component whose code is its own chunk, fetched by `preload` or on first render. */
 export type LazyPage<P extends object> = ComponentType<P> & {
@@ -29,8 +30,10 @@ let leavingAt = -Infinity;
 globalThis.addEventListener?.('beforeunload', () => { leavingAt = Date.now(); });
 
 /**
- * Loads a page a render waits for, with one quiet second try. From the start of a
- * reload until the next document arrives, WebKit answers every import with an error
+ * Loads a page a render waits for, with one quiet second try. Code that was cut on
+ * its way waits for the line to come back, like a read (`lib/unansweredReads`), and is
+ * tried again: only a file this instance does not have any more, since it was updated,
+ * is a reason to ask for a reload. From the start of a reload until the next document arrives, WebKit answers every import with an error
  * and asks the server for nothing, and that reload can be slow or never come: then
  * the tries go on for a while, since the first one after it succeeds.
  */
@@ -39,8 +42,13 @@ async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean):
     try {
       return await load();
     } catch (error) {
-      const again = tries === 1 || Date.now() - leavingAt < LEAVING_MS;
-      if (!awaited() || !again || !isChunkLoadError(error)) throw error;
+      if (!awaited() || !isChunkLoadError(error)) throw error;
+      const leaving = Date.now() - leavingAt < LEAVING_MS;
+      if (!leaving && await whenLineStands()) {
+        tries = 0;
+        continue;
+      }
+      if (tries > 1 && !leaving) throw error;
     }
     await new Promise((resolve) => { setTimeout(resolve, RETRY_MS); });
   }

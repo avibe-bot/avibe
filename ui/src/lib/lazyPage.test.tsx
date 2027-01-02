@@ -184,6 +184,8 @@ describe('lazyPage', () => {
       await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
     };
     const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    // The line stands: a file that does not come is gone.
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })));
     try {
       const once = vi.fn<() => Promise<typeof Counter>>().mockRejectedValueOnce(lost).mockResolvedValue(Counter);
       await open(once);
@@ -214,6 +216,35 @@ describe('lazyPage', () => {
       expect(screen.getByText('failed')).toBeTruthy();
     } finally {
       errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for the line when its code was cut, and then opens, without asking for a reload', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 3_600_000); // the document is not being left any more
+    let away = true;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (away) throw new TypeError('Load failed');
+      return Response.json({ status: 'ok' });
+    }));
+    const load = vi.fn(async () => {
+      if (away) throw new TypeError('Importing a module script failed.');
+      return Counter;
+    });
+    const Page = lazyPage<{ label: string }>(load);
+    try {
+      await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(screen.getByText('loading')).toBeTruthy();
+      expect(load).toHaveBeenCalledTimes(1);
+      away = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+      expect(screen.getByText('page 0')).toBeTruthy();
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });

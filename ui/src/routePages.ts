@@ -8,6 +8,7 @@
 // shell is up every other page is fetched in idle time, so moving between pages
 // later does not wait on the network.
 import { lazyPage } from './lib/lazyPage';
+import { whenLineStands } from './lib/unansweredReads';
 import { preloadableLazy } from './lib/preloadableLazy';
 import { whenIdle } from './lib/chatPrefetch';
 import { hasDesktopClient } from './desktop/bridge';
@@ -267,7 +268,11 @@ let remaining: { preload: () => Promise<unknown> }[] | null = null;
  * page already on its way finishes loading; the next one waits for a new start.
  */
 export function prefetchRoutePages(): () => void {
-  const queue = (remaining ??= [...PREFETCH_ORDER]);
+  return prefetchInTurn(remaining ??= [...PREFETCH_ORDER]);
+}
+
+/** `queue` keeps what is still to fetch. */
+export function prefetchInTurn(queue: { preload: () => Promise<unknown> }[]): () => void {
   let stopped = false;
   let cancelIdle: (() => void) | null = null;
   const schedule = () => {
@@ -284,7 +289,10 @@ export function prefetchRoutePages(): () => void {
       return;
     }
     queue.shift();
-    page.preload().catch(ignore).finally(schedule);
+    page.preload().catch(async () => {
+      // Cut on its way: it keeps its turn for when the line is back, and the others are not spent on no line.
+      if (await whenLineStands()) queue.unshift(page);
+    }).finally(schedule);
   }
   schedule();
   return () => {

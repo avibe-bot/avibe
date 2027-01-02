@@ -67,6 +67,9 @@ type WaitingRead = {
 /** One per distinct read: however many callers wait for the same, it is asked once. */
 const waiting = new Map<string, WaitingRead>();
 
+/** Who waits for the line itself (`whenLineStands`). */
+const lineWaiters = new Set<() => void>();
+
 let probeTimer: ReturnType<typeof setTimeout> | null = null;
 let probeTries = 0;
 let stopListening: (() => void) | null = null;
@@ -136,10 +139,22 @@ function drop(key: string, read: WaitingRead): void {
   read.timer = null;
   if (waiting.get(key) === read) waiting.delete(key);
   read.question?.controller.abort();
-  if (waiting.size > 0) return;
+  restIfNobodyWaits();
+}
+
+function restIfNobodyWaits(): void {
+  if (waiting.size > 0 || lineWaiters.size > 0) return;
   stopProbe();
   stopListening?.();
   stopListening = null;
+}
+
+/** The page is seen again, or the browser says the line is back. */
+function onReturn(): void {
+  askAll();
+  if (lineWaiters.size === 0) return;
+  if (probeTimer !== null) clearTimeout(probeTimer);
+  probeTimer = setTimeout(() => void probe(), 0);
 }
 
 function askAll(): void {
@@ -153,8 +168,8 @@ function askAll(): void {
 
 function listenForTheLine(): void {
   if (stopListening || typeof window === 'undefined') return;
-  const stopReactivation = onPageReactivated(askAll);
-  window.addEventListener('online', askAll);
+  const stopReactivation = onPageReactivated(onReturn);
+  window.addEventListener('online', onReturn);
   // What one reader asked for is not answered to the next one.
   let reader = getLocalSnapshotPrincipal();
   const stopReader = subscribeLocalSnapshotPrincipal((next) => {
@@ -165,7 +180,7 @@ function listenForTheLine(): void {
   stopListening = () => {
     stopReactivation();
     stopReader();
-    window.removeEventListener('online', askAll);
+    window.removeEventListener('online', onReturn);
   };
 }
 
@@ -180,22 +195,40 @@ function lookForTheLine(): void {
   probeTimer = setTimeout(() => void probe(), probeTries < LINE_PROBE_FAST_TRIES ? LINE_PROBE_MS : LINE_PROBE_SLOW_MS);
 }
 
+async function askForTheLine(): Promise<boolean> {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
+  // While the database is being updated the page server answers, and nothing else does.
+  const there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
+    .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
+    .catch(() => false);
+  clearTimeout(deadline);
+  return there;
+}
+
+/** Resolves once this instance answers: with false when it does at once, with true when the line was away. */
+export async function whenLineStands(): Promise<boolean> {
+  if (await askForTheLine()) return false;
+  await new Promise<void>((resolve) => {
+    lineWaiters.add(resolve);
+    listenForTheLine();
+    lookForTheLine();
+  });
+  return true;
+}
+
 async function probe(): Promise<void> {
   // Nobody looks at the page: its reads keep their own pauses, and its return asks them all.
   const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-  let there = false;
-  if (!hidden) {
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
-    // While the database is being updated the page server answers, and nothing else does.
-    there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
-      .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
-      .catch(() => false);
-    clearTimeout(deadline);
-  }
+  const there = !hidden && await askForTheLine();
   probeTimer = null;
-  if (waiting.size === 0) {
+  if (there) {
+    for (const go of [...lineWaiters]) go();
+    lineWaiters.clear();
+  }
+  if (waiting.size === 0 && lineWaiters.size === 0) {
     probeTries = 0;
+    restIfNobodyWaits();
   } else if (there) {
     // Only a line that was seen to be away has come back. One read nobody answers, while the line stands, keeps its pauses.
     const wasAway = probeTries > 0;
@@ -275,5 +308,5 @@ export function abandonUnansweredReads(): void {
       waiter.reject(reason);
     }
   }
-  stopProbe();
+  restIfNobodyWaits();
 }
