@@ -60,6 +60,10 @@ class CloudLine:
         except (aiohttp.ClientError, TimeoutError) as error:
             logger.debug("No line to avibe.bot beforehand: %s", type(error).__name__)
 
+    def distrust(self) -> None:
+        """A call got no answer over it: the next one opens its own."""
+        self._left = 0.0
+
     async def close(self) -> None:
         lines, self._lines = self._lines, None
         if lines is not None:
