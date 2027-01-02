@@ -1162,7 +1162,7 @@ final class AIConsentTests: XCTestCase {
                     retryAfter: nil
                 )
             case .claim:
-                if request.body["request_id"] as? String == requestID {
+                if request.body?["request_id"] as? String == requestID {
                     return DeviceChannelResponse(
                         status: 200,
                         body: [
@@ -1327,7 +1327,7 @@ final class AIConsentTests: XCTestCase {
                     retryAfter: nil
                 )
             case .claim:
-                if request.body["request_id"] as? String == requestID {
+                if request.body?["request_id"] as? String == requestID {
                     return DeviceChannelResponse(
                         status: 200,
                         body: [
@@ -1457,7 +1457,7 @@ final class AIConsentTests: XCTestCase {
                     retryAfter: nil
                 )
             case .claim:
-                if request.body["request_id"] as? String == requestID || claimCount == 1 {
+                if request.body?["request_id"] as? String == requestID || claimCount == 1 {
                     claimCount += 1
                     let isSecond = claimCount >= 2
                     let args: [String: Any] = isSecond
