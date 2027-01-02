@@ -108,7 +108,11 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
 
   const showKept = keeps.length > 0 || keepsRefreshFailed || Boolean(keepsArchiveUnavailable?.affected_session_ids?.length) || (!keepsLoadedOnce && keepsStatus === 'failed');
   const trimmed = query.trim();
-  const hasMessageResults = (results?.sessions.length ?? 0) > 0 || Boolean(results?.archive_unavailable?.affected_session_ids?.length);
+  const visibleSessions = useMemo(
+    () => (results?.sessions ?? []).filter((s) => !(s.archive_unavailable && s.matches.length === 0)),
+    [results?.sessions],
+  );
+  const hasMessageResults = visibleSessions.length > 0 || Boolean(results?.archive_unavailable?.affected_session_ids?.length);
   const hasResults = appResults.length > 0 || hasMessageResults;
   const showError = trimmed.length > 0 && !loading && !!error;
   const showEmpty = trimmed.length > 0 && !loading && !appsLoading && results !== null && !hasResults;
@@ -302,7 +306,7 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
                   selectedKey={selectedTarget?.kind === 'app' ? selectedTarget.result.key : undefined}
                   onSelect={handleAppSelect}
                 />
-                {(results?.sessions ?? []).map((session) => (
+                {visibleSessions.map((session) => (
                   <SearchResultGroup
                     key={session.session_id}
                     session={session}

@@ -61,9 +61,7 @@ export const SearchResultGroup: React.FC<SearchResultGroupProps> = ({
             {t(isPartnerTopicId(session.session_id) ? 'archived.title' : 'common.archived')}
           </Badge>
         )}
-        {!(session.archive_unavailable && session.matches.length === 0) && (
-          <span className="shrink-0 font-mono text-[10px] text-muted">{session.matches.length}</span>
-        )}
+        <span className="shrink-0 font-mono text-[10px] text-muted">{session.matches.length}</span>
       </div>
       <div className="flex flex-col">
         {session.matches.map((match) => (

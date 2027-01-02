@@ -45,7 +45,7 @@ function useFinePointerFallback(): boolean {
 }
 
 /** 急 and 不急 as quiet words at the end of line 1; nothing for normal priority. */
-export function HurryWord({ hurry }: { hurry: TodoHurry }) {
+export function HurryWord({ hurry }: { hurry?: TodoHurry }) {
   const { t } = useTranslation();
   if (hurry === 'urgent') {
     return (
@@ -69,7 +69,8 @@ export function HurryWord({ hurry }: { hurry: TodoHurry }) {
 function useTodoWho(todo: Pick<TodoItem, 'partner' | 'topic' | 'title' | 'agent_backend'>) {
   const { t } = useTranslation();
   const { botForHandle, displayName } = useBots();
-  const { partner, topic, title, agent_backend: backend = null } = todo;
+  const { topic = null, title, agent_backend: backend = null } = todo;
+  const partner = todo.partner ?? null;
   const bot = partner === null ? undefined : botForHandle(partner);
   const chat = title?.trim() || t('workbench.untitledSession');
   const name = partner === null ? (backend ? backendDisplayLabel(backend) : chat) : bot ? displayName(bot) : partner;
@@ -146,7 +147,7 @@ function TodoChoices({
     <div className="flex flex-col">
       <div role="group" aria-label={t('todo.hurryTitle')} className="flex flex-col">
         {degrees.map(([hurry, label]) => {
-          const on = todo.hurry === hurry;
+          const on = (todo.hurry ?? null) === hurry;
           return (
             <button
               key={String(hurry)}
@@ -281,7 +282,7 @@ function TodoRow({
       >
         <article
           data-todo={todo.id}
-          data-todo-kind={todo.kind}
+          data-todo-kind={todo.kind ?? 'message'}
           data-todo-answered={answered ? '' : undefined}
           {...opens.card}
           className={clsx(
@@ -343,7 +344,7 @@ function TodoRow({
                 ) : null}
               </>
             )}
-            summary={ending ? (todo.note || name) : place}
+            summary={ending ? (todo.note || name) : (todo.line ? place : '')}
             time={(
               <span
                 data-todo-time=""
@@ -853,7 +854,7 @@ function KeptRow({
   const isMissing = Boolean(keep.not_found || !sessionId);
   const partnerBot = keep.partner ? botForHandle(keep.partner) : (sessionId ? botForSession(sessionId) : undefined);
   const partnerName = partnerBot ? displayName(partnerBot) : keep.partner ?? '';
-  const summary = keep.topic ?? (partnerName || keep.title || '');
+  const summary = keep.topic ?? (partnerName || (keep.line ? (keep.title || '') : ''));
   const href = sessionId ? hrefOf(sessionId, keep.message_id) : '';
   const opens = useCardOpen(href, () => {
     if (!isMissing) onOpen(keep);
@@ -906,6 +907,7 @@ function KeptRow({
             'group/entry select-none [-webkit-touch-callout:none]',
             !isMissing && 'cursor-pointer',
             CONVERSATION_ROW_SURFACE_CLASS,
+            isMissing && '[--press-scale:1] hover:bg-transparent active:bg-transparent',
             selected && 'bg-wash',
             '[&:has(button:active)]:[--press-scale:1] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring',
           )}

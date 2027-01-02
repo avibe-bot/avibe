@@ -36,18 +36,18 @@ export type TodoItem = {
   n: number;
   session_id: string;
   /** The partner whose chat or topic it stands in; null in an ordinary chat. */
-  partner: string | null;
-  topic: string | null;
+  partner?: string | null;
+  topic?: string | null;
   /** The chat's title, which names an ordinary chat's row, and the program that answers there, for its face. */
   title?: string | null;
   agent_backend?: string | null;
-  kind: TodoKind;
+  kind?: TodoKind;
   line: string | null;
-  words: TodoWords | null;
-  hurry: TodoHurry;
-  by: TodoWho;
+  words?: TodoWords | null;
+  hurry?: TodoHurry;
+  by?: TodoWho;
   at: string;
-  answered_at: string | null;
+  answered_at?: string | null;
   answered_by?: TodoWho | null;
   /** Partner's one-sentence summary for `kind: 'ending'` rows. */
   note?: string | null;
@@ -96,12 +96,12 @@ export type KeepItem = {
   id: string;
   message_id: string;
   session_id?: string | null;
-  partner: string | null;
-  topic: string | null;
-  title: string | null;
+  partner?: string | null;
+  topic?: string | null;
+  title?: string | null;
   agent_backend?: string | null;
   line: string | null;
-  words: TodoWords | null;
+  words?: TodoWords | null;
   at: string;
   archive_unavailable?: boolean;
   not_found?: boolean;

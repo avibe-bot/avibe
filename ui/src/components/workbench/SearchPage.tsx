@@ -96,7 +96,7 @@ export const SearchPage: React.FC = () => {
   const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed, keepsArchiveUnavailable } = useTodos();
   const showKept = keeps.length > 0 || keepsRefreshFailed || Boolean(keepsArchiveUnavailable?.affected_session_ids?.length) || (!keepsLoadedOnce && keepsStatus === 'failed');
   const trimmed = query.trim();
-  const sessions = results?.sessions ?? [];
+  const sessions = (results?.sessions ?? []).filter((s) => !(s.archive_unavailable && s.matches.length === 0));
   const hasResults = appResults.length > 0 || sessions.length > 0 || Boolean(results?.archive_unavailable?.affected_session_ids?.length);
   const showHint = trimmed.length === 0;
   const showError = trimmed.length > 0 && !loading && !!error;

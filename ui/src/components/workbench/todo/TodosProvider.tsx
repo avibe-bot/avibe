@@ -237,10 +237,10 @@ export function TodosProvider({ children }: { children: ReactNode }) {
     const words = keep.words ? { text: keep.words.text, nth: keep.words.nth } : null;
     const optimistic = {
       id: keep.id,
-      partner: keep.partner,
-      topic: keep.topic,
-      title: keep.title,
-      agent_backend: keep.agent_backend,
+      partner: keep.partner ?? null,
+      topic: keep.topic ?? null,
+      title: keep.title ?? null,
+      agent_backend: keep.agent_backend ?? null,
       line: keep.line ?? '',
       at: keep.at,
     };

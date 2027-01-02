@@ -2,8 +2,9 @@
 
 Human-facing copy (Web UI / API / IM chat apps) is concise, localized via ``vibe/i18n``,
 and never exposes internal filenames. Agent/CLI-facing copy (``vibe data query``,
-``vibe data cache``, ``vibe session list/get``) is English-only and names exact recovery
-constraints (never replace ``vibe.sqlite``, never delete or recreate ``archive.sqlite``).
+``vibe data cache``, ``vibe session list/get``) is English-only and puts the recovery
+safety constraints first (never replace ``vibe.sqlite``, never delete or recreate
+``archive.sqlite``), followed by a bounded sample of affected session IDs.
 """
 
 from __future__ import annotations
@@ -11,6 +12,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from vibe.i18n import t
+
+_MAX_INLINE_SESSION_IDS = 10
+_MAX_DETAIL_SESSION_IDS = 20
 
 
 def _normalized_session_ids(
@@ -49,28 +53,33 @@ def archive_unavailable_cli_message(
     affected_session_ids: Iterable[str] | None = None,
     session_id: str | None = None,
 ) -> str:
-    """Return Agent/CLI-facing English error message with explicit recovery safety rules."""
+    """Return Agent/CLI-facing English error message with safety rules first and capped IDs."""
     ids = _normalized_session_ids(affected_session_ids, session_id=session_id)
     count = len(ids)
-    sessions_text = ", ".join(ids) if ids else "unknown"
     if count == 1:
-        return (
-            f"1 older conversation cannot be read: {sessions_text}. "
-            "`archive.sqlite` beside `vibe.sqlite` is missing, damaged, or belongs to another copy. "
-            "Put back the one from the same backup as this `vibe.sqlite`, then try again. "
-            "Never replace `vibe.sqlite`, and never delete `archive.sqlite` or create an empty one: "
-            "that loses this conversation."
-        )
-    prefix = f"{count} older conversations cannot be read: {sessions_text}." if count > 1 else (
-        "Older conversations cannot be read."
-    )
-    return (
-        f"{prefix} "
+        lead = "1 older conversation cannot be read."
+        pronoun = "this conversation"
+    elif count > 1:
+        lead = f"{count} older conversations cannot be read."
+        pronoun = "these conversations"
+    else:
+        lead = "Older conversations cannot be read."
+        pronoun = "these conversations"
+
+    rules = (
+        f"{lead} "
         "`archive.sqlite` beside `vibe.sqlite` is missing, damaged, or belongs to another copy. "
         "Put back the one from the same backup as this `vibe.sqlite`, then try again. "
-        "Never replace `vibe.sqlite`, and never delete `archive.sqlite` or create an empty one: "
-        "that loses these conversations."
+        f"Never replace `vibe.sqlite`, and never delete `archive.sqlite` or create an empty one: "
+        f"that loses {pronoun}."
     )
+    if not ids:
+        return rules
+    shown = ids[:_MAX_INLINE_SESSION_IDS]
+    extra = count - len(shown)
+    suffix = f" (and {extra} more)" if extra > 0 else ""
+    label = "Affected session" if count == 1 else "Affected sessions"
+    return f"{rules} {label}: {', '.join(shown)}{suffix}."
 
 
 def archive_unavailable_cli_details(
@@ -80,8 +89,12 @@ def archive_unavailable_cli_details(
     recovery_action: str | None = None,
 ) -> dict[str, object]:
     ids = _normalized_session_ids(affected_session_ids, session_id=session_id)
-    return {
+    details: dict[str, object] = {
         "session_id": session_id or (ids[0] if ids else None),
-        "affected_session_ids": ids,
+        "affected_session_count": len(ids),
+        "affected_session_ids": ids[:_MAX_DETAIL_SESSION_IDS],
         "recovery_action": recovery_action or "restore_matching_archive",
     }
+    if len(ids) > _MAX_DETAIL_SESSION_IDS:
+        details["affected_session_ids_truncated"] = True
+    return details

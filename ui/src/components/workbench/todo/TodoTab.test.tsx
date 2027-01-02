@@ -408,6 +408,7 @@ describe('KeptList', () => {
 
     const missingRow = document.querySelector('[data-kept="keep_missing"]')!;
     expect(missingRow.getAttribute('data-kept-not-found')).toBe('');
+    expect(missingRow.className).toContain('hover:bg-transparent');
     expect(missingRow.querySelector('a')).toBeNull();
     expect(missingRow.textContent).toContain('这条收藏的消息现在找不到了。');
     expect(missingRow.querySelector('[data-kept-unkeep]')).toBeNull();
@@ -417,6 +418,60 @@ describe('KeptList', () => {
     const link = archivedRow.querySelector<HTMLAnchorElement>('a');
     expect(link?.getAttribute('href')).toBe('/chat/ses_old_1?msg=m_archived');
     expect(link?.textContent).toBe('旧架构讨论');
+    // Line 1 fell back to the title because line is null; line 2 must not repeat the title.
+    expect(archivedRow.textContent?.match(/旧架构讨论/g)?.length).toBe(1);
+  });
+});
+
+describe('TodoTab with archive_unavailable server row', () => {
+  it('renders the exact minimal server payload without crashing or duplicating the title', () => {
+    const store = new TodoStore();
+    store.seed({
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+      todosArchiveUnavailable: {
+        code: 'archive_unavailable',
+        affected_session_ids: ['ses_cold_todo'],
+        recovery_action: 'restore_matching_archive',
+      },
+      // Exact 8-field payload returned by storage/message_todos.py:_render_rows
+      // when archive.sqlite is missing (no partner, topic, agent_backend, kind, words, hurry, by, answered_at).
+      todos: [
+        {
+          id: 'm_cold:0',
+          message_id: 'm_cold',
+          n: 0,
+          session_id: 'ses_cold_todo',
+          title: '封存的计划',
+          at: new Date().toISOString(),
+          line: null,
+          archive_unavailable: true,
+        },
+      ],
+    });
+    const ctx = contextFor(store);
+    const i18n = makeI18n('zh');
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const notices = document.querySelectorAll('[data-archive-unavailable-notice]');
+    expect(notices.length).toBe(1);
+    expect(notices[0].textContent).toBe(
+      '这段旧对话现在读不到：存放它的文件不见了或者坏了。可以请伙伴从备份里找回来。',
+    );
+    const row = document.querySelector('[data-todo="m_cold:0"]')!;
+    expect(row).toBeTruthy();
+    expect(row.textContent?.match(/封存的计划/g)?.length).toBe(1);
   });
 });
 
