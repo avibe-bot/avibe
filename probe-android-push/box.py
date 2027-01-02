@@ -106,3 +106,36 @@ def code(request: Request) -> str:
         time.sleep(5)
     request.used = True
     raise Stop("no sealed code came in 20 minutes")
+
+
+class Pairing:
+    """One question for the key that binds one Avibe of this run, asked once. Like a code: the head before it, and a limit."""
+    asked: set[str] = set()
+
+    def __init__(self, which: str):
+        if which in Pairing.asked:
+            raise Stop("this Avibe has asked for its key already")
+        self.before = box_head()
+        if self.before is None:
+            raise Stop("the box cannot be read, so no key is asked for")
+        Pairing.asked.add(which)
+        self.which, self.end, self.used = which, time.monotonic() + 1200, False
+
+
+def pairing(question: Pairing) -> tuple[str, str]:
+    """The Avibe's name on avibe.bot and its key, sealed for this run alone. avibe.bot takes a key once, and for a short while."""
+    if question.used:
+        raise Stop("this question has had its answer")
+    while time.monotonic() < question.end:
+        try:
+            if (head := box_head()) and head != question.before:
+                told = json.loads(opened(f"{RUN}-pair-{question.which}.b64", head))
+                if (set(told) == {"name", "key"} and re.fullmatch(r"[a-z0-9]{3,40}", told["name"])
+                        and re.fullmatch(r"vrp_[A-Za-z0-9_-]{16,120}", told["key"]) and time.monotonic() < question.end):
+                    question.used = True
+                    return told["name"], told["key"]
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(5)
+    question.used = True
+    raise Stop("no sealed key came in 20 minutes")

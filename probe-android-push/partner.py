@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""The two Avibes of the walk, beside the phone on the same hosted machine: walnut (the newest preview) and hazel (3.3.0).
+
+Each has its own home, program and port; nothing updates itself. Their partner has a made-up model (stub.py) that says
+only what this file gives it. As steps of the workflow, before any secret is there:
+  partner.py install | start | try
+and after everything, however it ended:
+  partner.py end      both ended, their homes deleted; red unless both are known to be gone
+pushwalk.py uses the functions. From the binding on nothing of a program's output is printed anywhere."""
+import hashlib
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from http.cookiejar import CookieJar
+from pathlib import Path
+
+ROOT = Path(os.environ["RUNNER_TEMP"]) / "homes"
+HOMES = {
+    "walnut": dict(tag="gh-v3.3.1rc11", wheel="avibe_os-3.3.1rc11-py3-none-any.whl", port=15123, model=18080,
+                   sha="bbcf0155085c839a4e67cefac8caf200edac6f931c8899206e34d159eaaac7e1"),
+    "hazel": dict(tag="v3.3.0", wheel="avibe_os-3.3.0-py3-none-any.whl", port=15223, model=18081,
+                  sha="2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f"),
+}
+SEED = """
+import os, sys
+from pathlib import Path
+from config.v2_config import V2Config
+c = V2Config.create_default() if hasattr(V2Config, "create_default") else V2Config.default()
+c.ui.setup_port = int(sys.argv[1]); c.ui.open_browser = False
+c.update.auto_update = False; c.update.check_interval_minutes = 0
+c.save(Path(os.environ["AVIBE_HOME"]) / "config" / "config.json")
+"""
+
+
+def env(home: str) -> dict[str, str]:
+    here = ROOT / home
+    kept = {name: value for name, value in os.environ.items() if name in ("LANG", "TMPDIR")}
+    return {**kept, "HOME": str(here / "user"), "AVIBE_HOME": str(here / "avibe"), "PATH": f"{here}/venv/bin:{os.environ['PATH']}"}
+
+
+def run(home: str, *args: str, stdin: str | None = None, timeout: int = 240) -> subprocess.CompletedProcess:
+    return subprocess.run([str(ROOT / home / "venv/bin" / args[0]), *args[1:]], env=env(home), input=stdin, text=True, capture_output=True, timeout=timeout)
+
+
+def rows(home: str, query: str, *values: object) -> list[tuple]:
+    with sqlite3.connect(f"file:{ROOT / home}/avibe/state/vibe.sqlite?mode=ro", uri=True, timeout=20) as base:
+        return base.execute(query, values).fetchall()
+
+
+# --- before any secret is there ------------------------------------------------------------------------------------
+def install() -> None:
+    for home, facts in HOMES.items():
+        here = ROOT / home
+        (here / "user").mkdir(parents=True)
+        (here / "avibe").mkdir()
+        file = here / facts["wheel"]
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(file), f"https://dl.avibe.bot/releases/{facts['tag']}/{facts['wheel']}"], check=True)
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        print(f"{home}: {facts['wheel']} {digest}", flush=True)
+        if digest != facts["sha"]:
+            raise SystemExit("another file than the one named")
+        subprocess.run(["uv", "venv", "-q", "--python", "3.12", str(here / "venv")], check=True)
+        subprocess.run(["uv", "pip", "install", "-q", "--python", str(here / "venv/bin/python"), str(file)], check=True)
+        run(home, "python", "-c", SEED, str(facts["port"])).check_returncode()
+
+
+def start() -> None:
+    for home, facts in HOMES.items():
+        subprocess.Popen([sys.executable, str(Path(__file__).parent / "stub.py"), str(facts["model"]), str(ROOT / home / "next"), str(ROOT / home / "stub.log")],
+                         env=env(home), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run(home, "vibe", "start", timeout=300).check_returncode()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+        base = f"http://127.0.0.1:{facts['port']}"
+        for _ in range(90):
+            try:
+                token = json.load(opener.open(base + "/api/csrf-token", timeout=10))["csrf_token"]
+                break
+            except OSError:
+                time.sleep(2)
+
+        def ask(method: str, path: str, payload: object = None, base: str = base, token: str = token, opener=opener) -> dict:
+            data = None if payload is None else json.dumps(payload).encode()
+            request = urllib.request.Request(base + path, method=method, data=data, headers={"Content-Type": "application/json", "X-Vibe-CSRF-Token": token, "Origin": base})
+            return json.load(opener.open(request, timeout=150))
+
+        ask("POST", "/api/models/runtime/start")
+        source = ask("POST", "/api/models/sources", dict(kind="api_key", vendor="custom", display_name="Made up", key="made-up-key-0001",
+                                                         base_url=f"http://127.0.0.1:{facts['model']}/v1", protocol="openai_chat"))["source"]
+        there = ask("GET", "/api/models/agents/vibey/models")["agent"].get("catalog_models") or []
+        ask("PUT", "/api/models/agents/vibey/models", dict(baseline=there, models=[*there, dict(id="made-up", origin="manual")]))
+        ask("PUT", "/api/models/agents/vibey/chain?model=made-up", dict(hops=[dict(source_id=source["id"], model_id="made-up")]))
+        run(home, "vibe", "agent", "update", "vibey", "--model", "made-up").check_returncode()
+        # The partner's chat exists only once somebody has written to it.
+        run(home, "vibe", "send", "main", "--json", stdin="Hello.\n").check_returncode()
+        for _ in range(120):
+            if rows(home, "select 1 from messages where session_id='ses_main' and type='result'"):
+                break
+            time.sleep(1)
+        print(f"{home}: runs, and its partner has a made-up model", flush=True)
+
+
+def attempt() -> None:
+    for home in HOMES:
+        number = say(home, "TRY 1")
+        changed = number is not None and change(home, number, "TRY 2")
+        print(f"{home}: the partner {'says and changes' if changed else 'CANNOT say or change'} a message", flush=True)
+        if not changed:
+            raise SystemExit(1)
+
+
+# --- what the partner says -----------------------------------------------------------------------------------------
+def turn(home: str, command: str, wanted: str, seconds: int = 60) -> bool:
+    """One Turn in which the partner runs COMMAND. A Watch wakes it: nobody waits for a final answer then, so it speaks with
+    `vibe send`, and no word of the user stands below what it changes later. True once WANTED stands in its chat."""
+    (ROOT / home / "next").write_text(command)
+    if run(home, "vibe", "watch", "add", "--name", "walk", "--session-id", "ses_main", "--message", "Go on.", "--shell", "true").returncode:
+        return False
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if rows(home, "select 1 from messages where session_id='ses_main' and author='agent' and content_text like ?", wanted + "%"):
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def say(home: str, words: str) -> int | None:
+    """The partner writes WORDS and the second into its chat with the user. The message's number there."""
+    file = ROOT / home / "said"
+    file.unlink(missing_ok=True)
+    if not turn(home, f"""printf '{words} %s\\n' "$(date +%s)" | vibe send main --json > {file}""", words + " "):
+        return None
+    for _ in range(20):
+        try:
+            return json.loads(file.read_text())["number"]
+        except (OSError, ValueError):
+            time.sleep(0.3)
+    return None
+
+
+def change(home: str, number: int, words: str) -> bool:
+    """The same message gets WORDS and the second in place of what it said."""
+    return turn(home, f"""printf '{words} %s\\n' "$(date +%s)" | vibe send --edit main/{number} --json > /dev/null""", words + " ")
+
+
+# --- bound to avibe.bot --------------------------------------------------------------------------------------------
+def bind(home: str, key: str) -> bool:
+    """The key goes in on standard input. What the command says stays here."""
+    return run(home, "vibe", "remote", "pair", "--json", stdin=key + "\n", timeout=300).returncode == 0
+
+
+def reachable(home: str, seconds: int = 180) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            if json.loads(run(home, "vibe", "remote", "status", "--json").stdout).get("tunnel_connected") is True:
+                return True
+        except ValueError:
+            pass
+        time.sleep(4)
+    return False
+
+
+def phones(home: str) -> int:
+    """How many devices this Avibe would ring."""
+    return rows(home, "select count(*) from web_push_subscriptions where enabled=1")[0][0]
+
+
+def went_out(home: str) -> int:
+    """Messages of the walk of which the home itself noted that they were handed on. That is no proof of arrival."""
+    noted = rows(home, "select value_json from state_meta where key='web_push.recent_delivery_dispositions'")
+    sent = {entry.get("message_id") for entry in json.loads(noted[0][0]) if entry.get("disposition") == "sent"} if noted else set()
+    ours = {row[0] for row in rows(home, "select id from messages where session_id='ses_main' and content_text like 'PUSHWALK %'")}
+    return len(sent & ours)
+
+
+# --- the end -------------------------------------------------------------------------------------------------------
+def living() -> list[int]:
+    """Every process that carries the homes' folder in its command, its surroundings or its working directory. Only such a one
+    is ever ended: of a process that cannot be read wholly, its command alone decides, which everybody can read."""
+    found, mark = [], str(ROOT).encode()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        told = b""
+        for read in (lambda: (entry / "cmdline").read_bytes(), lambda: (entry / "environ").read_bytes(), lambda: os.readlink(entry / "cwd").encode()):
+            try:
+                told += read()
+            except OSError:  # Ended meanwhile, or not ours to read.
+                pass
+        try:
+            ended = (entry / "stat").read_text().rpartition(")")[2].split()[0] == "Z"
+        except OSError:
+            continue
+        if mark in told and not ended:
+            found.append(int(entry.name))
+    return found
+
+
+def end() -> None:
+    for which in (signal.SIGTERM, signal.SIGKILL):
+        for _ in range(10):
+            there = living()
+            if not there:
+                break
+            for process in there:
+                try:
+                    os.kill(process, which)
+                except ProcessLookupError:
+                    pass
+            time.sleep(1)
+    shutil.rmtree(ROOT, ignore_errors=True)
+    left = living()
+    if left or ROOT.exists():
+        raise SystemExit(f"the homes are NOT gone: {len(left)} processes, folder there: {ROOT.exists()}")
+    print("both homes have ended and are deleted", flush=True)
+
+
+if __name__ == "__main__":
+    {"install": install, "start": start, "try": attempt, "end": end}[sys.argv[1]]()

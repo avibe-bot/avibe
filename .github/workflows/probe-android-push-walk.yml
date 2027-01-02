@@ -9,11 +9,10 @@ permissions:
   contents: read
 
 env:
-  APP_SHA: '764685e2b24327661d7bf87f0fdf106908d9d384'         # The commit the App is built from.
-  WALK_MODE: rehearsal  # rehearsal | whole
+  APP_SHA: '055254cd0c03645c97f9ea392401d41f99fb778a'         # The commit the App is built from.
+  WALK_MODE: dry  # rehearsal | whole
   WALK_API: '35'
-  WALK_CURRENT: walnut      # The name of the current test Avibe.
-  WALK_OLDER: ''        # The name of the one on 3.3.0.
+  WALK_CURRENT: none    # The name an Avibe of the account must have in a rehearsal. In the walk the names come sealed.
   WALK_CODES: '1'
   WALK_BOX: probe/android-push-box
 
@@ -62,6 +61,15 @@ jobs:
           adb shell settings put global hide_error_dialogs 1
           for i in $(seq 1 12); do adb install "$RUNNER_TEMP/app.apk" && break; sleep 10; done
           adb shell dumpsys package com.google.android.gms | grep -m1 versionName
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: Two Avibes beside the phone, each in a home of its own, and a try of what their partners say
+        run: |
+          python3 walk/probe-android-push/partner.py install
+          python3 walk/probe-android-push/partner.py start
+          python3 walk/probe-android-push/partner.py try
       - name: A key for this run alone; what opens the code stays on this machine
         run: |
           set -eo pipefail; umask 077
@@ -84,33 +92,27 @@ jobs:
       - name: The address is there
         if: env.WALK_MODE != 'first'
         run: bash walk/probe-android-push/worker.sh until address
+      - name: Ready for the key of walnut
+        if: env.WALK_MODE == 'whole' || env.WALK_MODE == 'dry'
+        run: bash walk/probe-android-push/worker.sh until key1
+      - name: Ready for the key of hazel
+        if: env.WALK_MODE == 'whole'
+        run: bash walk/probe-android-push/worker.sh until key2
       - name: Ready for code 1
         if: env.WALK_MODE != 'first'
         run: bash walk/probe-android-push/worker.sh until code1
-      - name: Ready for 1 to 10
-        if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/worker.sh until 1-10
-      - name: Ready for 11, message 10 is read
-        if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/worker.sh until 11
-      - name: Ready for 21 to 23
-        if: env.WALK_MODE == 'whole' && env.WALK_OLDER != ''
-        run: bash walk/probe-android-push/worker.sh until 21-23
       - name: Ready for code 2
         if: env.WALK_MODE == 'whole'
         run: bash walk/probe-android-push/worker.sh until code2
-      - name: Ready for 31
-        if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/worker.sh until 31
-      - name: Ready for 41
-        if: env.WALK_MODE == 'whole'
-        run: bash walk/probe-android-push/worker.sh until 41
       - name: The result
         if: ${{ !cancelled() }}
         run: bash walk/probe-android-push/worker.sh result
       - name: Nothing of the walk stays, however it ended
         if: always()
         run: bash walk/probe-android-push/worker.sh end
+      - name: Nothing of the two Avibes stays, however it ended
+        if: always()
+        run: python3 walk/probe-android-push/partner.py end
       - name: Pictures, of a dry run only, which knows no account
         if: always() && (env.WALK_MODE == 'dry' || env.WALK_MODE == 'first')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

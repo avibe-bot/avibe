@@ -70,5 +70,26 @@ world({"go.txt": "76 go"}); case("the word for another run does not", ends(lambd
 world({"go.txt": "77 go"}, slow=61); case("a word read too late does not", ends(lambda: box.word("go", 1))[0] == "stop")
 world({"77-names.b64": seal('{"email":"a@example.com","name":"n"}')}); case("the sealed address is read", ends(box.account) == ("took", "a@example.com"))
 world({"77-names.b64": seal('{"email":"a; reboot","name":"n"}')}); case("an address with other characters is not", ends(box.account)[0] == "stop")
+
+
+def wants(which="walnut", before="old"):
+    box.Pairing.asked = set()
+    now, box.box_head = box.box_head, lambda: before
+    try: return box.Pairing(which)
+    finally: box.box_head = now
+
+
+KEY = "vrp_" + "a" * 32
+pair = lambda **more: seal(box.json.dumps({"name": "walnut01", "key": KEY} | more))  # noqa: E731
+world({"77-pair-walnut.b64": pair()}); case("the sealed key is read, with its name", ends(lambda: box.pairing(wants())) == ("took", ("walnut01", KEY)))
+world({"77-pair-walnut.b64": pair()}); case("the key of one Avibe is not taken for the other", ends(lambda: box.pairing(wants("hazel")))[0] == "stop")
+world({"76-pair-walnut.b64": pair()}); case("the key of another run is not taken", ends(lambda: box.pairing(wants()))[0] == "stop")
+world({"77-pair-walnut.b64": pair()}, head="old"); case("a key from before the question does not count", ends(lambda: box.pairing(wants()))[0] == "stop")
+world({"77-pair-walnut.b64": pair()}); case("an unknown box before the question: no key is asked for", ends(lambda: wants(before=None))[0] == "stop")
+world({"77-pair-walnut.b64": pair()}, slow=1201); case("a key that is read after the limit is not used", ends(lambda: box.pairing(wants()))[0] == "stop")
+world({"77-pair-walnut.b64": pair()}); once = wants(); first = ends(lambda: box.pairing(once)); case("one question has one key", first[0] == "took" and ends(lambda: box.pairing(once))[0] == "stop")
+wants(); case("an Avibe asks for its key once", ends(lambda: box.Pairing("walnut"))[0] == "stop")
+for bad in (dict(key="vrp_a b"), dict(key="sk-" + "a" * 32), dict(name="a; reboot"), dict(more="x")):
+    world({"77-pair-walnut.b64": pair(**bad)}); case(f"a key file of another form ({next(iter(bad))})", ends(lambda: box.pairing(wants()))[0] == "stop")
 subprocess.run(["rm", "-rf", home])
 sys.exit(0 if all(cases) else 1)

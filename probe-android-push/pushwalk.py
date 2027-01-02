@@ -14,12 +14,13 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from box import KEY, Request, Stop, account, code, word
+import partner
+from box import KEY, Pairing, Request, Stop, account, code, pairing, word
 from rows import SUM, write as row
 
 PACKAGE = "bot.avibe.android"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
-CURRENT, OLDER = os.environ["WALK_CURRENT"], os.environ.get("WALK_OLDER", "")
+LISTED = os.environ.get("WALK_CURRENT", "")  # In a rehearsal. In the walk itself the names come sealed, with the keys.
 CODES_MAX = int(os.environ["WALK_CODES"])
 SIGNALS = Path(os.environ["WALK_SIGNALS"])
 results: list[bool] = []
@@ -133,7 +134,7 @@ def first_page() -> dict:
     raise Stop("the first page did not show at four starts")
 
 
-def sign_in(address: str) -> None:
+def sign_in(address: str, listed: str) -> None:
     press(first_page())
     press(wait("", 30, "the field for the address", "EditText"))
     write(address)
@@ -147,7 +148,7 @@ def sign_in(address: str) -> None:
     press(wait("", 30, "the field for the code", "EditText"))
     ready(("code1", "code2")[request.number - 1], "the field for the code is there")
     write(code(request))  # The page sends the sixth digit off by itself.
-    wait(re.escape(CURRENT), 90, "the list with the Avibe of this walk")
+    wait(re.escape(listed), 90, "the list with the Avibe of this walk")
     check(True, "signed in with code {count}", request.number)
 
 
@@ -231,25 +232,43 @@ def shown(package: str = PACKAGE) -> dict[int, tuple[float, int]]:
     return found
 
 
-def rings(numbers: list[int], minutes: int, what: str, close_between: bool = True) -> None:
-    seen: dict[int, float] = {}
-    twice: set[int] = set()
-    end = time.monotonic() + minutes * 60
-    while len(seen) < len(numbers) and time.monotonic() < end:
-        for number, (sent, count) in shown().items():
-            if count > 1:
-                twice.add(number)
-            if number in numbers and number not in seen:
-                seen[number] = time.time() - sent
-                row("note", "message {count} is there, {seconds} s after it was sent", number, max(0.0, seen[number]))
-                if close_between:
-                    adb("shell", "am", "kill", PACKAGE)
+def hears(number: int, seconds: int) -> float | None:
+    """Until message NUMBER stands among the notifications: the seconds since the partner said it."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if number in (there := shown()):
+            return max(0.0, time.time() - there[number][0])
         time.sleep(0.5)
-    times = sorted(seen.values())
+    return None
+
+
+def rings(home: str, numbers: list[int], what: str) -> int:
+    """The partner says one message after another, and each time the App is closed. The number of the last one in its chat."""
+    times, late, last = [], [], 0
+    before = partner.went_out(home)
+    for number in numbers:
+        if (said := partner.say(home, f"PUSHWALK {number}")) is None:
+            raise Stop("the partner could not say its message", about=what)
+        last = said
+        if (after := hears(number, 60)) is None:
+            late.append(number)
+            row("note", "message {count} is not there after a minute", number)
+        else:
+            times.append(after)
+            row("note", "message {count} is there, {seconds} s after it was said", number, after)
+        adb("shell", "am", "kill", PACKAGE)
+        time.sleep(8)
+    for number in late:
+        if (after := hears(number, 120)) is not None:
+            times.append(after)
+            row("note", "message {count} came late, {seconds} s after it was said", number, after)
+    row("note", "the Avibe noted {count} of {count} as handed on", partner.went_out(home) - before, len(numbers), about=what)
     if times:
-        row("note", "half of them within {seconds} s, the last {seconds} s", max(0.0, times[len(times) // 2]), max(0.0, times[-1]), about=what)
-    check(len(seen) == len(numbers), "{count} of {count} shown", len(seen), len(numbers), about=what)
-    check(not twice, "none shown twice", about=what)
+        times.sort()
+        row("note", "half of them within {seconds} s, the last {seconds} s", times[len(times) // 2], times[-1], about=what)
+    check(len(times) == len(numbers), "{count} of {count} shown", len(times), len(numbers), about=what)
+    check(all(count == 1 for _, count in shown().values()), "none shown twice", about=what)
+    return last
 
 
 def tap(number: int) -> None:
@@ -281,49 +300,67 @@ def sign_out() -> None:
     wait("Continue with email", 90, "the first page after signing out")
 
 
+def bound(home: str, signal: str, what: str) -> str:
+    """One Avibe is bound with its own key and can be reached. Its name on avibe.bot."""
+    question = Pairing(home)
+    ready(signal, "for the key of this Avibe")
+    name, key = pairing(question)
+    check(partner.bind(home, key), "bound to avibe.bot", about=what)
+    check(partner.reachable(home), "can be reached through avibe.bot", about=what)
+    return name
+
+
+def one_phone(home: str, what: str) -> None:
+    end = time.monotonic() + 60
+    while partner.phones(home) != 1 and time.monotonic() < end:
+        time.sleep(3)
+    check(partner.phones(home) == 1, "this Avibe would ring one device, and that is the phone", about=what)
+
+
 def whole() -> None:
     address = account()
     ready("address", "the sealed address was opened")
+    newest = bound("walnut", "key1", "the newest Avibe")
+    older = bound("hazel", "key2", "the Avibe on 3.3.0")
     start()
-    sign_in(address)
-    open_avibe(CURRENT, "the current Avibe")
+    sign_in(address, newest)
+    open_avibe(newest, "the newest Avibe")
     turned_on()
+    one_phone("walnut", "the newest Avibe")
     closed_by_the_system()
-    ready("1-10", "the App is closed, the screen is off")
-    rings(list(range(1, 11)), 20, "ten messages with the App closed")
+    last = rings("walnut", list(range(1, 11)), "ten messages with the App closed")
     leads_to(10, "App closed")
 
     closed_by_the_system()
-    ready("11", "message 10 was read, now it changes")
-    rings([11], 15, "a message that changed after it was read")
-
-    if OLDER:
-        start()
-        switch_to(OLDER, "the older Avibe")
-        closed_by_the_system()
-        ready("21-23", "from the older Avibe")
-        rings([21, 22, 23], 15, "an Avibe that is not updated")
-        leads_to(23, "an Avibe that is not updated")
+    check(partner.change("walnut", last, "PUSHWALK 11"), "the partner has changed message 10, which was read")
+    after = hears(11, 120)
+    check(after is not None, "a message that changed after it was read rings again")
+    if after is not None:
+        row("note", "message {count} is there, {seconds} s after it was said", 11, after)
 
     start()
-    switch_to(CURRENT, "the current Avibe")
-    sign_out()
-    sign_in(address)
-    open_avibe(CURRENT, "the current Avibe")
+    switch_to(older, "the Avibe on 3.3.0")
+    one_phone("hazel", "the Avibe on 3.3.0")
     closed_by_the_system()
-    ready("31", "signed out and in again, nothing pressed in the settings")
-    rings([31], 15, "after signing in again")
+    rings("hazel", [21, 22, 23], "an Avibe that is not updated")
+    leads_to(23, "an Avibe that is not updated")
+
+    start()
+    switch_to(newest, "the newest Avibe")
+    sign_out()
+    partner.say("walnut", "PUSHWALK 30")
+    check(hears(30, 60) is None, "signed out: nothing rings any more")
+    sign_in(address, newest)
+    open_avibe(newest, "the newest Avibe")
+    one_phone("walnut", "signed in again")
+    closed_by_the_system()
+    rings("walnut", [31], "signed in again, nothing pressed in the settings")
 
     adb("shell", "am", "force-stop", PACKAGE)
-    ready("41", "ended by force in Android's settings")
-    word("sent41", 15)
-    time.sleep(60)
-    check(41 not in shown(), "ended by force: Android holds the message back")
+    partner.say("walnut", "PUSHWALK 41")
+    check(hears(41, 60) is None, "ended by force: Android holds the message back")
     start()
-    end = time.monotonic() + 90
-    while 41 not in shown() and time.monotonic() < end:
-        time.sleep(3)
-    row("note", "opened again, the message came" if 41 in shown() else "opened again, the message did not come as a notification")
+    row("note", "opened again, the message came" if hears(41, 90) is not None else "opened again, the message did not come as a notification")
 
 
 def rehearsal() -> None:
@@ -332,7 +369,7 @@ def rehearsal() -> None:
     ready("address", "the sealed address was opened")
     start()
     try:
-        sign_in(address)
+        sign_in(address, LISTED)
     except Stop:
         check(bool(find("Invalid or expired code")), "the sealed code was opened and typed, and the page refused it")
 
@@ -341,6 +378,9 @@ def dry() -> None:
     """Sends no mail: the phone, the first page, the field, the button, the box."""
     address = account()
     ready("address", "the sealed address was opened")
+    question = Pairing("walnut")
+    ready("key1", "for a made-up key, and nothing is bound with it")
+    check(bool(pairing(question)), "a sealed key that came after the question was opened")
     start()
     press(first_page())
     press(wait("", 30, "the field for the address", "EditText"))
