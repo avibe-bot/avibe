@@ -1,0 +1,15 @@
+// Test-only overlay: the production and debug APKs never contain a fake token or injection receiver.
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        project.androidComponents.finalizeDsl { android ->
+            android.buildTypes.create('pushProbe') {
+                initWith(android.buildTypes.fixture)
+                applicationIdSuffix = '.pushprobe'
+            }
+            def sources = android.sourceSets.getByName('pushProbe')
+            sources.java.srcDir(project.file('../tests/push'))
+            sources.manifest.srcFile(project.file('../tests/push/AndroidManifest.xml'))
+            sources.res.srcDir(project.file('src/fixture/res'))
+        }
+    }
+}

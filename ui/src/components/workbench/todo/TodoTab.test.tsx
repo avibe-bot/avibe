@@ -856,17 +856,18 @@ describe('InboxPage third tab and bar permissions', () => {
     const { rerender } = render(
       <I18nextProvider i18n={i18n}>
         <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
-          <TodoMarks messageId="m1" />
+          <MemoryRouter><TodoMarks messageId="m1" /></MemoryRouter>
         </TodosContext.Provider>
       </I18nextProvider>,
     );
     expect(document.querySelector('[data-todo-mark]')?.textContent).toContain('待办');
+    expect(screen.getByRole('button', { name: '待办，打开列表' })).toBeTruthy();
     expect(document.querySelector('[data-kept-mark]')).toBeTruthy();
 
     rerender(
       <I18nextProvider i18n={i18n}>
         <TodosContext.Provider value={contextFor(store, { canManageTodos: false })}>
-          <TodoMarks messageId="m1" />
+          <MemoryRouter><TodoMarks messageId="m1" /></MemoryRouter>
         </TodosContext.Provider>
       </I18nextProvider>,
     );

@@ -364,7 +364,7 @@ export function DevicesPage() {
     void load();
   }, [load]);
   const flow = useClaimFlow({ kind: 'claim', locale: i18n.language, onEnd, returned });
-  const claimRequest = useDesktopClaimRequest();
+  const claimRequest = useDesktopClaimRequest('devices');
 
   // One navigation settles the address this page was opened at: on to the connection page for a
   // bind-again, else the callback's word is removed. Never both, or the second undoes the first.
@@ -593,6 +593,8 @@ export function DevicesPage() {
   const desktopClient = hasDesktopClient();
   const statusPaired = status?.paired;
   const statusRunning = status?.running;
+  // Only at this computer: anywhere else turning it off would shut him out.
+  const statusStuck = localOwner && status?.enabled === true && status.local_reconnect_available === true;
   const statusPidState = status?.pid_state;
   const statusDirectOn = status?.direct?.enabled === true && status.direct.state === 'running';
   const liveTunnel = status && (statusRunning || statusPidState === 'unknown')
@@ -622,7 +624,7 @@ export function DevicesPage() {
     // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
     // from here or from the App: the page says so and offers nothing.
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
-    if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
+    if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested, refused: claimRequest.refused };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     if (refused) return { state: 'refused', host, account: owner ? selfAccount : undefined };
     const organization = instanceKind === 'organization';
@@ -657,9 +659,10 @@ export function DevicesPage() {
         ...damagedFlags,
       };
     }
-    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...damagedFlags };
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...(statusStuck && !damaged ? { stuck: true } : {}), ...damagedFlags };
   }, [
     claimIssue,
+    claimRequest.refused,
     claimRequest.requested,
     connectorUnconfirmed,
     damaged,
@@ -685,6 +688,7 @@ export function DevicesPage() {
     statusPidState,
     statusRead,
     statusRunning,
+    statusStuck,
     switching,
   ]);
 

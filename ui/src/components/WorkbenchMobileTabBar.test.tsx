@@ -21,12 +21,14 @@ import { TodoStore } from './workbench/todo/todoStore';
 import type { TodoItem } from '../lib/apiClient/types';
 import { noteAppVoice } from '../lib/appVoice';
 
+const toast = vi.hoisted(() => ({ showToast: vi.fn() }));
 const api = vi.hoisted(() => ({ sendSessionMessage: vi.fn(), listSessionMessages: vi.fn() }));
 // The hold's own path is useHoldToTalk's test; here the bar hands it what to send and where a tap goes.
 const hold = vi.hoisted(() => ({
   options: null as null | {
     send: (text: string, metadata: object) => Promise<boolean>;
     onTap?: () => void;
+    onUnsentAway?: (kept: boolean) => void;
     onRingStart?: () => void;
     context?: () => unknown;
     startsAtRecognition?: () => boolean;
@@ -43,6 +45,7 @@ const hold = vi.hoisted(() => ({
   cancelEdit: vi.fn(),
   startLocked: vi.fn(),
 }));
+vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../context/ApiContext')>()),
   useApi: () => api,
@@ -319,6 +322,15 @@ describe('WorkbenchMobileTabBar', () => {
     expect(screen.getByTestId('chat').textContent).toBe('ses_main');
   });
 
+  it('says that a spoken message did not go when its card is no longer there', () => {
+    renderBar(bots({ enabled: true, canManage: false }), { ses_main: 1 }, vi.fn(), capabilitiesFor('member'));
+    toast.showToast.mockReset();
+    act(() => hold.options?.onUnsentAway?.(true));
+    expect(toast.showToast).toHaveBeenLastCalledWith('voice.interrupted.sendFailed', 'error');
+    act(() => hold.options?.onUnsentAway?.(false));
+    expect(toast.showToast).toHaveBeenLastCalledWith('chat.queue.sendFailed', 'error');
+  });
+
   it('reads and chats: shows the main Bot in the center with both tap and hold-to-talk enabled', async () => {
     api.sendSessionMessage.mockResolvedValue({ id: 'msg-2' });
     const memberCaps = capabilitiesFor('member');
@@ -434,9 +446,9 @@ describe('WorkbenchMobileTabBar', () => {
   });
 
   // ui/design: inbox/todo-count/phone-*
-  it('shows the open to-dos quietly on the Inbox tab, only while nothing is unread', () => {
+  it('shows the urgent to-dos quietly on the Inbox tab, only while nothing is unread', () => {
     const store = new TodoStore();
-    const open = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `t${i}`, kind: 'message', answered_at: null }) as unknown as TodoItem);
+    const open = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `t${i}`, kind: 'message', answered_at: null, hurry: 'urgent' }) as unknown as TodoItem);
     store.seed({ todos: open(6), todosStatus: 'loaded', todosLoadedOnce: true });
     const bar = (state: Partial<InboxState>, capabilities = capabilitiesFor('owner')) => (
       <TodosContext.Provider value={{ ...INERT_TODOS_CONTEXT, store }}>
@@ -454,6 +466,8 @@ describe('WorkbenchMobileTabBar', () => {
     const view = render(bar({}));
     expect(quiet()).toBe('6');
     expect(screen.getByRole('link', { name: 'workbench.inbox.navTodos:{"count":6}' })).toBe(tab());
+    act(() => store.seed({ todos: open(3).map((each, i) => ({ ...each, hurry: i ? null : 'urgent' })) }));
+    expect(quiet()).toBe('1');
     act(() => store.seed({ todos: open(120) }));
     expect(quiet()).toBe('99+');
 

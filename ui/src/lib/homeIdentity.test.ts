@@ -428,8 +428,16 @@ describe('H3 home + person identity contract', () => {
 
     const encA = encodeURIComponent(HOME_A);
     const encB = encodeURIComponent(HOME_B);
-    expect(Object.keys(window.localStorage).some((k) => k.includes(encA))).toBe(false);
-    expect(Object.keys(window.localStorage).some((k) => k.includes(encB))).toBe(true);
+    expect(
+      Object.keys(window.localStorage).some(
+        (k) => k.startsWith('avibe.session-draft') && k.includes(encA),
+      ),
+    ).toBe(false);
+    expect(
+      Object.keys(window.localStorage).some(
+        (k) => k.startsWith('avibe.session-draft') && k.includes(encB),
+      ),
+    ).toBe(true);
   });
 
   it('flushes coalesced edits before dropping in-memory state on identity change', async () => {
@@ -558,5 +566,60 @@ describe('H3 home + person identity contract', () => {
     expect(createSession).not.toHaveBeenCalled();
     expect(entry.status).toBe('failed');
     expect(entry.error).toBe('无法开始对话');
+  });
+
+  it('preserves Home A retained voice takes when signing out on Home B', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(
+      await docA.voiceStore.saveVoiceTake({
+        id: 'take-a-keep',
+        target: 'ses_main',
+        intent: 'send',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        status: 'pending',
+        segments: [{ sequence: 0, final: true, durationMs: 1200 }],
+      }),
+    ).toBe(true);
+
+    // Switch to Home B, save a Home B take, then explicitly sign out of Home B.
+    const docB = await freshDocument(HOME_B);
+    docB.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB.localSnapshots.setLocalSnapshotPrincipal(
+      docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    expect(
+      await docB.voiceStore.saveVoiceTake({
+        id: 'take-b-drop',
+        target: 'ses_main',
+        intent: 'send',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        status: 'pending',
+        segments: [{ sequence: 0, final: true, durationMs: 1200 }],
+      }),
+    ).toBe(true);
+    await docB.localSnapshots.forgetLocalSnapshots();
+
+    // Sign back into Home B -> Home B's take is gone.
+    const docB2 = await freshDocument(HOME_B);
+    docB2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB2.localSnapshots.setLocalSnapshotPrincipal(
+      docB2.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    expect(await docB2.voiceStore.readVoiceTakes('ses_main')).toEqual([]);
+
+    // Return to Home A -> Home A's take survived Home B's sign-out and is still readable!
+    const docA2 = await freshDocument(HOME_A);
+    docA2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA2.localSnapshots.setLocalSnapshotPrincipal(
+      docA2.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const remainingA = await docA2.voiceStore.readVoiceTakes('ses_main');
+    expect(remainingA.map((t) => t.id)).toEqual(['take-a-keep']);
   });
 });

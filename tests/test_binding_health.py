@@ -197,9 +197,10 @@ def issuer(config, monkeypatch):
         peer.now, peer.word, peer.status, peer.body, peer.rtt = second, word, status, body, rtt
         return remote.sync_authorization_revision_once(monitor=peer.monitor)
 
-    def spawn(*_):
+    def spawn(*_, publish, **kwargs):
         peer.pids.add(72)
         remote._pid_path().write_text('72')
+        publish(72, None)
         return 72
 
     peer.poll = poll
@@ -512,6 +513,36 @@ def test_withdrawal_rechecks_the_current_pairing_and_retries_local_errors(issuer
         assert issuer.pids == {71}
     issuer.poll(135)
     assert issuer.pids == ({71} if change == 'pairing' else set())
+
+
+@pytest.mark.parametrize(
+    ('change', 'said'),
+    [
+        ({}, True),
+        ({'local_reconnect_available': None}, False),
+        ({'local_reconnect_available': 'true'}, False),
+        ({'enabled': False}, False),
+        ({'paired': False}, False),
+        ({'running': True}, False),
+        ({'binding_state': 'binding_rejected'}, False),
+        ({'binding_state': 'needs_reentry'}, False),
+        ({'binding_state': 'unbinding'}, False),
+        ({'ok': False}, False),
+        ({'pid_state': 'unknown'}, False),
+        ({'avibe': 'not_running'}, False),
+        ({'cloudflared_download': {'downloaded_bytes': 1}}, False),
+    ],
+)
+def test_status_says_when_remote_access_has_to_be_turned_off_and_on(change, said, capsys):
+    from vibe import cli
+
+    cli._print_remote_status({
+        'ok': True, 'enabled': True, 'paired': True, 'running': False, 'connector_presence': 'stopped',
+        'connector_requested': True, 'binary_found': True, 'local_reconnect_available': True, **change,
+    })
+    lines = capsys.readouterr().out.splitlines()
+    assert ("  Remote access isn't connected. Turn it off and on again on this computer." in lines) is said
+    assert not (said and any(line.startswith('  Tunnel:') for line in lines))
 
 
 def test_stopped_withdrawal_has_the_existing_rejected_restart_status(config, issuer, capsys):

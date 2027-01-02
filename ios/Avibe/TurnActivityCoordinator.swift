@@ -63,10 +63,26 @@ final class TurnActivityCoordinator {
         let accountID: String
         let instanceOrigin: String
         let storeID: UUID
+        let instanceID: String?
+
+        init(accountID: String, instanceOrigin: String, storeID: UUID, instanceID: String? = nil) {
+            self.accountID = accountID
+            self.instanceOrigin = instanceOrigin
+            self.storeID = storeID
+            self.instanceID = instanceID
+        }
+
+        /// Same account, origin, and store, and matching instanceID when both know it.
+        func matches(_ other: Target) -> Bool {
+            accountID == other.accountID
+                && instanceOrigin == other.instanceOrigin
+                && storeID == other.storeID
+                && (instanceID == nil || other.instanceID == nil || instanceID == other.instanceID)
+        }
     }
     struct Record: Codable {
         let id: String
-        let target: Target
+        var target: Target
         let sessionID: String
         let turnID: String
         let registrationID: String
@@ -476,13 +492,22 @@ final class TurnActivityCoordinator {
         }
     }
 
+    static func voiceTarget(for target: Target) -> VoiceCaptureTarget? {
+        guard let url = URL(string: target.instanceOrigin), let origin = WebOrigin(url: url) else { return nil }
+        return VoiceCaptureTarget(
+            accountID: target.accountID,
+            instanceID: target.instanceID ?? "",
+            origin: origin,
+            storeIdentifier: target.storeID
+        )
+    }
+
     private func fetchImageData(_ target: Target, _ path: String) async throws -> Data? {
         guard mayRequest(target) else { return nil }
         if let fetchImageOverride { return try await fetchImageOverride(target, path) }
-        guard let url = URL(string: target.instanceOrigin), let origin = WebOrigin(url: url) else { return nil }
+        guard let voiceTarget = Self.voiceTarget(for: target) else { return nil }
         let id = UUID()
-        let client = VoiceCaptureInstanceClient(target: VoiceCaptureTarget(accountID: target.accountID,
-            instanceID: "", origin: origin, storeIdentifier: target.storeID))
+        let client = VoiceCaptureInstanceClient(target: voiceTarget)
         clients[id] = client
         defer { client.close(); clients.removeValue(forKey: id) }
         return try await client.fetchBinary(path)
@@ -885,6 +910,25 @@ final class TurnActivityCoordinator {
         guard deviceEnabled else { return }
         guard enabled() else { await endAll(reason: "disabled"); return }
         let generation = epoch
+        // Upgrade surviving ledger rows persisted before Target carried instanceID.
+        if let target, let instanceID = target.instanceID {
+            var upgraded = false
+            for (id, var record) in ledger.records where record.target.instanceID == nil
+                && record.target.accountID == target.accountID
+                && record.target.instanceOrigin == target.instanceOrigin
+                && record.target.storeID == target.storeID
+            {
+                record.target = Target(
+                    accountID: record.target.accountID,
+                    instanceOrigin: record.target.instanceOrigin,
+                    storeID: record.target.storeID,
+                    instanceID: instanceID
+                )
+                ledger.records[id] = record
+                upgraded = true
+            }
+            if upgraded { save() }
+        }
         let current = activities()
         for record in Array(ledger.records.values) where !current.contains(where: { $0.id == record.id }) {
             if record.isPartner {
@@ -1014,10 +1058,9 @@ final class TurnActivityCoordinator {
         // instance's own expiry.
         guard mayRequest(target) else { throw NativePushError.unavailable }
         if let requestOverride { return try await requestOverride(target, method, path, body) }
-        guard let url = URL(string: target.instanceOrigin), let origin = WebOrigin(url: url) else { throw NativePushError.unavailable }
+        guard let voiceTarget = Self.voiceTarget(for: target) else { throw NativePushError.unavailable }
         let id = UUID()
-        let client = VoiceCaptureInstanceClient(target: VoiceCaptureTarget(accountID: target.accountID,
-            instanceID: "", origin: origin, storeIdentifier: target.storeID))
+        let client = VoiceCaptureInstanceClient(target: voiceTarget)
         clients[id] = client
         defer { client.close(); clients.removeValue(forKey: id) }
         return try await client.request(method, path, json: body)
@@ -1133,7 +1176,7 @@ final class TurnActivityCoordinator {
                         )
                     )
             )
-            if selectedTarget == record.target && !dismissalChecking {
+            if selectedTarget?.matches(record.target) == true && !dismissalChecking {
                 _ = try? await request(record.target, "DELETE", Self.base + "/" + record.id, ["reason": "system_ended"])
             }
             return false

@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "633164676718",
+    "project_id": "avibe-push",
+    "storage_bucket": "avibe-push.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:633164676718:android:7de44d5f6def53f065b07f",
+        "android_client_info": {
+          "package_name": "bot.avibe.android"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBJsKk8JTPY9nfErIvpd6lpqI4uFFyhJBM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

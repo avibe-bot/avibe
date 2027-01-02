@@ -7,11 +7,14 @@ import {
   disableNativeLocalNotifications,
   enableNativeLocalNotifications,
   hasAndroidNotificationSettings,
+  hasNativeCapability,
   nativeLocalNotificationStatus,
+  onNativeLocalNotificationsChanged,
   testNativeLocalNotifications,
   watchNativeCompatibilityReady,
   type NativeLocalNotificationStatus,
 } from '@/lib/native';
+import { useApi } from '@/context/ApiContext';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { useToast } from '@/context/ToastContext';
 import { Badge } from '../ui/badge';
@@ -22,9 +25,18 @@ type Status = 'checking' | 'unsupported' | NativeLocalNotificationStatus['state'
 export const AndroidNotificationControl: React.FC = () => {
   const { t } = useTranslation();
   const { showToast } = useToast();
+  const api = useApi();
+  const [details, setDetails] = useState<NativeLocalNotificationStatus | null>(null);
+  const [pushFailed, setPushFailed] = useState(false);
   const [status, setStatus] = useState<Status>('checking');
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+
+  const applyStatus = useCallback((result: NativeLocalNotificationStatus) => {
+    setStatus(result.pushOptInRequired ? 'off' : result.state);
+    setDetails(result);
+    if (result.state === 'off' || result.pushFailure === null) setPushFailed(false);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!hasAndroidNotificationSettings()) {
@@ -33,22 +45,29 @@ export const AndroidNotificationControl: React.FC = () => {
     }
     try {
       const result = await nativeLocalNotificationStatus();
-      if (result) setStatus(result.state);
+      if (result) {
+        applyStatus(result);
+      }
       return result;
     } catch {
       setStatus((current) => current === 'checking' ? 'off' : current);
       return null;
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     const initial = window.setTimeout(() => { void refresh(); }, 0);
     const stopCompatibility = watchNativeCompatibilityReady(() => { void refresh(); });
     const stopForeground = onPageReactivated(() => { void refresh(); });
+    const stopChanges = onNativeLocalNotificationsChanged(() => { void refresh(); });
+    const online = () => { void refresh(); };
+    window.addEventListener('online', online);
     return () => {
       window.clearTimeout(initial);
       stopCompatibility?.();
       stopForeground();
+      stopChanges();
+      window.removeEventListener('online', online);
     };
   }, [refresh]);
 
@@ -56,7 +75,19 @@ export const AndroidNotificationControl: React.FC = () => {
     setBusy(true);
     try {
       const result = await enableNativeLocalNotifications();
-      if (result) setStatus(result.state);
+      if (result) {
+        applyStatus(result);
+        if (result.state === 'on' && !result.pushOptInRequired && hasNativeCapability('push')) {
+          try {
+            await import('@/lib/webPush').then(({ enableWebPush }) => enableWebPush(api));
+            setPushFailed(false);
+            await refresh();
+          } catch {
+            await refresh();
+            setPushFailed(true);
+          }
+        }
+      }
     } catch {
       showToast(t('workbench.inbox.notifications.enableFailed'), 'error');
     } finally {
@@ -69,7 +100,7 @@ export const AndroidNotificationControl: React.FC = () => {
     try {
       const result = await testNativeLocalNotifications();
       if (result) {
-        setStatus(result.state);
+        applyStatus(result);
         showToast(
           t(result.posted
             ? 'workbench.inbox.notifications.testSent'
@@ -88,7 +119,10 @@ export const AndroidNotificationControl: React.FC = () => {
     setBusy(true);
     try {
       const result = await disableNativeLocalNotifications();
-      if (result) setStatus(result.state);
+      if (result) {
+        // Native disable owns revocation for every instance on this phone.
+        applyStatus(result);
+      }
     } catch {
       showToast(t('workbench.inbox.notifications.disableNotSaved'), 'error');
     } finally {
@@ -114,9 +148,23 @@ export const AndroidNotificationControl: React.FC = () => {
     );
   }
 
+  const hintKey = details?.googleServicesMissing
+    ? 'noGoogle'
+    : status === 'on' && details?.pushFailure === 'google_unreachable'
+      ? 'googleUnreachable'
+      : status === 'on' && (details?.pushFailure === 'unavailable' || pushFailed || details?.googleServices === false)
+        ? 'backgroundUnavailable'
+        : null;
+  const hint = hintKey && (
+    <span role="status" className="text-xs text-muted-foreground">
+      {t(`workbench.inbox.notifications.${hintKey}`)}
+    </span>
+  );
+
   if (status === 'on') {
     return (
       <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {hint}
         <Badge variant="success" className="h-8 min-w-0 rounded-lg px-3">
           <Bell className="size-3" />
           <span className="truncate">{t('workbench.inbox.notifications.enabled')}</span>
@@ -148,9 +196,12 @@ export const AndroidNotificationControl: React.FC = () => {
   }
 
   return (
-    <Button type="button" variant="outline-cyan" size="xs" onClick={enable} disabled={busy}>
-      {busy ? <Loader2 className="animate-spin" /> : <Bell className="size-3.5" />}
-      {t('workbench.inbox.notifications.enable')}
-    </Button>
+    <>
+      {hint}
+      <Button type="button" variant="outline-cyan" size="xs" onClick={enable} disabled={busy}>
+        {busy ? <Loader2 className="animate-spin" /> : <Bell className="size-3.5" />}
+        {t('workbench.inbox.notifications.enable')}
+      </Button>
+    </>
   );
 };

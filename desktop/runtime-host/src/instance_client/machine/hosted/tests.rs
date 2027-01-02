@@ -477,14 +477,18 @@ async fn missing_ack_changed_generation_and_unproven_recorded_target_never_arm_o
         }
         let mut s = setup(steps, true, retire);
         s.read(s.claim.revision()).await.unwrap();
+        let error = s.confirm(s.claim.revision()).await.err().unwrap();
         assert_eq!(
-            s.confirm(s.claim.revision()).await.err().unwrap().code,
+            error.code,
             if retire {
                 "stale_generation"
             } else {
                 "fresh_claim_required"
             }
         );
+        // The log may say with which status avibe.bot answered; the page is not told.
+        assert_eq!(error.hosted_status(), (!retire).then_some(status));
+        assert!(!serde_json::to_string(&error).unwrap().contains("status"));
         assert!(s.confirm(s.claim.revision()).await.is_err());
         assert!(s.arm.try_recv().is_err());
         s.empty();

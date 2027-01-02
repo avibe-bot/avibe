@@ -43,7 +43,7 @@ export const InboxHoverPopover: React.FC<{
   totalUnread: number;
   /** Vault requests waiting on the reader: the full Inbox lists them, so the peek points there. */
   pendingRequests?: number;
-  /** Things that wait to be done while nothing is unread: the number the icon shows then, said in the head's line. */
+  /** Things that wait to be done while nothing is unread: all of them, said in the head's line. */
   todoCount?: number;
   canMarkRead: boolean;
   /** The feed's first read: before it answers the peek draws skeleton rows, and a

@@ -7,9 +7,11 @@ wants them, and a program of a stranger never. A piece counts from the very pair
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from functools import partial
 
@@ -22,6 +24,8 @@ from storage.models import mail_friends as friends, mail_letters as letters, mai
 
 AVIBES = Road("fetch_avibe", letters.c.enclosed)
 FREE = 5 << 30  # Bytes that stay free on this disk, whoever wants a file.
+PATIENCE = 20  # Seconds that every piece has on its first line.
+logger = logging.getLogger(__name__)
 _dials = threading.BoundedSemaphore(2)
 
 
@@ -129,6 +133,7 @@ def stored(enclosed: str | None) -> list[dict]:
 class FromAvibes(LargeFiles):
     road = AVIBES
     seconds = 30.0  # Of one question to avibe.bot. The piece itself has the times of the store.
+    _pace: float | None = None  # Seconds for each byte of the last piece that came.
 
     @staticmethod
     def _full() -> int:
@@ -156,6 +161,22 @@ class FromAvibes(LargeFiles):
         self._moving = mail_store.signs(partial(os.utime, self._beside(uid, 0).parent))
         super()._piece(uid, later, item)
 
+    def _over_the_line(self, address: str, length: int):
+        """One line can crawl while every other is quick: on 01-02 one piece of 1.2 GB took 170 seconds, and those around it two. It is left and the piece asked
+        for anew, once; then it has all the time there is. Measured by the piece before it, so a slow connection is not taken for a crawling line."""
+        from core import mail_store
+
+        patience = None if self._pace is None else max(PATIENCE, 8 * self._pace * length)
+        begun = time.monotonic()
+        sealed = mail_store.get(address, length, self.stop, self._moving, patience)
+        if patience and isinstance(sealed, mail_store.Said) and sealed.answer == mail_store.Answer.TOO_SLOW:
+            logger.info("A piece of a file crawled for %d seconds, and is asked for once more", time.monotonic() - begun)
+            begun = time.monotonic()
+            sealed = mail_store.get(address, length, self.stop, self._moving)
+        if isinstance(sealed, bytes):
+            self._pace = (time.monotonic() - begun) / length
+        return sealed
+
     def _fetched(self, later: dict, item: dict, piece: int) -> bytes:
         from core import mail_store
         from core.mail_relay import Failure, NoFiles, RelayError
@@ -172,7 +193,7 @@ class FromAvibes(LargeFiles):
                 raise Never() from None
             raise RelayError(Failure.UNAVAILABLE) from None
         which = Piece(later["letter"], item["sha256"], piece, item["size"])
-        sealed = mail_store.get(address, which.sealed, self.stop, self._moving)
+        sealed = self._over_the_line(address, which.sealed)
         if isinstance(sealed, mail_store.Said):
             raise RelayError(Failure.NETWORK, why=sealed.why)
         data = identity.open_piece(turn.snapshot, sender=custody.MailRecipient(*later["sender"]), piece=which, sealed=sealed, config=turn.config)

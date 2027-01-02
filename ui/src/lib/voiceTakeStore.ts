@@ -34,6 +34,7 @@ import { createIndexedDbOpener } from './idbOpen';
 import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
+  subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
 import { readSignOutGeneration, SIGN_OUT_GENERATION_KEY } from './signOutGeneration';
@@ -105,12 +106,47 @@ let principalGeneration = readGeneration();
 // The generation whose sign-out this document has already wiped for.
 let wipedGeneration = principalGeneration;
 
+const HOME_VOICE_SIGNOUT_GEN_PREFIX = 'avibe.voice-signout-gen.v1.';
+
+function homeGenerationKey(homeMark: string): string {
+  return `${HOME_VOICE_SIGNOUT_GEN_PREFIX}${encodeURIComponent(homeMark)}`;
+}
+
+function readHomeGeneration(homeMark: string): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 0;
+    const raw = window.localStorage.getItem(homeGenerationKey(homeMark));
+    const parsed = raw === null ? 0 : Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function bumpHomeGeneration(homeMark: string): number {
+  const next = readHomeGeneration(homeMark) + 1;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(homeGenerationKey(homeMark), String(next));
+    }
+  } catch {
+    // Best effort: the explicit deleteWhere still removes this home's takes.
+  }
+  return next;
+}
+
 function readGeneration(): number {
   try {
     return readSignOutGeneration();
   } catch {
     return 0;
   }
+}
+
+function readGenerationFor(owner: string | null): number {
+  const parsed = parseOwnerKey(owner);
+  if (parsed) return readHomeGeneration(parsed.homeMark);
+  return readGeneration();
 }
 
 const openDb = createIndexedDbOpener({
@@ -191,7 +227,8 @@ function deleteTakeIn(takes: IDBObjectStore, segments: IDBObjectStore, id: strin
 
 /** Whether a stored take may be read or written by the current reader. */
 function owned(record: StoredTake | undefined, owner: string): record is StoredTake {
-  if (record === undefined || record.generation !== readGeneration()) return false;
+  if (record === undefined) return false;
+  if (record.generation !== readGenerationFor(record.principal)) return false;
   if (record.principal === owner) return true;
   if (unmarkedWorkDisposition() === 'legacy-passthrough') {
     const parsedOwner = parseOwnerKey(owner);
@@ -220,7 +257,7 @@ export type VoiceTakeFence = { principal: string; generation: number };
  *  tab) since this document last named it. */
 export function voiceTakeFence(): VoiceTakeFence | null {
   const principal = getLocalSnapshotPrincipal();
-  const generation = readGeneration();
+  const generation = readGenerationFor(principal);
   if (!principal || principalGeneration !== generation) return null;
   return { principal, generation };
 }
@@ -239,7 +276,6 @@ function writer(fence: VoiceTakeFence | null = voiceTakeFence()): string | null 
 export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | null): Promise<boolean> {
   const owner = writer(fence === undefined ? voiceTakeFence() : fence);
   if (!owner) return false;
-  const generation = readGeneration();
   const saved = await withStores('readwrite', async (takes, segments) => {
     const all = (await settle(takes.getAll() as IDBRequest<StoredTake[]>)).filter((record) => owned(record, owner));
     if (!all.some((record) => record.id === take.id)) {
@@ -252,6 +288,7 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
     const existing = all.find((record) => record.id === take.id);
     // Preserve an existing unmarked take's principal rather than relabelling it.
     const storedPrincipal = existing ? existing.principal : owner;
+    const generation = readGenerationFor(storedPrincipal);
     takes.put({ ...cleanTake, principal: storedPrincipal, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
     return true;
   });
@@ -309,14 +346,14 @@ export async function saveVoiceTakeAudio(
 /** Whether the reader a read began for is still the reader, under the same sign-out generation:
  *  a read that outlived a change of reader returns nothing (as the local snapshots do). */
 const stillReading = (owner: string, generation: number): boolean => (
-  getLocalSnapshotPrincipal() === owner && readGeneration() === generation
+  getLocalSnapshotPrincipal() === owner && readGenerationFor(owner) === generation
 );
 
 /** Like `readVoiceTakes`, returning `null` when IndexedDB or reader state cannot be read so callers can fail safe. */
 export async function readVoiceTakesOrNull(target?: string): Promise<VoiceTake[] | null> {
   const owner = getLocalSnapshotPrincipal();
   if (!owner) return null;
-  const generation = readGeneration();
+  const generation = readGenerationFor(owner);
   const records = await withStores('readonly', (takes) => settle(takes.getAll() as IDBRequest<StoredTake[]>));
   if (records === null || !stillReading(owner, generation)) return null;
   return records
@@ -335,7 +372,7 @@ export async function readVoiceTakeAudio(id: string): Promise<Map<number, Blob |
   const audio = new Map<number, Blob | null>();
   const owner = getLocalSnapshotPrincipal();
   if (!owner) return audio;
-  const generation = readGeneration();
+  const generation = readGenerationFor(owner);
   const found = await withStores('readonly', async (takes, segments) => {
     const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
     if (!owned(record, owner)) return [];
@@ -390,7 +427,7 @@ export async function landVoiceTake(
     const claimed = await claimVoiceTake(id, async () => {
       const owner = getLocalSnapshotPrincipal();
       if (!owner) return false;
-      const generation = readGeneration();
+      const generation = readGenerationFor(owner);
       const stored = await withStores('readonly', async (takes) => {
         const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
         if (!owned(record, owner)) return null;
@@ -601,16 +638,45 @@ async function deleteWhere(keep: (record: StoredTake) => boolean): Promise<void>
 // The reader's changes: a different reader deletes every other reader's takes; a sign-out or
 // revocation (which advances the shared sign-out generation and clears the reader) deletes all.
 let wipe: Promise<void> = Promise.resolve();
+let pendingDepartingOwner: string | null = null;
 
-/** Deletes every take stored before a sign-out the shared generation shows, once. Writers stay
- *  fenced until the reader is named again. */
-function noteSignOut(): Promise<void> {
+/** Deletes takes stored before a sign-out for the departing home (or legacy/local
+ *  takes when signing out without a remote home mark), never deleting another
+ *  remote home's retained takes. */
+function noteSignOut(departingOwner?: string | null): Promise<void> {
+  const targetOwner = departingOwner !== undefined ? departingOwner : pendingDepartingOwner;
+  pendingDepartingOwner = null;
+  const parsedDeparting = parseOwnerKey(targetOwner);
+  if (parsedDeparting) {
+    const homeGen = readHomeGeneration(parsedDeparting.homeMark);
+    wipedGeneration = readGeneration();
+    deletedTakes.clear();
+    wipe = deleteWhere((record) => {
+      const rp = parseOwnerKey(record.principal);
+      if (rp !== null) {
+        return rp.homeMark !== parsedDeparting.homeMark || record.generation === homeGen;
+      }
+      // Unmarked/legacy takes belong to the shared generation.
+      return record.generation === wipedGeneration;
+    });
+    return wipe;
+  }
   const generation = readGeneration();
   if (generation !== wipedGeneration) {
     wipedGeneration = generation;
     deletedTakes.clear();
-    wipe = deleteWhere((record) => record.generation === generation);
+    wipe = deleteWhere((record) => parseOwnerKey(record.principal) !== null || record.generation === generation);
   }
+  return wipe;
+}
+
+function noteHomeSignOut(homeMark: string): Promise<void> {
+  const homeGen = readHomeGeneration(homeMark);
+  deletedTakes.clear();
+  wipe = deleteWhere((record) => {
+    const rp = parseOwnerKey(record.principal);
+    return rp === null || rp.homeMark !== homeMark || record.generation === homeGen;
+  });
   return wipe;
 }
 
@@ -618,17 +684,26 @@ let watching = false;
 function watchReader(): void {
   if (watching || typeof window === 'undefined') return;
   watching = true;
+  subscribeLocalSnapshotForget((departingOwner) => {
+    pendingDepartingOwner = departingOwner;
+    const parsed = parseOwnerKey(departingOwner);
+    if (parsed) {
+      bumpHomeGeneration(parsed.homeMark);
+    }
+  });
   // The sign-out waits for this before it navigates away. An authorization change or a full
   // quota clears the snapshots without moving the generation, and leaves the takes.
-  registerLocalSnapshotClearHook(noteSignOut);
+  registerLocalSnapshotClearHook(() => noteSignOut());
   subscribeLocalSnapshotPrincipal((next) => {
-    const signedOut = readGeneration() !== wipedGeneration ? noteSignOut() : Promise.resolve();
+    const signedOut = pendingDepartingOwner !== null || readGeneration() !== wipedGeneration
+      ? noteSignOut()
+      : Promise.resolve();
     if (!next) {
       void signedOut.then(notify);
       return;
     }
     // A reader named (again): writes are allowed under the generation of now.
-    principalGeneration = readGeneration();
+    principalGeneration = readGenerationFor(next);
     // Readers that read while the reader was unknown found nothing: they read again.
     // Delete ONLY another person's takes inside THIS SAME home; never delete another
     // home's takes or unmarked pre-update takes.
@@ -648,7 +723,16 @@ function watchReader(): void {
       .finally(notify);
   });
   window.addEventListener('storage', (event) => {
-    if (event.key === SIGN_OUT_GENERATION_KEY) void noteSignOut();
+    if (event.key === SIGN_OUT_GENERATION_KEY) {
+      void noteSignOut(null);
+    } else if (event.key?.startsWith(HOME_VOICE_SIGNOUT_GEN_PREFIX)) {
+      try {
+        const homeMark = decodeURIComponent(event.key.slice(HOME_VOICE_SIGNOUT_GEN_PREFIX.length));
+        if (homeMark) void noteHomeSignOut(homeMark);
+      } catch {
+        // Ignore malformed key.
+      }
+    }
   });
 }
 watchReader();

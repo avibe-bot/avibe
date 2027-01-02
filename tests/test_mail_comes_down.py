@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from core import mail, mail_box, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_goes_up
+from core import mail, mail_box, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_store
 from core.mail_enclosed import Enclosed, sum43
 from storage import models
 from tests.test_mail_exchange import homes as homes
@@ -140,6 +140,26 @@ def test_a_contacts_files_come_by_themselves_whole_and_are_dropped_there(down, s
     assert seen["text"] == "Here they are." and seen["later"] == [] and [(each["name"], each["size"]) for each in seen["files"]] == [("report.pdf", len(data)), ("notes.txt", 5)]
     assert (down.files / uid / "report.pdf").read_bytes() == data and not list((down.files / uid).glob(".coming-*"))
     assert not down.up.lies and down.up.asked.count("done") == 2 and len(down.up.gets) == 4
+
+
+def test_a_piece_whose_line_crawls_is_asked_for_once_more_and_then_has_all_the_time(down, small, monkeypatch):
+    """01-02: one piece of 1.2 GB took 170 seconds, and those around it two."""
+    data, up, now = _data(4 * small), down.up, SimpleNamespace(at=1000.0)
+    monkeypatch.setattr(mail_comes_down, "time", SimpleNamespace(monotonic=lambda: now.at))
+    real = mail_store.get
+
+    def get(address, length, stop, moving, patience=None):
+        now.at += took.pop(0)
+        return real(address, length, stop, moving, patience)
+
+    monkeypatch.setattr(mail_store, "get", get)
+    down.write(("film.mov", data))
+    took = [2, 2, 21, 9, 5]
+    up.gives = [None, None, Answer.TOO_SLOW]
+    down.run()
+    assert (down.files / _came(up)[0].id / "film.mov").read_bytes() == data and took == []
+    assert up.patience == [None, 20, 20, None, pytest.approx(72)]  # Of nobody's pace before the first. The last waits by what the one before it took.
+    assert up.gets[2] == up.gets[3] and len(up.gets) == 5
 
 
 def test_switched_off_here_what_is_under_way_rests_and_goes_on_later(down, small):

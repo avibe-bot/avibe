@@ -1,4 +1,4 @@
-import { selectApiErrorFields } from '../../../context/apiErrorParse';
+import { REFUSED_SEND_STATUSES, selectApiErrorFields } from '../../../context/apiErrorParse';
 import type { TurnActivityGroupWire } from '../../agentActivity';
 import type { AgentGraphVisibility } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
@@ -67,6 +67,21 @@ import type {
 } from '../types';
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
+
+// Metadata follows the returned object through the transport's cache. It is
+// never written into the server payload or persisted with an Inbox snapshot.
+const inboxReadTimes = new WeakMap<InboxFeedResult, number>();
+
+export function inboxReadStartedAt(result: InboxFeedResult): number | undefined {
+  return inboxReadTimes.get(result);
+}
+
+function noteInboxRead(result: InboxFeedResult, startedAt: number): InboxFeedResult {
+  if (result && typeof result === 'object' && !inboxReadTimes.has(result)) {
+    inboxReadTimes.set(result, startedAt);
+  }
+  return result;
+}
 
 /** GET /api/sessions/:id carries capabilities as a sibling of the row fields. */
 function sessionCanChatFromPayload(
@@ -406,6 +421,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         limit?: number;
         tail?: boolean;
         cache?: boolean;
+        /** With `cache: false`: a failure is the caller's alone, without a toast. */
+        quiet?: boolean;
       },
     ): Promise<{
       messages: WorkbenchMessage[];
@@ -435,7 +452,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
-        }>(path)
+        }>(path, params.quiet ? { quiet: true } : undefined)
         : getCachedJson<{
           messages: WorkbenchMessage[];
           next_after_id: string | null;
@@ -519,6 +536,12 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       try {
         return await postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
           headers: originHeadersFor(origin),
+          // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
+          // message. What is dictated in the pet has no card.
+          unnamed: (status) => {
+            const told = payload.metadata?.input_surface === 'mini' ? !REFUSED_SEND_STATUSES.has(status) : payload.metadata?.input === 'voice';
+            return told ? null : 'chat.queue.sendFailed';
+          },
         });
       } catch (error) {
         if (error instanceof ApiError && isOriginMismatchRejection(error.status, error.code) && qKey) {
@@ -594,10 +617,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     listSessionQueue: (
       sessionId: string,
-      options?: { cache?: boolean },
+      options?: { cache?: boolean; quiet?: boolean },
     ): Promise<{ queued: WorkbenchMessage[] }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue`;
-      return options?.cache === false ? getJson(path) : getCachedJson(path);
+      return options?.cache === false ? getJson(path, options.quiet ? { quiet: true } : undefined) : getCachedJson(path);
     },
     // `quiet`: tidying up after something that is done already, so a failure is the caller's alone.
     // `recall`: the words are to be used again, so one the Agent may have got is not removed.
@@ -884,9 +907,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const qs = search.toString();
       const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
       if (params?.backgroundPush) {
-        return apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } }).then(async (response) => {
+        const answer = apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } });
+        const startedAt = inFlightGetSince(path) ?? Date.now();
+        return answer.then(async (response) => {
           if (!response.ok) throw new ApiError(`Background Inbox refresh failed (${response.status})`, response.status, null);
-          return response.json();
+          return noteInboxRead(await response.json(), startedAt);
         });
       }
       const options = { handleError: params?.handleError, quiet: params?.quiet };
@@ -895,7 +920,9 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const answer = params?.cache === false
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
+      const startedAt = inFlightGetSince(path) ?? asked;
       return answer.then((result) => {
+        noteInboxRead(result, startedAt);
         seenChats.read(result?.seen_by_session, asked, epoch, result?.seen_waiting);
         atHand.take(result?.at_hand, asked, epoch);
         return result;

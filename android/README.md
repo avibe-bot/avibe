@@ -22,9 +22,60 @@ for notification settings owned by this App installation. The Workbench reads
 `localNotifications.test()`, and persists the local opt-out through
 `localNotifications.disable()`. The App owns the test notification text; the
 page cannot supply notification content. These methods are also available on
-the compatibility bridge. They control notifications on this Android device
-only; background delivery after the App process exits requires a separate
-provider push channel.
+the compatibility bridge.
+
+On phones with Google Play services the release app also supports encrypted
+background notifications. On Android 13 or later, a prior grant in response to
+this app's permission request counts as consent while the app switch is on.
+An inherited permission alone does not. On Android 12 or earlier the user can
+opt in from Settings or a dismissible, one-time Home card. No extra dialog is
+shown. The card offers only enable and dismiss. Turning off notifications or
+retiring the account stops push and queues remote cleanup. A prior yes belongs
+to this phone. After signing in again, the app registers anew only if both the
+local switch and the system permission are still on. A refusal stays off.
+The app binds through the current account profile and uses the
+same Web Push relay endpoint as iOS. A confirmed instance subscription replaces
+local unread alerts. An authenticated first delivery also confirms enrollment on
+older instances. Only the test notification can appear in the foreground.
+The Android `push: 2` bridge requests a pending tap when a listener mounts and
+acknowledges it after delivery. This works with older Workbench pages. A tap
+can retry for three minutes, but choosing another instance cancels navigation.
+The notification itself remains available for another press until read or dismissed.
+Without Google services or a working relay, notifications remain local and stop
+when the system closes the app. The local test stays local.
+
+Only the release variant includes the public `google-services.json` for
+`bot.avibe.android`. The app reads it explicitly after consent. Firebase's
+startup provider, automatic token registration and notification delegation are
+disabled. The app accepts only encrypted data messages; it does not include
+Analytics. Debug and fixture packages never use that Firebase project.
+
+### Offline push exercise
+
+Build from the repo root. Use a fresh, disposable API 35 emulator with no
+active network, an isolated ADB server, and no other forwards or reverse
+mappings. Set `ANDROID_SERIAL` to its emulator serial, `ANDROID_ADB_SERVER_PORT`
+to its dedicated port (not 5037), and put the SDK's `adb` on `PATH`.
+
+```sh
+npm --prefix ui ci
+npm --prefix ui run build
+(cd android && ./gradlew --dependency-verification strict -I tests/push/init.gradle :app:assemblePushProbe)
+node android/tests/mobile-account-fixture.mjs --workbench --compat-chat --local-notifications --push
+```
+
+With the fixture running, use the project's Python environment to run
+`python android/tests/push/exercise.py`. It installs only the probe, then
+uninstalls it and removes its port mappings. Restart the server for each run.
+To exercise migration, set `PUSH_PROBE_PERMISSION=previous` for the Python
+command. This seeds the disposable probe with a prior permission answer and
+enabled local switch. The default exercise grants only the system permission.
+The probe uses a synthetic token, a loopback relay and a real WebView, Android
+Keystore, notification tray and tap. It injects data at the receiver boundary;
+it does not contact Firebase or simulate Google cloud delivery. On AOSP, the
+probe also simulates service availability. The ordinary fixture exercises the
+no-Google fallback. A Google Play image checks real service availability, and
+a separate physical-device test is needed for actual FCM delivery.
 
 The build uses Android SDK platform 36 and Build Tools 35.0.0. The wrapper
 pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin

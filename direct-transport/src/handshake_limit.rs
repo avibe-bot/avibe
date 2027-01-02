@@ -1,7 +1,7 @@
 //! Admission to expensive handshakes, before crypto or an application connection.
 //! Source IPs are in-memory accounting keys only; never emit them in diagnostics.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -127,9 +127,141 @@ impl Drop for HandshakePermit {
     }
 }
 
+/// How long the relay's copy of a first packet is expected after its sender
+/// connected by an address. A first packet waits at most three seconds for its
+/// relay in the pinned client before it is dropped there.
+const COPY_EXPECTED: Duration = Duration::from_secs(3);
+const COPY_KEYS: usize = 64;
+const COPIES_PER_KEY: usize = 8;
+
+type Expected = HashMap<[u8; 32], VecDeque<Instant>>;
+
+/// For each key, the moments at which a handshake by an address finished here
+/// whose relay copy may still arrive.
+///
+/// A device sends its first packet by every way it has. When the copy by the
+/// relay arrives after the device is already connected by an address, it belongs
+/// to a handshake the device has left; started, it would stand until the
+/// deadline in the relay's one budget. So each admitted handshake by an address
+/// adds one expected copy, for three seconds, and each relay arrival of that key
+/// that passed the relay and admission checks takes the oldest one and gets no
+/// answer. This estimates; it cannot tell a copy from a dial. While a copy is
+/// expected that does not arrive, a real dial by the relay and its
+/// retransmissions are taken for it, at most until three seconds after the last
+/// handshake by an address.
+#[derive(Clone, Default)]
+pub struct ExpectedCopies(Arc<Mutex<Expected>>);
+
+impl ExpectedCopies {
+    /// An admitted handshake of this key by an address has finished.
+    pub fn note(&self, key: [u8; 32]) {
+        let mut keys = self.0.lock().expect("expected copies poisoned");
+        Self::note_at(&mut keys, key, Instant::now());
+    }
+
+    /// Whether a relay arrival of this key is taken for an expected copy. That
+    /// copy is then no longer expected.
+    pub fn take(&self, key: &[u8; 32]) -> bool {
+        let mut keys = self.0.lock().expect("expected copies poisoned");
+        Self::take_at(&mut keys, key, Instant::now())
+    }
+
+    fn fresh(at: &Instant, now: Instant) -> bool {
+        now.saturating_duration_since(*at) < COPY_EXPECTED
+    }
+
+    fn note_at(keys: &mut Expected, key: [u8; 32], now: Instant) {
+        keys.retain(|_, moments| {
+            moments.retain(|at| Self::fresh(at, now));
+            !moments.is_empty()
+        });
+        // Full of keys that connected within three seconds: a newcomer is not
+        // remembered, and its relay copy is then treated as any first packet.
+        if keys.len() >= COPY_KEYS && !keys.contains_key(&key) {
+            return;
+        }
+        let moments = keys.entry(key).or_default();
+        if moments.len() == COPIES_PER_KEY {
+            moments.pop_front();
+        }
+        moments.push_back(now);
+    }
+
+    fn take_at(keys: &mut Expected, key: &[u8; 32], now: Instant) -> bool {
+        let Some(moments) = keys.get_mut(key) else {
+            return false;
+        };
+        moments.retain(|at| Self::fresh(at, now));
+        let taken = moments.pop_front().is_some();
+        if moments.is_empty() {
+            keys.remove(key);
+        }
+        taken
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_handshake_by_an_address_expects_one_relay_copy_for_three_seconds() {
+        let mut keys = Expected::new();
+        let start = Instant::now();
+        let after = |millis: u64| start + Duration::from_millis(millis);
+        assert!(!ExpectedCopies::take_at(&mut keys, &[1; 32], start));
+        ExpectedCopies::note_at(&mut keys, [1; 32], start);
+        assert!(!ExpectedCopies::take_at(&mut keys, &[2; 32], start));
+        // One handshake, one copy: the arrival after it is a dial of its own.
+        assert!(ExpectedCopies::take_at(&mut keys, &[1; 32], after(2999)));
+        assert!(!ExpectedCopies::take_at(&mut keys, &[1; 32], after(2999)));
+        assert!(keys.is_empty());
+        // After three seconds no copy is expected any more.
+        ExpectedCopies::note_at(&mut keys, [1; 32], start);
+        assert!(!ExpectedCopies::take_at(&mut keys, &[1; 32], after(3000)));
+        assert!(keys.is_empty());
+        // Each expectation ends by its own three seconds: a later handshake
+        // does not keep an earlier one's copy expected.
+        for millis in [0, 100, 2000] {
+            ExpectedCopies::note_at(&mut keys, [3; 32], after(millis));
+        }
+        assert!(ExpectedCopies::take_at(&mut keys, &[3; 32], after(3050)));
+        assert!(ExpectedCopies::take_at(&mut keys, &[3; 32], after(3050)));
+        assert!(!ExpectedCopies::take_at(&mut keys, &[3; 32], after(3050)));
+        // Never more than eight for one key.
+        for _ in 0..20 {
+            ExpectedCopies::note_at(&mut keys, [4; 32], start);
+        }
+        let taken = (0..20)
+            .filter(|_| ExpectedCopies::take_at(&mut keys, &[4; 32], start))
+            .count();
+        assert_eq!(taken, 8);
+    }
+
+    #[test]
+    fn expected_copies_remember_sixty_four_keys_and_skip_the_next() {
+        let mut keys = Expected::new();
+        let start = Instant::now();
+        let after = |seconds: u64| start + Duration::from_secs(seconds);
+        for byte in 0..64 {
+            ExpectedCopies::note_at(&mut keys, [byte; 32], start);
+        }
+        ExpectedCopies::note_at(&mut keys, [200; 32], after(1));
+        assert!(!ExpectedCopies::take_at(&mut keys, &[200; 32], after(1)));
+        // A key that is remembered is counted on, also when the list is full.
+        ExpectedCopies::note_at(&mut keys, [63; 32], after(1));
+        assert!(ExpectedCopies::take_at(&mut keys, &[63; 32], after(1)));
+        assert!(ExpectedCopies::take_at(&mut keys, &[63; 32], after(1)));
+        // Sixty-three are still expected and the list is still full for a newcomer.
+        ExpectedCopies::note_at(&mut keys, [63; 32], after(2));
+        ExpectedCopies::note_at(&mut keys, [201; 32], after(2));
+        assert_eq!(keys.len(), 64);
+        assert!(!ExpectedCopies::take_at(&mut keys, &[201; 32], after(2)));
+        // Once the others have aged out, without having been taken, the newcomer is remembered.
+        ExpectedCopies::note_at(&mut keys, [200; 32], after(4));
+        assert_eq!(keys.len(), 2);
+        assert!(ExpectedCopies::take_at(&mut keys, &[200; 32], after(4)));
+    }
 
     #[test]
     fn handshake_concurrency_is_bounded_and_recovers_when_a_task_ends() {
