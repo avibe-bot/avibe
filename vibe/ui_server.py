@@ -22340,6 +22340,8 @@ _SHOW_HMR_RESUME_SCRIPT = """
       return fetch(path,{cache:'no-store',credentials:'same-origin',redirect:'manual',signal:stop?stop.signal:undefined})
         .then(function(response){
           if(!response.ok)return {status:response.type==='opaqueredirect'?302:response.status,text:''};
+          // The page that stands in while the runtime starts again: not yet.
+          if(response.headers&&response.headers.get('X-Avibe-Show-Recovery'))return {status:503,text:''};
           return response.text().then(function(text){return {status:200,text:text};});
         })
         .then(done,function(){return done({status:0,text:''});});

@@ -348,6 +348,8 @@ await settle(); await settle(); await settle();
     [
         ("() => { throw new TypeError('no net'); }", 0, 2),
         ("() => ({ ok: false, status: 502 })", 0, 2),
+        # Avibe's own page for a runtime that starts again, which is a 200.
+        ("() => ({ ok: true, headers: new Headers({ 'X-Avibe-Show-Recovery': '1' }), text: async () => '<html>' })", 0, 2),
         # The session has ended: the reader has to stand at the sign-in.
         ("() => ({ ok: false, status: 401 })", 1, 2),
         ("() => ({ ok: false, status: 0, type: 'opaqueredirect' })", 1, 2),
