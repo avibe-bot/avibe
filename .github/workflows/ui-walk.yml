@@ -1,4 +1,4 @@
-name: "UI walk, the quiet line of an open chat"
+name: "UI walk, case p with the pages of master"
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -42,12 +42,12 @@ jobs:
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: 20eec02cc933bc8cb7b80b01d65c69d5cff0e31b
-          path: my-pages
-      - name: The pages of the PR over the wheel's
+          ref: c04d08ce03d35b97518c1017502c7b9b1ff947a7
+          path: master-pages
+      - name: The pages of master over the wheel's
         run: |
           set -euo pipefail
-          cd my-pages/ui && npm ci --no-audit --no-fund && npm run build
+          cd master-pages/ui && npm ci --no-audit --no-fund && npm run build
           D="$(cd /tmp && "$AVIBE_RC9_PYTHON" -c 'import vibe,os;print(os.path.dirname(vibe.__file__))')/ui/dist"
           test -f "$D/index.html"; rm -rf "$D"; cp -R dist "$D"
       - name: Playwright

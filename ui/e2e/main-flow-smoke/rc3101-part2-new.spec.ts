@@ -1531,7 +1531,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
   });
 
   // ==========================================================================
-  // PICTURES p: what an open chat says while the connection is away (for a question, not in the walk)
+  // CASE p (#7811, from 3.3.1rc11): an open chat says that it cannot reach Avibe, and the status says offline
   // ==========================================================================
   test('p: an open chat with the connection away, and the notice of a chat opened meanwhile', async ({ browser }) => {
     test.skip(!ONLY_CASES.includes('p'), 'P2_ONLY excludes p');
@@ -1552,6 +1552,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const base = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
     const cut = (off: boolean) => { down = off; if (off) for (const s of lines) s.destroy(); };
     const chat = `/chat/${ready.seed.ordinary_chat_id}`;
+    let ok = false;
     const seen: { at: string; notice: string | null; status: string | null; typing: boolean; top: number }[] = [];
     const look = async (at: string) => {
       seen.push({ at, ...(await page.evaluate(() => ({
@@ -1583,8 +1584,18 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await page.waitForTimeout(14_000);
       await look('opened while away');
       await shot(page, outDir, 'p3-opened-while-away');
+      const LINE = '连不上 Avibe，正在显示本机保存的内容。';
+      const at = (name: string) => seen.find((one) => one.at === name)!;
+      for (const name of ['connected', 'away 5 s', 'back 12 s', 'back 20 s', 'back 28 s']) expect(at(name).notice, `[P_7811_SILENT] ${name}`).toBeNull();
+      for (const name of ['away 15 s', 'away 45 s', 'opened while away']) expect(at(name).notice, `[P_7811_LINE] ${name}`).toBe(LINE);
+      expect(new Set(seen.filter((one) => one.at !== 'opened while away').map((one) => one.top)).size, `[P_7811_STILL] the messages stay where they are: ${JSON.stringify(seen)}`).toBe(1);
+      if (device === 'desktop') {
+        expect(at('away 45 s').status, '[P_7811_OFFLINE]').toContain('离线');
+        expect(at('back 12 s').status, '[P_7811_OFFLINE]').toContain('运行中');
+      }
+      ok = true;
     } finally {
-      await writeCaseReport(outDir, 'p', { case: 'p', ok: true, seen });
+      await writeCaseReport(outDir, 'p', { case: 'p', ok, seen });
       proxy.close();
       await ctx.close().catch(() => {});
     }
