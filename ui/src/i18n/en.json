@@ -9960,6 +9960,8 @@
       "availableDetail": "Avibe restarts to finish. Your conversations and settings are kept.",
       "availableInstanceDetail": "{{name}} restarts to finish, usually within a minute or two. Running work may be interrupted.",
       "availableAppDetail": "Avibe on this computer restarts to finish. {{name}} is not affected.",
+      "layerAvailableDatabase_one": "{{count}} change since the version you have, already downloaded. Avibe stops for about half a minute, and running work may be interrupted.",
+      "layerAvailableDatabase_other": "{{count}} changes since the version you have, already downloaded. Avibe stops for about half a minute, and running work may be interrupted.",
       "layerAvailableDetail_one": "{{count}} change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted.",
       "layerAvailableDetail_other": "{{count}} changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted.",
       "layerTouches": "{{detail}} It changes {{what}}. The database is backed up first.",
@@ -10074,7 +10076,8 @@
     },
     "layerTouch": {
       "vault": "the Vault",
-      "signIn": "sign-in"
+      "signIn": "sign-in",
+      "database": "the database"
     },
     "setting": {
       "prereleases": "Get pre-release updates",

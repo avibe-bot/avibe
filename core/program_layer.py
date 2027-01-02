@@ -45,8 +45,9 @@ BASE_URL = "https://dl.avibe.bot/program"
 #: Another place to read the channel from, for a check that has to answer in its stead. What is
 #: accepted is decided by signatures alone, so a wrong place can only withhold.
 BASE_URL_ENV = "AVIBE_PROGRAM_LAYER_URL"
-#: What a layer can touch that a person has to agree to: it never installs itself.
-TOUCHES = ("vault", "sign-in")
+#: What a layer can touch that a person has to agree to: it never installs itself. The signer reads
+#: this line of the released app, and offers it no layer of a kind it does not know.
+TOUCHES = ("vault", "sign-in", "database")
 SEALED = "sealed"
 
 _USER_AGENT = "avibe-program-layer"
