@@ -283,12 +283,14 @@ export function clipOnePasswordApprovalTitle(title: string): string {
 
 type MemberFieldWithOrigin = {
   name?: string;
-  onepassword?: { title?: unknown; vault_title?: unknown } | null;
+  onepassword?: { title?: unknown; vault_title?: unknown; vault_display_title?: unknown } | null;
 };
 
 /**
- * Extract untrusted 1Password entry title and vault title from an approval/request card's
- * `grant_options[].member_fields[]` entry matching `name`. Absent on local secrets.
+ * Extract untrusted 1Password entry title and vault display label from an approval/request card's
+ * `grant_options[].member_fields[]` entry matching `name`. Prefers backend-disambiguated
+ * `vault_display_title` (e.g. `Avibe · 2`) when present, falling back to `vault_title`.
+ * Absent on local secrets.
  */
 export function onePasswordMemberOrigin(
   grantOptions: ReadonlyArray<{ member_fields?: ReadonlyArray<MemberFieldWithOrigin> }> | undefined,
@@ -298,14 +300,14 @@ export function onePasswordMemberOrigin(
   for (const opt of grantOptions) {
     const match = opt.member_fields?.find((member) => member.name === name);
     const op = match?.onepassword;
-    if (
-      op &&
-      typeof op.title === 'string' &&
-      op.title.trim() !== '' &&
-      typeof op.vault_title === 'string' &&
-      op.vault_title.trim() !== ''
-    ) {
-      return { title: op.title, vaultTitle: op.vault_title };
+    const vaultTitle =
+      typeof op?.vault_display_title === 'string' && op.vault_display_title.trim() !== ''
+        ? op.vault_display_title
+        : typeof op?.vault_title === 'string' && op.vault_title.trim() !== ''
+          ? op.vault_title
+          : '';
+    if (op && typeof op.title === 'string' && op.title.trim() !== '' && vaultTitle !== '') {
+      return { title: op.title, vaultTitle };
     }
   }
   return null;

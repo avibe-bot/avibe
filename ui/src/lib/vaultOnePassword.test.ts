@@ -177,16 +177,21 @@ describe('vaultOnePassword helpers', () => {
     expect(clipOnePasswordApprovalTitle(long).endsWith('…')).toBe(true);
   });
 
-  it('extracts untrusted 1Password origin metadata from approval grant_options member_fields', () => {
+  it('extracts untrusted 1Password origin metadata from approval grant_options member_fields, preferring vault_display_title', () => {
     const options = [
       {
         member_fields: [
           { name: 'LOCAL_KEY' },
           { name: 'TAOBAO_COM', onepassword: { title: '淘宝', vault_title: 'Avibe' } },
+          {
+            name: 'TAOBAO_SECOND',
+            onepassword: { title: '淘宝', vault_title: 'Avibe', vault_display_title: 'Avibe · 2' },
+          },
         ],
       },
     ];
     expect(onePasswordMemberOrigin(options, 'TAOBAO_COM')).toEqual({ title: '淘宝', vaultTitle: 'Avibe' });
+    expect(onePasswordMemberOrigin(options, 'TAOBAO_SECOND')).toEqual({ title: '淘宝', vaultTitle: 'Avibe · 2' });
     expect(onePasswordMemberOrigin(options, 'LOCAL_KEY')).toBeNull();
     expect(onePasswordMemberOrigin(options, 'MISSING')).toBeNull();
   });

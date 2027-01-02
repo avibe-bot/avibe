@@ -401,6 +401,44 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
     expect(within(avibeGroup).queryByRole('button', { name: 'workbench.inbox.loadMore' })).toBeNull();
   });
 
+  it('shows list_too_large only inside the too_large vault group while sibling groups stay active and undimmed', async () => {
+    const perVaultTooLarge: VaultSourceSummary[] = [
+      {
+        source_id: SOURCE_A,
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [
+          { id: 'va1', title: 'Avibe', state: 'active', content_version: 1, active_items: 1 },
+          { id: 'va2', title: 'Huge', state: 'too_large', content_version: null, active_items: 0 },
+        ],
+      },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: perVaultTooLarge });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: perVaultTooLarge,
+    });
+
+    renderPage();
+
+    const avibeGroup = await screen.findByRole('region', { name: '1Password · Avibe' });
+    const hugeGroup = screen.getByRole('region', { name: '1Password · Huge' });
+
+    // Too-large group keeps its header, shows the ruled sentence, has no count badge and no action button.
+    expect(within(hugeGroup).getByText('vaults.onepassword.errors.list_too_large')).toBeTruthy();
+    expect(within(hugeGroup).queryByText('0')).toBeNull();
+    expect(within(hugeGroup).queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
+
+    // Sibling active group stays normal and undimmed, with no account-level error banner above it.
+    expect(within(avibeGroup).getByText('GITHUB_WORK')).toBeTruthy();
+    const activeRow = within(avibeGroup).getByRole('listitem');
+    expect(activeRow.className).not.toContain('opacity-60');
+    expect(screen.queryByText('vaults.onepassword.noticeFailed')).toBeNull();
+    expect(screen.getAllByText('vaults.onepassword.errors.list_too_large')).toHaveLength(1);
+  });
+
   it('never lets a 1Password entry titled "github" hide own GITHUB_TOKEN and GITHUB_DEPLOY_KEY in search, keeping own list above groups (86269)', async () => {
     const githubToken: VaultSecret = {
       ...LOCAL_SECRET,
