@@ -3692,7 +3692,7 @@ class ConsolidatedMessageDispatcher:
             )
         )
         for candidate in native_output_candidates:
-            candidate_message = agent_message_exists(target_context, candidate)
+            candidate_message = await asyncio.to_thread(agent_message_exists, target_context, candidate)
             if not candidate_message:
                 continue
             candidate_metadata = (
@@ -3716,8 +3716,8 @@ class ConsolidatedMessageDispatcher:
         if accepted_message is None and existing_row_id and canonical_type == "result":
             # A committed row's own display write is its receipt (a Turn rerun after a
             # restart ends with the final its dead process may have delivered).
-            accepted_message = delivered_committed_row(
-                target_context, existing_row_id, outward=not suppresses_outward_delivery
+            accepted_message = await asyncio.to_thread(
+                delivered_committed_row, target_context, existing_row_id, outward=not suppresses_outward_delivery
             )
         if accepted_message:
             logger.info("Skipping duplicate agent output %s", native_output_id or existing_row_id)
@@ -4424,7 +4424,7 @@ class ConsolidatedMessageDispatcher:
 
                 if settlement_waits_for_persistence:
                     accepted_message = persisted_output or (
-                        agent_message_exists(target_context, native_output_id)
+                        await asyncio.to_thread(agent_message_exists, target_context, native_output_id)
                         if native_output_id
                         else None
                     )

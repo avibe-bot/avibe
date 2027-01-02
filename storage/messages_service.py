@@ -1016,18 +1016,14 @@ def search_messages(
     allow_fts_index = set(type_list).issubset(types_with("searchable"))
 
     try:
-        from storage.session_archive import pointers
-        db = conn.connection.driver_connection
-        if live := pointers(db):
-            # Apply access before opening a generation or reporting its ID.
-            owners = set(conn.execute(select(eligible.c.id)).scalars()).intersection(live)
-            with archive_reads.projection(conn, owners, pattern=None if _mask else like_pattern,
-                                          kinds={'messages', 'agent_events'}):
+        with archive_reads.eligible(conn, select(eligible.c.id), pattern=None if _mask else like_pattern,
+                                    kinds={'messages', 'agent_events'}) as projected:
+            if projected:
                 with context_visibility.scope(conn) as projected_mask:
                     _mask = projected_mask
                     rows = load_rows(False)
-        else:
-            rows = load_rows(allow_fts_index)
+            else:
+                rows = load_rows(allow_fts_index)
     except DatabaseError as exc:
         if not index_attempt:
             raise
@@ -1576,18 +1572,26 @@ def native_message_exists(
     native_message_id: str,
 ) -> bool:
     """True when a conversation-scoped native message has been recorded."""
-    return (
-        get_native_message(
-            conn,
-            platform=platform,
-            scope_id=scope_id,
-            native_message_id=native_message_id,
-        )
-        is not None
-    )
+    with archive_reads.snapshot(conn) as db:
+        return _native_row(conn, db, platform, scope_id, native_message_id) is not None
 
 
-@archive_reads.by_scope
+def _native_row(conn, db, platform, scope_id, native_message_id):
+    from storage.session_archive import native_key
+
+    platform = str(platform or '').strip()
+    native_message_id = str(native_message_id or '').strip()
+    if not platform or not native_message_id:
+        return None
+    row = conn.execute(select(messages).where(
+        messages.c.platform == platform, messages.c.scope_id == scope_id,
+        messages.c.native_message_id == native_message_id,
+    ).limit(1)).mappings().first()
+    if row is None:
+        row = archive_reads.native_row(db, 'msg_native', native_key(platform, scope_id, native_message_id))
+    return row if row and row['type'] != 'topic_removed' else None
+
+
 def get_native_message(
     conn: Connection,
     *,
@@ -1599,28 +1603,14 @@ def get_native_message(
 ) -> Optional[dict[str, Any]]:
     """Load one accepted Message by its conversation-scoped native identity."""
 
-    platform = str(platform or "").strip()
-    native_message_id = str(native_message_id or "").strip()
-    if not platform or not native_message_id:
-        return None
-    scope_predicate = (
-        messages.c.scope_id == scope_id
-        if scope_id is not None
-        else messages.c.scope_id.is_(None)
-    )
-    row = conn.execute(
-        select(messages)
-        .where(messages.c.platform == platform)
-        .where(scope_predicate)
-        .where(messages.c.native_message_id == native_message_id, messages.c.type != 'topic_removed')
-        .limit(1)
-    ).mappings().first()
-    if row is None:
-        return None
-    payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
-    room_numbers.attach(conn, [payload])
-    message_quotes.project(conn, [payload], authorization_context)
-    return assistant_history.present_message_authors(conn, [payload])[0]
+    with archive_reads.snapshot(conn) as db:
+        row = _native_row(conn, db, platform, scope_id, native_message_id)
+        if row is None:
+            return None
+        payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
+        room_numbers.attach(conn, [payload])
+        message_quotes.project(conn, [payload], authorization_context)
+        return assistant_history.present_message_authors(conn, [payload])[0]
 
 
 def reset_read_on_promotion(previous_type: str, message_type: str, session_id: str | None) -> bool:
@@ -3098,7 +3088,6 @@ def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True, rev
     return sentences
 
 
-@archive_reads.inbox
 def list_inbox_sessions(
     conn: Connection,
     *,
@@ -3386,6 +3375,14 @@ def list_inbox_sessions(
     )
 
     query = with_last_message(query, page.session_id, page.last_activity_at, platform=platform)
+    # Reuse Stage 1 itself: scope, visibility, category, hidden and explicit
+    # targets must all be enforced before opening a generation or naming it.
+    owners = candidates_stmt.with_only_columns(agent_sessions.c.id)
+    with archive_reads.eligible(conn, owners, kinds={'messages', 'message_deliveries', 'agent_runs', 'agent_events'}):
+        return _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence)
+
+
+def _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence):
     rows = conn.execute(query).mappings().all()
     has_more = len(rows) > effective_limit
     sessions: list[dict[str, Any]] = []

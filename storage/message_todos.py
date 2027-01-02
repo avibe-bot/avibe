@@ -210,16 +210,16 @@ def _by_emoji(conn, row, source):
 
 def _rows(conn, marks, context=None):
     marks = list(marks)
-    targets = {(r.session_id, r.message_id) for r in marks}
-    if not targets:
+    if not marks:
         return
+    chats = _rooms(conn, {r.session_id for r in marks}, context, todo=True)
+    targets = {(r.session_id, r.message_id) for r in marks if r.session_id in chats}
     with quotes._sources(conn, targets, gone=True) as sources:
-        yield from _render_rows(conn, marks, context, targets, sources)
+        yield from _render_rows(conn, marks, context, chats, sources)
 
 
-def _render_rows(conn, marks, context, targets, sources):
+def _render_rows(conn, marks, context, chats, sources):
     decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
-    chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:
         chat, source = chats.get(r.session_id), sources.get((r.session_id, r.message_id))
         if not chat or not source or (body := json.loads(source['content_json'] or '{}')).get('withdrawn'):
@@ -309,8 +309,11 @@ def listed(conn, context) -> dict:
 def keeps(conn, context) -> dict:
     from storage.archive_reads import projection
 
+    def readable(owners):
+        return _rooms(conn, owners, context, todo=False)
+
     ids = [mid for mid, in conn.exec_driver_sql('SELECT message_id FROM message_keeps WHERE person=?', (reactions.person(context),))]
-    with projection(conn, ids=ids, kinds={'messages', 'agent_events'}):
+    with projection(conn, ids=ids, kinds={'messages', 'agent_events', 'message_revisions'}, readable=readable):
         return _keeps(conn, context)
 
 

@@ -89,6 +89,13 @@ def collect(db):
         db.execute('COMMIT')
         if not pending:
             return
+        # An older WAL snapshot may still authorize a pointer even before
+        # opening cold (including a caller-owned transaction). PASSIVE cannot
+        # checkpoint through the FULL barrier past such a reader. Defer rather
+        # than wait. In rollback mode the commit itself excluded old readers.
+        busy, frames, copied = db.execute('PRAGMA main.wal_checkpoint(PASSIVE)').fetchone()
+        if busy or copied != frames:
+            return
         done = []
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)) as cold, cold:
             cold.execute('PRAGMA trusted_schema=OFF')
@@ -100,7 +107,7 @@ def collect(db):
                 if row is not None:
                     if row != (generation, digest):
                         continue
-                    for table in ('archived_message_loc', 'archived_chunks', 'archived_sessions'):
+                    for table in ('archived_key_loc', 'archived_message_loc', 'archived_chunks', 'archived_sessions'):
                         cold.execute(f'DELETE FROM {table} WHERE session_id=?', (sid,))
                 done.append((key, receipt))
         db.execute('BEGIN IMMEDIATE')

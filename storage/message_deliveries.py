@@ -447,53 +447,37 @@ def get_delivery_by_native_identity(
     )
     if canonical_key is None:
         return None
-    from storage.archive_reads import projection
-    from storage.session_archive import pointers
+    from storage.archive_reads import native_row, projection, snapshot
 
-    delivery = get_delivery_by_dedupe(conn, canonical_key)
-    if delivery is not None:
-        return delivery
     if normalize_legacy and session_id:
         rehydrate(conn, session_id)
-    db = conn.connection.driver_connection
-    if live := pointers(db):
-        owners = {sid for sid, in db.execute('SELECT id FROM agent_sessions WHERE scope_id IS ?', (scope_id,)) if sid in live}
-        if session_id in live:
-            owners.add(session_id)
-        with projection(conn, owners, kinds={'messages', 'message_deliveries'}):
-            found = _native_delivery(conn, canonical_key, scope_id, session_id, platform, native_message_id, False)
-        if not found or not normalize_legacy:
-            return found
-        rehydrate(conn, found['session_id'])
-    return _native_delivery(conn, canonical_key, scope_id, session_id, platform, native_message_id, normalize_legacy)
+    with snapshot(conn) as db:
+        def lookup(key):
+            return get_delivery_by_dedupe(conn, key) or native_row(db, 'delivery_dedupe', key, target=session_id)
 
+        delivery = lookup(canonical_key)
+        if delivery is not None or scope_id is None:
+            return delivery
+        legacy_key = native_dedupe_key(platform, native_message_id)
+        if legacy_key is None or legacy_key == canonical_key:
+            return None
+        delivery = lookup(legacy_key)
+        if delivery is None or (session_id is not None and delivery['session_id'] != session_id):
+            return None
+        delivery_scope = _json_object(delivery.get('snapshot_json')).get('scope_id')
+        if delivery_scope is None and delivery.get('message_id'):
+            with projection(conn, [delivery['session_id']], ids=[delivery['message_id']], kinds={'messages'}):
+                delivery_scope = conn.execute(
+                    select(messages.c.scope_id).where(messages.c.id == delivery['message_id']).limit(1)
+                ).scalar_one_or_none()
+        if delivery_scope != scope_id:
+            return None
+        if not normalize_legacy:
+            return delivery
 
-def _native_delivery(conn, canonical_key, scope_id, session_id, platform, native_message_id, normalize_legacy):
-    delivery = get_delivery_by_dedupe(conn, canonical_key)
-    if delivery is not None or scope_id is None:
-        return delivery
-
-    legacy_key = native_dedupe_key(platform, native_message_id)
-    if legacy_key is None or legacy_key == canonical_key:
-        return None
-    delivery = get_delivery_by_dedupe(conn, legacy_key)
-    if delivery is None:
-        return None
-    if session_id is not None and delivery["session_id"] != session_id:
-        return None
-
-    delivery_scope = _json_object(delivery.get("snapshot_json")).get("scope_id")
-    if delivery_scope is None and delivery.get("message_id"):
-        delivery_scope = conn.execute(
-            select(messages.c.scope_id)
-            .where(messages.c.id == delivery["message_id"])
-            .limit(1)
-        ).scalar_one_or_none()
-    if delivery_scope != scope_id:
-        return None
-    if not normalize_legacy:
-        return delivery
-
+    # Mutations must outlive the read savepoint.
+    if delivery['session_id'] != session_id:
+        rehydrate(conn, delivery['session_id'])
     result = conn.execute(
         update(message_deliveries)
         .where(message_deliveries.c.id == delivery["id"])

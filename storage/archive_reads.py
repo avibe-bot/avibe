@@ -48,39 +48,131 @@ def _owners(cold, ids, live):
 
 
 @contextmanager
-def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None):
-    """Pin pointer, rows, and visibility. Roll back TEMP DDL before pool reuse.
-
-    Only readers enter this scope. Nested readers share the same connection;
-    searches can additionally resolve a quoted message outside the hit frames.
-    """
+def snapshot(conn):
+    """Pin hot probes, access checks and projection together, never a subsequent write."""
     # Query builders also accept statement-only executors. Leave them and
     # pre-cut hot-only reads in their original transaction mode.
     if not isinstance(conn, Connection) or not archive.participates(conn.connection.driver_connection):
-        yield
+        yield None
         return
     db = conn.connection.driver_connection
     owner = not db.in_transaction
     if owner:
         db.execute('BEGIN')
     try:
-        active = conn.info.get('archive_projection')
-        if active is not None and (sessions is None or set(sessions) <= active):
+        yield db
+    finally:
+        if owner and db.in_transaction:
+            db.execute('ROLLBACK')
+
+
+def native_row(db, namespace, key, *, target=None):
+    """A hit is a hint, not a receipt. Never project a whole scope for dedup.
+
+    This is a cross-chat probe after a hot miss. Loss of the sibling must
+    not disable unrelated hot admissions. A known cold target, or a live
+    pointer matching the probe, instead requires successful verification.
+    """
+    if db is None or not db.execute("SELECT 1 FROM main.state_meta WHERE key GLOB 'archive.live:*' LIMIT 1").fetchone():
+        return None
+    kind = {'msg_native': 'messages', 'delivery_dedupe': 'message_deliveries'}[namespace]
+    required = archive.pointers(db, [target])
+    try:
+        with archive.reader(archive.archive_path(registry(db))) as cold:
+            hits = cold.execute('SELECT session_id,kind,chunk_idx FROM archived_key_loc WHERE namespace=? AND key=?',
+                                (namespace, key))
+            for sid, table, index in hits:
+                pointer = archive.pointers(db, [sid]).get(sid)
+                if pointer is None:
+                    continue
+                with affected([sid]):
+                    archive._require(table == kind)
+                    def select(k, i, *_):
+                        return k == kind and i == index
+
+                    matches = [row for _, rows, _ in archive.chunks(cold, sid, pointer, select_chunk=select)
+                               for row in rows if archive.lookup_key(kind, row) == (namespace, key)]
+                    archive._require(len(matches) == 1)
+                    row = matches[0]
+                    if not db.execute(f'SELECT 1 FROM main.{kind} WHERE id=?', (row['id'],)).fetchone():
+                        return row
+    except archive.ArchiveUnavailable as exc:
+        if exc.session_id:
+            raise
+        if required:
+            raise archive.ArchiveUnavailable(sessions=required) from exc
+    return None
+
+
+class _Projection(Rows):
+    """Extend the parent's TEMP tables inside a savepoint, without replacing views.
+
+    SQLite rolls the added rows and tables back on exit. Keep the corresponding
+    Python metadata local too. A pruned search covers frames, not whole kinds.
+    """
+    def __init__(self, db, parent):
+        super().__init__(db)
+        self.complete = set()
+        self.partial = set()
+        if parent is not None:
+            self.prefix = parent.prefix
+            self.columns.update(parent.columns)
+            self.keys.update(parent.keys)
+            self.views.update(parent.views)
+            self.complete.update(parent.complete)
+            self.partial.update(parent.partial)
+
+    def extend(self, cold, live, kinds, pattern):
+        selected = hits = None
+        if pattern:
+            from storage.message_search_words import matching_frames
+            selected = matching_frames(self.db, cold, pattern, escaped=True)
+            if selected is not None:
+                hits = {sid for sid, _ in selected}
+
+        def include(sid, kind, idx, low, high):
+            if kind not in kinds or (sid, kind) in self.complete or (sid, kind, idx) in self.partial:
+                return False
+            if selected is not None:
+                if sid not in hits or (kind == 'messages' and (sid, idx) not in selected):
+                    return False
+                self.partial.add((sid, kind, idx))
+            return True
+
+        self.load(cold, live, select=include)
+        if selected is None:
+            self.complete.update((sid, kind) for sid in live for kind in kinds)
+        for kind in self.columns:
+            if kind not in self.views:
+                self.db.execute(f'CREATE TEMP VIEW {kind} AS SELECT * FROM {self.union(kind)}')
+
+
+@contextmanager
+def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None, readable=None):
+    """Pin pointer, rows, and visibility. Roll back TEMP DDL before pool reuse."""
+    with snapshot(conn) as db:
+        if db is None:
             yield
             return
+        active = conn.info.get('archive_projection')
         if ids is not None:
             ids = set(_locations(db, ids))
             if not ids:
                 yield
                 return
         live = archive.pointers(db, sessions)
+        if live and readable is not None:
+            allowed = readable(set(live))
+            live = {sid: p for sid, p in live.items() if sid in allowed}
+        if active is not None and sessions is not None:
+            live = {sid: p for sid, p in live.items() if any((sid, k) not in active.complete for k in kinds)}
         if not live:
             yield
             return
         query_only = db.execute('PRAGMA query_only').fetchone()[0]
         db.execute('SAVEPOINT archive_read')
         try:
-            rows = Rows(db)
+            rows = _Projection(db, active)
             with affected(live), archive.reader(archive.archive_path(registry(db))) as cold:
                 if ids is not None and sessions is None:
                     owners = _owners(cold, ids, live)
@@ -88,34 +180,14 @@ def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None):
                 if query_only:
                     db.execute('PRAGMA query_only=OFF')
                 try:
-                    selected = hits = None
-                    if pattern:
-                        from storage.message_search_words import matching_frames
-                        selected = matching_frames(db, cold, pattern, escaped=True)
-                        if selected is not None:
-                            hits = {sid for sid, _ in selected}
-
-                    def include(sid, kind, idx, low, high):
-                        # Prune frames, not generations: chunks still verifies
-                        # each authoritative manifest and locator cardinality.
-                        if hits is not None and sid not in hits:
-                            return False
-                        if kind == 'messages' and selected is not None:
-                            return (sid, idx) in selected
-                        return kind in kinds
-
-                    rows.load(cold, live, select=include)
-                    for kind in rows.columns:
-                        if active is not None:
-                            db.execute(f'DROP VIEW IF EXISTS temp.{kind}')
-                        db.execute(f'CREATE TEMP VIEW {kind} AS SELECT * FROM {rows.union(kind)}')
+                    rows.extend(cold, live, kinds, pattern)
                 finally:
                     if query_only:
                         db.execute('PRAGMA query_only=ON')
-            conn.info['archive_projection'] = set(live)
+            conn.info['archive_projection'] = rows
             previous = getattr(db, 'archive_inputs', {})
             if hasattr(db, '__dict__'):
-                db.archive_inputs = {kind: 'temp.' + name for kind, name in rows.views.items()}
+                db.archive_inputs = {**previous, **{kind: 'temp.' + name for kind, name in rows.views.items()}}
             if active is None:
                 event.listen(conn, 'before_cursor_execute', _unhint, retval=True)
             try:
@@ -132,9 +204,6 @@ def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None):
             if db.in_transaction:
                 db.execute('ROLLBACK TO archive_read')
                 db.execute('RELEASE archive_read')
-    finally:
-        if owner and db.in_transaction:
-            db.execute('ROLLBACK')
 
 
 def session(read):
@@ -155,23 +224,26 @@ def by_id(read):
     return wrapped
 
 
-def inbox(read):
-    @wraps(read)
-    def wrapped(conn, **kwargs):
-        sid = kwargs.get('only_session')
-        with projection(conn, [sid] if sid else None, kinds={'messages', 'message_deliveries', 'agent_runs', 'agent_events'}):
-            return read(conn, **kwargs)
-    return wrapped
+@contextmanager
+def eligible(conn, statement, *, kinds, pattern=None):
+    """Only an owner selected by the caller's own access predicates can raise."""
+    with snapshot(conn) as db:
+        if db is None or not (live := archive.pointers(db)):
+            yield False
+            return
+        owners = set(conn.execute(statement).scalars()).intersection(live)
+        with projection(conn, owners, kinds=kinds, pattern=pattern):
+            yield bool(owners)
 
 
 def by_scope(read):
     @wraps(read)
     def wrapped(conn, *args, **kwargs):
         scope = args[0] if args else kwargs.get('scope_id')
-        db = conn.connection.driver_connection
-        if not archive.pointers(db):
-            return read(conn, *args, **kwargs)
-        sessions = [sid for sid, in db.execute('SELECT id FROM agent_sessions WHERE scope_id IS ?', (scope,))]
-        with projection(conn, sessions, kinds={'messages', 'message_deliveries', 'agent_events'}):
-            return read(conn, *args, **kwargs)
+        with snapshot(conn) as db:
+            if db is None or not archive.pointers(db):
+                return read(conn, *args, **kwargs)
+            sessions = [sid for sid, in db.execute('SELECT id FROM agent_sessions WHERE scope_id IS ?', (scope,))]
+            with projection(conn, sessions, kinds={'messages', 'message_deliveries', 'agent_events'}):
+                return read(conn, *args, **kwargs)
     return wrapped

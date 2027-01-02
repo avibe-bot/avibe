@@ -48,6 +48,12 @@ def freeze(path, sid=SID, kinds=('messages',)):
                     store.execute('INSERT INTO archived_chunks VALUES (?,?,?,?,?,?,?,?,?,?)', (sid, *meta, zlib.compress(raw)))
                     if kind == 'messages':
                         store.execute('INSERT INTO archived_message_loc VALUES (?,?,?)', (values['id'], sid, idx))
+                        if values['native_message_id'] is not None:
+                            key = json.dumps([values['platform'], values['scope_id'], values['native_message_id']], separators=(',', ':'))
+                            store.execute("INSERT INTO archived_key_loc VALUES ('msg_native',?,?,?,?)", (key, sid, kind, idx))
+                    if kind == 'message_deliveries' and values['dedupe_key'] is not None:
+                        store.execute("INSERT INTO archived_key_loc VALUES ('delivery_dedupe',?,?,?,?)",
+                                      (values['dedupe_key'], sid, kind, idx))
             bundle = sha256(json.dumps([1, sid, 'first', manifest], separators=(',', ':')).encode()).hexdigest()
             store.execute('INSERT INTO archived_sessions VALUES (?,?,?,1,?)', (sid, 'first', AT, bundle))
         words = db.execute('SELECT id,content_text FROM messages WHERE session_id=? AND content_text!=\'\'', (sid,)).fetchall()
@@ -130,7 +136,7 @@ def test_query_prunes_by_verified_range_and_hot_words(history, monkeypatch, tabl
 def test_raw_archive_and_recall_helpers_are_not_query_sources(history):
     freeze(history)
     assert _rows(f"SELECT id FROM messages WHERE session_id='{SID}' ORDER BY id", history) == [{'id': 'a'}, {'id': 'z'}]
-    for source in ('archive.archived_chunks', 'archived_sessions', 'archived_message_loc', 'state_meta',
+    for source in ('archive.archived_chunks', 'archived_sessions', 'archived_message_loc', 'archived_key_loc', 'state_meta',
                    'message_search_words', 'temp.sqlite_master'):
         with pytest.raises(ReadOnlyQueryError):
             _rows(f'SELECT * FROM {source}', history)
@@ -185,8 +191,143 @@ def test_rehydration_is_one_writer_transaction_and_preserves_original_order(hist
             with engine.connect() as conn:
                 assert not conn.exec_driver_sql('SELECT 1 FROM messages WHERE session_id=?', (SID,)).first()
     with closing(sqlite3.connect(cold)) as db:
-        for table in ('archived_sessions', 'archived_chunks', 'archived_message_loc'):
+        for table in ('archived_sessions', 'archived_chunks', 'archived_message_loc', 'archived_key_loc'):
             assert not db.execute(f'SELECT 1 FROM {table}').fetchone()
+    engine.dispose()
+
+
+@pytest.mark.parametrize('reader', ['service', 'query'])
+def test_reader_pinned_before_restore_keeps_its_generation_until_release(history, monkeypatch, reader):
+    from storage import archive_query, archive_writes
+
+    cold = freeze(history)
+    engine = create_sqlite_engine(history)
+
+    def restore():
+        with engine.begin() as writer:
+            messages_service.append(writer, session_id=SID, scope_id=None, platform='avibe', author='user', text='New')
+
+    if reader == 'service':
+        with engine.connect() as conn:
+            conn.exec_driver_sql('BEGIN')
+            assert session_archive.pointers(conn.connection.driver_connection, [SID])
+            restore()
+            assert [m['id'] for m in messages_service.list_session_messages(conn, session_id=SID)['messages']] == ['z', 'a']
+    else:
+        prepare = archive_query.prepare
+
+        def interleave(db, sql):
+            plan = prepare(db, sql)
+            restore()
+            return plan
+
+        monkeypatch.setattr(archive_query, 'prepare', interleave)
+        assert _rows(f"SELECT id FROM messages WHERE session_id='{SID}' ORDER BY id", history) == [{'id': 'a'}, {'id': 'z'}]
+    with engine.connect() as conn, session_archive.pair_lock(history):
+        db = conn.connection.driver_connection
+        assert db.execute("SELECT 1 FROM state_meta WHERE key='archive.gc:first'").fetchone()
+        archive_writes.collect(db)
+        assert not db.execute("SELECT 1 FROM state_meta WHERE key='archive.gc:first'").fetchone()
+    with closing(sqlite3.connect(cold)) as db:
+        assert not db.execute('SELECT 1 FROM archived_sessions').fetchone()
+    engine.dispose()
+
+
+def test_excluded_inbox_owners_cannot_break_or_identify_themselves_to_reader(history):
+    with closing(sqlite3.connect(history)) as db, db:
+        _message(db, 'reply', 'active', 'agent', 'result', 'Current', AT)
+    freeze(history).unlink()
+    engine = create_sqlite_engine(history)
+    with engine.connect() as conn:
+        for restrictions, expected in [({'hidden_session_ids': [SID]}, ['active']), ({'scope_ids': []}, []),
+                                       ({'category': 'bot'}, []), ({'only_session': SID, 'hidden_session_ids': [SID]}, []),
+                                       ({'only_session': 'active'}, ['active'])]:
+            data = messages_service.list_inbox_sessions(conn, **restrictions)
+            assert [s['session_id'] for s in data['sessions']] == expected
+        with pytest.raises(session_archive.ArchiveUnavailable) as exc:
+            messages_service.list_inbox_sessions(conn)
+        assert exc.value.affected_session_ids == [SID]
+    engine.dispose()
+
+
+def test_nested_projection_covers_kinds_and_partial_frames_only_in_its_scope(history):
+    from storage import archive_reads
+
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute('''INSERT INTO message_revisions(message_id,revision,author_session_id,author_agent_id,at,display_json)
+            VALUES('a',1,?,'agent',?,'{}')''', (SID, AT))
+    freeze(history, kinds=('messages', 'message_revisions'))
+    engine = create_sqlite_engine(history, read_only=True)
+    with engine.connect() as conn, archive_reads.projection(conn, [SID], kinds={'messages'}, pattern='%needle%'):
+        def counts():
+            return conn.exec_driver_sql('SELECT (SELECT COUNT(*) FROM messages WHERE session_id=?), '
+                                        '(SELECT COUNT(*) FROM message_revisions)', (SID,)).one()
+
+        assert counts() == (1, 0)
+        with archive_reads.projection(conn, [SID], kinds={'messages', 'message_revisions'}):
+            assert counts() == (2, 1)
+        assert counts() == (1, 0)
+    engine.dispose()
+
+
+def test_native_lookup_decodes_only_the_proven_frame(history, monkeypatch):
+    from storage import message_deliveries
+
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute('UPDATE messages SET native_message_id=id')
+    cold = freeze(history)
+    with closing(sqlite3.connect(cold)) as db:
+        plan = db.execute('EXPLAIN QUERY PLAN SELECT session_id,kind,chunk_idx FROM archived_key_loc '
+                          'WHERE namespace=? AND key=?', ('msg_native', 'new')).fetchone()[3]
+        assert 'SEARCH archived_key_loc USING PRIMARY KEY (namespace=? AND key=?)' in plan
+    decoded = []
+    unpack = session_archive._unpack
+
+    def track(*args):
+        decoded.append((args[5], args[6]))
+        return unpack(*args)
+
+    monkeypatch.setattr(session_archive, '_unpack', track)
+    engine = create_sqlite_engine(history)
+    with engine.begin() as conn:
+        def seen(mid):
+            return messages_service.native_message_exists(conn, platform='avibe', scope_id=None, native_message_id=mid)
+
+        assert seen('now') and not seen('new')
+        assert not message_deliveries.get_delivery_by_native_identity(conn, platform='avibe', scope_id=None, native_message_id='new')
+        assert not decoded
+        assert seen('a') and decoded == [('messages', 1)]
+        with closing(sqlite3.connect(cold)) as db, db:
+            db.execute('UPDATE archived_chunks SET data=zeroblob(12) WHERE chunk_idx=0')
+        assert seen('a') and not seen('new')
+        with pytest.raises(session_archive.ArchiveUnavailable):
+            seen('z')
+        cold.unlink()
+        assert seen('now') and not seen('new')
+        assert not message_deliveries.get_delivery_by_native_identity(conn, platform='avibe', scope_id=None,
+                                                                    native_message_id='new', session_id='active', normalize_legacy=True)
+        with pytest.raises(session_archive.ArchiveUnavailable):
+            message_deliveries.get_delivery_by_native_identity(conn, platform='avibe', scope_id=None,
+                                                              native_message_id='new', session_id=SID, normalize_legacy=True)
+        assert not cold.exists()
+    engine.dispose()
+
+
+@pytest.mark.parametrize('change', ["DELETE FROM archived_key_loc", "UPDATE archived_key_loc SET chunk_idx=1",
+                                    "UPDATE archived_key_loc SET key='stale'"])
+def test_native_locator_must_match_frames_before_restore_or_replay(history, change):
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("UPDATE messages SET native_message_id='event' WHERE id='z'")
+    cold = freeze(history)
+    with closing(sqlite3.connect(cold)) as db, db:
+        db.execute(change)
+    with pytest.raises(session_archive.ArchiveUnavailable):
+        session_archive.verify_pair(history, cold, deep=True)
+    engine = create_sqlite_engine(history)
+    with engine.begin() as conn:
+        with pytest.raises(session_archive.ArchiveUnavailable):
+            messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='user', text='new')
+        assert session_archive.pointers(conn.connection.driver_connection, [SID])
     engine.dispose()
 
 
@@ -256,6 +397,9 @@ def test_saved_draft_keeps_the_selected_words_of_a_cold_revision(history):
         conn.exec_driver_sql('UPDATE agent_sessions SET composer_draft_updated_at=? WHERE id=?', (AT, SID))
         conn.exec_driver_sql("UPDATE messages SET content_json=? WHERE id='a'", (json.dumps({'revision': 1}),))
         message_quotes.save_draft(conn, SID, AT, {'message_id': 'a', 'text': 'reply'}, None)
+        quote = message_quotes.capture(conn, SID, {'message_id': 'a', 'text': 'reply'})
+        conn.exec_driver_sql("UPDATE messages SET native_message_id='ref',content_json=? WHERE id='z'",
+                             (json.dumps({message_quotes.KEY: quote}),))
         conn.exec_driver_sql('''INSERT INTO message_revisions(message_id,revision,author_session_id,author_agent_id,at,display_json)
             VALUES('a',1,?,'agent',?,?)''', (SID, AT, json.dumps({'text': 'Other reply', 'revision': 1})))
         conn.exec_driver_sql("UPDATE messages SET content_text='New words',content_json=? WHERE id='a'", (json.dumps({'revision': 2}),))
@@ -264,6 +408,8 @@ def test_saved_draft_keeps_the_selected_words_of_a_cold_revision(history):
     freeze(history, kinds=('messages', 'message_revisions'))
     with engine.connect() as conn:
         assert get_draft_state(conn, SID) == expected
+        native = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id='ref')
+        assert native['quote']['text'] == 'reply' and native['quote']['picked']
         assert not conn.exec_driver_sql('SELECT 1 FROM message_revisions').first()
     engine.dispose()
 
@@ -373,7 +519,7 @@ def test_turn_and_delivery_order_and_native_dedupe(history):
     kinds = ('messages', 'session_turns', 'message_deliveries')
     with closing(sqlite3.connect(history)) as db:
         before = {kind: db.execute(f'SELECT * FROM {kind} ORDER BY rowid ASC').fetchall() for kind in kinds[1:]}
-    freeze(history, kinds=kinds)
+    cold = freeze(history, kinds=kinds)
     assert len(_rows('SELECT * FROM turns', history)) == 2
     engine = create_sqlite_engine(history)
     with engine.begin() as conn:
@@ -384,6 +530,8 @@ def test_turn_and_delivery_order_and_native_dedupe(history):
         for kind, rows in before.items():
             assert conn.exec_driver_sql(f'SELECT * FROM {kind} ORDER BY rowid ASC').all() == rows
         assert not conn.exec_driver_sql('PRAGMA foreign_key_check').all()
+    with closing(sqlite3.connect(cold)) as db:
+        assert not db.execute('SELECT 1 FROM archived_key_loc').fetchone()
     engine.dispose()
 
 

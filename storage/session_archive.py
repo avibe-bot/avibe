@@ -36,6 +36,11 @@ CREATE TABLE archived_message_loc (
     message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX ix_archived_message_loc_chunk ON archived_message_loc(session_id, chunk_idx);
+CREATE TABLE archived_key_loc (
+    namespace TEXT NOT NULL, key TEXT NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
+    PRIMARY KEY (namespace, key, session_id)
+) WITHOUT ROWID;
+CREATE INDEX ix_archived_key_loc_session ON archived_key_loc(session_id, kind, chunk_idx);
 """
 _NAME = 'archive.sqlite'
 _PREFIX = 'archive.live:'
@@ -103,7 +108,7 @@ def check_schema(db: sqlite3.Connection, *, attached=False) -> None:
     schema = 'archive' if attached else 'main'
     _require(db.execute(f'PRAGMA {schema}.journal_mode').fetchone()[0] == 'delete')
     _require(db.execute(f"""SELECT count(*) FROM {schema}.sqlite_schema WHERE type='table'
-        AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone()[0] == 3)
+        AND name IN ('archived_sessions','archived_chunks','archived_message_loc','archived_key_loc')""").fetchone()[0] == 4)
 
 
 @contextmanager
@@ -186,6 +191,19 @@ def time_bounds(kind: str, rows: list[dict]) -> tuple[str, str]:
     return min(times), max(times)
 
 
+def native_key(platform, scope_id, native_id):
+    # Match both partial unique indexes, including NULL vs empty scope.
+    return json.dumps([platform, scope_id, native_id], separators=(',', ':'))
+
+
+def lookup_key(kind, row):
+    if kind == 'messages' and row.get('native_message_id') is not None:
+        return 'msg_native', native_key(row['platform'], row['scope_id'], row['native_message_id'])
+    if kind == 'message_deliveries' and row.get('dedupe_key') is not None:
+        return 'delivery_dedupe', row['dedupe_key']
+    return None
+
+
 def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False) -> Iterator[tuple[str, list[dict], dict]]:
     """Authenticate the entire manifest before trusting any pruning bounds.
 
@@ -204,7 +222,7 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
     encoded = json.dumps([1, sid, generation, list(map(tuple, manifest))], separators=(',', ':')).encode()
     _require(manifest and hashlib.sha256(encoded).hexdigest() == digest)
     indices, last = {}, {}
-    messages = 0
+    messages = keys = 0
     for kind, idx, low, high, count, size, codec, sha in manifest:
         _require(kind in _TIMES and idx == indices.get(kind, 0) and codec == 'zlib')
         _require(type(count) is int and 1 <= count <= 100)
@@ -222,8 +240,16 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
             located = db.execute(f'SELECT message_id FROM {schema}.archived_message_loc WHERE session_id=? AND chunk_idx=?',
                                  (sid, idx)).fetchall()
             _require(len(located) == count and {mid for mid, in located} == {r['id'] for r in rows})
+        if kind in ('messages', 'message_deliveries'):
+            expected = [key for row in rows if (key := lookup_key(kind, row)) is not None]
+            located = db.execute(f'''SELECT namespace,key FROM {schema}.archived_key_loc
+                WHERE session_id=? AND kind=? AND chunk_idx=?''', (sid, kind, idx)).fetchall()
+            _require(len(expected) == len(located) and set(expected) == set(map(tuple, located)))
+            keys += len(expected)
         yield kind, rows, refs
     _require(db.execute(f'SELECT count(*) FROM {schema}.archived_message_loc WHERE session_id=?', (sid,)).fetchone()[0] == messages)
+    if select_chunk is None:
+        _require(db.execute(f'SELECT count(*) FROM {schema}.archived_key_loc WHERE session_id=?', (sid,)).fetchone()[0] == keys)
 
 
 def participates(db: sqlite3.Connection) -> bool:
