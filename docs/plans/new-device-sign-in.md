@@ -17,10 +17,11 @@ One browser, or one app, of one account, on one address of one pairing. This Avi
 a new device each time. Nothing avibe.bot says, no name, address or user agent, makes a device known.
 
 An address can have belonged to another Avibe before. This Avibe enters only a number of its own, which it knows by a mark made with
-its signing secret; a browser that brings another gets a fresh one before the sign-in begins (`_own_device_id`). The one chosen
-at the start is the one entered at the return. Three numbers have no mark and stay: one written down under this pairing before
-there were marks, the one the Desktop app makes for each Avibe, and any while the store does not answer, which is asked again at
-the return.
+its signing secret; a browser that brings another gets a fresh one before the sign-in begins (`_own_device_id`). A sign-in that
+comes back with another number than it began with begins once more, by itself. Two numbers have no mark and stay: the one the
+Desktop app makes for each Avibe, and one written down for the same account before there were marks. While the store does not
+answer, none is entered. A browser two accounts share keeps such an older number for the one it was written down for; the other
+gets a fresh one, and the first is asked about once more.
 
 | What happens | Afterwards |
 | --- | --- |

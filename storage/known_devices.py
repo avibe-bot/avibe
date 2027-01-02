@@ -63,11 +63,14 @@ def held_by(conn, binding: str, subject: str, browser: str) -> str | None:
     return conn.scalar(select(known.c.session_id).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser))
 
 
-def came_before_marks(conn, binding: str, browser: str) -> bool:
-    """Something is written down here about a browser whose number has no mark of this Avibe's.
+def came_before_marks(conn, binding: str, browser: str, subject: str | None) -> bool:
+    """A device stands here under a number that has no mark of this Avibe's. ``subject``: of this account; None: of any.
 
-    A Desktop app's entry says nothing about a browser: that app brings a number of its own making."""
-    return bool(conn.scalar(select(exists().where(known.c.binding == binding, known.c.browser == browser, known.c.kind != "desktop_app"))))
+    A Desktop app's entry says nothing about a browser: that app brings a number of its own making. And who was signed out or
+    refused is new in any case."""
+    of = () if subject is None else (known.c.subject == subject,)
+    return bool(conn.scalar(select(exists().where(known.c.binding == binding, known.c.browser == browser, *of, known.c.kind != "desktop_app",
+                                                  known.c.standing.not_in((GONE, "refused"))))))
 
 
 def still_known(conn, row, now: int) -> bool:

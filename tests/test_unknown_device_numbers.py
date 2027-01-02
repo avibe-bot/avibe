@@ -10,7 +10,7 @@ from storage import device_registry, known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_known_devices
 from tests.test_device_guard import answer, his, is_in, knock, sign_in, stands, waiting  # noqa: F401 - his is a fixture
-from tests.test_instance_device_registry import ORIGIN, install, login  # noqa: F401 - install is a fixture
+from tests.test_instance_device_registry import ORIGIN, install, login, report  # noqa: F401 - install is a fixture
 from tests.test_known_devices import DESKTOP, SAFARI, TUNNEL, fresh, lapse, new_browser, rows  # noqa: F401 - fresh runs for each
 from tests.test_remote_access_vibe_cloud import _session_claims
 from vibe import remote_access, ui_server
@@ -41,11 +41,18 @@ def start(browser, **more):
     return httpx.URL(browser.get("/auth/login?next=/inbox", base_url=ORIGIN, headers={**SAFARI, **TUNNEL, **more}).headers["Location"]).params
 
 
-def come_back(monkeypatch, config, browser, began, **more):
+def come_back(monkeypatch, config, browser, began, *, who="owner", **more):
+    role = "owner" if who == "owner" else "member"
     monkeypatch.setattr(remote_access, "exchange_oauth_code", lambda *_a, **_k: {
-        "claims": {"email": "owner@test.invalid", "sub": "owner", "nonce": began["nonce"]},
-        "session_claims": {**_session_claims(config, role="owner"), "vibe_instance_access_source": "owner"}})
+        "claims": {"email": f"{who}@test.invalid", "sub": who, "nonce": began["nonce"]},
+        "session_claims": {**_session_claims(config, role=role), "vibe_instance_access_source": "owner" if who == "owner" else "email"}})
     return browser.get(f"/auth/callback?code=ok&state={began['state']}", base_url=ORIGIN, headers={**SAFARI, **TUNNEL, **more})
+
+
+def signs_in(monkeypatch, config, browser, *, who="owner", **more):
+    """Both legs with the same headers, as every browser and the Desktop app send them."""
+    lapse(browser)
+    return come_back(monkeypatch, config, browser, start(browser, **more), who=who, **more).headers["Location"]
 
 
 def older(monkeypatch):
@@ -66,27 +73,52 @@ def test_a_former_avibes_number_is_replaced_before_the_sign_in_begins(install, m
     assert number(browser) == given and len(rows(remote_known_devices)) == 1
 
 
-def test_such_a_number_is_known_as_nobodys(install, monkeypatch, his):  # noqa: F811
-    """Whoever brings it, as a browser or as an app, before the owner's own browser or after it."""
-    for headers in ({**TUNNEL, **DESKTOP}, TUNNEL):
-        assert sign_in(monkeypatch, install, bring(new_browser()), headers=headers).headers["Location"].startswith("/new-device/wait")
+@pytest.mark.parametrize("agent", [{}, DESKTOP], ids=["a browser", "calls itself the Desktop app"])
+def test_such_a_number_is_known_as_nobodys(install, monkeypatch, his, agent):  # noqa: F811
+    """Whoever brings it, before the owner's own browser or after it."""
+    assert signs_in(monkeypatch, install, bring(new_browser()), **agent).startswith("/new-device/wait")
     browser = bring(new_browser())
-    sign_in(monkeypatch, install, browser)
+    assert signs_in(monkeypatch, install, browser).startswith("/new-device/wait")
     asked, = entered(browser)
-    assert answer(his, asked["key"], True).get_json() == {"state": "yes"}
-    assert sign_in(monkeypatch, install, browser).headers["Location"] == "/inbox" and is_in(browser)
-    for headers in (TUNNEL, {**TUNNEL, **DESKTOP}):
-        assert sign_in(monkeypatch, install, bring(new_browser()), headers=headers).headers["Location"].startswith("/new-device/wait")
+    assert number(browser) != FORMER and answer(his, asked["key"], True).get_json() == {"state": "yes"}
+    assert signs_in(monkeypatch, install, browser) == "/inbox" and is_in(browser)
+    assert signs_in(monkeypatch, install, bring(new_browser()), **agent).startswith("/new-device/wait")
+
+
+def test_another_account_makes_no_number_known_for_the_owner(install, monkeypatch, his):  # noqa: F811
+    """Somebody he let in comes as the Desktop app, and then names himself otherwise."""
+    guest = bring(new_browser())
+    assert signs_in(monkeypatch, install, guest, who="guest", **DESKTOP).startswith("/new-device/wait")
+    answer(his, entered(guest)[0]["key"], True)
+    assert signs_in(monkeypatch, install, guest, who="guest", **DESKTOP) == "/inbox" and number(guest) == FORMER
+    assert report(guest, "installation-1", kind="home_screen_app").status_code == 200
+    assert entered(guest)[0]["kind"] == "home_screen_app"
+    browser = bring(new_browser())
+    assert signs_in(monkeypatch, install, browser).startswith("/new-device/wait")
+    assert number(browser) != FORMER and [row["subject"] for row in entered(browser)] == ["owner"]
+    assert {row["subject"] for row in rows(remote_known_devices) if row["browser"] == known_devices.browser_hash(FORMER)} == {"guest"}
 
 
 def test_the_number_chosen_at_the_start_is_the_one_entered(install, monkeypatch):  # noqa: F811
     browser = new_browser()
     began = start(browser)
-    chosen = number(browser)
     bring(browser)
-    assert come_back(monkeypatch, install, browser, began).status_code == 302
-    device, = entered(browser)
-    assert number(browser) not in (FORMER, chosen) and nobody_is(FORMER) and device["standing"] == "seen"
+    # It is not the one this sign-in began with: nothing is entered, and it begins once more, by itself.
+    assert come_back(monkeypatch, install, browser, began).headers["Location"].startswith("/inbox?")
+    once_more = start(browser)
+    given = number(browser)
+    assert come_back(monkeypatch, install, browser, once_more).headers["Location"] == "/inbox" and len(rows(remote_known_devices)) == 1
+    assert number(browser) == given != FORMER and len(entered(browser)) == 1 and nobody_is(FORMER)
+
+
+def test_a_browser_that_keeps_no_number_gets_in_at_the_second_try(install, monkeypatch):  # noqa: F811
+    browser = new_browser()
+    for path, goes in (("/inbox", "/inbox?"), (f"/inbox%3F{ui_server.REMOTE_OAUTH_RETRY_PARAM}=1", "/inbox")):
+        began = httpx.URL(browser.get(f"/auth/login?next={path}", base_url=ORIGIN).headers["Location"]).params
+        browser.set_cookie(NAME, "", domain="alex.avibe.bot")
+        answered = come_back(monkeypatch, install, browser, began).headers["Location"]
+        assert answered.startswith(goes)
+    assert len(rows(remote_known_devices)) == 1
 
 
 @pytest.mark.parametrize("brought", [None, FORMER])
@@ -131,7 +163,7 @@ def test_a_sign_in_that_an_older_version_began(install, monkeypatch, written_dow
     cookie = ui_server._make_oauth_cookie
     with monkeypatch.context() as before:
         older(before)
-        before.setattr(ui_server, "_own_device_id", lambda _config: ui_server._oauth_device_id())
+        before.setattr(ui_server, "_own_device_id", lambda *_a: ui_server._oauth_device_id())
         before.setattr(ui_server, "_make_oauth_cookie", lambda secret, said: cookie(secret, {k: v for k, v in said.items() if k != "device"}))
         if written_down:
             sign_in(before, install, browser)
@@ -142,29 +174,38 @@ def test_a_sign_in_that_an_older_version_began(install, monkeypatch, written_dow
     assert len(entered(browser)) == 1 and (number(browser) == FORMER) is written_down and nobody_is(FORMER) is not written_down
 
 
-def test_a_store_that_does_not_answer_has_not_said_no(install, monkeypatch):  # noqa: F811
-    def silent(*_a):
-        raise OperationalError("select", {}, Exception("locked"))
+def silent(*_a):
+    raise OperationalError("select", {}, Exception("locked"))
 
+
+def test_a_store_that_does_not_answer_has_not_said_no(install, monkeypatch):  # noqa: F811
     with monkeypatch.context() as before:
         older(before)
         browser = new_browser()
         sign_in(before, install, browser)
     lapse(browser)
     had = number(browser)
-    with monkeypatch.context() as busy:
-        busy.setattr(known_devices, "came_before_marks", silent)
-        began = start(browser)
-    assert number(browser) == had
-    assert come_back(monkeypatch, install, browser, began).headers["Location"] == "/inbox"
-    assert number(browser) == had and len(rows(remote_known_devices)) == 1
-    # It is asked again at the return: a stranger's number does not get in by a start at which nobody answered.
-    other = bring(new_browser())
-    with monkeypatch.context() as busy:
-        busy.setattr(known_devices, "came_before_marks", silent)
-        began = start(other)
-    assert come_back(monkeypatch, install, other, began).headers["Location"] == "/inbox"
-    assert number(other) != FORMER and len(entered(other)) == 1 and nobody_is(FORMER)
+    for each, known in ((browser, True), (bring(new_browser()), False)):
+        with monkeypatch.context() as busy:
+            busy.setattr(known_devices, "came_before_marks", silent)
+            began = start(each)
+            # At the return nothing is entered on a guess: he reads that it did not go through, and tries again.
+            assert come_back(busy, install, each, began).status_code >= 400 and len(rows(remote_known_devices)) == 1
+        assert signs_in(monkeypatch, install, each) == "/inbox" and len(entered(each)) == 1
+        assert (number(each) == had) is known
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(remote_known_devices.delete().where(remote_known_devices.c.browser != known_devices.browser_hash(had)))
+    assert nobody_is(FORMER)
+
+
+def test_the_new_number_is_not_overwritten_in_the_answer_that_brings_it(install, monkeypatch):  # noqa: F811
+    """The same answer takes an old session over and renews it."""
+    browser = bring(new_browser())
+    browser.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    monkeypatch.setattr(ui_server, "_own_device_id", lambda _config, _subject=None, told=[""]: told.pop() if told else FORMER)  # noqa: B006
+    monkeypatch.setattr(remote_access, "session_needs_renewal", lambda *_a, **_k: True, raising=False)
+    answered = browser.get("/api/devices", base_url=ORIGIN)
+    assert answered.status_code == 200 and number(browser) != FORMER and len(entered(browser)) == 1
 
 
 def test_a_session_from_before_is_taken_over_under_a_number_of_this_avibes(install, monkeypatch):  # noqa: F811
@@ -187,12 +228,14 @@ def test_a_desktop_app_keeps_the_number_it_makes_for_each_avibe(install, monkeyp
 
 def test_a_pass_to_a_new_address_goes_to_a_number_of_this_avibes(install, monkeypatch, his):  # noqa: F811
     """The new name was another Avibe's before, and this browser still has what that one gave it."""
-    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["session_id"])
+    mine, = rows(remote_known_devices)
+    with get_cached_sqlite_engine().begin() as conn:  # And somebody else came here with it.
+        conn.execute(remote_known_devices.insert().values({**mine, "key": "b" * 32, "subject": "guest", "session_id": None,
+                                                           "link_hash": None, "browser": known_devices.browser_hash(FORMER)}))
+    sid = mine["session_id"]
     carried = ui_server._device_pass_now(ui_server._device_of_session(sid))
     device_registry.sign_out(remote_access.device_binding(install), None, owner=True, caller=None, device_id=None, now=int(time.time()),
                              lifetime=90 * 86400, address_change=True)
     there = bring(new_browser())
     assert sign_in(monkeypatch, install, there, carry="&carry=" + carried).headers["Location"] == "/inbox" and is_in(there)
-    assert len(entered(there)) == 1 and nobody_is(FORMER)
-    with get_cached_sqlite_engine().connect() as conn:
-        assert not known_devices.came_before_marks(conn, remote_access.device_binding(install), known_devices.browser_hash(FORMER))
+    assert number(there) != FORMER and [row["subject"] for row in entered(there)] == ["owner"]
