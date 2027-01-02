@@ -494,10 +494,10 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
   // Where the button would stand, in a place that cannot ask for the touch.
   const elsewhere = onMake || state === 'counts' ? null : t(state === 'stopped' ? 'devices.guard.passkey.enableElsewhere' : 'devices.guard.passkey.createElsewhere');
   return (
-    // A sentence keeps its width: on a phone the buttons go under it.
+    // A sentence keeps its width, and the name is never broken: where the row is too narrow, what stands at its right goes under.
     <div ref={row} tabIndex={-1} data-passkey-row={state} className="flex flex-wrap items-center justify-end gap-x-3 border-t border-border px-5 py-1.5 text-[12px] text-muted outline-none">
-      <div className={cn('flex-1 py-1 leading-relaxed', line || passkey.failed ? 'min-w-52' : 'min-w-0')}>
-        <span className="inline-flex items-center gap-1">
+      <div className={cn('flex-1 py-1 leading-relaxed', line || passkey.failed ? 'min-w-52' : 'min-w-max')}>
+        <span className="inline-flex items-center gap-1 whitespace-nowrap">
           {t('devices.guard.passkey.title')}
           <InfoHint hover collisionPadding={16} label={t('devices.guard.passkey.whyLabel')} content={t('devices.guard.passkey.why')} />
         </span>
