@@ -529,6 +529,23 @@ describe('voiceRealtimeStandby and VoiceRealtimeSession standby handoff', () => 
     await start2;
     s2.abort();
 
+    // 4. An unclaimed CONNECTING standby socket refused before `open` (close 1006, e.g. HTTP 401):
+    //    must invalidate the cached cloud token immediately so the next press mints a fresh one,
+    //    whereas an already-open standby socket dropping later (1006) keeps its valid token.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(5);
+    expect(sockets[4]!.readyState).toBe(WebSocket.CONNECTING);
+    sockets[4]!.serverClose(1006, 'upgrade_rejected');
+    expect(invalidates[4]).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(standby.VOICE_STANDBY_NUDGE_COOLDOWN_MS);
+    surface.nudge();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(6);
+    sockets[5]!.open();
+    sockets[5]!.serverClose(1006, 'network_drop');
+    expect(invalidates[5]).not.toHaveBeenCalled();
+
     surface.release();
     await vi.advanceTimersByTimeAsync(0);
   });
