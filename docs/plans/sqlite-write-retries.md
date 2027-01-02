@@ -77,7 +77,12 @@ most three times, sleeping 50 ms and then 100 ms between attempts.
 | --- | --- | --- |
 | Canonical transcript writes, `SQLiteTranscriptStore._commit` | Vibey Turn | Raises, as before: no uncommitted transcript entry is reported as written. |
 | Run activity, `SQLiteBackgroundTaskStore.record_run_activity` | Dispatcher flush | Raises to the dispatcher, which logs and continues. |
+| A person's message from the page, the reservation in `_persist_user_row` (`vibe/ui_server.py`) | Web send | Answers 503 `database_busy`; the page keeps the draft and says so. Only the writer reservation is retried, inside its one transaction: a failed commit is not, and the page's next try carries the same `client_message_id`. |
 | Delivery outcome projections in `_submit_scheduled_turn` (`_record_outcome`, `_record_deferred_outcome`) | Internal server | Logged; the submission answers as before. |
+
+Any other request of the UI server that gives up on a busy database answers 503
+`database_busy` with a sentence from the catalog (`handle_exception`); SQLite's own
+text goes to the log only.
 
 Invariants kept:
 

@@ -1,5 +1,8 @@
 """A Session stores one unsent text. The server keeps it for the Owner alone."""
+import sqlite3
+
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from storage import message_deliveries as store, messages_service, project_access_service, projects_service
 from storage.db import get_cached_sqlite_engine
@@ -76,3 +79,32 @@ def test_a_viewer_gets_no_draft(chat, management_http):  # noqa: F811
     assert viewer('GET', f'/api/sessions/{chat}/draft').status_code in (403, 404)
     assert viewer('PUT', f'/api/sessions/{chat}/draft', payload={'text': ''}).status_code in (403, 404)
     assert state(chat)['text'] == 'half a thought'
+
+
+@pytest.mark.parametrize('held, taken', [(2, True), (3, False)], ids=['freed in time', 'held too long'])
+def test_a_message_waits_for_the_writer_and_is_kept_when_it_stays_busy(chat, management_http, monkeypatch, held, taken):  # noqa: F811
+    from storage import agent_session_rows as rows
+
+    reserve, tries = rows.reserve_write_lock, []
+
+    def busy(conn):
+        """Another program holds the database for the first tries, as at an update or a large write."""
+        tries.append(1)
+        if len(tries) > held:
+            return reserve(conn)
+        raise OperationalError('BEGIN IMMEDIATE', (), sqlite3.OperationalError('database is locked'))
+
+    owner, url = management_http('owner'), f'/api/sessions/{chat}'
+    saved = owner('PUT', url + '/draft', payload={'text': 'half a thought', 'expected_updated_at': None})
+    assert saved.status_code == 200
+    monkeypatch.setattr(rows, 'reserve_write_lock', busy)
+    message = {'text': 'half a thought', 'metadata': {'client_message_id': 'one'}}
+    first = owner('POST', url + '/messages', payload=message)
+    if not taken:
+        # A bare code, for which the page has its own sentence; nothing of SQLite's reaches a person.
+        assert (first.status_code, first.get_json()) == (503, {'error': 'database_busy'})
+        assert state(chat)['text'] == 'half a thought'
+        first = owner('POST', url + '/messages', payload=message)
+    assert first.status_code == 202 and state(chat)['text'] == ''
+    again = owner('POST', url + '/messages', payload=message)
+    assert again.get_json()['id'] == first.get_json()['id']  # One message, however often it was sent.
