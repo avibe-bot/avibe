@@ -135,8 +135,8 @@
         "why": "Avibe 读不了它的数据库。没有改动任何东西。"
       },
       "registry_recovery_files_present": {
-        "do": "请把数据库文件放回去（比如从备份恢复），旁边的文件不要动，然后点「重试」。",
-        "why": "Avibe 的数据库不见了，或者是空的。没有改动任何东西。没有备份的话，请把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+        "do": "请先保持原样，写信给 <mail>{{support}}</mail>，我们帮你恢复。",
+        "why": "Avibe 的数据库不见了，或者是空的。没有改动任何东西。"
       },
       "registry_busy": {
         "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
