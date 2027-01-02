@@ -701,20 +701,17 @@ final class VoiceCaptureController {
         // Request the background task before deactivating the audio session so
         // UIKit grants it while the `audio` background mode still keeps this
         // process alive (non-intent stops such as the 5-minute cap, incoming
-        // calls, and lost input have no AppIntent assertion).
-        let holdID: UUID?
-        if send {
-            deliverHold?.release()
-            deliverHold = (take.id, environment.holdWhileDelivering())
-            holdID = take.id
-        } else {
-            holdID = nil
+        // calls, and lost input have no AppIntent assertion). Never clobber an
+        // existing hold owned by a running outbox pass.
+        var ownsHold = false
+        if send, deliverHold == nil {
+            deliverHold = environment.holdWhileDelivering()
+            ownsHold = true
         }
+        var handedToPass = false
         defer {
-            if let holdID, deliverHold?.id == holdID {
-                let release = deliverHold?.release
-                deliverHold = nil
-                release?()
+            if ownsHold && !handedToPass {
+                releaseDeliverHold()
             }
         }
         let duration = take.audio.stop()
@@ -731,9 +728,14 @@ final class VoiceCaptureController {
             // Earlier takes are still on their way: this one waits its
             // turn behind them, and is never sent before them.
             await keep(take, reason: .offline, automatic: true, queued: true)
-            // A pass that is running sends it in its turn; the stop does
-            // not wait for that.
-            if !askRunningPass(.byItself) { await sendKept(.byItself) }
+            // A pass that is running sends it in its turn; keep the delivery
+            // hold alive until that pass finishes and arms any retry hold.
+            if askRunningPass(.byItself) {
+                handedToPass = true
+                releaseDeliverHoldAfterPass = true
+            } else {
+                await sendKept(.byItself)
+            }
         } else {
             await deliver(take)
         }
@@ -825,8 +827,7 @@ final class VoiceCaptureController {
         islandTask = nil
         releaseRetryHold?()
         releaseRetryHold = nil
-        deliverHold?.release()
-        deliverHold = nil
+        releaseDeliverHold()
         // What an account's presses left is not another account's, and
         // neither are its takes that are not sent yet: all go at once.
         environment.dropEarlier(environment.earlier())
@@ -1592,8 +1593,16 @@ final class VoiceCaptureController {
     /// island (tests await them).
     private(set) var retryTask: Task<Void, Never>?
     private(set) var islandTask: Task<Void, Never>?
-    private var deliverHold: (id: UUID, release: () -> Void)?
+    private var deliverHold: (() -> Void)?
+    private var releaseDeliverHoldAfterPass = false
     private var releaseRetryHold: (() -> Void)?
+
+    private func releaseDeliverHold() {
+        let release = deliverHold
+        deliverHold = nil
+        releaseDeliverHoldAfterPass = false
+        release?()
+    }
 
     /// How long after a failed send the next one is tried by itself: 2, 5,
     /// 10, 20 and 30 s, then every minute.
@@ -1859,6 +1868,9 @@ final class VoiceCaptureController {
         draining = false
         scheduleRetry()
         updateUnsentNotice()
+        if releaseDeliverHoldAfterPass {
+            releaseDeliverHold()
+        }
         let waiters = passWaiters
         passWaiters = []
         waiters.forEach { $0.resume() }

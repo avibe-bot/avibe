@@ -3026,7 +3026,8 @@ final class VoiceCaptureTests: XCTestCase {
         world.instance.holdPost = true
         let controller = world.controller()
 
-        XCTAssertEqual(await controller.toggle(), .started)
+        let started = await controller.toggle()
+        XCTAssertEqual(started, .started)
         world.audio?.duration = 3
         let finish = Task { await controller.finish(send: true, cause: "max") }
         await world.instance.untilHolding()
@@ -3048,21 +3049,36 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(world.deliverHoldReleases, 1)
     }
 
-    func testCancelDoesNotAcquireDeliverHoldAndAccountTransitionReleasesActiveDeliverHold() async {
+    func testCancelShortTakeAndAccountTransitionManageDeliverHoldCleanly() async {
         // Cancel acquires no delivery hold.
         let cancelWorld = World()
         let cancelController = cancelWorld.controller()
-        XCTAssertEqual(await cancelController.toggle(), .started)
+        let cancelStarted = await cancelController.toggle()
+        XCTAssertEqual(cancelStarted, .started)
         cancelWorld.audio?.duration = 3
-        XCTAssertFalse(await cancelController.finish(send: false, cause: "island"))
+        let cancelled = await cancelController.finish(send: false, cause: "island")
+        XCTAssertFalse(cancelled)
         XCTAssertEqual(cancelWorld.deliverHoldAcquires, 0)
         XCTAssertEqual(cancelWorld.deliverHolds, 0)
+
+        // Short take acquires before audio.stop() and releases immediately on early exit.
+        let shortWorld = World()
+        let shortController = shortWorld.controller()
+        let shortStarted = await shortController.toggle()
+        XCTAssertEqual(shortStarted, .started)
+        shortWorld.audio?.duration = 0.2
+        let shortSent = await shortController.finish(send: true, cause: "press")
+        XCTAssertFalse(shortSent)
+        XCTAssertEqual(shortWorld.deliverHoldAcquires, 1)
+        XCTAssertEqual(shortWorld.deliverHolds, 0)
+        XCTAssertEqual(shortWorld.deliverHoldReleases, 1)
 
         // Account transition releases an in-flight delivery hold at once and never double-releases.
         let world = World()
         world.instance.holdPost = true
         let controller = world.controller()
-        XCTAssertEqual(await controller.toggle(), .started)
+        let started = await controller.toggle()
+        XCTAssertEqual(started, .started)
         world.audio?.duration = 3
         let finish = Task { await controller.finish(send: true, cause: "interrupted") }
         await world.instance.untilHolding()
@@ -3076,6 +3092,47 @@ final class VoiceCaptureTests: XCTestCase {
         _ = await finish.value
         XCTAssertEqual(world.deliverHolds, 0)
         XCTAssertEqual(world.deliverHoldReleases, 1)
+    }
+
+    func testFinishQueuedBehindRunningPassKeepsDeliverHoldUntilPassEnds() async {
+        // First take fails offline before POST and stays in the outbox.
+        let world = World()
+        world.instance.transcribeResult = .failure(VoiceCaptureInstanceClient.Failure.offline)
+        let controller = world.controller()
+        let firstStarted = await controller.toggle()
+        XCTAssertEqual(firstStarted, .started)
+        world.audio?.duration = 3
+        let firstStopped = await controller.finish(send: true, cause: "press")
+        XCTAssertTrue(firstStopped)
+        XCTAssertEqual(world.deliverHolds, 0)
+        XCTAssertEqual(controller.unsentCount, 1)
+
+        // Start a sendKept pass (like beginPress/retry) that holds mid-POST without a deliver hold.
+        world.instance.transcribeResult = .success("hello")
+        world.instance.holdPost = true
+        let pass = Task { await controller.sendKept(.byItself) }
+        await world.instance.untilHolding()
+        XCTAssertEqual(world.deliverHolds, 0)
+
+        // Record a second take while that pass is running and stop it via the 5-minute cap.
+        let secondStarted = await controller.toggle()
+        XCTAssertEqual(secondStarted, .started)
+        world.audio?.duration = 3
+        let queued = await controller.finish(send: true, cause: "max")
+        XCTAssertTrue(queued)
+        XCTAssertEqual(
+            world.deliverHolds, 1,
+            "deliver hold must stay alive after finish returns until the running pass sends the queued take"
+        )
+
+        // Release the first take's POST, then the queued second take's POST.
+        world.instance.release()
+        await world.instance.untilHolding()
+        XCTAssertEqual(world.deliverHolds, 1)
+        world.instance.release()
+        await pass.value
+        XCTAssertEqual(world.deliverHolds, 0, "deliver hold is released once the running pass completes")
+        XCTAssertEqual(world.instance.sent.count, 2)
     }
 }
 
