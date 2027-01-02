@@ -14,7 +14,7 @@ rmSync(join(root, "src"), { recursive: true, force: true })
 mkdirSync(join(root, "src"), { recursive: true })
 writeFileSync(join(root, "index.html"), '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>')
 writeFileSync(join(root, "src/main.tsx"), 'import { createRoot } from "react-dom/client"\nimport App from "./App"\ncreateRoot(document.getElementById("root")!).render(<App />)\n')
-const app = (word) => writeFileSync(join(root, "src/App.tsx"), `import { useState } from "react"\nexport default function App() {\n  const [text, setText] = useState("")\n  return <main style={{ height: 4000 }}><h1>${word}</h1><textarea value={text} onChange={(e) => setText(e.target.value)} /></main>\n}\n`)
+const app = (word) => writeFileSync(join(root, "src/App.tsx"), `import { useState } from "react"\nexport default function App() {\n  const [text, setText] = useState("")\n  return <main style={{ height: 4000 }}><h1 id="word">${word}</h1><textarea id="his" value={text} onChange={(e) => setText(e.target.value)} /></main>\n}\n`)
 app("one")
 
 let down = false
@@ -38,13 +38,13 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 const cut = async (ms, meanwhile) => { down = true; for (const s of lines) s.destroy(); await meanwhile?.(); await wait(ms); down = false }
 const failures = []
 const hold = async (name, want) => {
-  const got = { loads, text: await page.locator("textarea").inputValue(), title: await page.locator("h1").innerText(), y: await page.evaluate(() => Math.round(scrollY)), sockets: sockets.length, open: sockets.filter((s) => !s.isClosed()).length }
+  const got = { loads, text: await page.locator("#his").inputValue(), title: await page.locator("#word").innerText(), y: await page.evaluate(() => Math.round(scrollY)), sockets: sockets.length, open: sockets.filter((s) => !s.isClosed()).length }
   const ok = Object.entries(want).every(([k, v]) => got[k] === v)
   console.log(`${ok ? "ok  " : "RED "} ${engine} ${name}`, JSON.stringify(got), ok ? "" : `wanted ${JSON.stringify(want)}`)
   if (!ok) failures.push(name)
 }
 await page.goto(url, { waitUntil: "load", timeout: 90_000 })
-await page.locator("textarea").fill("what he typed", { timeout: 60_000 })
+await page.locator("#his").fill("what he typed", { timeout: 60_000 })
 await page.evaluate(() => scrollTo(0, 900))
 await wait(3_000)
 loads = 1
