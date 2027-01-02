@@ -8,8 +8,10 @@ monkeypatch seams on ``storage.background``.
 from __future__ import annotations
 
 from bisect import insort
+from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, Any, Optional, Sequence
+from urllib.parse import unquote
 import weakref
 
 from sqlalchemy import bindparam, case, func, insert, select, text, update
@@ -17,6 +19,7 @@ from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import OperationalError
 
 from core.read_attribution import count_logical, track_read_op
+from core.watch_cursor_retention import watch_cursor_registration_lock
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import try_read_index
 from storage.definition_invalidation import DefinitionWriter
@@ -353,6 +356,17 @@ class _BackgroundDefinitionsMixin:
         # synchronous lifecycle callers keep their existing single attempt.
         return bg.retry_sqlite_write(write) if retry_busy else write()
 
+    def _watch_cursors_dir(self) -> Optional[Path]:
+        db_name = getattr(getattr(self, "engine", None), "url", None)
+        database = getattr(db_name, "database", None) if db_name is not None else None
+        if not isinstance(database, str) or not database or database == ":memory:":
+            return None
+        if database.startswith("file:"):
+            database = unquote(database[len("file:") :].split("?", 1)[0])
+        if not database or database == ":memory:":
+            return None
+        return Path(database).expanduser().resolve().parent / "watch-cursors"
+
     def upsert_scheduled_task_with_binding_notice(
         self,
         payload: dict[str, Any],
@@ -363,7 +377,7 @@ class _BackgroundDefinitionsMixin:
         """Commit a recovery marker and its owed notice as one durable effect."""
         bg = _background()
 
-        with self.engine.begin() as conn:
+        with watch_cursor_registration_lock(self._watch_cursors_dir()), self.engine.begin() as conn:
             self.stamp_binding_change_notice(_conn=conn, **notice)
             landed = bg.upsert_definition_in_connection(
                 conn,
@@ -381,7 +395,7 @@ class _BackgroundDefinitionsMixin:
 
     def remove_task(self, definition_id: str, *, deleted_at: Optional[str] = None) -> bool:
         bg = _background()
-        with self.engine.begin() as conn:
+        with watch_cursor_registration_lock(self._watch_cursors_dir()), self.engine.begin() as conn:
             result = conn.execute(
                 update(run_definitions)
                 .where(run_definitions.c.id == definition_id)
@@ -403,7 +417,7 @@ class _BackgroundDefinitionsMixin:
         definition_type: Optional[str] = None,
     ) -> bool:
         bg = _background()
-        with self.engine.begin() as conn:
+        with watch_cursor_registration_lock(self._watch_cursors_dir()), self.engine.begin() as conn:
             if enabled:
                 # The resumability decision and enabling UPDATE are one atomic
                 # transition. Without the writer reservation, /new can stamp an
@@ -642,7 +656,7 @@ class _BackgroundDefinitionsMixin:
         if target is None:
             raise ValueError("a job Watch needs a job target")
         values = self._watch_values(payload)
-        with self.engine.begin() as conn:
+        with watch_cursor_registration_lock(self._watch_cursors_dir()), self.engine.begin() as conn:
             reserve_write_lock(conn)
             with track_read_op("job_watch_locked_check"):
                 existing = bg._job_watch_id(conn, target["job_id"])
@@ -751,7 +765,7 @@ class _BackgroundDefinitionsMixin:
         """The one full-row ``run_definitions`` write, guarded once for both types."""
         bg = _background()
 
-        with self.engine.begin() as conn:
+        with watch_cursor_registration_lock(self._watch_cursors_dir()), self.engine.begin() as conn:
             writer = conn.connection.driver_connection
             changes = writer.total_changes if isinstance(writer, DefinitionWriter) and not writer.in_transaction else None
             if expected_enabled_agent_id is not None or expected_reference_agent_id is not None:
@@ -829,7 +843,7 @@ class _BackgroundDefinitionsMixin:
 
         values = self._watch_values(payload)
         run_values = self._run_values(run_payload)
-        with bg.run_update_event_transaction(self.engine) as conn:
+        with watch_cursor_registration_lock(self._watch_cursors_dir()), bg.run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
             unsettled = conn.execute(
                 select(agent_runs.c.id)
@@ -1006,4 +1020,5 @@ class _BackgroundDefinitionsMixin:
                 receipt.capture(conn, payload["id"])
             return written
 
-        return bg._retry_run_update_write(self.engine, write_with_receipt)
+        with watch_cursor_registration_lock(self._watch_cursors_dir()):
+            return bg._retry_run_update_write(self.engine, write_with_receipt)

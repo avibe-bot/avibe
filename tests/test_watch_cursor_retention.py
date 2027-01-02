@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import fcntl
+import gzip
 import importlib.util
 import json
 import os
@@ -16,15 +16,29 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import create_engine, text
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
+
 from core.controller import _run_agent_core_disk_retention_pass
 from core.watch_cursor_retention import (
+    RETENTION_REGISTRATION_LOCK,
+    WatchCursorCandidate,
     WatchCursorRetentionPlan,
-    collect_live_watch_cursor_delta,
     collect_watch_cursor_retention_plan,
     extract_live_references,
     prune_watch_cursors,
+    read_definition_change_fence,
+    watch_cursor_registration_lock,
 )
+from storage.background import SQLiteBackgroundTaskStore
 from storage.models import metadata
+
+requires_posix_flock = pytest.mark.skipif(
+    fcntl is None,
+    reason="POSIX fcntl.flock and dir_fd primitives are required",
+)
 
 
 def _load_wait_script(name: str):
@@ -37,6 +51,14 @@ def _load_wait_script(name: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _cursor_bytes(owner: str | None, *, repo: str = "avibe-bot/avibe", pr: int = 1, version: int = 1) -> bytes:
+    return json.dumps({"version": version, "repo": repo, "pr": pr, "owner": owner}).encode("utf-8")
+
+
+def _cache_gz_bytes(owner: str | None, *, version: int = 1) -> bytes:
+    return gzip.compress(json.dumps({"version": version, "owner": owner or "", "entries": {}}).encode("utf-8"))
 
 
 def _touch_age(path: Path, age_seconds: float, *, now: float, content: bytes = b"{}") -> Path:
@@ -58,6 +80,7 @@ def _insert_definition(
     def_id: str,
     command_json: str | None = None,
     shell_command: str | None = None,
+    cwd: str | None = None,
     prompt: str | None = None,
     message: str | None = None,
     metadata_json: str = "{}",
@@ -70,11 +93,11 @@ def _insert_definition(
         text(
             """
             INSERT INTO run_definitions (
-                id, definition_type, name, command_json, shell_command,
+                id, definition_type, name, command_json, shell_command, cwd,
                 prompt, message, metadata_json, enabled, deleted_at, retired_at,
                 created_at, updated_at
             ) VALUES (
-                :id, 'watch', :id, :command_json, :shell_command,
+                :id, 'watch', :id, :command_json, :shell_command, :cwd,
                 :prompt, :message, :metadata_json, :enabled, :deleted_at, :retired_at,
                 :created_at, :updated_at
             )
@@ -84,6 +107,7 @@ def _insert_definition(
             "id": def_id,
             "command_json": command_json,
             "shell_command": shell_command,
+            "cwd": cwd,
             "prompt": prompt,
             "message": message,
             "metadata_json": metadata_json,
@@ -96,11 +120,12 @@ def _insert_definition(
     )
 
 
-def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> None:
+def test_extract_live_references_preserves_spaces_unicode_wrappers_and_relative_json() -> None:
     rows = [
         # Quoted path with spaces
         (
             json.dumps(["uv", "run", "wait_pr.py", "--state-file", "$HOME/watch-cursors/my pr 42.json"]),
+            None,
             None,
             None,
             None,
@@ -113,6 +138,7 @@ def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> No
             None,
             None,
             None,
+            None,
         ),
         # Windows path with uppercase .JSON
         (
@@ -121,20 +147,34 @@ def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> No
             None,
             None,
             None,
+            None,
         ),
-        # bash -lc inline script containing a real cursor + shell variables unrelated to cursor name
+        # Equivalent path components (/./ and //) and Unicode ß that expands under casefold()
         (
-            json.dumps(
-                [
-                    "bash",
-                    "-lc",
-                    'rc=1; wait_pr.py --state-file /tmp/watch-cursors/bash-wrapped.json; rc=$?; exit "$rc"',
-                ]
-            ),
+            json.dumps(["wait_pr.py", "--state-file", "/straße/watch-cursors/./unicode-1.json"]),
+            "wait_pr.py --state-file /av/state/watch-cursors//double-slash.json",
             None,
             None,
             None,
             None,
+        ),
+        # Shell wrapper in shell_command (Codex Round 2 P1) and `env bash -lc` (Astra Round 2 P1)
+        (
+            json.dumps(["env", "bash", "-lc", "wait_pr.py --state-file /av/state/watch-cursors/env-bash.json --repo demo"]),
+            "bash -lc 'wait_pr.py --state-file /state/watch-cursors/shell-wrapped.json --forever'",
+            None,
+            None,
+            None,
+            None,
+        ),
+        # Relative `cat pr-rel.json` with cwd at watch-cursors (Astra Round 2 P1)
+        (
+            json.dumps(["cat", "pr-rel.json"]),
+            None,
+            None,
+            None,
+            None,
+            "/av/state/watch-cursors",
         ),
         # Legacy multi-flag bundled argv element
         (
@@ -150,6 +190,7 @@ def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> No
             None,
             None,
             None,
+            None,
         ),
         # Prose with apostrophe + quoted spaced cursor + bare directory mention
         (
@@ -158,10 +199,12 @@ def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> No
             None,
             'Don\'t remove "$HOME/watch-cursors/quoted prose 5.json" or files under ~/.avibe/state/watch-cursors/.',
             json.dumps({"cursor": "meta-cursor.json.http-cache.json.gz"}),
+            None,
         ),
         # Static helper script inside watch-cursors/ should NOT trip unresolved
         (
             json.dumps(["python3", "/Users/me/.avibe/state/watch-cursors/helper_watch.py"]),
+            None,
             None,
             None,
             None,
@@ -175,7 +218,11 @@ def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> No
             "my pr 42.json",
             "rel pr 99.json",
             "pr-7.json",
-            "bash-wrapped.json",
+            "unicode-1.json",
+            "double-slash.json",
+            "env-bash.json",
+            "shell-wrapped.json",
+            "pr-rel.json",
             "bundled-flags.json",
             "quoted prose 5.json",
             "meta-cursor.json",
@@ -184,37 +231,42 @@ def test_extract_live_references_preserves_spaces_flags_windows_and_case() -> No
 
 
 @pytest.mark.parametrize(
-    "cmd_json,shell_cmd",
+    "cmd_json,shell_cmd,cwd",
     [
-        (None, 'wait_pr.py --state-file "$HOME/watch-cursors/pr-${PR}.json"'),
-        (json.dumps(["wait_pr.py", "--state-file=$HOME/watch-cursors/pr-*.json"]), None),
-        (None, 'wait_pr.py --state-file "$STATE_FILE"'),
-        (None, 'wait_pr.py --state-file "/tmp/watch-cursors/unterminated'),
-        (json.dumps(["wait_pr.py", "--state-file"]), None),
+        (None, 'wait_pr.py --state-file "$HOME/watch-cursors/pr-${PR}.json"', None),
+        (json.dumps(["wait_pr.py", "--state-file=$HOME/watch-cursors/pr-*.json"]), None, None),
+        (None, "wait_pr.py --state-file /av/state/watch-cursors/pr-[12].json", None),
+        (None, "wait_pr.py --state-file /av/state/watch-cursors/pr-[0-9].json", None),
+        (None, 'wait_pr.py --state-file "$STATE_FILE"', None),
+        (None, 'wait_pr.py --state-file "/tmp/watch-cursors/unterminated', None),
+        (json.dumps(["wait_pr.py", "--state-file"]), None, None),
+        (None, "cat pr-*.json", "/av/state/watch-cursors"),
     ],
 )
-def test_unresolved_live_reference_fails_closed(tmp_path: Path, cmd_json: str | None, shell_cmd: str | None) -> None:
+def test_unresolved_live_reference_and_bracket_globs_fail_closed(
+    tmp_path: Path, cmd_json: str | None, shell_cmd: str | None, cwd: str | None
+) -> None:
     now = 1_800_000_000.0
     old_deleted = datetime.fromtimestamp(now - 48 * 3600, tz=timezone.utc).isoformat()
+    cursors_dir = tmp_path / "watch-cursors"
+    cursors_dir.mkdir()
     db_path = tmp_path / "vibe.sqlite"
     engine = _make_run_definitions_db(db_path)
     try:
         with engine.begin() as conn:
-            _insert_definition(conn, def_id="live-dynamic", command_json=cmd_json, shell_command=shell_cmd)
+            _insert_definition(conn, def_id="live-dynamic", command_json=cmd_json, shell_command=shell_cmd, cwd=cwd)
             _insert_definition(
                 conn,
                 def_id="del-1",
-                command_json=json.dumps(["wait_pr.py", "--state-file", "/tmp/watch-cursors/old-1.json"]),
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-1.json")]),
                 deleted_at=old_deleted,
             )
         with engine.connect() as conn:
-            plan = collect_watch_cursor_retention_plan(conn, now=now)
+            plan = collect_watch_cursor_retention_plan(conn, cursors_dir=cursors_dir, now=now)
         assert plan.unresolved_live is True
         assert plan.deleted_candidates == ()
 
-        cursors_dir = tmp_path / "watch-cursors"
-        cursors_dir.mkdir()
-        target = _touch_age(cursors_dir / "old-1.json", 48 * 3600, now=now)
+        target = _touch_age(cursors_dir / "pr-1.json", 48 * 3600, now=now, content=_cursor_bytes("del-1"))
         stats = prune_watch_cursors(cursors_dir, plan=plan, now=now)
         assert stats.deleted == 0
         assert target.exists()
@@ -222,113 +274,159 @@ def test_unresolved_live_reference_fails_closed(tmp_path: Path, cmd_json: str | 
         engine.dispose()
 
 
-def test_positive_ownership_preserves_untracked_user_and_retired_files(tmp_path: Path) -> None:
+def test_distinguishes_managed_ownership_from_mentions_and_honors_newest_deletion(tmp_path: Path) -> None:
     now = 1_800_000_000.0
     old_deleted = datetime.fromtimestamp(now - 48 * 3600, tz=timezone.utc).isoformat()
-    recent_deleted = datetime.fromtimestamp(now - 3600, tz=timezone.utc).isoformat()
+    recent_deleted = datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat()
+    cursors_dir = tmp_path / "watch-cursors"
+    cursors_dir.mkdir()
+    other_cursors = tmp_path / "other" / "watch-cursors"
+    other_cursors.mkdir(parents=True)
+    not_cursors = tmp_path / "not-watch-cursors"
+    not_cursors.mkdir()
+
     db_path = tmp_path / "vibe.sqlite"
     engine = _make_run_definitions_db(db_path)
     try:
         with engine.begin() as conn:
-            # Eligible deleted watch (> 24h)
+            # 1. Valid managed deleted waiter targeting exact cursors_dir -> eligible
             _insert_definition(
                 conn,
-                def_id="del-old",
-                command_json=json.dumps(["wait_pr.py", "--state-file", "$HOME/.avibe/state/watch-cursors/pr-100.json"]),
+                def_id="del-valid",
+                command_json=json.dumps(["uv", "run", "wait_pr.py", "--state-file", str(cursors_dir / "pr-100.json")]),
                 deleted_at=old_deleted,
             )
-            # Recently deleted watch (< 24h) -> must NOT be pruned yet
+            # 2. Non-waiter mentions (`cat`, `echo`) and wrong directory (`other/watch-cursors`, `not-watch-cursors`) -> NOT eligible
             _insert_definition(
                 conn,
-                def_id="del-recent",
-                command_json=json.dumps(["wait_pr.py", "--state-file", "$HOME/.avibe/state/watch-cursors/pr-101.json"]),
+                def_id="del-cat",
+                shell_command=f"cat {not_cursors / 'notes.json'}",
+                deleted_at=old_deleted,
+            )
+            _insert_definition(
+                conn,
+                def_id="del-echo",
+                shell_command=f"echo {cursors_dir / 'notes2.json'}",
+                deleted_at=old_deleted,
+            )
+            _insert_definition(
+                conn,
+                def_id="del-other-dir",
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(other_cursors / "notes3.json")]),
+                deleted_at=old_deleted,
+            )
+            # 3. Reused name: one old deleted row + one just-deleted row -> newest deletion vetoes whole family!
+            _insert_definition(
+                conn,
+                def_id="del-reused-old",
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-reused.json")]),
+                deleted_at=old_deleted,
+            )
+            _insert_definition(
+                conn,
+                def_id="del-reused-new",
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-reused.json")]),
                 deleted_at=recent_deleted,
             )
-            # Retired (non-deleted) watch -> must remain protected for resume
+            # 4. Managed deleted waiter targeting pr-mismatch.json (but disk file has different owner / non-cursor content)
+            _insert_definition(
+                conn,
+                def_id="del-mismatch",
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-mismatch.json")]),
+                deleted_at=old_deleted,
+            )
+            # 5. Retired (non-deleted) watch -> protected
             _insert_definition(
                 conn,
                 def_id="retired-1",
                 enabled=0,
                 retired_at=old_deleted,
-                command_json=json.dumps(["wait_pr.py", "--state-file", "$HOME/.avibe/state/watch-cursors/pr-102.json"]),
-            )
-            # Deleted watch whose cursor is reused by a live watch (different case) -> protected
-            _insert_definition(
-                conn,
-                def_id="del-reused",
-                command_json=json.dumps(["wait_pr.py", "--state-file", "$HOME/.avibe/state/watch-cursors/pr-103.json"]),
-                deleted_at=old_deleted,
-            )
-            _insert_definition(
-                conn,
-                def_id="live-reused",
-                enabled=0,
-                command_json=json.dumps(["wait_pr.py", "--state-file", r"C:\state\watch-cursors\PR-103.JSON"]),
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-retired.json")]),
             )
 
         with engine.connect() as conn:
-            plan = collect_watch_cursor_retention_plan(conn, now=now)
+            plan = collect_watch_cursor_retention_plan(conn, cursors_dir=cursors_dir, now=now)
         assert plan.unresolved_live is False
-        assert plan.deleted_candidates == ("pr-100.json",)
+        assert {c.base for c in plan.deleted_candidates} == {"pr-100.json", "pr-mismatch.json"}
 
-        cursors_dir = tmp_path / "watch-cursors"
-        cursors_dir.mkdir()
-        # Eligible family
-        _touch_age(cursors_dir / "pr-100.json", 48 * 3600, now=now, content=b'{"v":1}')
+        if fcntl is None:
+            return
+
+        # Disk setup
+        _touch_age(cursors_dir / "pr-100.json", 48 * 3600, now=now, content=_cursor_bytes("del-valid"))
         _touch_age(cursors_dir / "pr-100.json.lock", 48 * 3600, now=now, content=b"")
-        _touch_age(cursors_dir / "pr-100.json.http-cache.json.gz", 48 * 3600, now=now, content=b"gzdata")
+        _touch_age(cursors_dir / "pr-100.json.http-cache.json.gz", 48 * 3600, now=now, content=_cache_gz_bytes("del-valid"))
 
-        # Ambiguous / user / non-owned / retired / recent files: ALL must survive
-        protected = [
-            _touch_age(cursors_dir / "notes.json", 96 * 3600, now=now),
+        # Must ALL survive
+        survive = [
+            _touch_age(cursors_dir / "notes.json", 96 * 3600, now=now, content=b'{"note": 1}'),
+            _touch_age(cursors_dir / "notes2.json", 96 * 3600, now=now, content=b'{"note": 2}'),
+            _touch_age(cursors_dir / "notes3.json", 96 * 3600, now=now, content=_cursor_bytes("del-other-dir")),
+            _touch_age(cursors_dir / "pr-reused.json", 96 * 3600, now=now, content=_cursor_bytes("del-reused-old")),
+            _touch_age(cursors_dir / "pr-mismatch.json", 96 * 3600, now=now, content=_cursor_bytes("some-other-watch")),
+            _touch_age(cursors_dir / "pr-retired.json", 96 * 3600, now=now, content=_cursor_bytes("retired-1")),
             _touch_age(cursors_dir / "pr-151.backup.json", 96 * 3600, now=now),
             _touch_age(cursors_dir / ".pr-151.json.saved.tmp", 96 * 3600, now=now),
             _touch_age(cursors_dir / "x.json.lock.lock", 96 * 3600, now=now),
-            _touch_age(cursors_dir / "pr-101.json", 96 * 3600, now=now),
-            _touch_age(cursors_dir / "pr-102.json", 96 * 3600, now=now),
-            _touch_age(cursors_dir / "pr-103.json", 96 * 3600, now=now),
         ]
 
         stats = prune_watch_cursors(cursors_dir, plan=plan, now=now)
         assert stats.deleted == 3
-        assert stats.bytes_reclaimed == len(b'{"v":1}') + len(b"gzdata")
+        assert stats.skipped_invalid == 1
         assert not (cursors_dir / "pr-100.json").exists()
         assert not (cursors_dir / "pr-100.json.lock").exists()
         assert not (cursors_dir / "pr-100.json.http-cache.json.gz").exists()
-        for p in protected:
-            assert p.exists(), f"{p.name} should never be deleted"
+        for p in survive:
+            assert p.exists(), f"{p.name} must not be deleted"
     finally:
         engine.dispose()
 
 
+def test_fails_closed_when_pinned_locking_unavailable(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    cursors_dir = tmp_path / "watch-cursors"
+    cursors_dir.mkdir()
+    target = _touch_age(cursors_dir / "pr-win.json", 48 * 3600, now=now, content=_cursor_bytes("del-1"))
+    plan = WatchCursorRetentionPlan(
+        referenced_folded=frozenset(),
+        deleted_candidates=(WatchCursorCandidate("pr-win.json", frozenset({"del-1"})),),
+        unresolved_live=False,
+    )
+    with patch("core.watch_cursor_retention._supports_pinned_locking", return_value=False):
+        stats = prune_watch_cursors(cursors_dir, plan=plan, now=now)
+    assert stats.deleted == 0
+    assert target.exists()
+
+
+@requires_posix_flock
 def test_pinned_root_rejects_symlink_root_and_symlink_members(tmp_path: Path) -> None:
     now = 1_800_000_000.0
     outside = tmp_path / "outside"
     outside.mkdir()
-    outside_file = _touch_age(outside / "victim.json", 96 * 3600, now=now)
+    outside_file = _touch_age(outside / "victim.json", 96 * 3600, now=now, content=_cursor_bytes("del-1"))
 
     symlink_root = tmp_path / "watch-cursors-link"
     symlink_root.symlink_to(outside)
 
     plan = WatchCursorRetentionPlan(
         referenced_folded=frozenset(),
-        deleted_candidates=("victim.json",),
+        deleted_candidates=(WatchCursorCandidate("victim.json", frozenset({"del-1"})),),
         unresolved_live=False,
     )
     stats = prune_watch_cursors(symlink_root, plan=plan, now=now)
     assert stats.deleted == 0
     assert outside_file.exists()
 
-    # Symlinked lock or member inside a real root must skip the whole family (never follow lock symlink).
+    # Symlinked lock inside a real root must fail closed without following symlink.
     real_root = tmp_path / "watch-cursors"
     real_root.mkdir()
-    target = _touch_age(real_root / "sym-family.json", 96 * 3600, now=now)
-    outside_lock = _touch_age(outside / "real.lock", 96 * 3600, now=now)
+    target = _touch_age(real_root / "sym-family.json", 96 * 3600, now=now, content=_cursor_bytes("del-2"))
+    outside_lock = _touch_age(outside / "real.lock", 96 * 3600, now=now, content=b"")
     (real_root / "sym-family.json.lock").symlink_to(outside_lock)
 
     plan2 = WatchCursorRetentionPlan(
         referenced_folded=frozenset(),
-        deleted_candidates=("sym-family.json",),
+        deleted_candidates=(WatchCursorCandidate("sym-family.json", frozenset({"del-2"})),),
         unresolved_live=False,
     )
     stats2 = prune_watch_cursors(real_root, plan=plan2, now=now)
@@ -338,24 +436,26 @@ def test_pinned_root_rejects_symlink_root_and_symlink_members(tmp_path: Path) ->
     assert outside_lock.exists()
 
 
+@requires_posix_flock
 def test_active_lock_and_recent_companion_protect_entire_family(tmp_path: Path) -> None:
     now = 1_800_000_000.0
     cursors_dir = tmp_path / "watch-cursors"
     cursors_dir.mkdir()
 
-    # Family A: lock is actively held -> skip entire family
-    a_json = _touch_age(cursors_dir / "pr-a.json", 48 * 3600, now=now)
-    a_lock = _touch_age(cursors_dir / "pr-a.json.lock", 48 * 3600, now=now)
-    a_cache = _touch_age(cursors_dir / "pr-a.json.http-cache.json.gz", 48 * 3600, now=now)
+    a_json = _touch_age(cursors_dir / "pr-a.json", 48 * 3600, now=now, content=_cursor_bytes("del-a"))
+    a_lock = _touch_age(cursors_dir / "pr-a.json.lock", 48 * 3600, now=now, content=b"")
+    a_cache = _touch_age(cursors_dir / "pr-a.json.http-cache.json.gz", 48 * 3600, now=now, content=_cache_gz_bytes("del-a"))
 
-    # Family B: main json is old, but http-cache is fresh -> skip entire family
-    b_json = _touch_age(cursors_dir / "pr-b.json", 48 * 3600, now=now)
-    b_lock = _touch_age(cursors_dir / "pr-b.json.lock", 48 * 3600, now=now)
-    b_cache = _touch_age(cursors_dir / "pr-b.json.http-cache.json.gz", 60, now=now)
+    b_json = _touch_age(cursors_dir / "pr-b.json", 48 * 3600, now=now, content=_cursor_bytes("del-b"))
+    b_lock = _touch_age(cursors_dir / "pr-b.json.lock", 48 * 3600, now=now, content=b"")
+    b_cache = _touch_age(cursors_dir / "pr-b.json.http-cache.json.gz", 60, now=now, content=_cache_gz_bytes("del-b"))
 
     plan = WatchCursorRetentionPlan(
         referenced_folded=frozenset(),
-        deleted_candidates=("pr-a.json", "pr-b.json"),
+        deleted_candidates=(
+            WatchCursorCandidate("pr-a.json", frozenset({"del-a"})),
+            WatchCursorCandidate("pr-b.json", frozenset({"del-b"})),
+        ),
         unresolved_live=False,
     )
 
@@ -374,37 +474,36 @@ def test_active_lock_and_recent_companion_protect_entire_family(tmp_path: Path) 
         assert p.exists()
 
 
-def test_recheck_unreferenced_blocks_concurrent_registration_under_lock(tmp_path: Path) -> None:
-    now = 1_800_000_000.0
+@requires_posix_flock
+def test_wait_pr_and_http_cache_fail_closed_when_lock_acquisition_fails(tmp_path: Path) -> None:
+    wait_pr = _load_wait_script("wait_pr")
+    common = _load_wait_script("_github_wait_common")
+
     cursors_dir = tmp_path / "watch-cursors"
     cursors_dir.mkdir()
-    _touch_age(cursors_dir / "pr-raced.json", 48 * 3600, now=now)
-    _touch_age(cursors_dir / "pr-raced.json.lock", 48 * 3600, now=now)
-    _touch_age(cursors_dir / "pr-free.json", 48 * 3600, now=now)
+    cursor = cursors_dir / "pr-sym.json"
+    outside_lock = tmp_path / "outside.lock"
+    outside_lock.write_bytes(b"")
+    # Symlinked lock makes O_NOFOLLOW fail -> wait_pr MUST raise StatePersistenceError, NOT write unlocked!
+    (cursors_dir / "pr-sym.json.lock").symlink_to(outside_lock)
 
-    plan = WatchCursorRetentionPlan(
-        referenced_folded=frozenset(),
-        deleted_candidates=("pr-raced.json", "pr-free.json"),
-        unresolved_live=False,
-    )
+    with pytest.raises(wait_pr.StatePersistenceError):
+        wait_pr._write_state_file(str(cursor), repo="avibe-bot/avibe", pr_number=1)
+    assert not cursor.exists()
 
-    checked: list[str] = []
+    # HTTP cache MUST skip optional write/remove when lock acquisition fails, NOT race unlocked!
+    cache_path = cursors_dir / "pr-sym.json.http-cache.json.gz"
+    cache = common.ResponseCache()
+    cache.store("https://api.github.com/test", '"etag"', {"ok": True})
+    cache.save_file(cache_path, owner="w1", token_fingerprint="fp")
+    assert not cache_path.exists()
 
-    def _recheck(name: str) -> bool:
-        checked.append(name)
-        return name != "pr-raced.json"
-
-    stats = prune_watch_cursors(cursors_dir, plan=plan, recheck_unreferenced=_recheck, now=now)
-    assert checked == ["pr-raced.json", "pr-free.json"]
-    assert stats.skipped_referenced == 1
-    assert stats.deleted == 1
-    assert (cursors_dir / "pr-raced.json").exists()
-    assert (cursors_dir / "pr-raced.json.lock").exists()
-    assert not (cursors_dir / "pr-free.json").exists()
-    # Temporary lock created for pr-free.json must not be left behind
-    assert not (cursors_dir / "pr-free.json.lock").exists()
+    cache_path.write_bytes(b"existing")
+    common.ResponseCache.remove_file(cache_path)
+    assert cache_path.exists()
 
 
+@requires_posix_flock
 def test_wait_pr_and_http_cache_serialize_with_pruner_and_retry_detached_lock(tmp_path: Path) -> None:
     wait_pr = _load_wait_script("wait_pr")
     common = _load_wait_script("_github_wait_common")
@@ -412,14 +511,13 @@ def test_wait_pr_and_http_cache_serialize_with_pruner_and_retry_detached_lock(tm
     now = 1_800_000_000.0
     cursors_dir = tmp_path / "watch-cursors"
     cursors_dir.mkdir()
-    cursor = _touch_age(cursors_dir / "pr-55.json", 48 * 3600, now=now, content=b'{"version":1}')
+    cursor = _touch_age(cursors_dir / "pr-55.json", 48 * 3600, now=now, content=_cursor_bytes("del-55"))
     lock = _touch_age(cursors_dir / "pr-55.json.lock", 48 * 3600, now=now, content=b"")
     cache_path = cursors_dir / "pr-55.json.http-cache.json.gz"
 
-    # 1. Holding _state_file_lock blocks pruner from deleting the cursor.
     plan = WatchCursorRetentionPlan(
         referenced_folded=frozenset(),
-        deleted_candidates=("pr-55.json",),
+        deleted_candidates=(WatchCursorCandidate("pr-55.json", frozenset({"del-55"})),),
         unresolved_live=False,
     )
     with wait_pr._state_file_lock(cursor):
@@ -428,15 +526,14 @@ def test_wait_pr_and_http_cache_serialize_with_pruner_and_retry_detached_lock(tm
     assert stats.skipped_locked == 1
     assert cursor.exists()
 
-    # 2. Holding _http_cache_lock blocks pruner from deleting the family.
-    with common._http_cache_lock(cache_path):
+    with common._http_cache_lock(cache_path) as locked:
+        assert locked is True
         stats2 = prune_watch_cursors(cursors_dir, plan=plan, now=now)
     assert stats2.deleted == 0
     assert stats2.skipped_locked == 1
     assert cursor.exists()
 
-    # 3. Detached-lock retry: while thread 1 holds lock and unlinks it, wait_pr._state_file_lock
-    #    must NOT return with the detached inode — it must retry and lock the live pathname inode.
+    # Detached-lock retry
     lock_held = threading.Event()
     proceed_unlink = threading.Event()
     waiter_ino: list[tuple[int, int]] = []
@@ -455,7 +552,6 @@ def test_wait_pr_and_http_cache_serialize_with_pruner_and_retry_detached_lock(tm
     def _waiter() -> None:
         lock_held.wait(timeout=5)
         with wait_pr._state_file_lock(cursor):
-            # Inside the lock, lock_path must exist and match a fresh writer write.
             st = os.lstat(lock)
             waiter_ino.append((st.st_dev, st.st_ino))
 
@@ -473,110 +569,59 @@ def test_wait_pr_and_http_cache_serialize_with_pruner_and_retry_detached_lock(tm
     assert (os.lstat(lock).st_dev, os.lstat(lock).st_ino) == waiter_ino[0]
 
 
-def test_bounded_batch_and_deadline_still_make_progress(tmp_path: Path) -> None:
+@requires_posix_flock
+def test_resumes_beyond_already_cleaned_prefix_on_deadline(tmp_path: Path) -> None:
     now = 1_800_000_000.0
     cursors_dir = tmp_path / "watch-cursors"
     cursors_dir.mkdir()
-    names = [f"pr-{i}.json" for i in range(5)]
-    for name in names:
-        _touch_age(cursors_dir / name, 48 * 3600, now=now)
+    # First candidate is already gone; second is stale on disk.
+    stale = _touch_age(cursors_dir / "pr-stale.json", 48 * 3600, now=now, content=_cursor_bytes("del-2"))
 
     plan = WatchCursorRetentionPlan(
         referenced_folded=frozenset(),
-        deleted_candidates=tuple(names),
+        deleted_candidates=(
+            WatchCursorCandidate("pr-already-gone.json", frozenset({"del-1"})),
+            WatchCursorCandidate("pr-stale.json", frozenset({"del-2"})),
+        ),
         unresolved_live=False,
     )
 
-    # Even with a tiny deadline that expires after the first candidate, at least one family progresses.
-    ticks = iter([100.0, 100.0, 200.0, 200.0])
+    # Pass 1 hits deadline immediately after inspecting the absent prefix.
+    ticks = iter([100.0, 200.0, 200.0])
     with patch("core.watch_cursor_retention.time.monotonic", side_effect=lambda: next(ticks, 200.0)):
-        stats = prune_watch_cursors(cursors_dir, plan=plan, max_time_s=0.01, now=now)
-    assert stats.deleted >= 1
-    assert stats.has_more is True
+        stats1 = prune_watch_cursors(cursors_dir, plan=plan, max_time_s=0.01, now=now)
+    assert stats1.deleted == 0
+    assert stats1.has_more is True
+    assert stats1.next_cursor == "pr-already-gone.json"
+    assert stale.exists()
 
-    # Remaining files are drained in subsequent bounded passes.
-    stats2 = prune_watch_cursors(cursors_dir, plan=plan, max_entries_per_pass=2, now=now)
-    assert stats2.deleted == 2
-    assert stats2.has_more is True
-    stats3 = prune_watch_cursors(cursors_dir, plan=plan, max_entries_per_pass=10, now=now)
-    assert stats3.deleted == 2
-    assert stats3.has_more is False
+    # Pass 2 resumes from stats1.next_cursor -> starts directly at pr-stale.json and deletes it!
+    ticks2 = iter([100.0, 200.0, 200.0])
+    with patch("core.watch_cursor_retention.time.monotonic", side_effect=lambda: next(ticks2, 200.0)):
+        stats2 = prune_watch_cursors(
+            cursors_dir,
+            plan=plan,
+            start_after=stats1.next_cursor,
+            max_time_s=0.01,
+            now=now,
+        )
+    assert stats2.deleted == 1
+    assert not stale.exists()
 
 
 def test_linear_extraction_handles_huge_delimiter_free_payload_fast() -> None:
     huge = "a" * 200_000 + " pr-1.json " + "b" * 200_000
     t0 = time.monotonic()
-    refs, unresolved = extract_live_references([(None, None, huge, huge, None)])
+    refs, unresolved = extract_live_references([(None, None, huge, huge, None, None)])
     elapsed = time.monotonic() - t0
     assert unresolved is False
     assert "pr-1.json" in refs
-    assert elapsed < 0.5
+    assert elapsed < 0.25
 
 
-def test_delta_query_observes_concurrent_insert_and_update(tmp_path: Path) -> None:
-    now = 1_800_000_000.0
-    old_deleted = datetime.fromtimestamp(now - 48 * 3600, tz=timezone.utc).isoformat()
-    db_path = tmp_path / "vibe.sqlite"
-    engine = _make_run_definitions_db(db_path)
-    try:
-        with engine.begin() as conn:
-            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-            _insert_definition(
-                conn,
-                def_id="del-1",
-                command_json=json.dumps(["wait_pr.py", "--state-file", "/tmp/watch-cursors/pr-1.json"]),
-                deleted_at=old_deleted,
-                updated_at="2026-12-30T00:00:00+00:00",
-            )
-            _insert_definition(
-                conn,
-                def_id="paused-1",
-                enabled=0,
-                command_json=json.dumps(["wait_pr.py", "--state-file", "/tmp/watch-cursors/pr-other.json"]),
-                updated_at="2026-12-30T00:00:00+00:00",
-            )
-
-        with engine.connect() as reader:
-            v0 = reader.exec_driver_sql("PRAGMA data_version").scalar()
-            plan = collect_watch_cursor_retention_plan(reader, now=now)
-            reader.rollback()
-            assert "pr-1.json" in plan.deleted_candidates
-
-            # Concurrent connection retargets paused-1 to pr-1.json
-            with engine.begin() as writer:
-                writer.execute(
-                    text(
-                        """
-                        UPDATE run_definitions
-                        SET command_json = :cmd, updated_at = :u
-                        WHERE id = 'paused-1'
-                        """
-                    ),
-                    {
-                        "cmd": json.dumps(["wait_pr.py", "--state-file", "/tmp/watch-cursors/pr-1.json"]),
-                        "u": "2026-12-31T00:00:00+00:00",
-                    },
-                )
-
-            v1 = reader.exec_driver_sql("PRAGMA data_version").scalar()
-            assert v1 != v0
-            delta_refs, delta_unres, new_u, new_r = collect_live_watch_cursor_delta(
-                reader,
-                since_updated_at=plan.snapshot_max_updated_at,
-                since_rowid=plan.snapshot_max_rowid,
-            )
-            reader.rollback()
-            assert delta_unres is False
-            assert "pr-1.json" in delta_refs
-            assert new_u == "2026-12-31T00:00:00+00:00"
-            assert new_r >= plan.snapshot_max_rowid
-    finally:
-        engine.dispose()
-
-
-def test_controller_maintenance_prunes_deleted_cursors_and_detects_concurrent_registration(
-    tmp_path: Path,
-) -> None:
+@requires_posix_flock
+def test_registration_lock_and_commit_ordered_fence_catch_backdated_retarget(tmp_path: Path) -> None:
+    """Even when a concurrent retarget writes an older updated_at timestamp, cleanup still protects the cursor."""
     db_path = tmp_path / "vibe.sqlite"
     engine = _make_run_definitions_db(db_path)
     cursors_dir = tmp_path / "watch-cursors"
@@ -584,6 +629,8 @@ def test_controller_maintenance_prunes_deleted_cursors_and_detects_concurrent_re
 
     now_dt = datetime.now(timezone.utc)
     old_deleted = (now_dt - timedelta(hours=48)).isoformat()
+    newer_ts = (now_dt - timedelta(hours=1)).isoformat()
+    backdated_ts = (now_dt - timedelta(hours=24)).isoformat()
     now_ts = time.time()
 
     try:
@@ -591,35 +638,41 @@ def test_controller_maintenance_prunes_deleted_cursors_and_detects_concurrent_re
             conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             _insert_definition(
                 conn,
-                def_id="del-keep-race",
-                command_json=json.dumps(["wait_pr.py", "--state-file", f"{cursors_dir}/pr-race.json"]),
+                def_id="del-race",
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-race.json")]),
+                deleted_at=old_deleted,
+                updated_at=newer_ts,
+            )
+            _insert_definition(
+                conn,
+                def_id="del-stale",
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-stale.json")]),
                 deleted_at=old_deleted,
                 updated_at=old_deleted,
             )
             _insert_definition(
                 conn,
-                def_id="del-prune",
-                command_json=json.dumps(["wait_pr.py", "--state-file", f"{cursors_dir}/pr-stale.json"]),
-                deleted_at=old_deleted,
-                updated_at=old_deleted,
+                def_id="paused-target",
+                enabled=0,
+                command_json=json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-other.json")]),
+                updated_at=backdated_ts,
             )
 
-        _touch_age(cursors_dir / "pr-race.json", 48 * 3600, now=now_ts)
-        _touch_age(cursors_dir / "pr-stale.json", 48 * 3600, now=now_ts)
-        _touch_age(cursors_dir / "pr-stale.json.lock", 48 * 3600, now=now_ts)
-        _touch_age(cursors_dir / "notes.json", 48 * 3600, now=now_ts)
+        _touch_age(cursors_dir / "pr-race.json", 48 * 3600, now=now_ts, content=_cursor_bytes("del-race"))
+        _touch_age(cursors_dir / "pr-stale.json", 48 * 3600, now=now_ts, content=_cursor_bytes("del-stale"))
+        _touch_age(cursors_dir / "pr-stale.json.lock", 48 * 3600, now=now_ts, content=b"")
 
-        # Inject a concurrent live registration right before prune_watch_cursors executes.
+        # Retarget paused-target to pr-race.json with a BACKDATED updated_at (< MAX(updated_at)) right before prune.
         real_prune = prune_watch_cursors
 
         def _racy_prune(*args, **kwargs):
-            with engine.begin() as wconn:
-                _insert_definition(
-                    wconn,
-                    def_id="live-concurrent",
-                    enabled=0,
-                    command_json=json.dumps(["wait_pr.py", "--state-file", f"{cursors_dir}/pr-race.json"]),
-                    updated_at=(now_dt + timedelta(seconds=1)).isoformat(),
+            with watch_cursor_registration_lock(cursors_dir), engine.begin() as wconn:
+                wconn.execute(
+                    text("UPDATE run_definitions SET command_json = :cmd, updated_at = :u WHERE id = 'paused-target'"),
+                    {
+                        "cmd": json.dumps(["wait_pr.py", "--state-file", str(cursors_dir / "pr-race.json")]),
+                        "u": backdated_ts,
+                    },
                 )
             return real_prune(*args, **kwargs)
 
@@ -632,8 +685,34 @@ def test_controller_maintenance_prunes_deleted_cursors_and_detects_concurrent_re
             _run_agent_core_disk_retention_pass()
 
         assert (cursors_dir / "pr-race.json").exists()
-        assert (cursors_dir / "notes.json").exists()
         assert not (cursors_dir / "pr-stale.json").exists()
         assert not (cursors_dir / "pr-stale.json.lock").exists()
+
+        # Verify SQLiteBackgroundTaskStore._upsert_definition sets the dirty flag under .retention.lock.
+        store = SQLiteBackgroundTaskStore(db_path)
+        try:
+            retention_lock = cursors_dir / RETENTION_REGISTRATION_LOCK
+            retention_lock.write_bytes(b"")
+            assert retention_lock.stat().st_size == 0
+            store.upsert_watch(
+                {
+                    "id": "watch-store-test",
+                    "name": "watch-store-test",
+                    "session_id": None,
+                    "command": ["wait_pr.py", "--state-file", str(cursors_dir / "pr-new.json")],
+                    "shell_command": None,
+                    "cwd": str(tmp_path),
+                    "mode": "forever",
+                    "enabled": False,
+                    "metadata": {},
+                    "created_at": newer_ts,
+                    "updated_at": newer_ts,
+                }
+            )
+            assert retention_lock.stat().st_size > 0
+            with engine.connect() as conn:
+                assert read_definition_change_fence(conn)[0] in ("revisions", "data_version")
+        finally:
+            store.close()
     finally:
         engine.dispose()

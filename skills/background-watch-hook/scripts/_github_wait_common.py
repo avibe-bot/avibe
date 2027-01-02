@@ -504,7 +504,9 @@ class ResponseCache:
                 return
             compressed = gzip.compress(encoded, compresslevel=1)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with _http_cache_lock(path):
+            with _http_cache_lock(path) as locked:
+                if not locked:
+                    return
                 fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
                 try:
                     with os.fdopen(fd, "wb") as fp:
@@ -522,7 +524,9 @@ class ResponseCache:
     def remove_file(path: Path | None) -> None:
         if path is None:
             return
-        with _http_cache_lock(path):
+        with _http_cache_lock(path) as locked:
+            if not locked:
+                return
             try:
                 path.unlink()
             except OSError:
@@ -548,11 +552,16 @@ def _lock_path_for_http_cache(path: Path) -> Path | None:
 
 
 @contextmanager
-def _http_cache_lock(path: Path) -> Iterator[None]:
-    """Serialize HTTP cache writes/removals with the parent state file's sidecar lock."""
+def _http_cache_lock(path: Path) -> Iterator[bool]:
+    """Serialize HTTP cache writes/removals with the parent state file's sidecar lock.
+
+    Yields ``True`` when the lock is held (or unavailable on non-POSIX/non-cache paths),
+    or ``False`` when POSIX lock acquisition fails so callers skip optional cache mutations
+    instead of racing unlocked.
+    """
     lock_path = _lock_path_for_http_cache(path)
     if fcntl is None or lock_path is None:
-        yield
+        yield True
         return
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     handle: int | None = None
@@ -579,14 +588,16 @@ def _http_cache_lock(path: Path) -> Iterator[None]:
             os.close(fd)
     except OSError:
         handle = None
+    if handle is None:
+        yield False
+        return
     try:
-        yield
+        yield True
     finally:
-        if handle is not None:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            finally:
-                os.close(handle)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            os.close(handle)
 
 
 def github_get(url: str, token: str | None, *, cache: ResponseCache | None = None) -> Any:

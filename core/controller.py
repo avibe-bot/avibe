@@ -282,6 +282,9 @@ def _remove_retired_memory_runtime(cancel: threading.Event) -> None:
         os.close(runtime)
 
 
+_WATCH_CURSOR_PRUNE_CURSORS: dict[str, str] = {}
+
+
 def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] = frozenset()) -> bool:
     """Run one bounded off-loop retention pass for ``agent_core/jobs``, ``agent_core/prompts``, and ``watch-cursors``.
 
@@ -292,9 +295,10 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
 
     from core.agent_core.tools.jobs import call_instance, prune_finished_jobs
     from core.watch_cursor_retention import (
-        collect_live_watch_cursor_delta,
+        collect_live_watch_cursor_references,
         collect_watch_cursor_retention_plan,
         prune_watch_cursors,
+        read_definition_change_fence,
     )
     from modules.agents.vibey.prompt_snapshot import prune_prompt_snapshots
     from storage.agent_transcript import has_call_instance_result
@@ -411,45 +415,43 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
     if has_cursors:
         try:
             with track_read_op("controller_watch_cursor_pruning"), engine.connect() as conn:
-                initial_version = conn.exec_driver_sql("PRAGMA data_version").scalar()
-                plan = collect_watch_cursor_retention_plan(conn)
-                # Release the read snapshot so subsequent PRAGMA data_version checks
-                # observe concurrent Watch/Task registrations from other connections.
+                initial_fence = read_definition_change_fence(conn)
+                plan = collect_watch_cursor_retention_plan(conn, cursors_dir=cursors_dir)
+                # Release the read snapshot so subsequent change-fence checks
+                # observe concurrent Watch/Task commits from other connections.
                 conn.rollback()
                 if not plan.unresolved_live and plan.deleted_candidates:
-                    live_refs = set(plan.referenced_folded)
-                    state: dict[str, Any] = {
-                        "version": initial_version,
-                        "max_updated_at": plan.snapshot_max_updated_at,
-                        "max_rowid": plan.snapshot_max_rowid,
-                        "unresolved": False,
-                    }
+                    original_bases = {c.base.casefold() for c in plan.deleted_candidates}
 
-                    def _recheck_unreferenced(cursor_name: str) -> bool:
+                    def _read_fence():
                         try:
-                            current_version = conn.exec_driver_sql("PRAGMA data_version").scalar()
-                            if current_version != state["version"]:
-                                delta_refs, delta_unres, new_u, new_r = collect_live_watch_cursor_delta(
-                                    conn,
-                                    since_updated_at=state["max_updated_at"],
-                                    since_rowid=state["max_rowid"],
-                                )
-                                live_refs.update(delta_refs)
-                                state["unresolved"] = state["unresolved"] or delta_unres
-                                state["max_updated_at"] = new_u
-                                state["max_rowid"] = new_r
-                                state["version"] = current_version
+                            return read_definition_change_fence(conn)
                         finally:
                             conn.rollback()
-                        if state["unresolved"]:
-                            return False
-                        return cursor_name.casefold() not in live_refs
 
+                    def _refresh_live():
+                        try:
+                            fence = read_definition_change_fence(conn)
+                            refreshed = collect_watch_cursor_retention_plan(conn, cursors_dir=cursors_dir)
+                            still_eligible = {c.base.casefold() for c in refreshed.deleted_candidates}
+                            vetoed = original_bases - still_eligible
+                            return refreshed.referenced_folded | vetoed, refreshed.unresolved_live, fence
+                        finally:
+                            conn.rollback()
+
+                    cursor_key = str(cursors_dir)
                     cursor_stats = prune_watch_cursors(
                         cursors_dir,
                         plan=plan,
-                        recheck_unreferenced=_recheck_unreferenced,
+                        read_change_fence=_read_fence,
+                        initial_change_fence=initial_fence,
+                        refresh_live_references=_refresh_live,
+                        start_after=_WATCH_CURSOR_PRUNE_CURSORS.get(cursor_key),
                     )
+                    if cursor_stats.next_cursor is not None:
+                        _WATCH_CURSOR_PRUNE_CURSORS[cursor_key] = cursor_stats.next_cursor
+                    else:
+                        _WATCH_CURSOR_PRUNE_CURSORS.pop(cursor_key, None)
                     has_more = has_more or cursor_stats.has_more
                     if cursor_stats.deleted or cursor_stats.has_more:
                         logger.info(

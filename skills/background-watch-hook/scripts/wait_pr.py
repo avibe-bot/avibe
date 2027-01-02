@@ -1933,11 +1933,10 @@ def _state_file_lock(target: Path) -> Iterator[None]:
             except OSError:
                 pass
             os.close(fd)
-    except OSError:
-        handle = None
+    except OSError as err:
+        raise StatePersistenceError(f"Could not lock state file {target}: {err}") from err
     if handle is None:
-        yield
-        return
+        raise StatePersistenceError(f"Could not acquire stable lock for state file {target}")
 
     try:
         yield
