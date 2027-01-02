@@ -294,7 +294,14 @@ export class SessionDraftLocalCache {
     serverUpdatedAt: string | null,
     originOverride?: HomeIdentity | null,
   ): SessionDraftCacheRecord | null {
-    const { scope, blocked } = this.writeScope(originOverride);
+    let resolvedOverride = originOverride;
+    if (resolvedOverride === undefined && unmarkedWorkDisposition() === 'legacy-passthrough') {
+      const existing = this.read(sessionId);
+      if (existing && !existing.homeMark) {
+        resolvedOverride = null;
+      }
+    }
+    const { scope, blocked } = this.writeScope(resolvedOverride);
     if (blocked) return null;
     if (!text) {
       try {

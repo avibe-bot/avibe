@@ -375,7 +375,7 @@ export class SessionDraftPersistence {
     const dirty = current?.dirty ? current : cached?.dirty ? this.hydrateDirty(sessionId) : null;
     if (dirty) {
       if (dirty.text === server.text) {
-        this.acceptServer(sessionId, server, dirty.localId);
+        this.acceptServer(sessionId, server, dirty.localId, dirty.origin);
         return server.text;
       }
 
@@ -396,6 +396,7 @@ export class SessionDraftPersistence {
         current.localId,
         server.text,
         server.updatedAt,
+        current.origin,
       );
       current.text = server.text;
       current.baseUpdatedAt = server.updatedAt;
@@ -403,7 +404,7 @@ export class SessionDraftPersistence {
       return current.text;
     }
 
-    this.acceptServer(sessionId, server);
+    this.acceptServer(sessionId, server, undefined, cached ? originOfDraftRecord(cached) : undefined);
     this.cleanupSuccessfulEntry(sessionId);
     return server.text;
   }
@@ -832,13 +833,14 @@ export class SessionDraftPersistence {
     sessionId: string,
     server: SessionDraftServerState,
     mutationId?: string,
+    originOverride?: HomeIdentity | null,
   ): void {
     this.recordServerVersion(sessionId, server.updatedAt);
     this.entries.delete(sessionId);
     if (mutationId) {
-      this.localCache.acknowledge(sessionId, mutationId, server.text, server.updatedAt);
+      this.localCache.acknowledge(sessionId, mutationId, server.text, server.updatedAt, originOverride);
     } else {
-      this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+      this.localCache.writeClean(sessionId, server.text, server.updatedAt, originOverride);
     }
   }
 

@@ -100,12 +100,6 @@ export const voiceTakeDurationMs = (take: Pick<VoiceTake, 'segments'>): number =
 };
 
 const listeners = new Set<() => void>();
-// The sign-out generation when this document last named its reader: a write is fenced to it, so
-// a sign-out in any tab stops every writer here until the reader is named again.
-let principalGeneration = readGeneration();
-// The generation whose sign-out this document has already wiped for.
-let wipedGeneration = principalGeneration;
-
 const HOME_VOICE_SIGNOUT_GEN_PREFIX = 'avibe.voice-signout-gen.v1.';
 
 function homeGenerationKey(homeMark: string): string {
@@ -148,6 +142,14 @@ function readGenerationFor(owner: string | null): number {
   if (parsed) return readHomeGeneration(parsed.homeMark);
   return readGeneration();
 }
+
+// The sign-out generation when this document last named its reader: a write is fenced to it, so
+// a sign-out in any tab stops every writer here until the reader is named again. Seed from the
+// already-named owner if the store loaded lazily after authorization, while keeping the global
+// cleanup counter separate.
+let principalGeneration = readGenerationFor(getLocalSnapshotPrincipal());
+// The global sign-out generation whose sign-out this document has already wiped for.
+let wipedGeneration = readGeneration();
 
 const openDb = createIndexedDbOpener({
   name: DB_NAME,

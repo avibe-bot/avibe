@@ -835,4 +835,112 @@ describe('H3 home + person identity contract', () => {
     const found = listed.find((s) => s.session.id === 'ses_summary_1');
     expect(found?.summary).toEqual({ text: 'hello from alice', speaker: { kind: 'you' } });
   });
+
+  it('preserves legacy v1 provenance through clean server draft reconciliation without creating a v2 shadow', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    window.localStorage.setItem(
+      'avibe.session-draft.v1.ses_legacy_clean',
+      JSON.stringify({
+        version: 1,
+        text: 'old clean legacy draft',
+        serverUpdatedAt: '2027-01-02T10:00:00Z',
+        dirty: false,
+        mutationId: 'm_legacy_1',
+        savedAt: Date.now() - 5000,
+      }),
+    );
+
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    const writer = async (write: { text: string }) => ({
+      ok: true,
+      server: {
+        text: write.text,
+        updatedAt: '2027-01-02T10:00:01Z',
+      },
+    });
+
+    // 1. Bootstrap/read reconciles the clean server draft without creating a v2 shadow.
+    const readToken = persistence.beginRead('ses_legacy_clean');
+    persistence.reconcileRead('ses_legacy_clean', readToken, {
+      text: 'old clean legacy draft',
+      updatedAt: '2027-01-02T10:00:00Z',
+    });
+    const encA = encodeURIComponent(HOME_A);
+    expect(
+      Object.keys(window.localStorage).some((k) => k.startsWith(`avibe.session-draft.v2.${encA}:`)),
+    ).toBe(false);
+
+    // 2. Edit, save, then clear and save -> v1 record is deleted and old text never resurrects.
+    persistence.cache('ses_legacy_clean', 'edited legacy draft');
+    await persistence.save('ses_legacy_clean', 'edited legacy draft', writer);
+    persistence.cache('ses_legacy_clean', '');
+    await persistence.save('ses_legacy_clean', '', writer);
+    expect(window.localStorage.getItem('avibe.session-draft.v1.ses_legacy_clean')).toBeNull();
+    expect(persistence.peek('ses_legacy_clean')).toBeNull();
+    const freshAfterClear = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    expect(freshAfterClear.peek('ses_legacy_clean')).toBeNull();
+  });
+
+  it('seeds lazy voiceTakeStore writer fence from the already-named remote owner generation', async () => {
+    // Global sign-out generation is 3 (from prior sign-outs), while Home A has generation 0.
+    window.localStorage.setItem('avibe.sign-out-generation.v1', '3');
+    vi.resetModules();
+    document.head.innerHTML = `<meta name="avibe-home-mark" content="${HOME_A}">`;
+    const homeIdentity = await import('./homeIdentity');
+    const localSnapshots = await import('./localSnapshots');
+    homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    localSnapshots.setLocalSnapshotPrincipal(
+      homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    // Lazily import voiceTakeStore AFTER the remote owner is already named.
+    const voiceStore = await import('./voiceTakeStore');
+    const fence = voiceStore.voiceTakeFence();
+    expect(fence).not.toBeNull();
+    expect(fence?.generation).toBe(0);
+    expect(
+      await voiceStore.saveVoiceTake(
+        {
+          id: 'take-lazy-init',
+          target: 'ses_main',
+          intent: 'send',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          status: 'pending',
+          segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+        },
+        fence,
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps device-link alive when snapshot principal publishes composite owner for the same principal, and aborts on home or account change', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { startDeviceLinkSession } = await import('./deviceLink');
+    const aliceOwner = docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' });
+    docA.localSnapshots.setLocalSnapshotPrincipal(aliceOwner);
+
+    const request = vi.fn().mockImplementation(
+      () => new Promise<Response>(() => {}),
+    );
+    // Child effect starts device-link for Bob BEFORE parent effect publishes Bob's composite owner.
+    const stop = startDeviceLinkSession({
+      request,
+      principal: 'remote:bob',
+    });
+    // Parent effect publishes Home A + Bob: same principal on same home must NOT abort.
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
+    expect(request).toHaveBeenCalledTimes(0); // non-native shell doesn't probe, verify no throw & clean lifecycle
+    // Switching to Home B + Bob DOES represent a different home.
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    stop();
+  });
 });

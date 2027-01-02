@@ -24,7 +24,9 @@ import {
   type VersionProbeStore,
 } from './deviceLinkState';
 import { reportNativeDevice, reportNativeDeviceV1 } from './deviceReport';
+import { parseOwnerKey } from './homeIdentity';
 import {
+  getLocalSnapshotPrincipal,
   subscribeLocalSnapshotEpoch,
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
@@ -1050,9 +1052,25 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         disposeInner('auth');
       }
     });
+    let boundHomeMark =
+      parseOwnerKey(principal)?.homeMark
+      ?? parseOwnerKey(getLocalSnapshotPrincipal())?.homeMark
+      ?? null;
+    const expectedPrincipal = parseOwnerKey(principal)?.principal ?? principal;
     const stopSnapshotPrincipal = subscribeLocalSnapshotPrincipal((next) => {
-      if (principal !== null && next !== principal) {
+      if (expectedPrincipal === null) return;
+      const parsedNext = parseOwnerKey(next);
+      const nextPrincipal = parsedNext?.principal ?? next;
+      if (nextPrincipal !== expectedPrincipal) {
         disposeInner('auth');
+        return;
+      }
+      if (parsedNext?.homeMark) {
+        if (boundHomeMark !== null && boundHomeMark !== parsedNext.homeMark) {
+          disposeInner('auth');
+          return;
+        }
+        boundHomeMark = parsedNext.homeMark;
       }
     });
     const stopReactivation = onPageReactivated(() => {
