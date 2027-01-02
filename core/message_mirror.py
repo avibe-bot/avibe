@@ -1601,32 +1601,46 @@ def _mirror_inbound_attempt(context: MessageContext, text: str) -> _MirrorCommit
         return _MirrorCommit(False, error=err)
 
 
-def link_inbound_message_session(*, platform: str, native_message_id: str, session_id: str) -> bool:
+def link_inbound_message_session(
+    *, platform: str, native_message_id: str, session_id: str, scope_id: str | None = None
+) -> bool:
     """Worker-side best-effort backfill; False makes failed worker completion observable."""
     operation = partial(
-        _link_inbound_message_session_attempt, platform=platform, native_message_id=native_message_id, session_id=session_id
+        _link_inbound_message_session_attempt,
+        platform=platform,
+        native_message_id=native_message_id,
+        session_id=session_id,
+        scope_id=scope_id,
     )
     return _finish_mirror(_retry_mirror(operation, failure=False))
 
 
-async def link_inbound_message_session_async(*, platform: str, native_message_id: str, session_id: str) -> bool:
+async def link_inbound_message_session_async(
+    *, platform: str, native_message_id: str, session_id: str, scope_id: str | None = None
+) -> bool:
     operation = partial(
-        _link_inbound_message_session_attempt, platform=platform, native_message_id=native_message_id, session_id=session_id
+        _link_inbound_message_session_attempt,
+        platform=platform,
+        native_message_id=native_message_id,
+        session_id=session_id,
+        scope_id=scope_id,
     )
     return await _land_mirror(operation, failure=False)
 
 
 def _link_inbound_message_session_attempt(
-    *, platform: str, native_message_id: str, session_id: str
+    *, platform: str, native_message_id: str, session_id: str, scope_id: str | None = None
 ) -> _MirrorCommit | None:
     """Back-fill ``session_id`` onto the IM inbound row written by :func:`mirror_inbound`.
 
     ``message_handler`` calls this once dispatch has bound the turn's session (the PK
     is stamped on ``context.platform_specific['agent_session_id']`` — the same field
     :func:`persist_agent_message` reads for the reply). Keyed by the unique
-    ``(platform, native_message_id)``, so it stamps exactly this turn's human prompt
-    and only while still unlinked. No-op for avibe (its inbound is written
-    session-keyed via REST). Best-effort: a failure must never break the turn.
+    ``(platform, scope_id, native_message_id)`` when ``scope_id`` is known (either passed
+    from ``scope_id_for_context(context)`` or read from the bound session), so it seeks
+    ``uq_messages_platform_scope_native`` in O(1) and stamps only while still unlinked.
+    No-op for avibe (its inbound is written session-keyed via REST). Best-effort: a
+    failure must never break the turn.
     """
     if not (platform and native_message_id and session_id) or platform == "avibe":
         return
@@ -1637,15 +1651,27 @@ def _link_inbound_message_session_attempt(
 
         engine = get_cached_sqlite_engine()
         with track_read_op("mirror_tx"), engine.begin() as conn:
-            conn.execute(
-                _sa_update(_messages)
-                .where(
+            resolved_scope_id = (scope_id or "").strip() or None
+            if resolved_scope_id is None:
+                session_row = _session_row(conn, session_id)
+                if session_row is not None and session_row.get("scope_id"):
+                    resolved_scope_id = str(session_row["scope_id"])
+            if resolved_scope_id is not None:
+                where_clauses = (
+                    _messages.c.platform == platform,
+                    _messages.c.scope_id == resolved_scope_id,
+                    _messages.c.scope_id.is_not(None),
+                    _messages.c.native_message_id == str(native_message_id),
+                    _messages.c.native_message_id.is_not(None),
+                    _messages.c.session_id.is_(None),
+                )
+            else:
+                where_clauses = (
                     _messages.c.platform == platform,
                     _messages.c.native_message_id == str(native_message_id),
                     _messages.c.session_id.is_(None),
                 )
-                .values(session_id=session_id)
-            )
+            conn.execute(_sa_update(_messages).where(*where_clauses).values(session_id=session_id))
         return _MirrorCommit(True)
     except Exception as err:
         return _MirrorCommit(False, error=err)

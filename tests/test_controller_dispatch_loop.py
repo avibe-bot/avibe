@@ -663,6 +663,7 @@ def test_im_show_checkpoint_lifecycle_spans_real_start_to_terminal_result(monkey
             "platform": "slack",
             "native_message_id": "msg-1",
             "session_id": "ses_im",
+            "scope_id": "slack::channel::C",
         }
     ]
     assert lifecycle == [
@@ -728,6 +729,7 @@ def test_first_im_show_turn_adopts_on_terminal_after_backend_binds_session(monke
             "platform": "slack",
             "native_message_id": "msg-new",
             "session_id": "ses_new_im",
+            "scope_id": "slack::channel::C",
         }
     ]
 
