@@ -20,6 +20,10 @@ const LINE_PROBE_DEADLINE_MS = 4_000;
 const STALE_QUESTION_MS = 3_000;
 
 const GATEWAY_STATUS = (status: number) => (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+/** The gateway has waited, and the instance may still be at work on the question. */
+const TOOK_TOO_LONG = (status: number) => status === 504 || status === 524;
+/** So often a read is given up by the gateway before that is its answer: asked without end, equal work would pile up. */
+const TOO_LONG_TIMES = 2;
 /** Avibe is there and comes up: the answer follows. */
 const NOT_YET = new Set(['database_migrating', 'service_starting']);
 
@@ -58,6 +62,8 @@ type WaitingRead = {
   waiters: Set<Waiter>;
   /** How many questions got no answer. */
   tries: number;
+  /** How many of them the gateway gave up waiting for. */
+  tooLong: number;
   timer: ReturnType<typeof setTimeout> | null;
   question: { controller: AbortController; askedAt: number } | null;
   /** Asked for while a question was out: the next one goes at once. */
@@ -87,6 +93,7 @@ function askAgain(key: string, read: WaitingRead): void {
   read.question = question;
   void (async () => {
     const response = await read.send(question.controller.signal);
+    if (TOOK_TOO_LONG(response.status) && (read.tooLong += 1) >= TOO_LONG_TIMES) return response;
     return await isAnswer(response, read.startingUpIsAnswer) ? readWhole(response) : null;
   })().catch((error: unknown) => {
     if (isLost(error)) return null;
@@ -180,19 +187,24 @@ function lookForTheLine(): void {
   probeTimer = setTimeout(() => void probe(), probeTries < LINE_PROBE_FAST_TRIES ? LINE_PROBE_MS : LINE_PROBE_SLOW_MS);
 }
 
+async function askForTheLine(): Promise<boolean> {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
+  // While the database is being updated the page server answers, and nothing else does.
+  const there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
+    .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
+    .catch(() => false);
+  clearTimeout(deadline);
+  return there;
+}
+
 async function probe(): Promise<void> {
+  const mine = probeTimer;
   // Nobody looks at the page: its reads keep their own pauses, and its return asks them all.
   const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-  let there = false;
-  if (!hidden) {
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
-    // While the database is being updated the page server answers, and nothing else does.
-    there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
-      .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
-      .catch(() => false);
-    clearTimeout(deadline);
-  }
+  const there = !hidden && await askForTheLine();
+  // Nobody waited any more meanwhile: whoever waits now has a question of his own out.
+  if (probeTimer !== mine) return;
   probeTimer = null;
   if (waiting.size === 0) {
     probeTries = 0;
@@ -224,8 +236,11 @@ export async function untilAnswered(
   send: Send,
   { key, signal, onUnanswered, startingUpIsAnswer = false }: UntilAnsweredOptions,
 ): Promise<Response> {
+  let tooLong = 0;
   try {
     const response = await first();
+    // Not counted for others who wait for the same: the browser may have shared one question among them.
+    if (TOOK_TOO_LONG(response.status)) tooLong = 1;
     if (await isAnswer(response, startingUpIsAnswer)) return await readWhole(response);
   } catch (error) {
     if (signal?.aborted || !isLost(error)) throw error;
@@ -238,7 +253,7 @@ export async function untilAnswered(
     let read = waiting.get(key);
     const fresh = !read;
     if (!read) {
-      read = { send, startingUpIsAnswer, waiters: new Set(), tries: 1, timer: null, question: null, again: false };
+      read = { send, startingUpIsAnswer, waiters: new Set(), tries: 1, tooLong, timer: null, question: null, again: false };
       waiting.set(key, read);
       listenForTheLine();
     }
@@ -261,6 +276,21 @@ export async function untilAnswered(
       pause(key, joined);
     }
   });
+}
+
+/**
+ * Resolves once this instance answers: with false when it does at once, with true when the line was away.
+ * It is a waiting read like any other, and ends like one: rejects when its `signal` is aborted, or the reader changes.
+ */
+export async function whenLineStands(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) throw abortReasonOf(signal);
+  let away = false;
+  const ask = async () => {
+    if (!await askForTheLine()) throw new TypeError('No line');
+    return new Response(null);
+  };
+  await untilAnswered(ask, ask, { key: 'the line', signal, onUnanswered: () => { away = true; } });
+  return away;
 }
 
 /** Ends every waiting read, as if its caller had left. */

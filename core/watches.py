@@ -407,8 +407,6 @@ class ManagedWatchStore:
         #: that repairs it. See ``maybe_reload`` and ``_reload_after_lost_write``.
         self._resident_rows: list[tuple] | None = None
         self._reload_required = False
-        if self._sqlite is not None:
-            self._sqlite.track_definition_changes()
         self.load()
 
     def load(self) -> None:

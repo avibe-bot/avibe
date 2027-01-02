@@ -168,8 +168,8 @@ export function createInitialSystemApi({
         return payload;
       });
     },
-    remoteAccessStatus: (): Promise<RemoteAccessStatus> =>
-      getJson<RemoteAccessStatus>('/api/remote-access/status'),
+    remoteAccessStatus: (opts?: { unanswered?: 'fail' }): Promise<RemoteAccessStatus> =>
+      getJson<RemoteAccessStatus>('/api/remote-access/status', opts),
     getAuthSession: (): Promise<SessionInfo> => readAuthSession(),
     /** `account`: the sign-in at avibe.bot that this browser came with ends as well. `goesOn`: this page can go by avibe.bot for
      *  that, and `go` says where, if it has to. */

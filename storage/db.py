@@ -319,7 +319,7 @@ def _create_sqlite_engine(
             # yet established its busy deadline or error handling.
             install_purge_hooks(dbapi_connection)
             if journal_mode == "wal":
-                dbapi_connection.definition_path = path
+                dbapi_connection.wal_main_db_path = path
 
     if not read_only:
         @event.listens_for(engine, 'before_cursor_execute')
@@ -929,7 +929,6 @@ class SqliteInvalidationProbe:
         self._connection = None
         self._finalizer: weakref.finalize | None = None
 
-        self._definition_ids: set[str] = set()
         probe_path = _sqlite_probe_file_path(engine)
         if probe_path is not None:
             raw_conn: sqlite3.Connection | None = None
@@ -979,50 +978,12 @@ class SqliteInvalidationProbe:
             return int(self._connection.exec_driver_sql("PRAGMA data_version").scalar_one())
         raise sqlite3.ProgrammingError("Cannot operate on a closed SqliteInvalidationProbe.")
 
-    def track_definitions(self, engine: Engine) -> None:
-        from storage.definition_invalidation import register
-
-        path = _sqlite_probe_file_path(engine)
-        if path is not None and self._raw_connection is not None:
-            register(self, path)
-
-    def clean_version(self, *, require_clean: bool = True) -> int | None:
-        # Optional fast path: never serialize a DB commit behind a busy probe.
-        if not self._lock.acquire(blocking=False):
-            return None
-        try:
-            if self._closed:
-                return None
-            version = self._read_data_version()
-            return version if not require_clean or version == self._last_data_version else None
-        finally:
-            self._lock.release()
-
-    def skip_commit(self, before: int, after: int | None, *, definition_id: str | None = None) -> None:
-        if after is not None and self._lock.acquire(blocking=False):
-            try:
-                if self._last_data_version == before:
-                    if definition_id is not None:
-                        # Bound the pending key set. On overflow leave the
-                        # version dirty for the ordinary full comparison.
-                        if len(self._definition_ids) >= 32:
-                            return
-                        self._definition_ids.add(definition_id)
-                    self._last_data_version = after
-            finally:
-                self._lock.release()
-
     def has_external_write(self) -> bool:
-        return self.changed_keys() != set()
-
-    def changed_keys(self) -> set[str] | None:
-        """Consume the exact local key set, or None if any commit was ambiguous."""
         with self._lock:
             version = self._read_data_version()
-            keys, self._definition_ids = self._definition_ids, set()
             changed = version != self._last_data_version
             self._last_data_version = version
-            return None if changed else keys
+            return changed
 
     def close(self) -> None:
         with self._lock:

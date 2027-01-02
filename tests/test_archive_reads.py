@@ -138,6 +138,15 @@ def test_query_prunes_by_verified_range_and_hot_words(history, monkeypatch, tabl
     assert _rows(select + f"{words} LIKE '%Hot words%'", history) == [{'mid': 'now'}]
 
 
+def test_recent_keyword_search_keeps_sessions_only_in_the_archive(history):
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("UPDATE messages SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id='z'")
+    freeze(history)
+    sql = "SELECT message_id FROM transcript WHERE at >= datetime('now','-1 hour') AND text LIKE '%needle%' ORDER BY at"
+    assert 'SCAN w' in [r['detail'] for r in _rows('EXPLAIN QUERY PLAN ' + sql, history)]
+    assert _rows(sql, history) == [{'message_id': 'z'}]
+
+
 def test_raw_archive_and_recall_helpers_are_not_query_sources(history):
     freeze(history)
     assert _rows(f"SELECT id FROM messages WHERE session_id='{SID}' ORDER BY id", history) == [{'id': 'a'}, {'id': 'z'}]

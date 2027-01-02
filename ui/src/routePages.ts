@@ -7,7 +7,8 @@
 // index.html already preloads it: scripts/firstScreenPreload.ts), and once the
 // shell is up every other page is fetched in idle time, so moving between pages
 // later does not wait on the network.
-import { lazyPage } from './lib/lazyPage';
+import { routePage } from './lib/lazyPage';
+import { whenLineStands } from './lib/unansweredReads';
 import { preloadableLazy } from './lib/preloadableLazy';
 import { whenIdle } from './lib/chatPrefetch';
 import { hasDesktopClient } from './desktop/bridge';
@@ -85,40 +86,40 @@ export const LazyHomeGuide = preloadableLazy(() =>
 export const LazyMobileDockDrawer = preloadableLazy(() => import('./components/apps/MobileDockDrawer').then((m) => m.MobileDockDrawer));
 
 // The chat composer's editor arrives with the page, so the composer never waits on it.
-export const ChatPage = lazyPage(() => Promise.all([
+export const ChatPage = routePage(() => Promise.all([
   import('./components/workbench/ChatPage'),
   DeferredMentionEditor.preload(),
 ]).then(([m]) => m.ChatPage));
-export const InboxPage = lazyPage(() => withCopy('inbox', () => import('./components/workbench/InboxPage')).then((m) => m.InboxPage));
-export const ProjectsPage = lazyPage(() => withCopy('projects', () => import('./components/workbench/ProjectsPage')).then((m) => m.ProjectsPage));
-export const ArchivedChatsPage = lazyPage(() => withCopy('projects', () => import('./components/workbench/ArchivedChatsPage')).then((m) => m.ArchivedChatsPage));
-export const TopicsPlacePage = lazyPage(() => withCopy('projects', () => import('./components/workbench/topics/TopicsPlacePage')).then((m) => m.TopicsPlacePage));
-export const RedirectNewTopic = lazyPage(() => import('./components/workbench/topics/RedirectNewTopic').then((m) => m.RedirectNewTopic));
+export const InboxPage = routePage(() => withCopy('inbox', () => import('./components/workbench/InboxPage')).then((m) => m.InboxPage));
+export const ProjectsPage = routePage(() => withCopy('projects', () => import('./components/workbench/ProjectsPage')).then((m) => m.ProjectsPage));
+export const ArchivedChatsPage = routePage(() => withCopy('projects', () => import('./components/workbench/ArchivedChatsPage')).then((m) => m.ArchivedChatsPage));
+export const TopicsPlacePage = routePage(() => withCopy('projects', () => import('./components/workbench/topics/TopicsPlacePage')).then((m) => m.TopicsPlacePage));
+export const RedirectNewTopic = routePage(() => import('./components/workbench/topics/RedirectNewTopic').then((m) => m.RedirectNewTopic));
 // A page whose copy is its own surface's loads with it (src/i18n/surfaceCopy.ts),
 // and draws once both are here.
-export const IntelligencePage = lazyPage(() =>
+export const IntelligencePage = routePage(() =>
   withCopy('settings', () => import('./components/workbench/intelligence/IntelligencePage')).then((m) => m.IntelligencePage),
 );
-export const AgentsPage = lazyPage(() =>
+export const AgentsPage = routePage(() =>
   withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage),
 );
-export const PartnerAgentDetail = lazyPage(() =>
+export const PartnerAgentDetail = routePage(() =>
   withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.PartnerAgentDetail),
 );
-export const ContactsPage = lazyPage(() =>
+export const ContactsPage = routePage(() =>
   withCopy('harness', () => import('./components/workbench/contacts/ContactsPage')).then((m) => m.ContactsPage),
 );
-export const BalancePage = lazyPage(() => withCopy('settings', () => import('./components/settings/models/BalancePage')).then((m) => m.BalancePage));
-export const SkillsPage = lazyPage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
-export const WaitsPage = lazyPage(() =>
+export const BalancePage = routePage(() => withCopy('settings', () => import('./components/settings/models/BalancePage')).then((m) => m.BalancePage));
+export const SkillsPage = routePage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
+export const WaitsPage = routePage(() =>
   withCopy('harness', () => import('./components/workbench/waits/WaitsPage')).then((m) => m.WaitsPage),
 );
-export const HarnessPage = lazyPage(() => withCopy('harness', () => import('./components/workbench/HarnessPage')).then((m) => m.HarnessPage));
-export const VaultsPage = lazyPage(() => withCopy('vaults', () => import('./components/workbench/VaultsPage')).then((m) => m.VaultsPage));
-export const Wizard = lazyPage(() => withCopy('setup', () => import('./components/Wizard')).then((m) => m.Wizard));
-export const SetupRemoteAccess = lazyPage(() => withCopy('setup', () => import('./components/onboarding/SetupRemoteAccess')).then((m) => m.SetupRemoteAccess));
+export const HarnessPage = routePage(() => withCopy('harness', () => import('./components/workbench/HarnessPage')).then((m) => m.HarnessPage));
+export const VaultsPage = routePage(() => withCopy('vaults', () => import('./components/workbench/VaultsPage')).then((m) => m.VaultsPage));
+export const Wizard = routePage(() => withCopy('setup', () => import('./components/Wizard')).then((m) => m.Wizard));
+export const SetupRemoteAccess = routePage(() => withCopy('setup', () => import('./components/onboarding/SetupRemoteAccess')).then((m) => m.SetupRemoteAccess));
 // The App routes' host: a native App window's body, or the page's own app route.
-export const StandaloneAppRoute = lazyPage(() => import('./components/apps/StandaloneAppRoute').then((m) => m.StandaloneAppRoute));
+export const StandaloneAppRoute = routePage(() => import('./components/apps/StandaloneAppRoute').then((m) => m.StandaloneAppRoute));
 
 // One chunk for all of Settings (settingsRoutePages.ts), with its copy.
 // Preload the Settings overlay dialog in parallel so opening Settings over a
@@ -128,35 +129,35 @@ const settings = () => {
   return withCopy('settings', () => import('./components/settings/settingsRoutePages'));
 };
 
-export const SettingsLayout = lazyPage(() => settings().then((m) => m.SettingsLayout));
-export const SettingsGeneralPage = lazyPage(() => settings().then((m) => m.SettingsGeneralPage));
-export const SettingsNotificationsPage = lazyPage(() => settings().then((m) => m.SettingsNotificationsPage));
-export const SettingsShortcutsPage = lazyPage(() => settings().then((m) => m.SettingsShortcutsPage));
-export const SettingsMicrophonePage = lazyPage(() => settings().then((m) => m.SettingsMicrophonePage));
-export const SettingsComputerUsePage = lazyPage(() => settings().then((m) => m.SettingsComputerUsePage));
-export const SettingsServicePage = lazyPage(() => settings().then((m) => m.SettingsServicePage));
-export const SettingsPlatformsPage = lazyPage(() => settings().then((m) => m.SettingsPlatformsPage));
-export const ChannelList = lazyPage(() => settings().then((m) => m.ChannelList));
-export const UserList = lazyPage(() => settings().then((m) => m.UserList));
-export const DevicesPage = lazyPage(() => settings().then((m) => m.DevicesPage));
-export const ConnectionPage = lazyPage(() => settings().then((m) => m.ConnectionPage));
-export const SettingsBackendsPage = lazyPage(() => settings().then((m) => m.SettingsBackendsPage));
-export const SettingsOpencodeProviderPage = lazyPage(() => settings().then((m) => m.SettingsOpencodeProviderPage));
-export const SettingsClaudeProviderPage = lazyPage(() => settings().then((m) => m.SettingsClaudeProviderPage));
-export const SettingsCodexProviderPage = lazyPage(() => settings().then((m) => m.SettingsCodexProviderPage));
-export const SettingsAntigravityProviderPage = lazyPage(() => settings().then((m) => m.SettingsAntigravityProviderPage));
-export const SettingsBackendPage = lazyPage(() => settings().then((m) => m.SettingsBackendPage));
-export const SettingsDependenciesPage = lazyPage(() => settings().then((m) => m.SettingsDependenciesPage));
-export const SettingsMessagingPage = lazyPage(() => settings().then((m) => m.SettingsMessagingPage));
-export const SettingsDiagnosticsPage = lazyPage(() => settings().then((m) => m.SettingsDiagnosticsPage));
-export const SettingsLogsPage = lazyPage(() => settings().then((m) => m.SettingsLogsPage));
-export const SettingsExperimentalPage = lazyPage(() => settings().then((m) => m.SettingsExperimentalPage));
-export const SettingsSourceFilterPage = lazyPage(() => settings().then((m) => m.SettingsSourceFilterPage));
-export const SettingsSourceFilterLogPage = lazyPage(() => settings().then((m) => m.SettingsSourceFilterLogPage));
-export const ContextRewriteSessionPickerPage = lazyPage(() => settings().then((m) => m.ContextRewriteSessionPickerPage));
-export const ContextRewritePage = lazyPage(() => settings().then((m) => m.ContextRewritePage));
-export const SettingsVoiceboxPage = lazyPage(() => settings().then((m) => m.SettingsVoiceboxPage));
-export const PermissionsPage = lazyPage(() => settings().then((m) => m.PermissionsPage));
+export const SettingsLayout = routePage(() => settings().then((m) => m.SettingsLayout));
+export const SettingsGeneralPage = routePage(() => settings().then((m) => m.SettingsGeneralPage));
+export const SettingsNotificationsPage = routePage(() => settings().then((m) => m.SettingsNotificationsPage));
+export const SettingsShortcutsPage = routePage(() => settings().then((m) => m.SettingsShortcutsPage));
+export const SettingsMicrophonePage = routePage(() => settings().then((m) => m.SettingsMicrophonePage));
+export const SettingsComputerUsePage = routePage(() => settings().then((m) => m.SettingsComputerUsePage));
+export const SettingsServicePage = routePage(() => settings().then((m) => m.SettingsServicePage));
+export const SettingsPlatformsPage = routePage(() => settings().then((m) => m.SettingsPlatformsPage));
+export const ChannelList = routePage(() => settings().then((m) => m.ChannelList));
+export const UserList = routePage(() => settings().then((m) => m.UserList));
+export const DevicesPage = routePage(() => settings().then((m) => m.DevicesPage));
+export const ConnectionPage = routePage(() => settings().then((m) => m.ConnectionPage));
+export const SettingsBackendsPage = routePage(() => settings().then((m) => m.SettingsBackendsPage));
+export const SettingsOpencodeProviderPage = routePage(() => settings().then((m) => m.SettingsOpencodeProviderPage));
+export const SettingsClaudeProviderPage = routePage(() => settings().then((m) => m.SettingsClaudeProviderPage));
+export const SettingsCodexProviderPage = routePage(() => settings().then((m) => m.SettingsCodexProviderPage));
+export const SettingsAntigravityProviderPage = routePage(() => settings().then((m) => m.SettingsAntigravityProviderPage));
+export const SettingsBackendPage = routePage(() => settings().then((m) => m.SettingsBackendPage));
+export const SettingsDependenciesPage = routePage(() => settings().then((m) => m.SettingsDependenciesPage));
+export const SettingsMessagingPage = routePage(() => settings().then((m) => m.SettingsMessagingPage));
+export const SettingsDiagnosticsPage = routePage(() => settings().then((m) => m.SettingsDiagnosticsPage));
+export const SettingsLogsPage = routePage(() => settings().then((m) => m.SettingsLogsPage));
+export const SettingsExperimentalPage = routePage(() => settings().then((m) => m.SettingsExperimentalPage));
+export const SettingsSourceFilterPage = routePage(() => settings().then((m) => m.SettingsSourceFilterPage));
+export const SettingsSourceFilterLogPage = routePage(() => settings().then((m) => m.SettingsSourceFilterLogPage));
+export const ContextRewriteSessionPickerPage = routePage(() => settings().then((m) => m.ContextRewriteSessionPickerPage));
+export const ContextRewritePage = routePage(() => settings().then((m) => m.ContextRewritePage));
+export const SettingsVoiceboxPage = routePage(() => settings().then((m) => m.SettingsVoiceboxPage));
+export const PermissionsPage = routePage(() => settings().then((m) => m.PermissionsPage));
 
 const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
   '/inbox': InboxPage,
@@ -267,8 +268,13 @@ let remaining: { preload: () => Promise<unknown> }[] | null = null;
  * page already on its way finishes loading; the next one waits for a new start.
  */
 export function prefetchRoutePages(): () => void {
-  const queue = (remaining ??= [...PREFETCH_ORDER]);
+  return prefetchInTurn(remaining ??= [...PREFETCH_ORDER]);
+}
+
+/** `queue` keeps what is still to fetch. */
+export function prefetchInTurn(queue: { preload: () => Promise<unknown> }[]): () => void {
   let stopped = false;
+  const ends = new AbortController();
   let cancelIdle: (() => void) | null = null;
   const schedule = () => {
     if (stopped) return;
@@ -284,11 +290,16 @@ export function prefetchRoutePages(): () => void {
       return;
     }
     queue.shift();
-    page.preload().catch(ignore).finally(schedule);
+    page.preload().catch(async () => {
+      // Cut on its way: it keeps its turn for when the line is back, and the others are not spent on no line.
+      // A wait that was ended says nothing about the page: it keeps its turn, too.
+      if (await whenLineStands(ends.signal).catch(() => true)) queue.unshift(page);
+    }).finally(schedule);
   }
   schedule();
   return () => {
     stopped = true;
+    ends.abort();
     cancelIdle?.();
     cancelIdle = null;
     document.removeEventListener('visibilitychange', schedule);

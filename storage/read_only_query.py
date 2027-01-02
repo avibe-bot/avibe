@@ -196,9 +196,13 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
             if by_words else "messages m")
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
-    everywhere = f"({_each_session(by_time)}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
-    in_main = f"({MAIN_CHATS_SQL}) r CROSS JOIN messages m ON m.session_id IS r.person" if by_time and not by_words else said
-    main_where = f"NOT {IS_COPY_SQL}" if by_time and not by_words else f"{main_chat} AND NOT {IS_COPY_SQL}"
+    if by_time and not by_words:
+        everywhere = f"({_each_session(by_time)}) s CROSS JOIN messages m ON m.session_id IS s.id"
+        in_main = f"({MAIN_CHATS_SQL}) r CROSS JOIN messages m ON m.session_id IS r.person"
+        main_where = f"NOT {IS_COPY_SQL}"
+    else:
+        everywhere = in_main = said
+        main_where = f"{main_chat} AND NOT {IS_COPY_SQL}"
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
@@ -237,6 +241,41 @@ def _says_its_order(bare: str) -> bool:
 #: What was said since long ago is much, and reading the whole table in its own order becomes the shorter way. On a
 #: database of 21 GB: 28 minutes 1.4 s instead of 82, two weeks 41 s, a month as long as all.
 _LONG_AGO = timedelta(days=14)
+
+# With the compact copy available, only a much smaller slice beats scanning the words.
+_SHORT_WINDOW = timedelta(days=2)
+_FROM_NOW = re.compile(
+    r"(?:datetime\s*\(|strftime\s*\(\s*'(?-i:%Y-%m-%d(?:[T ]%H:%M:(?:%S|%f)Z?)?)'\s*,)"
+    r"\s*'now'\s*,\s*'-(\d{1,6})\s+(second|minute|hour|day)s?'\s*\)", re.IGNORECASE | re.ASCII)
+
+
+def _short_time_window(statement: str) -> bool:
+    """Break a tie between the two plans. Never assume an unknown expression means 'recent'."""
+    # Mask search strings but keep offsets so we can read the bound from the original SQL.
+    bare = re.sub(r"'(?:[^']|'')*'", lambda m: "'" + " " * (len(m[0]) - 2) + "'", statement)
+    # Only a direct WHERE constraint, not a projection, a branch of an OR or another SELECT.
+    if re.search(r"--|/\*|\b(?:or|not|case|join)\b", bare, re.IGNORECASE):
+        return False
+    if len(re.findall(r"\bselect\b", bare, re.IGNORECASE)) != 1:
+        return False
+    for match in _SINCE.finditer(bare):
+        if not re.search(r'''\b(?:where|and)\b[\s(]*(?:\w+\s*\.\s*)?["`\[]?\Z''', bare[:match.start()], re.IGNORECASE):
+            continue
+        start, end = match.span(1 if match[1] else 2)
+        if relative := _FROM_NOW.match(statement, start):
+            count, unit = relative.groups()
+            window = timedelta(**{unit.lower() + "s": int(count)})
+            end = relative.end()
+        else:
+            try:
+                window = date.today() - date.fromisoformat(statement[start + 1:end - 1][:10])
+            except ValueError:
+                continue
+            end = match.end()  # Includes the column for a reversed comparison.
+        # A literal or function followed by arithmetic is not itself the bound.
+        if window <= _SHORT_WINDOW and re.match(r"[\s)]*(?:;|\Z|\b(?:and|order|group|limit)\b)", bare[end:], re.IGNORECASE):
+            return True
+    return False
 
 
 def _looks_for_a_time(statement: str, since: re.Pattern = _SINCE, addressed: re.Pattern = _ADDRESSED) -> bool:
@@ -533,13 +572,15 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         ).fetchone()
         for name, select in RECALL_VIEWS.items():
             if name == "transcript":
+                by_time = not cold and _looks_for_a_time(statement)
+                by_words = _looks_for_words(statement) and not (by_time and _short_time_window(statement)) and _words_are_ready(conn)
                 select = transcript_view(
                     numbered=bool(conn.execute(
                         "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'").fetchone()),
                     returned=recall.mask is not None,
                     asked=_asked_ids(statement),
-                    by_words=_looks_for_words(statement) and _words_are_ready(conn),
-                    by_time=recall.private("sessions_there_are") if not cold and _looks_for_a_time(statement) else None,
+                    by_words=by_words,
+                    by_time=recall.private("sessions_there_are") if by_time and not by_words else None,
                 )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
