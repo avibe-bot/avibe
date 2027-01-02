@@ -77,7 +77,7 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
   onDismiss?: () => void;
   onMakePasskey?: () => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const title = t('devices.guard.title');
   const counts = passkey?.state === 'counts';
   const asked = passkey?.ask ? passkey : null;
@@ -101,7 +101,7 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
           <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] leading-relaxed text-foreground">
             <p><KeptTail text={t('devices.guard.justOn', { count: guard.justOn.known })} /></p>
             {/* Asked once, in the answer to the press that turned it on; 「知道了」 leaves it, and the row keeps the way. */}
-            {asked && <p data-guard-passkey-ask="">{t('devices.guard.passkey.ask')}{i18n.language.startsWith('zh') ? '' : ' '}<KeptTail text={t('devices.guard.passkey.why')} /></p>}
+            {asked && <p data-guard-passkey-ask=""><KeptTail text={t('devices.guard.passkey.ask')} /></p>}
             {asked?.failed && <p role="alert" className="text-gold-ink">{t('devices.guard.failed')}</p>}
           </div>
           <div className="flex shrink-0 items-center gap-2 self-start">
