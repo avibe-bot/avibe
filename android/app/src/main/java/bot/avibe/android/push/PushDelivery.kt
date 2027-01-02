@@ -27,20 +27,22 @@ internal class PushDelivery(private val store: PushStore, private val tray: Push
                     ?: return@change
                 val record = records.getJSONObject(instance)
                 if (!record.active()) return@change
-                val payload = JSONObject(WebPushCrypto.decrypt(decodeBase64Url(ciphertext), record.receiver()).toString(Charsets.UTF_8))
+                val clear = WebPushCrypto.decrypt(decodeBase64Url(ciphertext), record.receiver())
+                val payload = JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
                 val message = payload.opt("message_id") as? String
                 val identity = message?.takeIf { it.isNotBlank() } ?: (payload.opt("tag") as? String)?.takeIf { it.isNotBlank() }
                     ?: return@change
                 val tag = "push:$kid:${identity.toByteArray().digest()}"
                 // Test and device requests share a stable tray tag but have distinct encrypted deliveries.
-                val receipt = if (message.isNullOrBlank()) ciphertext.toByteArray().digest() else tag
+                val receipt = if (message.isNullOrBlank()) ciphertext.toByteArray().digest()
+                    else "$instance\u0000$message".toByteArray().digest()
                 val quiet = payload.opt("quiet") == true
                 val seen = state.optJSONObject("seen") ?: JSONObject().also { state.put("seen", it) }
                 val now = System.currentTimeMillis()
                 for (key in seen.keys().asSequence().toList()) if (seen.getLong(key) < now - 86_400_000L) seen.remove(key)
                 if (quiet && !tray.contains(tag) || !quiet && seen.has(receipt)) return@change
-                val title = payload.getString("title").takeIf { it.isNotBlank() } ?: return@change
-                val body = payload.getString("body")
+                val title = (payload.opt("title") as? String)?.takeIf { it.isNotBlank() } ?: return@change
+                val body = payload.opt("body") as? String ?: return@change
                 val route = route(payload) ?: return@change
                 val id = UUID.randomUUID().toString()
                 val taps = state.optJSONObject("taps") ?: JSONObject().also { state.put("taps", it) }

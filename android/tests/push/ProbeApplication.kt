@@ -11,6 +11,12 @@ import java.util.UUID
 internal class ProbeApplication : PushApplication() {
     override fun createPush(): PushRuntime {
         check(BuildConfig.LOCAL_FIXTURE && packageName == "bot.avibe.android.pushprobe")
+        val playInstalled = runCatching { packageManager.getPackageInfo("com.google.android.gms", 0) }.isSuccess
+        val check = if (playInstalled) {
+            { com.google.android.gms.common.GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(this) == 0 }
+        } else {
+            { true }
+        }
         return PushRuntime(this, object : PushToken {
             override fun start() { Log.i("PushProbe", "provider started") }
             override fun current(): String {
@@ -24,7 +30,7 @@ internal class ProbeApplication : PushApplication() {
             override fun delete() { deleteSharedPreferences("fixture_token") }
         }, HttpPushRelay("http://127.0.0.1:48652/api/push/apns"), configured = true,
             // The AOSP image has no Play services. This overlay exercises the same path with a synthetic provider.
-            checkServices = { true })
+            checkServices = check)
     }
 }
 

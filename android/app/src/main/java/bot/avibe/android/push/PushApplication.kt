@@ -124,7 +124,6 @@ internal class PushMessagingService : FirebaseMessagingService() {
         // Read the current token on the serialized queue, never replay a callback from a retired binding.
         push.tokenChanged()
     }
-
 }
 
 /** Filter before FirebaseMessagingService can auto-display a notification in the background. */

@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import bot.avibe.android.MainActivity
+import bot.avibe.android.BuildConfig
 import bot.avibe.android.R
 import bot.avibe.android.UnreadNotifications
 
@@ -39,6 +40,8 @@ internal class AndroidTray(private val context: Context) : PushTray {
         if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
         val intent = Intent(context, MainActivity::class.java).setAction(OPEN_PUSH)
             .setData(Uri.fromParts("avibe-push", tap, null)).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        // The isolated fixture forces compatibility even on an API 35 WebView with profiles.
+        if (BuildConfig.LOCAL_FIXTURE) intent.putExtra("fixture_compatibility", true)
         val open = PendingIntent.getActivity(context, ID, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
         val notification = Notification.Builder(context, channel).setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(title).setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
