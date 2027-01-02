@@ -513,6 +513,7 @@ export function DesignShell({
       answerEnding: (input) => store.answerEnding(input),
       setKeep: (input) => store.setKeep(input),
       unkeepWithUndo: (keep) => {
+        if (!keep.session_id) return;
         store.setKeep({
           sessionId: keep.session_id,
           messageId: keep.message_id,
