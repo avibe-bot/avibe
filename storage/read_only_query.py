@@ -3,8 +3,10 @@ from __future__ import annotations
 import difflib
 import functools
 import json
+import math
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -26,6 +28,7 @@ from storage.query_policy import SCHEMA_PRAGMAS
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 
 DEFAULT_QUERY_STEP_LIMIT = 250_000
+DEFAULT_QUERY_TIMEOUT_SECONDS = 10.0
 
 # Tables whose rows must never be readable through ``vibe data query``. Vault secret
 # ciphertext is encrypted anyway, but there's no reason to expose it (or let backups
@@ -440,16 +443,26 @@ def run_read_only_query(
     page_request: PageRequest | None,
     db_path: Path | None = None,
     step_limit: int = DEFAULT_QUERY_STEP_LIMIT,
+    timeout_seconds: float | None = DEFAULT_QUERY_TIMEOUT_SECONDS,
     user_context=None,
 ) -> QueryResult:
     return _query(sql, page_request=page_request, db_path=db_path, step_limit=step_limit,
-                  user_context=user_context, conversation=True)
+                  timeout_seconds=timeout_seconds, user_context=user_context, conversation=True)
 
 
 def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
-           step_limit: int = DEFAULT_QUERY_STEP_LIMIT) -> QueryResult:
+           step_limit: int = DEFAULT_QUERY_STEP_LIMIT,
+           timeout_seconds: float | None = DEFAULT_QUERY_TIMEOUT_SECONDS) -> QueryResult:
     from storage.resource_access_service import resolve_resource_access_context
     from vibe.authorization import require_instance_role
+
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError("timeout_seconds must be a positive finite number or None")
 
     # Who manages the instance reads what its Owner reads. SQL has no filter for anybody else.
     require_instance_role(resolve_resource_access_context(user_context), "member")
@@ -462,6 +475,8 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
     conn.row_factory = sqlite3.Row
     recall = None
     steps = 0
+    timed_out = False
+    deadline: float | None = None
     denials: list[tuple[int, str | None]] = []
     function_errors: list[tuple[str, str]] = []
 
@@ -478,8 +493,11 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         return call
 
     def progress() -> int:
-        nonlocal steps
+        nonlocal steps, timed_out
         steps += 1
+        if deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            return 1
         return 1 if steps > step_limit else 0
 
     try:
@@ -558,6 +576,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             cold.populate(returned=recall.mask is not None)
         conn.execute('PRAGMA query_only=ON')
         conn.set_authorizer(authorize)
+        deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
         conn.set_progress_handler(progress, 1000)
         cursor = conn.execute(statement)
         columns = [item[0] for item in cursor.description or []]
@@ -583,17 +602,60 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
     # Multiple statements raise Warning on 3.10, ProgrammingError on 3.11+.
     except (sqlite3.DatabaseError, sqlite3.Warning) as exc:
         message = str(exc)
-        code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
         conn.set_progress_handler(None, 0)
+        if timed_out and "interrupted" in message.lower():
+            secs = (
+                int(timeout_seconds)
+                if timeout_seconds is not None and float(timeout_seconds).is_integer()
+                else timeout_seconds
+            )
+            raise ReadOnlyQueryError(
+                f"Query timed out after {secs}s.",
+                code="query_timeout",
+                hint=_interrupted_hint(statement),
+            ) from exc
+        code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
         if function_errors:
             name, reason = function_errors[0]
             raise ReadOnlyQueryError(f"{name}: {reason}", code=code, hint=_FUNCTION_HINTS.get(name, "Query the tool_calls view rather than calling its projection functions directly.")) from exc
         hint = _error_hint(conn, statement, message, denials)
+        if code == "query_interrupted" and not hint:
+            hint = _interrupted_hint(statement)
         raise ReadOnlyQueryError(message, code=code, hint=hint) from exc
     finally:
+        conn.set_progress_handler(None, 0)
         if recall and recall.mask:
             recall.mask.close()
         conn.close()
+
+
+def _interrupted_hint(statement: str) -> str:
+    """Tell the caller which leading indexed filter is missing when a query times out or hits the step cap."""
+    tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
+    hints: list[str] = []
+    if "transcript" in tables:
+        hints.append(
+            "transcript scans every conversation unless narrowed. Filter by session_id = '...' or topic = '...', "
+            "or pair a recent at >= '...' window with ORDER BY at, rather than scanning all text with LIKE."
+        )
+    if "messages" in tables:
+        hints.append(
+            "messages has no standalone index on created_at. Filter by a leading indexed column such as "
+            "session_id = '...', author IN ('user','agent','system') AND created_at >= '...', "
+            "or scope_id = '...' AND created_at >= '...' (and add LIMIT)."
+        )
+    if tables & {"tool_calls", "tool_results", "agent_events"}:
+        hints.append(
+            "Filter agent_events, tool_calls, and tool_results by a leading indexed column such as "
+            "session_id = '...' (or event_type = '...' AND created_at >= '...') and add LIMIT."
+        )
+    if tables & {"turns", "session_turns"}:
+        hints.append("Filter turns/session_turns by session_id = '...' or id = '...' and add LIMIT.")
+    if "agent_runs" in tables:
+        hints.append("Filter agent_runs by session_id = '...', definition_id = '...', or status = '...' and add LIMIT.")
+    if not hints:
+        hints.append("Add a leading indexed filter (such as session_id = '...' or id = '...') and narrow the time range or LIMIT.")
+    return " ".join(hints)
 
 
 def _error_hint(

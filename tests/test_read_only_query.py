@@ -114,3 +114,75 @@ def test_read_only_query_notes_tool_results_view_for_agent_events(tmp_path: Path
         page_request=PageRequest(),
     )
     assert other.note is None
+
+
+def test_read_only_query_wall_clock_timeout_and_leading_filter_hints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from storage import read_only_query
+
+    db_path = tmp_path / "state.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("create table messages (id text primary key, session_id text, author text, scope_id text, created_at text)")
+        conn.executemany(
+            "insert into messages values (?, ?, 'user', 'sc1', '2027-01-02T00:00:00Z')",
+            [(f"m{i}", f"s{i % 10}") for i in range(4000)],
+        )
+        conn.commit()
+
+    # Deterministic monotonic clock: starts at 100.0, jumps past the 10s deadline on the second read (inside progress()).
+    ticks = iter([100.0, 110.5, 111.0, 112.0])
+    monkeypatch.setattr(read_only_query.time, "monotonic", lambda: next(ticks, 120.0))
+
+    with pytest.raises(ReadOnlyQueryError, match=r"Query timed out after 10s\.") as exc_info:
+        run_read_only_query(
+            "SELECT COUNT(*) AS n FROM messages WHERE created_at >= '2027-01-02T00:00:00Z'",
+            db_path=db_path,
+            page_request=None,
+        )
+    assert exc_info.value.code == "query_timeout"
+    assert exc_info.value.hint is not None
+    assert "messages has no standalone index on created_at" in exc_info.value.hint
+    assert "author IN ('user','agent','system') AND created_at" in exc_info.value.hint
+    assert "session_id" in exc_info.value.hint
+
+    # Explicit timeout_seconds=None disables the wall-clock deadline (still bounded by step_limit).
+    result = run_read_only_query(
+        "SELECT COUNT(*) AS n FROM messages WHERE created_at >= '2027-01-02T00:00:00Z'",
+        db_path=db_path,
+        page_request=None,
+        timeout_seconds=None,
+    )
+    assert result.rows == [{"n": 4000}]
+
+
+def test_read_only_query_timeout_hint_covers_transcript_and_step_limit(tmp_path: Path) -> None:
+    from storage.read_only_query import _interrupted_hint
+
+    transcript_hint = _interrupted_hint("SELECT * FROM transcript WHERE text LIKE '%foo%'")
+    assert "session_id" in transcript_hint
+    assert "topic" in transcript_hint
+    assert "LIKE" in transcript_hint
+
+    events_hint = _interrupted_hint("SELECT * FROM tool_calls WHERE name = 'bash'")
+    assert "session_id" in events_hint
+    assert "event_type" in events_hint
+
+    generic_hint = _interrupted_hint("WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT x FROM c")
+    assert "leading indexed filter" in generic_hint
+
+    db_path = tmp_path / "state.sqlite"
+    _seed_db(db_path)
+    with pytest.raises(ReadOnlyQueryError) as exc_info:
+        run_read_only_query(
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 1000000) SELECT COUNT(*) FROM c",
+            db_path=db_path,
+            page_request=None,
+            step_limit=2,
+            timeout_seconds=None,
+        )
+    assert exc_info.value.code == "query_interrupted"
+    assert exc_info.value.hint is not None
+    assert "leading indexed filter" in exc_info.value.hint
+
+    for bad in (0, -1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            run_read_only_query("SELECT 1", db_path=db_path, page_request=None, timeout_seconds=bad)  # type: ignore[arg-type]
