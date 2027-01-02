@@ -211,6 +211,7 @@ export type ShowPageVoiceDictationDependencies = {
     retrySignal: AbortSignal;
     dictationId: string;
     context: Promise<VoiceContext>;
+    origin?: HomeIdentity | null;
   }) => VoiceQueue;
   finalize?: typeof finalizeVoiceDictation;
   newDictationId?: () => string;

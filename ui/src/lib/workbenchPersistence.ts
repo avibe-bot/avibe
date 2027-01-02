@@ -13,6 +13,9 @@
 // WINDOW_RESTORE_PARAM, so this layer never has to know what any app stores.
 
 import { APP_REGISTRY } from '../apps/registry';
+import { isSameReaderOwner } from './homeIdentity';
+import { canWriteWorkspaceForOwner } from './localSnapshots';
+import { getSafeLocalStorage } from './safeStorage';
 import { MIN_H, MIN_W } from './windowBounds';
 import type { WindowBounds, WindowInstance } from '../context/WindowManagerContext';
 
@@ -56,6 +59,8 @@ export interface PersistedWindow {
 interface PersistedPayload {
   version: 1;
   windows: PersistedWindow[];
+  /** Owner key (`homeMark\0principal` or principal) that wrote this layout, when known. */
+  owner?: string;
 }
 
 function isFiniteNumber(v: unknown): v is number {
@@ -129,8 +134,12 @@ function toRuntimeWindow(v: unknown): WindowInstance | null {
 
 // Parse a raw stored payload into runtime windows. Pure (no storage access) so it's unit-testable;
 // any corruption — invalid JSON, wrong/absent version, non-array, bad entries — yields [] or drops
-// just the bad entries, never throws.
-export function parseWorkbenchWindows(raw: string | null | undefined): WindowInstance[] {
+// just the bad entries, never throws. When `expectedOwner` is supplied and the stored payload names
+// a different owner, reject the whole layout so another home/reader's windows are never restored.
+export function parseWorkbenchWindows(
+  raw: string | null | undefined,
+  expectedOwner?: string | null,
+): WindowInstance[] {
   if (!raw) return [];
   let parsed: unknown;
   try {
@@ -139,6 +148,14 @@ export function parseWorkbenchWindows(raw: string | null | undefined): WindowIns
     return [];
   }
   if (!isPlainObject(parsed) || parsed.version !== 1 || !Array.isArray(parsed.windows)) return [];
+  if (
+    typeof parsed.owner === 'string'
+    && parsed.owner.length > 0
+    && expectedOwner
+    && !isSameReaderOwner(parsed.owner, expectedOwner)
+  ) {
+    return [];
+  }
   const windows: WindowInstance[] = [];
   const seenIds = new Set<string>();
   // Bound the scan + output so a corrupt/oversized array can't build thousands of windows, and drop
@@ -155,8 +172,15 @@ export function parseWorkbenchWindows(raw: string | null | undefined): WindowIns
 
 // Serialize windows to the versioned payload string. Pure; may throw if a body's appState is not
 // JSON-serializable (callers wrap this — a bad snapshot must never crash the shell).
-export function serializeWorkbenchWindows(windows: PersistedWindow[]): string {
-  const payload: PersistedPayload = { version: 1, windows };
+export function serializeWorkbenchWindows(
+  windows: PersistedWindow[],
+  owner?: string | null,
+): string {
+  const payload: PersistedPayload = {
+    version: 1,
+    windows,
+    ...(owner ? { owner } : {}),
+  };
   return JSON.stringify(payload);
 }
 
@@ -189,19 +213,23 @@ export function sharesWorkbenchLayout(standalone: boolean, isDesktop: boolean): 
 }
 
 // Read + parse the persisted layout. Returns [] when storage is unavailable or empty.
-export function loadWorkbenchWindows(): WindowInstance[] {
+export function loadWorkbenchWindows(expectedOwner?: string | null): WindowInstance[] {
   try {
-    return parseWorkbenchWindows(window.localStorage.getItem(WORKBENCH_WINDOWS_STORAGE_KEY));
+    const storage = getSafeLocalStorage();
+    if (!storage) return [];
+    return parseWorkbenchWindows(storage.getItem(WORKBENCH_WINDOWS_STORAGE_KEY), expectedOwner);
   } catch {
     return [];
   }
 }
 
 // Serialize + write the layout. Silently drops on any failure (storage disabled / quota exceeded /
-// a non-serializable snapshot) — persistence is best-effort and must never interrupt the user.
-export function saveWorkbenchWindows(windows: PersistedWindow[]): void {
+// a non-serializable snapshot) or when another document has switched the active owner.
+export function saveWorkbenchWindows(windows: PersistedWindow[], owner?: string | null): void {
+  if (!canWriteWorkspaceForOwner(owner)) return;
   try {
-    window.localStorage.setItem(WORKBENCH_WINDOWS_STORAGE_KEY, serializeWorkbenchWindows(windows));
+    const storage = getSafeLocalStorage();
+    storage?.setItem(WORKBENCH_WINDOWS_STORAGE_KEY, serializeWorkbenchWindows(windows, owner));
   } catch {
     // ignore
   }

@@ -4151,8 +4151,9 @@ export const ChatPage: React.FC = () => {
           if (readerOrHomeChanged) {
             // Preserve Alice's refused message under her own stored v2 recovery
             // record without letting Composer.submit() call onDraftChange() into
-            // the newly confirmed reader's draft cache.
-            if (keepUntilAnswered) releaseSend(sessionId, clientId);
+            // the newly confirmed reader's draft cache. Mark `kept` so the
+            // `finally` block does not settle/delete the released record.
+            if (keepUntilAnswered) kept = releaseSend(sessionId, clientId);
             if (sessionId === sessionIdRef.current && !wasWorking && turnEpochAtSend === turnEpochRef.current) {
               setWorking(false);
             }

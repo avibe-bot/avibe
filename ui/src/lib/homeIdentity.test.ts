@@ -2359,4 +2359,56 @@ describe('home + person identity contract', () => {
     expect(backing.has('avibe.session-draft.v1.ses_qautosave')).toBe(false);
     expect(persistence.peek('ses_qautosave')).toBe('edited words');
   });
+
+  it('fences cross-tab workspace saves and restores by owner and tolerates SecurityError from the localStorage getter', async () => {
+    const docA = await freshDocument(HOME_A);
+    const {
+      loadWorkbenchWindows,
+      saveWorkbenchWindows,
+      WORKBENCH_WINDOWS_STORAGE_KEY,
+    } = await import('./workbenchPersistence');
+    const ownerA = docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' });
+    const ownerB = docA.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' });
+
+    // Tab A writes its window layout; Tab B switches the shared owner marker to Home B.
+    docA.localSnapshots.reconcileOwnerScopedServerKeys(ownerA);
+    const winA = [{
+      id: 'win-1',
+      appId: 'editor',
+      title: 'Home A Secret',
+      params: { path: '/a/secret.txt' },
+      bounds: { x: 100, y: 100, width: 800, height: 600 },
+      z: 1,
+      minimized: false,
+      maximized: false,
+    }];
+    saveWorkbenchWindows(winA, ownerA);
+    expect(loadWorkbenchWindows(ownerA).map((w) => w.title)).toEqual(['Home A Secret']);
+    // Even without reconciliation, loadWorkbenchWindows(ownerB) rejects ownerA's layout.
+    expect(loadWorkbenchWindows(ownerB)).toEqual([]);
+
+    // Tab B reconciles -> clears storage and sets owner marker to Home B.
+    docA.localSnapshots.reconcileOwnerScopedServerKeys(ownerB);
+    expect(window.localStorage.getItem(WORKBENCH_WINDOWS_STORAGE_KEY)).toBeNull();
+
+    // Stale Tab A attempts a debounced/pagehide save -> MUST be refused!
+    saveWorkbenchWindows(winA, ownerA);
+    expect(window.localStorage.getItem(WORKBENCH_WINDOWS_STORAGE_KEY)).toBeNull();
+    expect(loadWorkbenchWindows(ownerB)).toEqual([]);
+
+    // Blocked storage getter throwing SecurityError must not throw during reconcileOwnerScopedServerKeys.
+    const origDesc = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new DOMException('Access is denied', 'SecurityError');
+      },
+    });
+    try {
+      expect(() => docA.localSnapshots.reconcileOwnerScopedServerKeys(ownerB)).not.toThrow();
+      expect(() => loadWorkbenchWindows(ownerB)).not.toThrow();
+    } finally {
+      if (origDesc) Object.defineProperty(window, 'localStorage', origDesc);
+    }
+  });
 });

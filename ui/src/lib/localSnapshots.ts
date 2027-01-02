@@ -22,6 +22,7 @@ import {
   unmarkedWorkDisposition,
 } from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
+import { getSafeLocalStorage } from './safeStorage';
 import {
   bumpHomeVoiceSignOutGeneration,
   bumpSignOutGeneration,
@@ -114,7 +115,7 @@ export function getLocalSnapshotPrincipal(): string | null {
   return principal;
 }
 
-const OWNER_SCOPED_CACHE_OWNER_KEY = 'avibe.owner-cache-owner.v1';
+export const OWNER_SCOPED_CACHE_OWNER_KEY = 'avibe.owner-cache-owner.v1';
 const OWNER_SCOPED_KEYS = [
   'avibe.workbench.windows.v1',
   'avibe.pwa.last-route.v1',
@@ -144,21 +145,36 @@ function notifyWorkspaceOwnerCleared(): void {
  *  home on reload/launch (open windows & paths, PWA last route, terminal id)
  *  when another home or another person becomes the owner, or on sign-out. */
 function clearOwnerScopedServerKeys(): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
   try {
     for (const key of OWNER_SCOPED_KEYS) {
-      window.localStorage.removeItem(key);
+      storage.removeItem(key);
     }
     const toRemove: string[] = [];
-    for (let i = 0; i < window.localStorage.length; i += 1) {
-      const key = window.localStorage.key(i);
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
       if (key === TERMINAL_SESSION_ID_KEY || key?.startsWith(TERMINAL_SESSION_ID_PREFIX)) {
         toRemove.push(key);
       }
     }
-    for (const key of toRemove) window.localStorage.removeItem(key);
+    for (const key of toRemove) storage.removeItem(key);
   } catch {
     // Best-effort cleanup in restricted storage contexts.
+  }
+}
+
+/** Whether a document belonging to ``writerOwner`` is still allowed to persist
+ *  shared workspace state (fences stale tabs after another tab switched owner). */
+export function canWriteWorkspaceForOwner(writerOwner: string | null | undefined): boolean {
+  if (!writerOwner) return true;
+  const storage = getSafeLocalStorage();
+  if (!storage) return false;
+  try {
+    const stored = storage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
+    return !stored || isSameReaderOwner(stored, writerOwner);
+  } catch {
+    return false;
   }
 }
 
@@ -166,15 +182,17 @@ function clearOwnerScopedServerKeys(): void {
  *  windows or routes. Returns true when another owner's workspace keys were
  *  cleared so mounted providers can drop restored state immediately. */
 export function reconcileOwnerScopedServerKeys(nextOwner: string | null | undefined): boolean {
-  if (!nextOwner || typeof window === 'undefined' || !window.localStorage) return false;
+  if (!nextOwner) return false;
+  const storage = getSafeLocalStorage();
+  if (!storage) return false;
   let cleared = false;
   try {
-    const prev = window.localStorage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
+    const prev = storage.getItem(OWNER_SCOPED_CACHE_OWNER_KEY);
     if (prev && !isSameReaderOwner(prev, nextOwner)) {
       clearOwnerScopedServerKeys();
       cleared = true;
     }
-    window.localStorage.setItem(OWNER_SCOPED_CACHE_OWNER_KEY, nextOwner);
+    storage.setItem(OWNER_SCOPED_CACHE_OWNER_KEY, nextOwner);
   } catch {
     // Best-effort cleanup.
   }
@@ -405,9 +423,7 @@ export async function forgetLocalSnapshots(): Promise<void> {
   clearOwnerScopedServerKeys();
   notifyWorkspaceOwnerCleared();
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.removeItem(OWNER_SCOPED_CACHE_OWNER_KEY);
-    }
+    getSafeLocalStorage()?.removeItem(OWNER_SCOPED_CACHE_OWNER_KEY);
   } catch {
     // Best-effort cleanup.
   }

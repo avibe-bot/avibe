@@ -4,8 +4,9 @@ import { useTranslation } from 'react-i18next';
 import { APP_REGISTRY, type AppId } from '../apps/registry';
 import { registerNativeWindowCloseConfirmation } from '../apps/nativeWindowCloseGuard';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
-import { LOCAL_HOME_MARK, ownerKeyOf } from '../lib/homeIdentity';
+import { isSameReaderOwner, LOCAL_HOME_MARK, ownerKeyOf } from '../lib/homeIdentity';
 import {
+  OWNER_SCOPED_CACHE_OWNER_KEY,
   reconcileOwnerScopedServerKeys,
   subscribeWorkspaceOwnerCleared,
 } from '../lib/localSnapshots';
@@ -100,8 +101,9 @@ export const WindowManagerProvider: React.FC<{
   // Reconcile workspace ownership synchronously BEFORE reading storage so switching homes
   // or accounts on the same browser origin empties the previous owner's windows first.
   const loadAndSeed = (allow?: (appId: AppId) => boolean): WindowInstance[] => {
-    reconcileOwnerScopedServerKeys(activeWorkspaceOwnerRef.current);
-    const allRestored = loadWorkbenchWindows();
+    const owner = activeWorkspaceOwnerRef.current;
+    reconcileOwnerScopedServerKeys(owner);
+    const allRestored = loadWorkbenchWindows(owner);
     const restored = allow ? allRestored.filter((w) => allow(w.appId)) : allRestored;
     for (const w of restored) {
       const n = Number.parseInt(w.id.slice(4), 10); // strip the validated "win-" prefix
@@ -209,29 +211,44 @@ export const WindowManagerProvider: React.FC<{
       saveTimer.current = null;
     }
     if (!sharesWorkbenchLayout(standalone, isDesktopViewport())) return;
-    saveWorkbenchWindows(buildSnapshot());
-  }, [buildSnapshot, standalone]);
+    saveWorkbenchWindows(buildSnapshot(), activeWorkspaceOwnerRef.current);
+  }, [activeWorkspaceOwnerRef, buildSnapshot, standalone]);
   const scheduleSave = useCallback(() => {
     if (!sharesWorkbenchLayout(standalone, isDesktopViewport())) return;
     if (saveTimer.current !== null) clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null;
-      saveWorkbenchWindows(buildSnapshot());
+      saveWorkbenchWindows(buildSnapshot(), activeWorkspaceOwnerRef.current);
     }, 400);
-  }, [buildSnapshot, standalone]);
+  }, [activeWorkspaceOwnerRef, buildSnapshot, standalone]);
 
-  // If another home or reader takes over (or sign-out runs) while windows are
-  // mounted, cancel any pending layout save and drop every restored window so
-  // the previous owner's paths/layout are never opened or re-persisted.
-  useEffect(() => subscribeWorkspaceOwnerCleared(() => {
-    if (saveTimer.current !== null) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-    windowsRef.current = [];
-    setWindows([]);
-    setFocusedId(null);
-  }), [windowsRef]);
+  // If another home or reader takes over (in this tab OR another tab) or
+  // sign-out runs while windows are mounted, cancel any pending layout save
+  // and drop every restored window so old paths/layouts are never re-persisted.
+  useEffect(() => {
+    const resetMountedWindows = () => {
+      if (saveTimer.current !== null) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
+      windowsRef.current = [];
+      setWindows([]);
+      setFocusedId(null);
+    };
+    const stopLocal = subscribeWorkspaceOwnerCleared(resetMountedWindows);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== OWNER_SCOPED_CACHE_OWNER_KEY) return;
+      const myOwner = activeWorkspaceOwnerRef.current;
+      if (!event.newValue || (myOwner && !isSameReaderOwner(event.newValue, myOwner))) {
+        resetMountedWindows();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      stopLocal();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [activeWorkspaceOwnerRef, windowsRef]);
 
   const confirmClose = useCallback((id: string): boolean => {
     const message = closeGuards.current.get(id)?.();
