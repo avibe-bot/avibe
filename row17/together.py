@@ -73,6 +73,8 @@ sources = {}
 for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_responses", f"http://127.0.0.1:{PORT}/v1")):  # noqa: F821
     sources[protocol] = s.until(lambda: s.api("models/sources", dict(kind="api_key", vendor="custom", protocol=protocol, display_name=protocol, base_url=url, key=f"inert-6972-{protocol}"))["source"]["id"], 240, f"the {protocol} provider is taken")
 chats = {}
+if HOW == "codex":  # Only this: several brand-new Codex chats in the same moment.
+    MODELS = {"codex": MODELS["codex"]}  # noqa: F821
 for backend, model in MODELS.items():  # noqa: F821
     agent = next(each["name"] for each in s.api("agents")["agents"] if each["backend"] == backend)
     if backend != "vibey":
@@ -106,6 +108,26 @@ def everybody(number, seconds):
     return left
 
 
+if HOW == "codex":
+    agent = next(each["name"] for each in s.api("agents")["agents"] if each["backend"] == "codex")
+    lost = []
+    for turn in range(6):
+        chats = {f"ROUND{'ABCDEF'[turn]}{chr(65 + n)}": s.api("sessions", {"project_id": None, "agent_name": agent, "model": MODELS["codex"], "title": f"{turn} {n}"})["id"] for n in range(5)}
+        for name in chats:
+            threading.Thread(target=s.say, args=(chats[name], f"Answer with the word I send, nothing else: WORD-{name}1"), daemon=True).start()
+        for name in everybody(1, 90):
+            lost.append((name, chats[name]))
+            print("LOST", name, chats[name], json.dumps(rows(name), ensure_ascii=False)[:700], flush=True)
+    print(f"RESULT {len(lost)} of 30 new Codex chats did not answer", flush=True)
+    text = "".join(path.read_text(errors="replace") for path in sorted((s.home / "logs").glob("vibe_remote.log*"), reverse=True)).splitlines()
+    for name, chat in lost[:3]:
+        thread = {m.group(0) for line in text if chat in line for m in re.finditer(r"01[0-9a-f]{6}-[0-9a-f]{4}-7[0-9a-f-]{18,}", line)}
+        at = [n for n, line in enumerate(text) if chat in line or any(t in line for t in thread)]
+        print(f"LOG of {name} {chat} {thread}", flush=True)
+        for n in at[:45]:
+            print("   L " + "\n   L ".join(line[:420] for line in text[n:n + (14 if "Traceback" in "".join(text[n + 1:n + 2]) else 1)]), flush=True)
+    s.stop()
+    sys.exit(bool(lost))
 for name in chats:
     s.say(chats[name], f"Answer with the word I send, nothing else: WORD-{name}1")
 must(not (left := everybody(1, 240)), f"all twenty are answered before anything is refused: {left}")  # noqa: F821
