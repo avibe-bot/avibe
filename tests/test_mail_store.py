@@ -162,6 +162,27 @@ def test_a_store_that_never_ends_is_left_in_time(world, monkeypatch):
     assert mail_store.get(ADDRESS, 10 * len(SEALED), RelayStop()).answer == Answer.UNKNOWN and time.monotonic() - began < 4
 
 
+def test_a_line_that_crawls_is_left_by_who_has_no_patience_and_comes_to_its_end_for_who_has(world, monkeypatch):
+    server = world.serve(name=HOST)
+
+    def talk(raw):
+        try:
+            with server.context.wrap_socket(raw, server_side=True) as tls:
+                while b"\r\n\r\n" not in tls.recv(65_536):
+                    pass
+                tls.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(SEALED)}\r\n\r\n".encode() + SEALED[:-20])
+                for n in range(20):  # Something comes all the time, so it never stands still.
+                    time.sleep(.05)
+                    tls.sendall(SEALED[-20 + n:][:1])
+        except OSError:
+            pass
+
+    monkeypatch.setattr(server, "_answer", talk)
+    began = time.monotonic()
+    assert mail_store.get(ADDRESS, len(SEALED), RelayStop(), patience=.2) == (Answer.TOO_SLOW, "a line that crawls") and time.monotonic() - began < .9
+    assert mail_store.get(ADDRESS, len(SEALED), RelayStop()) == SEALED == mail_store.get(ADDRESS, len(SEALED), RelayStop(), patience=30)
+
+
 @pytest.mark.parametrize("address", [
     ADDRESS.replace("https", "http"), ADDRESS.replace(HOST, HOST + ":8443"), ADDRESS.replace(HOST, "x@" + HOST), ADDRESS.replace(HOST, "evil.example"),
     ADDRESS.replace(HOST, HOST + ".evil.example"), ADDRESS.replace(HOST, "harbor.avibe.bot"), ADDRESS.replace(HOST, HOST[1:]), ADDRESS.replace("/3?", "/3 HTTP/1.1\r\nX: y\r\n?"),

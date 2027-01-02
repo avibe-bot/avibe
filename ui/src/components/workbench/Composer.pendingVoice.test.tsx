@@ -155,6 +155,19 @@ describe('Composer pending voice items', () => {
     expect(await readVoiceTakes()).toHaveLength(1);
   });
 
+  it('says on the item that its Send did not go, and nothing before it was tried', async () => {
+    await saveVoiceTake(kept({}));
+    renderComposer(vi.fn(() => false));
+
+    const item = (await screen.findByText('Ship it on Thursday')).closest<HTMLElement>('[role="status"]')!;
+    expect(within(item).queryByText(en.voice.interrupted.sendFailed)).toBeNull();
+    fireEvent.click(within(item).getByRole('button', { name: en.voice.send }));
+
+    expect(await screen.findByText(en.voice.interrupted.sendFailed)).toBeTruthy();
+    expect(screen.getByText('Ship it on Thursday')).toBeTruthy();
+    expect(await readVoiceTakes()).toHaveLength(1);
+  });
+
   it('puts a kept dictation in the draft, and then forgets it', async () => {
     await saveVoiceTake(kept({ intent: 'insert', text: 'Run make release' }));
     renderComposer();
