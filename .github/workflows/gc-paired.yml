@@ -19,6 +19,13 @@ jobs:
           path: candidate-source
           sparse-checkout: core/agent_core/agent/loop.py
           sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 753146219e3fad63cd7d4da0407f843eb357a57c
+          path: native-source
+          sparse-checkout: core/agent_core/ai/openai_responses.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -33,8 +40,12 @@ jobs:
           f=core/agent_core/agent/loop.py
           test "$(git hash-object "$f")" = 7aedaec232979aa16d833836c66a05df9a4d3b5c
           test "$(git hash-object "candidate-source/$f")" = 98a3cd769d3d081ac09982cb968c182d7bbfe1a4
-          for side in master candidate; do
-            if [[ $side == candidate ]]; then cp "candidate-source/$f" "$f"; fi
+          cp "candidate-source/$f" "$f"
+          g=core/agent_core/ai/openai_responses.py
+          test "$(git hash-object "$g")" = fb171909872d3de1e86cb52386818f8db1ae7d7b
+          test "$(git hash-object "native-source/$g")" = 316071a0607b9803b38077bdd5398a5598cbdabb
+          for side in views both; do
+            if [[ $side == both ]]; then cp "native-source/$g" "$g"; fi
             echo "ARM $side"
             for width in 1 36; do
               for route in http native; do
@@ -43,4 +54,4 @@ jobs:
             done
             grep '^PARITY ' "$RUNNER_TEMP/$side.log" > "$RUNNER_TEMP/$side.results"
           done
-          diff -u "$RUNNER_TEMP/master.results" "$RUNNER_TEMP/candidate.results"
+          diff -u "$RUNNER_TEMP/views.results" "$RUNNER_TEMP/both.results"
