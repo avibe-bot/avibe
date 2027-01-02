@@ -5462,6 +5462,8 @@ class SessionTurnManager:
     ) -> DeliveryResult:
         deadline = time.monotonic() + self.INPUT_ORDER_SECONDS
         try:
+            if backend == 'vibey' and request.content is not None:
+                await self._resume_unread_steers(request.session_id, incoming=request, deadline=deadline)
             while True:
                 result = await self._claim_p1(request, backend, context, deadline)
                 if isinstance(result, DeliveryResult):
@@ -5944,6 +5946,7 @@ class SessionTurnManager:
         context: "MessageContext",
         *,
         expected_delivery_id: str | None = None,
+        unread_turn: str | None = None,
     ) -> DeliveryResult:
         from core.runtime_work import answer_caught_cancellation, land_step, rearm_caught_cancellation
 
@@ -5971,9 +5974,9 @@ class SessionTurnManager:
             try:
                 def _read_observed_head() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
                     with self._sqlite_engine().connect() as conn:
-                        head = delivery_store.ordering_head(conn, session_id)
+                        head = delivery_store.ordering_head(conn, session_id, automatic=bool(unread_turn))
                         segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=bool(unread_turn))
                         )
                     return head, segment_payloads
 
@@ -6060,7 +6063,7 @@ class SessionTurnManager:
                                 False,
                                 _NO_START_COMPENSATION,
                             )
-                        current_head = delivery_store.ordering_head(conn, session_id)
+                        current_head = delivery_store.ordering_head(conn, session_id, automatic=bool(unread_turn))
                         if (
                             current_head is None
                             or str(current_head["id"]) != observed_owner_id
@@ -6096,7 +6099,7 @@ class SessionTurnManager:
                                 _NO_START_COMPENSATION,
                             )
                         current_segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=bool(unread_turn))
                         )
                         if [str(row["id"]) for row in current_segment_payloads[: len(observed_segment_ids)]] != observed_segment_ids:
                             return (
@@ -6126,6 +6129,13 @@ class SessionTurnManager:
                             )
                         delivery_rows = [row for row in segment if row is not None]
                         current_turn = delivery_store.active_turn(conn, session_id)
+                        if unread_turn and (
+                            not current_turn or current_turn['id'] != unread_turn or current_turn['state'] != 'active'
+                            or current_head['priority'] != 'p1' or not (delivery_store.turn_carry(current_head) or {}).get('unread')
+                            or delivery_store.pending_control_for_turn(conn, unread_turn) or session_id in self._end_queue_holders
+                        ):
+                            return (DeliveryResult(delivery_id, None, 'refused', reason='stale_turn'), [], None, None, None,
+                                    backend, False, _NO_START_COMPENSATION)
                         if current_turn is None:
                             tx_turn_id = delivery_store.new_turn_id()
                             claimed = self._claim_start_batch(
@@ -8849,9 +8859,30 @@ class SessionTurnManager:
         state_meta.c.key >= _OUTAGE_ACTION_PREFIX, state_meta.c.key < "harness_outage_action;",
     )
 
+    _CARRY_NOTICE_PREFIX = 'harness_carry_notice:'
+    _PENDING_NOTICES = or_(_PENDING_OUTAGE_ACTIONS, and_(
+        state_meta.c.key >= _CARRY_NOTICE_PREFIX, state_meta.c.key < 'harness_carry_notice;',
+    ))
+
     def has_pending_outage_action_summaries(self) -> bool:
         with self._sqlite_engine().connect() as reader:
-            return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
+            return reader.scalar(select(state_meta.c.key).where(self._PENDING_NOTICES).limit(1)) is not None
+
+    @staticmethod
+    def _enqueue_carry_notice(conn, sender, callback_id, first, kind, prompt, metadata, now):
+        from core.scheduled_tasks import resolve_session_id_target
+        from storage.background import enqueue_run_in_connection
+
+        target = resolve_session_id_target(sender, _serving_conn=conn)
+        enqueue_run_in_connection(conn, {
+            'id': callback_id, 'run_type': 'agent_run', 'status': 'queued', 'source_kind': 'callback',
+            'source_actor': f'{first}{delivery_store.TURN_CARRY_NOTICE_ACTOR_MARKER}{kind}',
+            'parent_run_id': first, 'session_policy': 'existing',
+            'session_id': target.session_id, 'legacy_session_key': target.session_key.to_key(),
+            'agent_id': target.agent_id, 'agent_name': target.agent_name,
+            'agent_backend': target.agent_backend, 'model': target.model, 'reasoning_effort': target.reasoning_effort,
+            'prompt': prompt, 'metadata_json': json.dumps(metadata), 'created_at': now, 'updated_at': now,
+        })
 
     def _close_recovered_outage(self, conn: Connection, claim: dict[str, Any]) -> None:
         """Last successful trial, under the terminal writer. Pending actions own their own close."""
@@ -8972,6 +9003,8 @@ class SessionTurnManager:
         from storage.background import enqueue_run_in_connection
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
+        from storage.session_archive import ArchiveUnavailable
+
         def decode(key: str, raw: str) -> tuple[dict[str, Any], list[Any]] | str:
             # Return only fixed reasons for malformed payloads. Storage and
             # target failures must still retry, not quarantine valid work.
@@ -9010,12 +9043,18 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as reader:
             busy: dict[str, bool] = {}
-            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_OUTAGE_ACTIONS)
+            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_NOTICES)
             keys = []
+            retry = getattr(self, '_archive_notice_retry', {})
             with reader.execute(pending) as rows:
                 for row in rows:
-                    decoded = decode(row.key, row.value_json)
-                    if isinstance(decoded, str) or ready(reader, decoded[0], busy):
+                    # Do not spin the failure-notice worker on a missing sibling.
+                    # Periodic drains and a restart still retry the durable debt.
+                    if probe_only and retry.get(row.key, 0) > time.monotonic():
+                        continue
+                    carry = row.key.startswith(self._CARRY_NOTICE_PREFIX)
+                    decoded = None if carry else decode(row.key, row.value_json)
+                    if carry or isinstance(decoded, str) or ready(reader, decoded[0], busy):
                         if probe_only:
                             return True
                         keys.append(row.key)
@@ -9023,11 +9062,28 @@ class SessionTurnManager:
             return False
         enqueued = False
         quarantined = []
+        deferred = {}
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             entries = conn.execute(select(state_meta).where(state_meta.c.key.in_(keys))).mappings().all()
             busy = {}
             for row in entries:
+                key = row['key']
+                if key.startswith(self._CARRY_NOTICE_PREFIX):
+                    # Resolve the current recipient again; keep the originating
+                    # principal and callback id. Enqueue and ack in this TX.
+                    notice = json.loads(row['value_json'])
+                    try:
+                        self._enqueue_carry_notice(conn, **notice)
+                    except ArchiveUnavailable:
+                        deferred[key] = time.monotonic() + 30
+                        continue
+                    except UnresolvableSessionTarget:
+                        pass  # Removed since the settlement.
+                    else:
+                        enqueued = True
+                    conn.execute(state_meta.delete().where(state_meta.c.key == key))
+                    continue
                 decoded = decode(row["key"], row["value_json"])
                 if isinstance(decoded, str):
                     # Rechecked under the writer lock. Preserve the original value for diagnosis.
@@ -9058,7 +9114,7 @@ class SessionTurnManager:
                         notice_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
                     kind = "outageRetainedWithAction" if retained else "outageAction"
                     now = datetime.now(timezone.utc).isoformat()
-                    enqueue_run_in_connection(conn, {
+                    values = {
                         "id": uuid.uuid4().hex[:12], "run_type": "agent_run", "status": "queued",
                         "source_kind": "callback",
                         "source_actor": f"{entry['episode']}:{caller}{delivery_store.OUTAGE_ACTION_ACTOR_SUFFIX}",
@@ -9070,7 +9126,12 @@ class SessionTurnManager:
                         "prompt": i18n_t(f"harness.turnCarry.{kind}", self._controller_language(), runs=", ".join(run_ids)),
                         "metadata_json": json.dumps(notice_metadata),
                         "created_at": now, "updated_at": now,
-                    })
+                    }
+                    try:
+                        enqueue_run_in_connection(conn, values)
+                    except ArchiveUnavailable:
+                        deferred[key] = time.monotonic() + 30
+                        continue  # No episode close or done tombstone for this recipient.
                     enqueued = True
                 if route is not None:
                     delivery_store.close_outage_episode(conn, route, entry["episode"])
@@ -9078,6 +9139,7 @@ class SessionTurnManager:
                 conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(
                     key=row["key"].replace(self._OUTAGE_ACTION_PREFIX, "harness_outage_action_done:", 1), value_json="{}",
                 ))
+        self._archive_notice_retry = deferred
         for key, reason in quarantined:
             logger.warning("Quarantined outage summary %r: %s", key, reason)
         return enqueued
@@ -9404,15 +9466,11 @@ class SessionTurnManager:
 
         routed_exhausted_inputs: set[str] = set()
         if owed:
-            from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
-            from storage.background import enqueue_run_in_connection
+            from core.scheduled_tasks import UnresolvableSessionTarget
+            from storage.session_archive import ArchiveUnavailable
 
             now = datetime.now(timezone.utc).isoformat()
             for (kind, sender, _authority_key), entry in owed.items():
-                try:
-                    target = resolve_session_id_target(sender, _serving_conn=conn)
-                except UnresolvableSessionTarget:
-                    continue
                 if kind == "parked":
                     inputs = ", ".join(dict.fromkeys(entry["inputs"]))
                     prompt = f"{delivery_store.TURN_CARRY_PARKED_NOTICE}\n{inputs}"
@@ -9440,18 +9498,16 @@ class SessionTurnManager:
                     metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = entry["authority"]
                 first = entry["run_ids"][0]
                 callback_run_id = uuid.uuid4().hex[:12]
-                enqueue_run_in_connection(conn, {
-                    "id": callback_run_id, "run_type": "agent_run", "status": "queued",
-                    "source_kind": "callback",
-                    "source_actor": f"{first}{delivery_store.TURN_CARRY_NOTICE_ACTOR_MARKER}{kind}",
-                    "parent_run_id": first, "session_policy": "existing",
-                    "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
-                    "agent_id": target.agent_id, "agent_name": target.agent_name,
-                    "agent_backend": target.agent_backend, "model": target.model,
-                    "reasoning_effort": target.reasoning_effort,
-                    "prompt": prompt,
-                    "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
-                })
+                notice = dict(sender=sender, callback_id=callback_run_id, first=first, kind=kind,
+                              prompt=prompt, metadata=metadata, now=now)
+                try:
+                    self._enqueue_carry_notice(conn, **notice)
+                except UnresolvableSessionTarget:
+                    continue
+                except ArchiveUnavailable:
+                    # This outbox owns the callback now, not the generic drain.
+                    conn.execute(state_meta.insert().values(key=self._CARRY_NOTICE_PREFIX + callback_run_id,
+                                                            value_json=json.dumps(notice), updated_at=now))
                 if kind == "exhausted":
                     routed_exhausted_inputs.update(entry["inputs"])
                     # Mark each parent Run's callback as delivered so the turn's
@@ -12017,6 +12073,15 @@ class SessionTurnManager:
             self._wake_after_start(logical_turn_id)
         return materialized, has_pending_interrupt, has_pending_steer
 
+    def retry_vibey_start_receipt(self, context: 'MessageContext') -> None:
+        """The waiting adapter still owns this native start. Re-record it, never dispatch it again."""
+        from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN
+
+        payload = context.platform_specific or {}
+        if payload.get('turn_token') in self._handed_unrecorded and not self._shutting_down:
+            self.schedule_native_start(context, backend='vibey', runtime_key=payload[AGENT_RUNTIME_TURN_KEY],
+                                       runtime_turn_id=payload[AGENT_RUNTIME_TURN_TOKEN])
+
     def schedule_native_start(
         self,
         context: "MessageContext",
@@ -12062,6 +12127,7 @@ class SessionTurnManager:
             identity = self._active_identity(backend, session_id, logical_turn_id)
             native_turn_id = identity[1] if identity and identity[0] == logical_turn_id else None
         except Exception:
+            self._handed_unrecorded[logical_turn_id] = handed_at
             logger.exception(
                 "durable native start identity lookup deferred to reconciliation for Turn=%s",
                 logical_turn_id,
@@ -12930,6 +12996,33 @@ class SessionTurnManager:
         if supervisor is not None:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
+    async def free_recovered_routes(self, source_id: str, model_id: str) -> None:
+        """A Source answers again, whoever asked. Who waits for it with another program need not sit out a distance:
+        one of each route tries now, and its success frees the others as always."""
+        hub = getattr(self.controller, "model_hub_service", None)
+
+        def spaced() -> dict[tuple[str, str], str | None]:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.spaced_outage_routes(conn)
+
+        well = {}
+        for route, generation in (await self._run_off_loop(spaced)).items() if hub is not None else ():
+            if models := await hub.models_well_at(source_id, *route):
+                # Another model there is worth a try too, but what fails then does not fail alone.
+                well[route] = generation, model_id in models
+        if not well:
+            return
+
+        def free() -> None:
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                for route, (generation, same_model) in well.items():
+                    if delivery_store.outage_hold_generation(conn, route) == generation:  # Nobody was refused meanwhile.
+                        delivery_store.forget_quota_distance(conn, route, others_got_through=same_model)
+
+        await self._run_off_loop(free)
+        quota.try_wake(self.controller)
+
     def _outage_candidates(
         self, route: tuple[str, str], *, defer_quota: bool = False, eligible=True,
     ) -> tuple[str | None, list[dict[str, Any]]]:
@@ -12938,7 +13031,7 @@ class SessionTurnManager:
             candidates = []
             for row in delivery_store.outage_holds(conn, route):
                 sid = str(row["session_id"])
-                if self._stop_fences_wait(row) or quota.deferred(row, defer_quota):
+                if self._stop_fences_wait(row) or quota.deferred(row, defer_quota) or quota.rests_alone(row):
                     continue
                 if not delivery_store.is_session_outage_head(conn, row):
                     continue  # Never make an unobservable row the global gate.
@@ -13066,9 +13159,9 @@ class SessionTurnManager:
                 or delivery_store.outage_route(conn, head) != route):
                 return None
             verified = delivery_store.has_verified_outage_recovery(conn, head, route)
-            if delivery_store.is_quota_row(head) and quota.deferred(
+            if delivery_store.is_quota_row(head) and (quota.deferred(
                 head, not verified and delivery_store.quota_trial_deferred(conn, route),
-            ):
+            ) or quota.rests_alone(head)):
                 return None
             if delivery_store.outage_trial_slots(conn, route, verified=verified or bool(quota.native_wait(head))):
                 return None
@@ -13238,7 +13331,7 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
-        if not direct and owner and quota.deferred(owner, spaced):
+        if not direct and owner and (quota.deferred(owner, spaced) or quota.rests_alone(owner)):
             return False
         eligible = direct or await self._route_eligible(observation.session_id, route, cut)
         if not eligible:
@@ -15338,6 +15431,40 @@ class SessionTurnManager:
             await self.drain_delivery_queue(session_id)
         elif owner["state"] == "starting":
             await self._start_persisted_turn(str(owner["id"]))
+        elif owner['backend'] == 'vibey' and owner['state'] == 'active':
+            await self._resume_unread_steers(session_id)
+
+    async def _resume_unread_steers(
+        self, session_id: str, *, incoming: DeliveryRequest | None = None, deadline: float | None = None,
+    ) -> None:
+        # A receipt can land after the next Turn has already started. Use the
+        # same guarded head promotion as Send now, never a direct native write.
+        def waiting() -> tuple[str, str] | None:
+            with self._sqlite_engine().connect() as conn:
+                # A person never waits for the backlog. A named reservation's
+                # stored provenance takes precedence over a wake-up request.
+                if incoming is not None:
+                    row = delivery_store.get_delivery(conn, incoming.delivery_id) if incoming.delivery_id else None
+                    if delivery_store.sent_by_person(conn, row or {}, payload=None if row else vars(incoming)):
+                        return None
+                head = delivery_store.claimable_fifo_head(conn, session_id)
+                if head and head['priority'] == 'p1' and (delivery_store.turn_carry(head) or {}).get('unread'):
+                    owner = delivery_store.active_turn(conn, session_id)
+                    if owner and owner['state'] == 'active' and owner['backend'] == 'vibey':
+                        return str(head['id']), str(owner['id'])
+            return None
+
+        while deadline is None or time.monotonic() < deadline:
+            candidate = await self._run_off_loop(waiting)
+            if not candidate or (deadline is not None and time.monotonic() >= deadline):
+                break
+            incoming = None  # Only the first candidate needs the sender check.
+            mid, turn_id = candidate
+            result = await self._promote_fifo_head(
+                session_id, 'vibey', self._delivery_context(session_id), expected_delivery_id=mid, unread_turn=turn_id,
+            )
+            if result.state != 'accepted':
+                break
 
     @staticmethod
     def _activate_linked_waiting_successor(

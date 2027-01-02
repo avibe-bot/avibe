@@ -76,15 +76,25 @@ class AvaultAgentClient:
         self.timeout = timeout
         self._ensure_agent = ensure_agent
 
-    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def request_frame(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Keep the wrapper for source calls: failures also carry metering data."""
         if not isinstance(payload, dict):
             raise AvaultAgentError("agent request payload must be an object")
+        # File delivery is local-only, even for a preassembled wire frame.
+        if payload.get("type") == "deliver.inject" and any(
+            item.get("tier") == "source" or "source_envelope" in item for item in payload.get("secrets") or []
+        ):
+            raise AvaultAgentError("not_to_file")
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if not body or len(body) > MAX_AGENT_FRAME_BYTES:
             raise AvaultAgentError("agent request frame size is invalid")
         response = self._round_trip(body)
         if not isinstance(response, dict):
             raise AvaultAgentError("agent returned malformed response")
+        return response
+
+    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        response = self.request_frame(payload)
         if response.get("ok") is not True:
             error = str(response.get("error") or "avault agent request failed")
             if response.get("code") == KEYCHAIN_AUTHORIZATION_REQUIRED_CODE:

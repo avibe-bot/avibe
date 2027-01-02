@@ -40,7 +40,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from storage import vault_crypto, vault_webauthn
+from storage import vault_crypto, vault_sources, vault_webauthn
 from storage import (
     messages_service,
     rooms,
@@ -184,7 +184,7 @@ class DeliveryIdentity:
 class CapturedDelivery:
     """One coherent opaque envelope and its non-secret authorization evidence."""
 
-    envelope: Sealed
+    envelope: Sealed | vault_sources.SourceInput
     identity: DeliveryIdentity
     metadata: dict[str, Any]
 
@@ -228,6 +228,34 @@ class CardHydrationPolicy:
 
 class VaultServiceError(Exception):
     """Base class for vault data-layer errors."""
+
+
+class SourceError(VaultServiceError):
+    """Project only known codes and a bounded retry hint, never provider text."""
+
+    def __init__(self, code: str, retry_after_secs: int | None = None, *, operation: str = "", entry_name: str = ""):
+        from vibe.i18n import t
+
+        self.code = code if code in vault_sources.CODES else "failed"
+        self.retry_after_secs = retry_after_secs if type(retry_after_secs) is int and 0 <= retry_after_secs <= 2**31 - 1 else None
+        self.message_args = {}
+        key = self.code
+        if key == "limit" and self.retry_after_secs is not None:
+            key = "limit_time"
+            self.message_args["time"] = (datetime.now() + timedelta(seconds=self.retry_after_secs)).strftime("%H:%M")
+        elif key == "token_refused" and operation != "source.connect":
+            key = "revoked"
+        elif key == "too_large" and operation in {"source.list", "source.status"}:
+            key = "list_too_large"
+        elif key == "wrong_kind" and operation == "totp":
+            key = "not_totp"
+        elif key == "wrong_kind" and operation in {"run", "fetch", "deliver.run", "deliver.fetch"}:
+            key = "use_totp"
+        elif key == "not_to_file" and entry_name:
+            self.message_args["entry_name"] = entry_name
+        self.message_key = "vault.onepassword." + key
+        message = t(self.message_key, "en", **self.message_args)
+        super().__init__(f"{entry_name}: {message}" if entry_name else message)
 
 
 class InvalidSecretNameError(VaultServiceError):
@@ -803,6 +831,8 @@ def _preflight_secret_create_name(
     provision_request_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     existing_name = _find_secret_name_case_insensitive(conn, name)
+    if existing_name and vault_sources.relinquish(conn, name):
+        existing_name = None
     existing_secret = existing_name == name
     if existing_name is not None and existing_name != name:
         raise SecretNameCaseConflictError(name, existing_name)
@@ -1062,6 +1092,8 @@ def _extra_field_rows(row: dict[str, Any] | None, *, strict: bool = False) -> li
 
 
 def secret_field_names(row: dict[str, Any]) -> list[str]:
+    if vault_sources.is_source(row):
+        return [e["field"] for e in vault_sources.entries(row)]
     return [_default_field_name(row), *[str(item["name"]) for item in _extra_field_rows(row, strict=False)]]
 
 
@@ -1070,6 +1102,8 @@ def record_name_for_field(secret_name: str, field_name: str, *, default_field: s
 
 
 def _record_entries(row: dict[str, Any], *, strict: bool = False) -> list[dict[str, Any]]:
+    if vault_sources.is_source(row):
+        return vault_sources.entries(row, strict=strict)
     default_field = _default_field_name(row)
     entries = [
         {
@@ -1095,6 +1129,13 @@ def _record_entries(row: dict[str, Any], *, strict: bool = False) -> list[dict[s
     return entries
 
 
+def _check_file_delivery(row: dict[str, Any], mode: str | None) -> None:
+    # After ACL checks, before even enumerating fields: an uncached or code-only
+    # reference must reject the whole file, not disappear from a bulk selection.
+    if mode == "inject" and vault_sources.is_source(row):
+        raise SourceError("not_to_file", entry_name=row["name"])
+
+
 def _resolve_record_ref(
     conn: Connection, ref: str, *, user_context: Any = None, delivery_mode: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1112,6 +1153,19 @@ def _resolve_record_ref(
     if delivery_mode is not None:
         _check_temporary_delivery(row, delivery_mode)
     field_ref = parts[1] if len(parts) == 2 else None
+    if vault_sources.is_source(row):
+        _check_file_delivery(row, delivery_mode)
+        if delivery_mode in {"envelope", "reveal"}:
+            raise SourceError("wrong_kind")
+        selected = _public_meta(row["public_meta"]).get("default_field") if field_ref is None else _validate_field_name(field_ref)
+        for entry in vault_sources.entries(row, strict=True):
+            if entry["field"] == selected:
+                if delivery_mode in {"run", "fetch", "totp"} and (
+                    (field_type_for(row, selected) == "totp") != (delivery_mode == "totp")
+                ):
+                    raise SourceError("wrong_kind", operation=delivery_mode)
+                return row, entry
+        raise FieldNotFoundError(f"{secret_name}; fields: {', '.join(secret_field_names(row))}")
     default_field = _default_field_name(row)
     if field_ref is not None and row.get("kind") == "keypair":
         raise FieldsNotSupportedError(f"{secret_name} does not support fields")
@@ -1239,6 +1293,8 @@ def resolve_totp_record_ref(
     entries = _record_entries(row, strict=True)
     totp_entries = [entry for entry in entries if field_type_for(row, str(entry["field"])) == "totp"]
     if not totp_entries:
+        if vault_sources.is_source(row):
+            raise SourceError("wrong_kind", operation="totp")
         raise InvalidRequestError(f"secret '{secret_name}' has no TOTP field")
     if len(totp_entries) > 1:
         names = ", ".join(str(item["field"]) for item in totp_entries)
@@ -1336,7 +1392,9 @@ def require_secret_management(conn: Connection, name: str, *, user_context: Any 
     ))
 
 
-def _require_editable(row: dict[str, Any]) -> dict[str, Any]:
+def _require_editable(row: dict[str, Any], *, metadata_only: bool = False) -> dict[str, Any]:
+    if not metadata_only:
+        vault_sources.require_local(row)
     if _is_temporary(row):
         raise TemporarySecretImmutableError(f"temporary secret '{row['name']}' cannot be edited")
     return row
@@ -1759,6 +1817,7 @@ def _temporary_metadata(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _row_sealed(row: dict[str, Any]) -> Sealed:
+    vault_sources.require_local(row)
     if _is_temporary(row):
         payload = _temporary_metadata(row)
         if not all(isinstance(payload.get(key), str) and payload[key] for key in ("ciphertext", "nonce", "wrap_meta")):
@@ -2076,6 +2135,8 @@ def _unique_grant_release_refs(rows: list[dict[str, Any]]) -> list[dict[str, str
 
 
 def _field_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    if vault_sources.is_source(row):
+        return vault_sources.field_metadata(row)
     default_field = _default_field_name(row)
     payload: dict[str, Any] = {"name": str(row["name"]), "kind": str(row.get("kind") or "static"), "default_field": default_field, "fields": [default_field]}
     try:
@@ -3311,6 +3372,8 @@ def _envelope_allows_record_kind(sealed: Sealed, kind: str) -> bool:
 
 
 def _secret_access_requestable(row: dict[str, Any]) -> bool:
+    if vault_sources.is_source(row):
+        return row.get("protection") == "standard" and row.get("kind") == "static" and not vault_sources.gone(row)
     if row.get("kind") not in (None, "static") or row.get("signer_kind") == vault_hd.SIGNER_KIND:
         return False
     try:
@@ -3973,7 +4036,7 @@ def _select_vault_secret_states():
 
 def _require_row(conn: Connection, name: str) -> dict[str, Any]:
     row = conn.execute(_select_vault_secret_states().where(vault_secrets.c.name == name)).mappings().first()
-    if row is None:
+    if row is None or vault_sources.gone(row):
         raise SecretNotFoundError(name)
     return dict(row)
 
@@ -5194,6 +5257,8 @@ def _require_standard_reveal_entries(
     """
     if str(row.get("protection") or "") != "standard":
         raise StandardRevealError("tier_unsupported", "Only Standard-tier entries use this reveal flow", status=400)
+    if vault_sources.is_source(row):
+        raise StandardRevealError("wrong_kind", str(SourceError("wrong_kind")), status=400)
     if str(row.get("kind") or "") != "static":
         raise StandardRevealError("kind_unsupported", "Signing keys cannot be revealed", status=400)
     if _is_temporary(row):
@@ -5479,6 +5544,8 @@ def _require_standard_upgrade_entries(
     row: dict[str, Any],
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Validate that a secret is an eligible Standard static/TOTP record and return all fields."""
+    if vault_sources.is_source(row):
+        raise StandardUpgradeError("wrong_kind", str(SourceError("wrong_kind")), status=400)
     protection = str(row.get("protection") or "")
     if protection == "protected":
         raise StandardUpgradeError("already_protected", "This secret is already Protected", status=409)
@@ -8654,6 +8721,8 @@ def _create_secret(
     if policy is not None and (not isinstance(policy, dict) or vault_policy.REVISION_KEY in policy):
         raise InvalidRequestError("policy revision is storage-owned")
     context = require_secret_create_access(user_context=user_context)
+    if source == vault_sources.REFERENCE:
+        raise SourceError("wrong_kind")
     protected_hd = signer_kind == vault_hd.SIGNER_KIND and protection == "protected"
     if protected_hd:
         if public_meta is not None or fields is not None or default_field is not None or field_types is not None:
@@ -8681,6 +8750,7 @@ def _create_secret(
                                rp_id=authz_context.rp_id, origin=authz_context.origin)
 
     provision_row, _existing_secret = _preflight_secret_create_name(conn, name=name, provision_request_id=provision_request_id)
+    vault_sources.relinquish(conn, name, commit=True)
     temporary_minutes = (
         _requested_temporary_minutes(provision_row)
         if provision_row is not None and provision_row["request_type"] == _TEMPORARY_PROVISION_TYPE else None
@@ -8882,7 +8952,7 @@ def update_secret_tags(
     user_context: Any = None,
 ) -> dict[str, Any]:
     context = resolve_resource_access_context(user_context)
-    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context), metadata_only=True)
     normalized = _normalize_tags(tags)
     conn.execute(
         vault_secrets.update()
@@ -8915,7 +8985,8 @@ def update_secret_metadata(
     """
 
     context = resolve_resource_access_context(user_context)
-    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context),
+                            metadata_only=default_field is _UNSET)
     values: dict[str, Any] = {}
     fields: list[str] = []
     public_meta: dict[str, Any] | None = None
@@ -8983,7 +9054,15 @@ def update_secret_metadata(
         if normalized_policy != existing_visible_policy:
             policy_changed = True
 
-    if always_ask is not _UNSET:
+    if always_ask is not _UNSET and vault_sources.is_source(row):
+        if type(always_ask) is not bool:
+            raise InvalidRequestError("always_ask must be a boolean")
+        if always_ask != _secret_always_ask(row):
+            next_policy = (_loads(values["policy"]) or {}) if "policy" in values else _secret_policy(row)
+            values["policy"] = json.dumps({**next_policy, "always_ask": always_ask})
+            fields.append("always_ask")
+            policy_changed = True
+    elif always_ask is not _UNSET:
         if row.get("kind") != "keypair" or row.get("signer_kind") not in (None, "local"):
             raise InvalidRequestError("row-level always_ask editing requires an ordinary keypair")
         current_always_ask = _secret_always_ask(row)
@@ -9313,6 +9392,8 @@ def _searchable_secret_text(secret: dict[str, Any]) -> str:
         secret.get("protection"),
         secret.get("signer_kind"),
         secret.get("description"),
+        (secret.get("onepassword") or {}).get("title"),
+        (secret.get("onepassword") or {}).get("vault_title"),
         secret.get("tags"),
         secret.get("default_field"),
         secret.get("fields"),
@@ -9330,11 +9411,11 @@ def _searchable_secret_text(secret: dict[str, Any]) -> str:
         fields.append(addresses)
     if secret.get("signer_kind") == vault_hd.SIGNER_KIND:
         fields.extend({key: account.get(key) for key in ("account", "name", "eth", "btc_taproot", "btc_legacy", "btc_segwit", "solana")} for account in secret.get("accounts", []))
-    return json.dumps(fields, sort_keys=True, default=str).lower()
+    return json.dumps(fields, sort_keys=True, default=str, ensure_ascii=False).casefold()
 
 
 def _matches_secret_query(secret: dict[str, Any], query: str | None) -> bool:
-    raw = (query or "").strip().lower()
+    raw = (query or "").strip().casefold()
     if not raw:
         return True
     haystack = _searchable_secret_text(secret)
@@ -9367,7 +9448,7 @@ def list_secrets(
     cleanup_names = set(owed["secrets"]) if owed else None
     rows = [
         _meta_payload(row, cleanup_names=cleanup_names)
-        for row in accessible_rows if not _is_temporary(row) or _temporary_parent_matches(row)
+        for row in accessible_rows if not vault_sources.gone(row) and (not _is_temporary(row) or _temporary_parent_matches(row))
     ]
     normalized_tags = _normalize_secret_filter_values([tag] if tag is not None else [], field="tags")
     normalized_tags.extend(_normalize_secret_filter_values(tags, field="tags"))
@@ -9384,8 +9465,17 @@ def list_secrets(
         if normalized_protection not in {"standard", "protected"}:
             raise VaultServiceError("protection must be standard or protected")
         rows = [row for row in rows if row.get("protection") == normalized_protection]
-    rows = [row for row in rows if _matches_secret_query(row, query)]
-    return rows
+    needle = (query or "").strip().casefold()
+    if not needle:
+        return rows
+    # An exact shared title can narrow other shared hits, never local results.
+    matches = [row for row in rows if _matches_secret_query(row, needle)]
+    local = [row for row in matches if "onepassword" not in row]
+    shared = [row for row in matches if "onepassword" in row]
+    if any(row["onepassword"]["title"].casefold() == needle for row in shared):
+        shared = [row for row in shared if row["name"].casefold() == needle
+                  or row["onepassword"]["title"].casefold() == needle]
+    return local + shared
 
 
 def list_secret_tags(
@@ -9598,6 +9688,7 @@ def validate_secret_field_changes(
     remove: list[str],
 ) -> str:
     """Check the complete final layout before custody or storage work starts."""
+    vault_sources.require_local(meta)
     if meta.get("kind") == "keypair":
         raise FieldsNotSupportedError(f"{meta['name']} does not support fields")
     if meta.get("fields_state") == "corrupt":
@@ -9843,6 +9934,8 @@ def _delete_secret_row(
     from storage import resource_access_service
 
     name = row["name"]
+    if reason != "source_disconnected":
+        vault_sources.require_local(row)
     if row.get("protection") == "protected":
         _preserve_legacy_vault_setup(conn)
     audit_snapshot = _build_audit_access_snapshot(conn, [name])
@@ -10207,7 +10300,7 @@ def capture_deliveries(
                 "policy": resource_access_service.get_resource_policy("vault_secret", secret_id, connection=conn),
             }]}
             deliveries.append(CapturedDelivery(
-                entry["envelope"],
+                vault_sources.capture(conn, row, entry) if vault_sources.is_source(row) else entry["envelope"],
                 DeliveryIdentity(secret_id, name, str(entry["field"]), snapshot, row.get("temporary_expires_at"),
                                  row.get("temporary_request_id")),
                 _meta_payload(row),
@@ -10336,6 +10429,8 @@ def create_provision_request(
     # temporary reservation. Ordinary same-name provision siblings still work.
     reserve_write_lock(conn)
     existing_name = _find_secret_name_case_insensitive(conn, name)
+    if existing_name and vault_sources.relinquish(conn, name):
+        existing_name = None
     if existing_name is not None and existing_name != name:
         raise SecretNameCaseConflictError(name, existing_name)
     already = existing_name == name
@@ -10521,10 +10616,16 @@ def expand_value_delivery_selector(
     env_by_record: dict[str, str] = {}
     record_by_env: dict[str, str] = {}
 
-    def add_selection(row: dict[str, Any], entry: dict[str, Any], env_name: str) -> None:
+    def add_selection(row: dict[str, Any], entry: dict[str, Any], env_name: str, *, bulk: str | None = None) -> None:
         _require_secret_resource_access(conn, row, context)
         secret_name = str(row["name"])
         _reject_keypair_value_delivery(row, secret_name)
+        # Explicit records must survive approval expansion. _resolve_record_ref
+        # rejects explicit non-TOTP delivery of a code before it gets here.
+        if bulk and vault_sources.is_source(row):
+            if field_type_for(row, entry["field"]) == "totp":
+                return
+            env_name = vault_sources.bulk_env_name(row, entry, env_from=bulk == "env_from")
         record = str(entry["name"])
         existing_env = env_by_record.get(record)
         if existing_env is not None:
@@ -10566,25 +10667,27 @@ def expand_value_delivery_selector(
             raise
         if delivery_mode is not None:
             _check_temporary_delivery(row, delivery_mode)
+        _check_file_delivery(row, delivery_mode)
         _reject_keypair_value_delivery(row, secret_name)
         for entry in _record_entries(row, strict=True):
             field = str(entry["field"])
             env_name = field.upper()
-            add_selection(row, entry, env_name)
+            add_selection(row, entry, env_name, bulk="env_from")
 
     for tag in selector.get("tags") or []:
         normalized = _normalize_tag(str(tag))
         rows = [
             dict(row)
             for row in conn.execute(select(vault_secrets).order_by(vault_secrets.c.name)).mappings()
-            if normalized in _row_tags(dict(row))
+            if not vault_sources.gone(row) and normalized in _row_tags(dict(row))
         ]
         for row in rows:
             _require_secret_resource_access(conn, row, context)
+            _check_file_delivery(row, delivery_mode)
             for entry in _record_entries(row, strict=True):
                 field = str(entry["field"])
                 env_name = str(row["name"]) if entry["name"] == row["name"] else f"{row['name']}_{field.upper()}"
-                add_selection(row, entry, env_name)
+                add_selection(row, entry, env_name, bulk="tag")
 
     return {"source_selector": selector, "secrets": selections}
 
@@ -10594,8 +10697,10 @@ def _request_member_rows_for_selector(
     *,
     source_selector: dict[str, Any],
     user_context: Any = None,
+    delivery_mode: str | None = None,
 ) -> list[dict[str, Any]]:
-    expanded = expand_value_delivery_selector(conn, source_selector=source_selector, user_context=user_context)
+    expanded = expand_value_delivery_selector(conn, source_selector=source_selector, user_context=user_context,
+                                              delivery_mode=delivery_mode)
     rows: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     for item in expanded["secrets"]:
@@ -10865,12 +10970,13 @@ def create_access_request(
                 raise InvalidRequestError(
                     f"field '{ref_row['name']}.{ref_entry['field']}' is not configured as a TOTP field"
                 )
-    rows = _request_member_rows_for_selector(conn, source_selector=selector, user_context=context)
+    file_mode = "inject" if purpose == "inject" or delivery_payload.get("mode") == "inject" else None
+    rows = _request_member_rows_for_selector(conn, source_selector=selector, user_context=context, delivery_mode=file_mode)
     protected_delivery_names = _protected_delivery_names(delivery_payload)
     if protected_delivery_names:
         rows = _filter_request_rows_to_protected_names(rows, protected_delivery_names)
     if name:
-        direct_row, _entry = _resolve_record_ref(conn, name, user_context=context)
+        direct_row, _entry = _resolve_record_ref(conn, name, user_context=context, delivery_mode=file_mode)
         name = str(direct_row["name"])
         if not _secret_access_requestable(direct_row):
             raise NotGrantableError(f"{name} is not access-requestable")
@@ -11137,6 +11243,7 @@ def create_delete_request(
         .values(updated_at=vault_secrets.c.updated_at)
     )
     secret = _require_secret_resource_access(conn, _require_row(conn, name), context)
+    vault_sources.require_local(secret)
     requester_payload = requester if isinstance(requester, dict) else {}
     session_id = requester_payload.get("session_id")
     _require_request_session_authority(conn, session_id, context)
@@ -12331,6 +12438,8 @@ def create_grant(
     context = resolve_resource_access_context(user_context)
     selector = _source_selector_payload(source_selector)
     live_rows = _member_rows_for_names(conn, member_names, user_context=context)
+    for row in live_rows:
+        _check_file_delivery(row, purpose)
     live_members = [row["name"] for row in live_rows]
     if not live_members:
         raise NotGrantableError("grant has no static secrets")
@@ -12979,7 +13088,7 @@ def resolve_secret_access(
     )
     always_ask = _secret_always_ask(row)
     if row.get("protection") == "standard" and not always_ask and (grant_id is None or not require_grant_for_standard):
-        return {"status": "standard", "secret": _meta_payload(row), "envelope": record_entry["envelope"]}
+        return {"status": "standard", "secret": _meta_payload(row), "envelope": record_entry.get("envelope")}
     grant = find_active_grant_for_secret(
         conn,
         secret_name,
@@ -12995,7 +13104,7 @@ def resolve_secret_access(
             "status": "standard" if row.get("protection") == "standard" else "agent_delivery_ready",
             "secret": _meta_payload(row),
             "grant": grant,
-            "envelope": record_entry["envelope"],
+            "envelope": record_entry.get("envelope"),
             "request": None,
         }
     if grant_id is not None:

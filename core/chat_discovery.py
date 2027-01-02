@@ -981,6 +981,9 @@ def _scope_has_history(conn: Connection, scope_id: str) -> bool:
     scope row. Nonterminal Deliveries retain the prospective Message scope inside
     their immutable snapshot and need that Scope to survive materialization.
     """
+    if conn.exec_driver_sql('''SELECT 1 FROM agent_sessions AS s JOIN state_meta AS m
+            ON m.key='archive.live:'||s.id WHERE s.scope_id=? LIMIT 1''', (scope_id,)).first():
+        return True
     for table in (messages, agent_events, media_objects):
         exists = conn.execute(
             select(table.c.scope_id).where(table.c.scope_id == scope_id).limit(1)

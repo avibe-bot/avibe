@@ -3077,7 +3077,8 @@ def _delete_agent_session_rows(
         )
         _defer_run_ids_updated_from_connection(conn, condemned_run_ids)
         has_retained_history = bool(
-            conn.execute(
+            conn.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', ('archive.live:' + session_id,)).first()
+            or conn.execute(
                 select(messages.c.id)
                 .where(messages.c.session_id == session_id)
                 .limit(1)

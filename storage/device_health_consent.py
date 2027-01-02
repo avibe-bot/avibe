@@ -148,7 +148,7 @@ class _HealthWriter:
             self._changed()
         return target
 
-    def enqueue(self, account, device, epoch, operation, requested, session, **kwargs):
+    def enqueue(self, account, device, epoch, operation, requested, session, *, reuse_open=False, eligible=None, **kwargs):
         """Caller selected the exact account and link. Freeze its sequence in the enqueue commit."""
         link = sources.scoped_link(self.reg,self.owner,account,device,self.now,epoch=epoch)
         if not link or link['link_state'] != 'usable':
@@ -170,6 +170,13 @@ class _HealthWriter:
                 return None, False
             operation, args = 'health.refresh', wire.health_args('health.refresh',{},confirmed)
         target = self._reconcile_displacement(link)
+        if reuse_open and session is None and operation in wire.HEALTH:
+            queue.expire(self.private, target, self.now, health_only=True)
+            needed = set(args.get('metrics', ()))
+            for existing in queue.pending_health_at_revision(self.private, target, operation, target.grant_revision):
+                existing_metrics = set(json.loads(existing['args']).get('metrics', ()))
+                if needed.issubset(existing_metrics) and (eligible is None or eligible(link, existing)):
+                    return existing, False
         req, created = queue.create(self.private,target,operation,args,session,self.now,**kwargs)
         if created:
             self._changed()

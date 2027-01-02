@@ -627,6 +627,29 @@
     }
   },
   "vault": {
+    "onepassword": {
+      "unreachable": "Can't reach 1Password right now, so this entry can't be used.",
+      "limit_time": "1Password's requests for today are used up; they return at {time}.",
+      "limit": "1Password's requests for today are used up. Try again later.",
+      "revoked": "1Password no longer accepts this access. The owner needs to give Avibe a new token.",
+      "token_refused": "1Password does not accept this token. Check that all of it was pasted, or create a new one.",
+      "vault_gone": "1Password no longer gives access to this vault.",
+      "cannot_open": "The old token doesn't work on this computer. The owner needs to give Avibe a new token.",
+      "not_found": "This entry is no longer found in 1Password.",
+      "too_many_vaults": "This token opens more than 64 vaults. Use one that opens fewer.",
+      "too_large": "This value is too large to use.",
+      "list_too_large": "This vault holds too many entries to list.",
+      "helper_unavailable": "Avibe on this computer cannot connect 1Password. It needs an update first.",
+      "agent_required": "1Password entries can't be used right now: Avibe's Vault service is not running.",
+      "use_totp": "This field is a one-time code. Use vibe vault totp for it.",
+      "not_totp": "This field is not a one-time code.",
+      "wrong_kind": "This is an entry in 1Password. Its value is viewed and changed there.",
+      "failed": "Something went wrong while asking 1Password for this entry. Try again later.",
+      "busy": "Too many uses are waiting for 1Password just now. Try again in a moment.",
+      "memory_limit": "This computer cannot give more locked memory: too many 1Password fields are in use at once. Use fewer and try again.",
+      "member_limit": "Members' looks into 1Password are used up for today; the owner of this Avibe can still open it.",
+      "not_to_file": "An entry from 1Password is not written into a file. Hand it to a command with vibe vault run."
+    },
     "policy": {
       "invalid_request": "This signing-policy request is invalid. Refresh and try again.",
       "authz_required": "Use a fresh Passkey confirmation to turn off ask-before-signing.",
@@ -1047,6 +1070,7 @@
     "checkFailed": "Update check failed. Please try again later.",
     "infoUnavailable": "Update information unavailable. Please try again later.",
     "upgradeFailed": "Update failed. Please check logs.",
+    "wrongFile": "The downloaded file is not the one this release names, so it was not installed. Your current version still works. Try again later, or on another network.",
     "downloadHelp": "If PyPI or its dependency downloads are unreachable (including in mainland China), retry from a terminal with an HTTPS proxy: {proxyCommand}\nOr explicitly choose an index you trust: {indexCommand}\nReplace the example addresses with your actual proxy or trusted index. These variables must be set in the terminal running the update, not only in a browser. Exact version pins do not authenticate dependency bytes.",
     "upgradeFailedShort": "Update failed",
     "upgradeFailedSlack": "❌ *Update Failed*\n\nPlease check the logs for details.",
@@ -1284,7 +1308,7 @@
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "waitCanceled": "Stopped. It won't go on by itself.",
       "partnerIdle": "I'm not working on anything right now.",
       "partnerAdminOnly": "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages.",
       "partnerStopped": "I've stopped."
@@ -1778,6 +1802,8 @@
       "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
       "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "away": "Can't reach {source}.",
+      "away_continue": "Can't reach {source}. This goes on by itself when it's back.",
       "quota_duration_few_minutes": "in a few minutes",
       "quota_duration_minutes": "in about {count} minutes",
       "quota_duration_hour": "in about an hour",
@@ -1856,6 +1882,8 @@
       "ownerWaiting": "Work from before the restart may still be running, so later messages are waiting. They continue by themselves once it ends. To end it now, press Stop.",
       "ownerAbandoned": "You can go on in this chat. Work from before the restart may still be running, so OpenCode has started afresh and no longer remembers what was said before. Your messages are still here.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
+      "databaseBusy": "Avibe was too busy just now, so this stopped.",
+      "databaseBusyKept": "Avibe was too busy just now, so this stopped. Nothing of yours is lost.",
       "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."

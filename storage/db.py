@@ -312,8 +312,33 @@ def _create_sqlite_engine(
         cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
-        if not read_only and journal_mode == "wal":
-            dbapi_connection.definition_path = path
+        if not read_only:
+            from storage.archive_writes import install_purge_hooks
+            # Epoch 5 installs before even the first generation can race us.
+            # Never read the registry on pool checkout: the borrower has not
+            # yet established its busy deadline or error handling.
+            install_purge_hooks(dbapi_connection)
+            if journal_mode == "wal":
+                dbapi_connection.definition_path = path
+
+    if not read_only:
+        @event.listens_for(engine, 'before_cursor_execute')
+        def _prepare_archive_delete(_conn, cursor, statement, _params, context, _many):
+            # In pre-cut rehearsals, a handle may predate the first pointer.
+            # Recheck only the physical owner deletes, not unrelated work.
+            if context.isdelete or (context.is_text and statement.lstrip()[:6].upper() == 'DELETE'):
+                if 'agent_sessions' in statement.lower() or 'scopes' in statement.lower():
+                    from storage.archive_writes import install_purge_hooks
+                    install_purge_hooks(cursor.connection)
+            elif (context.isddl or context.is_text) and statement.lstrip()[:10].upper() == 'DROP TABLE':
+                # A batch rebuild temporarily removes a table the TEMP triggers
+                # reference. Suspend them until the next physical owner delete.
+                db = cursor.connection
+                if getattr(db, 'archive_callback', False) and any(
+                        name in statement.lower() for name in ('state_meta', 'agent_sessions', 'scopes')):
+                    db.execute('DROP TRIGGER IF EXISTS temp.retire_agent_sessions_archive')
+                    db.execute('DROP TRIGGER IF EXISTS temp.retire_scopes_archive')
+                    db.archive_hooks = False
 
     loop_writers.watch_engine(engine)
     return engine

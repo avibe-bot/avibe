@@ -443,6 +443,159 @@ def test_late_acceptance_of_report_after_stop_starts_it_once(managers):
     assert [text for _, text in starts].count("late report") == 1
 
 
+@pytest.fixture
+def vibey_managers(managers):
+    from storage.models import agent_sessions
+
+    with managers[2].begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_fsm').values(
+            agent_backend='vibey', agent_variant='vibey', agent_name='vibey',
+        ))
+    return managers
+
+
+@pytest.mark.parametrize('sender', ['person', 'page', 'im', 'letter', 'letter_at_deadline'])
+async def test_fresh_input_does_not_wait_for_a_backlog_of_unread_letters(vibey_managers, monkeypatch, sender):
+    """A slow receipt for each old letter used to block the person's first claim indefinitely."""
+    import threading
+
+    manager, _, engine, _, _ = vibey_managers
+    await _activate(manager)
+    harness = dict(source='harness', author='harness', message_type='harness')
+    with engine.begin() as conn:
+        for index in range(12):
+            body = f'old letter {index}'
+            store.insert_delivery(
+                conn, delivery_id=f'old-{index}', session_id='ses_fsm', priority='p1', state='queued',
+                snapshot=store.message_snapshot(scope_id=None, session_id='ses_fsm', platform='avibe', text=body,
+                                                native_message_id=f'origin-{index}', **harness),
+                dispatch_text=body, history_event={'kind': store.TURN_CARRY_HISTORY_KIND, 'unread': True},
+            )
+    loop, release = asyncio.get_running_loop(), threading.Event()
+    first = loop.create_future()
+    persist = store.materialize_steer_acceptance
+
+    def slow_store(conn, *, leader_delivery_id, **kwargs):
+        if not release.is_set():
+            loop.call_soon_threadsafe(first.set_result, leader_delivery_id)
+            assert release.wait(5)
+        return persist(conn, leader_delivery_id=leader_delivery_id, **kwargs)
+
+    monkeypatch.setattr(store, 'materialize_steer_acceptance', slow_store)
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    if sender == 'page':
+        harness['author_name'] = 'show_intent'
+    elif sender == 'im':
+        harness['metadata'] = {'scheduled_provenance': {'platform_specific': {'im_origin': 'room'}}}
+    elif sender == 'letter_at_deadline':
+        manager.INPUT_ORDER_SECONDS = 0
+    request = DeliveryRequest(session_id='ses_fsm', priority='p1', content='new', delivery_id='new',
+                              **({} if sender == 'person' else harness))
+    sending = asyncio.create_task(manager.deliver(request, context=_context()))
+    try:
+        claimed = await asyncio.wait_for(first, 3)
+        assert claimed.startswith('old-') if sender == 'letter' else claimed == 'new'
+    finally:
+        release.set()
+        result = await asyncio.wait_for(sending, 5)
+    assert result.state == 'accepted'
+
+
+async def test_unread_interrupting_letter_returns_as_a_claimable_input(vibey_managers):
+    """P0 is an interrupt command, not a priority the queue can dispatch."""
+    manager, _, engine, _, _ = vibey_managers
+    result = await manager.deliver(DeliveryRequest(
+        session_id='ses_fsm', priority='p0', content='urgent', source='harness', author='harness', message_type='harness',
+    ), context=_context())
+    tid = result.turn_id
+    with engine.begin() as conn:
+        turn = store.get_turn(conn, tid)
+        assert turn['backend'] == 'vibey'
+        store.bind_native_start(conn, tid, expected_version=turn['version'], runtime_key=tid, runtime_turn_id=tid, native_turn_id=tid)
+        store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+        original = store.get_delivery(conn, result.delivery_id)
+        assert original['priority'] == 'p0' and original['state'] == 'accepted'
+        store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
+                               evidence={'output_provenance': {'error_kind': 'network', 'read_through': 0}})
+        head = store.claimable_fifo_head(conn, 'ses_fsm')
+        assert head and head['priority'] == 'p1' and head['submitted_at'] == original['submitted_at']
+        assert head['dispatch_text'] == 'urgent' and store.turn_carry(head)['unread']
+
+
+async def test_vibey_can_record_a_start_after_identity_lookup_failed(vibey_managers):
+    from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN
+
+    manager, _, engine, _, starts = vibey_managers
+    context = _context()
+    result = await manager.deliver(DeliveryRequest(session_id='ses_fsm', priority='p1', content='first'), context=context)
+    tid = result.turn_id
+    context.platform_specific.update({'turn_token': tid, AGENT_RUNTIME_TURN_KEY: 'key', AGENT_RUNTIME_TURN_TOKEN: 'runtime'})
+
+    def unavailable(*args):
+        raise RuntimeError('identity temporarily unavailable')
+
+    manager._active_identity = unavailable
+    assert manager.schedule_native_start(context, backend='vibey', runtime_key='key', runtime_turn_id='runtime') is None
+    manager._active_identity = lambda *_: (tid, 'native')
+    manager.retry_vibey_start_receipt(context)
+    await manager._join_session_native_start('ses_fsm')
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, result.delivery_id)['state'] == 'accepted'
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize('outcome', ['failed', 'canceled'])
+async def test_late_unread_letter_joins_the_running_successor_once(managers, outcome):
+    """A late receipt used to leave the unread report behind every new steer, or lose it on success."""
+    manager, other, engine, _, starts = managers
+    origin, _ = await _activate(manager)
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def accept(backend, request):
+        if request.expected_logical_turn_id == origin:
+            entered.set()
+            await release.wait()
+        else:
+            seen.append((request.expected_logical_turn_id, request.text))
+        return steer_result(SteerOutcome.ACCEPTED)
+
+    manager._steer = other._steer = accept
+    letter = asyncio.create_task(manager.deliver(DeliveryRequest(
+        session_id='ses_fsm', priority='p1', content='late report', source='harness', author='harness', message_type='harness',
+    ), context=_context()))
+    await asyncio.wait_for(entered.wait(), 2)
+    try:
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == origin).values(backend='vibey'))
+            store.terminalize_turn(conn, origin, outcome=outcome, evidence_kind='terminal_result',
+                                   settled_by='stopped' if outcome == 'canceled' else 'terminal_result')
+        successor, _ = await _activate(other, text='already working', priority='p1')
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == successor).values(backend='vibey'))
+    finally:
+        release.set()
+        result = await letter
+    assert result.state == 'accepted'
+    await asyncio.gather(manager._resume_post_terminal('ses_fsm'), other._resume_post_terminal('ses_fsm'))
+    # The receipt also woke an independent drainer. Wait for the winning
+    # writer, not the two losing admissions, to commit its receipt.
+    async def accepted():
+        while True:
+            with engine.connect() as conn:
+                copy = store.get_delivery(conn, result.delivery_id + '~carry')
+            if copy and copy['state'] == 'accepted':
+                return copy
+            await asyncio.sleep(0.01)
+
+    copy = await asyncio.wait_for(accepted(), 3)
+    with engine.connect() as conn:
+        assert copy and copy['priority'] == 'p1' and copy['submitted_at'] == store.get_delivery(conn, result.delivery_id)['submitted_at']
+        assert copy['turn_id'] == successor and copy['state'] == 'accepted'
+    assert seen == [(successor, 'late report')]
+    assert len(starts) == 2
+
+
 def _complete(conn, turn_id):
     turn = store.get_turn(conn, turn_id)
     store.bind_native_start(conn, turn_id, expected_version=turn["version"], runtime_key=turn_id,
@@ -762,6 +915,49 @@ def _notices_to(engine, session_id):
             select(agent_runs.c.prompt, agent_runs.c.source_actor)
             .where(agent_runs.c.session_id == session_id, agent_runs.c.source_actor.like("%:turn-carry-%"))
         ).all()
+
+
+@pytest.mark.parametrize('outage', [True, False])
+def test_cold_sender_does_not_undo_other_settlement_and_gets_one_retry(managers, outage):
+    from tests.test_archive_reads import AT, freeze
+    from tests.test_read_only_query_recall import _message
+    from tests.test_session_delivery_fsm import _seed_session
+
+    manager, restarted, engine, _, _ = managers
+    senders = ['ses_cold', 'ses_hot']
+    turn, _ = asyncio.run(_activate(manager, text='human request'))
+    for sender in senders:
+        _seed_session(engine, sender)
+        _run(engine, 'run-' + sender, _merge(manager, 'report from ' + sender),
+             callback_session_id=sender, callback_status='pending')
+    with engine.begin() as conn:
+        _message(conn.connection.driver_connection, 'old', 'ses_cold', 'user', 'user', 'prior context', AT)
+    cold = freeze(Path(engine.url.database), 'ses_cold')
+    parked = cold.rename(cold.with_suffix('.away'))
+    if outage:
+        with engine.begin() as conn:
+            manager._record_outage_action_summary(conn, 'ses_fsm', turn, run_ids=['run-' + sid for sid in senders])
+        assert manager.flush_outage_action_summaries()
+    else:
+        _fail_through_manager(manager, turn, 'auth')
+        with engine.begin() as conn:
+            successor = _start_next(conn)
+        _fail_through_manager(manager, successor, 'auth')
+
+    def callbacks():
+        with engine.connect() as conn:
+            return conn.execute(select(agent_runs.c.session_id, agent_runs.c.parent_run_id)
+                                .where(agent_runs.c.source_kind == 'callback').order_by(agent_runs.c.session_id)).all()
+
+    assert callbacks() == [('ses_hot', 'run-ses_hot')]
+    assert not manager.flush_outage_action_summaries()
+    parked.rename(cold)
+    assert restarted.has_ready_outage_action_summaries()
+    assert restarted.flush_outage_action_summaries()
+    assert not restarted.flush_outage_action_summaries()
+    assert callbacks() == [(sid, 'run-' + sid) for sid in senders]
+    with engine.connect() as conn:
+        assert conn.scalar(select(messages.c.content_text).where(messages.c.id == 'old')) == 'prior context'
 
 
 def test_a_second_failure_routes_harness_input_to_sender_callback_with_no_chat_notice(managers):

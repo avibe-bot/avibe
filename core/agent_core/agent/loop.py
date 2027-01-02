@@ -493,6 +493,7 @@ class Agent:
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
+        steer_ready: Optional[Callable[[str], Awaitable[bool]]] = None,
         closing: Optional[Callable[[AssistantMessage], Awaitable[Optional[AgentInput]]]] = None,
         speaks_by_send: bool = False,
         speaks_in_apps: bool = False,
@@ -510,6 +511,7 @@ class Agent:
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
         self._discard_blank_final = discard_blank_final
+        self._steer_ready = steer_ready
         # Asked once a response would end the run: an input here goes on with it, as a follow-up would.
         # ``closed``: it is the last that came in. The host's work was done by then, so a request is asked once.
         # Behind an answer broken off for safety it was not done: that input is work like any other.
@@ -1732,6 +1734,12 @@ class Agent:
             # Decide once, here: a later arrival cannot change this response's flags.
             queue: Optional[deque[AgentInput]] = self._steers or self._follow_ups
             pending = tuple(queue) if natural_end else ()
+            if queue is self._steers and self._steer_ready is not None:
+                # A reservation alone must not supersede a completed answer.
+                for index, item in enumerate(pending):
+                    if not await self._steer_ready(item.message_id):
+                        pending = pending[:index]
+                        break
             if line is not None and not pending and not self._ctx.cancel.cancelled:
                 # A closing line belongs to this attempt, never to the adapter's
                 # pending inputs if the response or the line fails to commit.
@@ -2086,6 +2094,8 @@ class Agent:
                     if not self._steers:
                         break
                     item = self._steers[0]
+                if self._steer_ready is not None and not await self._steer_ready(item.message_id):
+                    break  # Keep its place; check again before the next request.
                 await self._consume_queued(self._steers, item)
                 applied.append(item)
         finally:

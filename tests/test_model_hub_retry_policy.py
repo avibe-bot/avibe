@@ -204,8 +204,8 @@ async def test_what_the_person_reads_when_the_other_source_does_not_come_back(tm
         await _ask(service)
     assert raised.value.code == RECOVERY_EXHAUSTED_CODE and asked().count(RELAY) == 1
     assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == said
-    cut = raised.value.turn_outcome.quota_cut  # What lets a held Session go on by itself when the quota is back.
-    assert (cut.source_id if cut else None) == (GMAIL if failure is USED_UP else None)
+    cut = raised.value.turn_outcome.quota_cut  # What lets a held Session go on by itself when that Source is back.
+    assert (cut.source_id, cut.away) == (GMAIL, failure is CUT)
 
 
 @pytest.mark.asyncio
@@ -655,7 +655,6 @@ def test_real_gateway_has_one_half_open_owner_and_interruptible_waiters(tmp_path
                             "code": RECOVERY_EXHAUSTED_CODE,
                             "message": RECOVERY_EXHAUSTED_MESSAGE,
                             # The failure this request waited out names the ending, not the request.
-                            "cause": "network",
                         },
                     }
                     assert len(calls) == 1 and not owner.done()

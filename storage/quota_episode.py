@@ -370,7 +370,8 @@ def _held_notice(conn: Connection, turn: Row, *, existing_episode: bool) -> str 
     notice = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
     row = messages_service.append(
         conn, scope_id=None, session_id=sid, platform="avibe", author="agent", source="agent", message_type="notify",
-        text=t("modelHub.recovery.quota", cut.get("notice_language", "en"), source=cut["source_label"]),
+        text=t("modelHub.recovery.away" if cut.get("away") else "modelHub.recovery.quota",
+               cut.get("notice_language", "en"), source=cut["source_label"]),
         metadata={"event": "backend_failure", "turn_id": turn["id"],
                   "failure_id": notice.get("failure_id") or f"turn:{turn['id']}"},
     )

@@ -67,6 +67,7 @@ describe('resolveServiceDisplayState and deriveReadinessFromStatus', () => {
       isRunning: false,
       isMigrating: true,
       isStarting: true,
+      isOffline: false,
     });
   });
 
@@ -81,11 +82,15 @@ describe('resolveServiceDisplayState and deriveReadinessFromStatus', () => {
         isRunning: false,
         isMigrating: false,
         isStarting: false,
+        isOffline: true,
       });
+      // Its page server answers, and has no word of a running service.
+      expect(resolveServiceDisplayState({ state: staleState }, { ...UNREACHABLE_SERVICE_READINESS, healthOk: true }).isOffline).toBe(false);
       expect(resolveServiceDisplayState({ state: staleState }, STOPPED_SERVICE_READINESS)).toEqual({
         isRunning: false,
         isMigrating: false,
         isStarting: false,
+        isOffline: false,
       });
     }
   });
@@ -394,6 +399,8 @@ describe('useServiceReadiness through StatusProvider polling', () => {
     });
     expect(result.current.state).toBe('unreachable');
     expect(result.current.migrating).toBe(false);
+    // Its page server still answers: not offline.
+    expect(resolveServiceDisplayState({ state: 'restarting' }, result.current).isOffline).toBe(false);
 
     const pollsAtCap = statusPolls;
     await act(async () => {

@@ -614,9 +614,9 @@ def service_codes() -> set[str]:
         text = (ROOT / source).read_text()
         for match in re.finditer(r"MobileError\(", text):
             codes |= first_argument_codes(text, match.end())
-    from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED
+    from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, HEALTH_OWNER_ONLY
 
-    return codes | {HEALTH_AUTHORITY_REQUIRED}
+    return codes | {HEALTH_AUTHORITY_REQUIRED, *HEALTH_OWNER_ONLY.values()}
 
 
 #: Codes the CLI has a text for before any service code raises them (they arrive with later cutover PRs).
@@ -638,6 +638,27 @@ def test_every_code_the_service_raises_to_the_cli_has_its_own_next():
             text = cli_device.next_for_error(capability, code, {})
             assert text != cli_device.GENERIC_ERROR_NEXT.format(code=code), (code, capability and capability.name)
             assert_filled(text)
+
+
+@pytest.mark.parametrize("line,command,code,sentence", [
+    ("vibe device health connect", "create_request", "health_connect_owner_only",
+     "For now, only the owner of this Avibe can connect Apple Health."),
+    ("vibe device health disconnect", "disconnect_health", "health_stop_owner_only",
+     "For now, only the owner of this Avibe can stop Health syncing."),
+    ("vibe device health disconnect --erase", "erase_health", "health_clear_owner_only",
+     "For now, only the owner of this Avibe can clear Health data."),
+])
+def test_what_is_the_owners_alone_says_so_in_one_sentence(monkeypatch, capsys, line, command, code, sentence):
+    from core.mobile_health_authority import require_health_owner
+    from core.mobile_health_contract import MobileError
+    from vibe.authorization import AuthorizationContext
+
+    with pytest.raises(MobileError) as refused:
+        require_health_owner(AuthorizationContext(instance_role="member", subject="sub", is_remote=True),
+                             code.split("_")[1])
+    _code, body, _ = run(monkeypatch, capsys, line, FakeService(**{command: refused.value}))
+    assert (body["ok"], body["code"], body["error"]) == (False, code, sentence)
+    assert body["next"] == "Nothing was done. Tell the user this; do not try another way."
 
 
 def test_device_channel_not_ready_is_one_text_for_every_command():

@@ -405,10 +405,14 @@ def wait_request(ctx, request_id, seconds):
         return _finish_wait(ctx, request_id, waiter, until)
 
 
-def create_request(ctx, operation, args, *, device=None, wait=0):
+def create_request(ctx, operation, args, *, device=None, wait=0, reuse_open=False, check_device=None):
     if operation in wire.HEALTH:
+        from functools import partial
         from core.handlers.device_health_commands import create_command
-        return AcceptedReceipt.run(create_command, ctx, operation, args, device, _wait_bound(wait))
+        return AcceptedReceipt.run(
+            partial(create_command, reuse_open=reuse_open, check_device=check_device),
+            ctx, operation, args, device, _wait_bound(wait),
+        )
     return AcceptedReceipt.run(_create_command, ctx, operation, args, device, _wait_bound(wait))
 
 

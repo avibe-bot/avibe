@@ -6041,6 +6041,109 @@ def test_scheduled_gate_busy_duplicate_native_id_is_skipped(monkeypatch, tmp_pat
     assert [row["text"] for row in queued] == ["first"]
 
 
+@pytest.mark.parametrize('cancel', [False, True])
+def test_marked_letter_waits_out_a_busy_writer_before_admission(monkeypatch, tmp_path, cancel):
+    """A claimed Run has no Delivery yet. Retry only the reservation; Stop can end the wait."""
+    import sqlite3
+
+    from sqlalchemy import event
+
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.db import create_sqlite_engine
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    engine, session, _ = _create_active_test_turn(tmp_path, native_id='proj_busy_letter')
+    sid = session['id']
+    requests = TaskExecutionStore()
+    run = requests.enqueue_agent_run(session_id=sid, message='unpublished', agent_name='worker',
+                                     source_kind='agent', source_actor=sid)
+    assert requests.claim(run.id) and requests.mark_execution_started(run.id, awaiting_delivery=True)
+    started = requests.get_run(run.id)['started_at']
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    ctx = MessageContext(user_id='workbench', channel_id=sid, platform='avibe', message_id=f'agent_run:{run.id}',
+                         platform_specific={'agent_session_id': sid, 'agent_session_target': {'agent_backend': 'claude'},
+                                            'task_execution_id': run.id, 'task_trigger_kind': 'agent_run'})
+    admission = create_sqlite_engine()
+    monkeypatch.setattr(internal_server, 'get_cached_sqlite_engine', lambda: admission)
+    # A short, nonzero timeout makes a missing retry red without waiting five seconds.
+    @event.listens_for(admission, 'connect')
+    def cap(db, _record):
+        db.execute('PRAGMA busy_timeout = 25')
+
+    holder = sqlite3.connect(engine.url.database)
+    holder.execute('BEGIN IMMEDIATE')
+    misses = []
+
+    async def submit():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.Event()
+
+        @event.listens_for(admission, 'checkin')
+        def returned(db, _record):
+            misses.append(db.execute('PRAGMA busy_timeout').fetchone()[0])
+            if len(misses) == 3:
+                loop.call_soon_threadsafe(waiting.set)
+
+        task = asyncio.create_task(controller.session_turn_gate.submit_scheduled(sid, ctx, run.prompt, delivery_intent='queue'))
+        task.add_done_callback(lambda _: waiting.set())
+        await asyncio.wait_for(waiting.wait(), 3)
+        if task.done():
+            await task
+            pytest.fail('admission finished while the writer was locked')
+        assert misses == [25] * 3
+        assert not requests.get_run(run.id)['delivery_id']
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        else:
+            holder.rollback()
+            assert (await asyncio.wait_for(task, 3)).delivery_owner_transferred
+
+    try:
+        asyncio.run(submit())
+    finally:
+        holder.close()
+        admission.dispose()
+    stored = requests.get_run(run.id)
+    assert stored['status'] == 'running' and stored['started_at'] == started
+    with engine.connect() as conn:
+        bound = conn.exec_driver_sql('SELECT id FROM message_deliveries WHERE dispatch_text=?', ('unpublished',)).scalars().all()
+    assert bound == ([] if cancel else [stored['delivery_id']])
+
+
+@pytest.mark.parametrize('at_begin', [True, False], ids=['locked-not-busy', 'busy-after-reservation'])
+def test_admission_only_retries_a_busy_reservation(monkeypatch, tmp_path, at_begin):
+    import sqlite3
+
+    from storage import agent_session_rows, message_deliveries
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    _, session = _create_test_session(tmp_path, native_id='proj_admission_error')
+    sid = session['id']
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    ctx = MessageContext(user_id='workbench', channel_id=sid, platform='avibe', message_id='letter:1',
+                         platform_specific={'agent_session_id': sid, 'agent_session_target': {'agent_backend': 'claude'}})
+    error = sqlite3.OperationalError('database table is locked' if at_begin else 'database is locked')
+    attempts = 0
+
+    def fail(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        assert attempts == 1
+        raise error
+
+    if at_begin:
+        monkeypatch.setattr(agent_session_rows, 'reserve_write_lock', fail)
+    else:
+        monkeypatch.setattr(message_deliveries, 'get_delivery_by_native_identity', fail)
+    with pytest.raises(sqlite3.OperationalError) as exc:
+        asyncio.run(controller.session_turn_gate.submit_scheduled(sid, ctx, 'letter'))
+    assert exc.value is error
+
+
 def test_scheduled_gate_withdrawal_fences_a_claimants_stale_copy(monkeypatch, tmp_path):
     """A scheduler can retain a Run's input in memory after its unbound withdrawal."""
     from config.json_time import utc_now
@@ -9591,40 +9694,31 @@ def test_a_cancellation_during_admission_keeps_the_runs_delivery_ownership(monke
             "task_definition_id": "scheduled-admission-cancel",
         },
     )
+    # Pause inside the transaction, not between writer attempts where a
+    # cancellation now safely prevents admission entirely.
     held, release = threading.Event(), threading.Event()
-    if admission_fails:
+    attach = background.attach_agent_run_delivery_in_connection
 
-        def _refuse_binding(*_args, **_kwargs):
+    def _bind(*args, **kwargs):
+        held.set()
+        assert release.wait(5)
+        if admission_fails:
             raise sqlite3.OperationalError("disk I/O error")
+        return attach(*args, **kwargs)
 
-        monkeypatch.setattr(background, "attach_agent_run_delivery_in_connection", _refuse_binding)
-
-    def _hold_write_lock() -> None:
-        holder = sqlite3.connect(engine.url.database, timeout=10)
-        try:
-            holder.execute("BEGIN IMMEDIATE")
-            held.set()
-            release.wait(5)
-            holder.rollback()
-        finally:
-            holder.close()
+    monkeypatch.setattr(background, "attach_agent_run_delivery_in_connection", _bind)
 
     async def _go():
-        holder = threading.Thread(target=_hold_write_lock)
-        holder.start()
-        assert await asyncio.to_thread(held.wait, 5)
         submitting = asyncio.create_task(
             controller.session_turn_gate.submit_scheduled(session_id, ctx, "digest please", delivery_intent="queue")
         )
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(held.wait, 5)
         submitting.cancel()
         release.set()
         try:
             return await submitting
         except asyncio.CancelledError:
             return "cancelled"
-        finally:
-            await asyncio.to_thread(holder.join, 5)
 
     result = asyncio.run(_go())
     stored = request_store.get_run(run.id)
