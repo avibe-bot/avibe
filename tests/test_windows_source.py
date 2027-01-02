@@ -30,6 +30,32 @@ def test_windows_refusal_renders_its_own_catalog_entry(code):
             assert str(refusal) == expected
 
 
+@pytest.mark.parametrize("status, output", [(0, b'{"file":null,"sha256":null}'), (64, b"usage")])
+def test_windows_capability_remembers_no_helper_only_for_that_binary(monkeypatch, tmp_path, status, output):
+    from types import SimpleNamespace
+    from vibe import api, windows_source as wire
+
+    # Two page loads must verify twice but start a CLI-only build just once.
+    launch = SimpleNamespace(exec_path=str(tmp_path / "avault.exe"), target="windows-x64", sha256="a" * 64)
+    verify = Mock(return_value=launch)
+    probe = Mock(return_value=SimpleNamespace(returncode=status, stdout=output))
+    monkeypatch.setattr(api, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(wire, "os", api.os)
+    monkeypatch.setattr(api, "_prepare_verified_avault_launch", verify)
+    monkeypatch.setattr(api, "_avault_subprocess_env", lambda path: {})
+    monkeypatch.setattr(wire.subprocess, "run", probe)
+    assert not api.avault_supports_onepassword()
+    assert not api.avault_supports_onepassword()
+    assert verify.call_count == 2 and probe.call_count == 1
+
+    # Same path, new digest: probe again. An interrupted probe is not a report.
+    launch.sha256 = "b" * 64
+    probe.side_effect = [OSError(), probe.return_value]
+    assert not api.avault_supports_onepassword()
+    assert not api.avault_supports_onepassword()
+    assert probe.call_count == 3
+
+
 def test_windows_run_spawn_refusal_closes_both_pipes_without_retry(monkeypatch):
     # The installed test exercises normal delivery. A refusal during CreateProcess
     # must neither leak an inheritable endpoint nor retry on the old stdin wire.

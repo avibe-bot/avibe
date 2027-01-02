@@ -13189,8 +13189,15 @@ def _activate_avault(install_path: Path, *, had_prior_binary: bool) -> None:
     clear_avault_verification_cache()
     _persist_avault_cli_path(str(install_path))
     if os.name == "nt":
+        from storage.vault_service import SourceError
         from vibe.internal_client import retire_windows_sources
-        retire_windows_sources()
+
+        try:
+            retire_windows_sources()
+        except (SourceError, OSError):
+            # Selection has committed. A starting controller may not listen yet;
+            # it refuses a changed binary digest before reusing a helper.
+            logger.warning("install_avault: could not confirm Windows helper retirement")
     _reset_avault_agent_after_binary_change(reason="install_avault")
     if had_prior_binary:
         _check_avault_keychain_authorization_after_upgrade()

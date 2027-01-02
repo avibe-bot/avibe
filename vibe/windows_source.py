@@ -25,7 +25,7 @@ class Pair:
 
 
 @lru_cache(maxsize=16)
-def _pin(executable: str, digest: str) -> tuple[str, str]:
+def _pin(executable: str, digest: str) -> tuple[str, str] | None:
     # Cache the immutable binary's report, never the result of checking either file on disk.
     from vibe import api
 
@@ -34,7 +34,13 @@ def _pin(executable: str, digest: str) -> tuple[str, str]:
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=api._avault_subprocess_env(executable),
         timeout=5, **isolated_subprocess_kwargs(console=False),
     )
+    # CLI-only builds either predate the verb (usage exit) or explicitly
+    # report no sibling. Neither needs another process on the next page load.
+    if reply.returncode == 64:
+        return None
     result = json.loads(reply.stdout) if not reply.returncode else None
+    if result == {"file": None, "sha256": None}:
+        return None
     if (not isinstance(result, dict) or not isinstance(result.get("file"), str)
             or not isinstance(result.get("sha256"), str)):
         raise SourceError("helper_unavailable")
@@ -48,7 +54,10 @@ def verified_pair() -> Pair:
         launch = api._prepare_verified_avault_launch()
         if os.name != "nt" or launch.target not in {"windows-x64", "windows-arm64"}:
             raise SourceError("helper_unavailable")
-        name, pin = _pin(launch.exec_path, launch.sha256)
+        report = _pin(launch.exec_path, launch.sha256)
+        if report is None:
+            raise SourceError("helper_unavailable")
+        name, pin = report
         return Pair(launch, stage_windows_source_helper(launch, name=name, sha256=pin))
     except (api.AvaultError, AvaultVerificationError, OSError, ValueError, subprocess.SubprocessError):
         raise SourceError("helper_unavailable") from None

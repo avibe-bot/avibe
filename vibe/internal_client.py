@@ -455,13 +455,16 @@ def windows_source_session_sync(payload: dict[str, Any]) -> dict[str, Any]:
         endpoint = _resolve_endpoint(None)
         if _platform_name() != "nt" or not isinstance(endpoint.descriptor, control_ipc.ControlIpcDescriptor):
             raise SourceError("agent_required")
+        # Reset is a local retirement notice, not a provider operation. A
+        # controller that has not started listening must not hold up install.
+        reset = payload == {"type": "source.reset"}
         with httpx.Client(
             transport=_sync_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
-            timeout=httpx.Timeout(195, connect=5), trust_env=False,
+            timeout=httpx.Timeout(2) if reset else httpx.Timeout(195, connect=5), trust_env=False,
         ) as client:
             response = client.post("/internal/vault/source-session", json=payload)
             _validate_response(response, endpoint)
-            if response.status_code == 404 and payload == {"type": "source.reset"}:
+            if response.status_code == 404 and reset:
                 # A verified earlier controller cannot own a Windows helper.
                 return {"ok": True, "result": {}}
             if response.status_code == 200:
