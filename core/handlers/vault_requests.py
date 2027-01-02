@@ -199,6 +199,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         headers = cli._parse_headers(args.header)
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
+        from vibe import vault_sources
+        vault_sources.prepare(engine, [name])
         with engine.connect() as conn, conn.begin_nested():
             requester.update(cli._card_topic(
                 conn, args.session_id, (getattr(args, "topic", None) or "").strip(), getattr(args, "caller", None) or {}))

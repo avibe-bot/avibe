@@ -261,6 +261,7 @@ HEAD_TABLES = (
     | RESTORE_POINT_TABLES
     | {
         "vault_temporary_lifetimes",
+        "vault_sources", "vault_source_vaults", "vault_source_requests",
         "payload_blobs",
         "session_prompt_overrides",
         "remote_device_proofs",

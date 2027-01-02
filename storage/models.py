@@ -2640,6 +2640,34 @@ vault_secrets = Table(
 )
 Index("uq_vault_secrets_name_folded", func.lower(vault_secrets.c.name), unique=True)
 
+# The opaque source envelope is in state_meta, denied to data query even on rollback.
+vault_sources = Table(
+    "vault_sources", metadata,
+    Column("source_id", String, primary_key=True),
+    Column("connected_at", Integer, nullable=False),
+    Column("connected_by", String, nullable=False),
+    Column("organization_id", String),
+    Column("last_look", Integer, nullable=False),
+    Column("last_code", String),
+    Column("retry_until", Integer),
+    Column("look_id", String),
+)
+vault_source_vaults = Table(
+    "vault_source_vaults", metadata,
+    Column("source_id", String, primary_key=True),
+    Column("vault_id", String, primary_key=True),
+    Column("title", String, nullable=False),
+    Column("content_version", Integer),
+    Column("state", String, nullable=False),
+    Column("active_items", Integer, nullable=False),
+)
+vault_source_requests = Table(
+    "vault_source_requests", metadata,
+    Column("source_id", String, primary_key=True),
+    Column("utc_hour", Integer, primary_key=True),
+    Column("requests", Integer, nullable=False),
+)
+
 # This side row is value-free. The opaque envelope stays behind the existing
 # vault_secrets data-query fence, including when running a released predecessor.
 vault_temporary_lifetimes = Table(

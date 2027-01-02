@@ -7,6 +7,31 @@ Avibe side** — how the Python daemon integrates avault — and stays in sync w
 **Owners:** Vaults workstream
 **Related:** #631 (Vaults P0), #632 (the "base avibe on vt" proposal that prompted this), `docs/plans/vaults.md`, `docs/plans/vaults-grant-delivery-refactor.md`, `docs/plans/vaults-p2-signer.md`
 
+## Connected 1Password accounts (external sources)
+
+A browser seals a service-account token to the resident agent, bound to a home-issued
+one-use challenge and a new source id. Only a bound Owner may connect, replace or
+forget it. See avault DESIGN §10.1a and Appendix C. The only reusable credential
+Avibe stores for a source is its machine-sealed **source envelope**, behind the
+existing data-query fence. It never becomes a local value envelope. The verified
+binary's keyless `source helper` reports capability and the sibling basename;
+Python transports the sibling, only avault verifies or starts it. No Windows or
+one-shot fallback. The release pin and browser changes ship independently.
+
+- Keep one Standard policy/ACL and global name per reference in `vault_secrets`.
+  Preserve names across title edits; tombstone missing ids, including fields.
+  Never use a title to redirect a name or transfer an authorization.
+- Exchange only projected metadata. List without waiting on the network; probe on
+  page open (coalesced), explicit refresh or unknown-name lookup. Load fields
+  on demand. No polling. Only avault proves freshness and holds values. Account
+  for reported HTTP requests even on failure. Never log upstream error text.
+- Resolve references through the existing delivery, approval and use audit paths;
+  never through reveal, local value edits, export, signing or tier conversion.
+- Check with a fake socket peer: owner/session and nonce checks, replacement
+  atomicity, incremental sync and tombstones, restricted projections, grants,
+  selected field ids, sanitized errors and counting. Verify migration round trip,
+  older installs, staged upgrade and rollback without a real account or keychain.
+
 ## Runtime credentials (separate from User Vault)
 
 [Runtime credential custody](2026-12-07-config-credentials-in-avault.md) specifies the `avault:system-secret:aad:v1` domain introduced by avault#59. Only these operations return the local service's own `sys.*` credentials. User Vault delivery, grants, and signing never accept these envelopes or return reusable secrets. The system store publishes one immutable envelope per field and generation under `state/vault/system`, not in SQLite. Config projections read references and masked hints without opening the envelopes.
@@ -119,7 +144,7 @@ Forking it means inheriting the macOS shell we would rip out, while still rebuil
 **Non-goals (now)**
 
 - Replacing the P0 Python standard-tier path before P1 lands. P0 ships first.
-- Third-party custody (MPC providers, WalletConnect, 1Password import) — deferred.
+- Third-party signing custody (MPC providers, WalletConnect) and plaintext value import from external sources — deferred.
 - A general multi-backend custody abstraction. We commit to one core (`avault`) behind the seam Vaults already designed; we do not build a plugin framework.
 
 ---

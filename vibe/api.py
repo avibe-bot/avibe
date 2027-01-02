@@ -3030,6 +3030,8 @@ _VAULT_FIELD_ERROR_CODES = (
 def _vault_field_service_error(exc: Exception) -> VaultApiError:
     from storage import vault_service
 
+    if isinstance(exc, vault_service.SourceError):
+        return VaultApiError(str(exc), code=exc.code, status=409)
     mappings: tuple[tuple[type[Exception], str, int], ...] = (
         (vault_service.InvalidFieldNameError, "invalid_field_name", 400),
         (vault_service.FieldExistsError, "field_exists", 409),
@@ -3192,6 +3194,67 @@ def avault_supports_totp() -> bool:
     return _cached_avault_totp_capability(path, st.st_mtime_ns, st.st_size, st.st_ino, int(time.monotonic() // 30))
 
 
+@lru_cache(maxsize=16)
+def _source_helper_name(exec_path: str) -> str | None:
+    from core.avault_verification import OP_HELPER_NAME
+    # Keyless: do not use _run_avault, which updates Keychain authorization.
+    result = subprocess.run(
+        [exec_path, "source", "helper"], stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=5, cwd=Path(exec_path).parent, env=_avault_subprocess_env(exec_path),
+        **isolated_subprocess_kwargs(),
+    )
+    if result.returncode:
+        return None
+    name = json.loads(result.stdout).get("file")
+    return name if isinstance(name, str) and OP_HELPER_NAME.fullmatch(name) else None
+
+
+@lru_cache(maxsize=16)
+def _source_installation(path: str, mtime: int, size: int, inode: int):
+    launch = _prepare_verified_avault_launch()
+    return launch, _source_helper_name(launch.exec_path)
+
+
+def avault_supports_onepassword() -> bool:
+    """The agent runs from a private digest generation, not the install dir.
+
+    Publish only the sibling named by that verified binary. It is inert data
+    here: avault verifies it at each start. Never change an old generation.
+    """
+    import tempfile
+
+    if platform.system() not in {"Darwin", "Linux"}:
+        return False
+    try:
+        path = _resolve_avault_cli_path()
+        if not path:
+            return False
+        st = Path(path).stat()
+        launch, name = _source_installation(path, st.st_mtime_ns, st.st_size, st.st_ino)
+        if not name:
+            return False
+        target = Path(launch.exec_dir) / name
+        if target.is_file() and not target.is_symlink():
+            return True
+        source = Path(launch.resolved_source_path).with_name(name)
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+            info = os.fstat(src.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 256 * 1024 * 1024:
+                return False
+            with tempfile.TemporaryDirectory(dir=target.parent.parent) as directory:
+                tmp = Path(directory) / name
+                with tmp.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+                tmp.chmod(0o500)
+                try:
+                    os.link(tmp, target)
+                except FileExistsError:
+                    return target.is_file() and not target.is_symlink()
+        return True
+    except (OSError, ValueError, AttributeError, AvaultError, subprocess.SubprocessError):
+        return False
+
+
 def vault_totp_capabilities() -> dict[str, bool]:
     """Public capability flags gating 2FA UI surfaces by tier on this instance."""
     from vibe import vault_sandbox_release
@@ -3222,14 +3285,17 @@ def get_vault_secrets(
     query: Optional[str] = None,
     kind: Optional[str] = None,
     protection: Optional[str] = None,
+    user_context: Any = None,
 ) -> dict:
-    from storage import vault_service
+    from storage import vault_service, vault_sources
 
     engine = _vault_engine()
     try:
-        with engine.connect() as conn:
+        with engine.connect() as conn, conn.begin_nested():
+            sources = vault_sources.summaries(conn, user_context=user_context)
             secrets = vault_service.list_secrets(
                 conn,
+                user_context=user_context,
                 tag=tag,
                 tags=tags,
                 query=query,
@@ -3241,7 +3307,8 @@ def get_vault_secrets(
     return {
         "ok": True,
         "secrets": [vault_public_capabilities(secret) for secret in secrets],
-        "capabilities": vault_totp_capabilities(),
+        "capabilities": {**vault_totp_capabilities(), "onepassword": avault_supports_onepassword()},
+        "sources": sources,
     }
 
 
@@ -4098,6 +4165,11 @@ def generate_vault_totp_code(
 
     engine = _vault_engine()
     try:
+        from vibe import vault_sources
+        try:
+            vault_sources.prepare(engine, [ref], user_context=user_context)
+        except AvaultError as exc:
+            raise _vault_api_error_from_avault(exc, prefix="avault") from exc
         with engine.begin() as conn:
             row, entry = vault_service.resolve_totp_record_ref(conn, ref, user_context=user_context, delivery_mode="totp")
             if str(row.get("protection") or "standard") != "standard":
@@ -4128,6 +4200,8 @@ def generate_vault_totp_code(
 
     try:
         totp_result = avault_totp(record_name, captured.envelope, min_ttl_secs=min_ttl_secs)
+    except vault_service.SourceError as exc:
+        raise _vault_field_service_error(exc) from exc
     except AvaultError as exc:
         raise _vault_api_error_from_avault(exc, prefix="avault totp failed") from exc
 
@@ -5807,6 +5881,8 @@ def update_vault_secret(name: str, payload: dict, *, user_context: Any = None) -
         raise _vault_secret_operation_error(exc) from exc
     except vault_service.SigningPolicyDowngradeUnavailableError as exc:
         raise VaultApiError(str(exc), code="vault_policy_authz_required", status=409, message_key="vault.policy.authz_required") from exc
+    except vault_service.SourceError as exc:
+        raise _vault_field_service_error(exc) from exc
     except vault_service.VaultServiceError as exc:
         raise VaultApiError(str(exc), code="invalid_metadata", status=409) from exc
     release_vault_agent_scopes(release_scopes, reason="update_vault_secret")
@@ -6076,6 +6152,8 @@ def delete_vault_secret(name: str) -> dict:
         raise VaultApiError(f"secret '{name}' not found", code="secret_not_found", status=404) from exc
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
+    except vault_service.SourceError as exc:
+        raise _vault_field_service_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="delete_vault_secret")
     _publish_vaults_updated(scope="secret", secret_name=name)
     return {"ok": True, "removed": True, "name": name}
@@ -6352,6 +6430,13 @@ def request_vault_access(payload: dict, *, user_context: Any = None) -> dict:
     purpose = str(payload.get("purpose") or "run")
     engine = _vault_engine()
     try:
+        from vibe import vault_sources
+        try:
+            vault_sources.prepare_selection(engine, source_selector, name=name, user_context=user_context)
+        except AvaultError as exc:
+            raise _vault_api_error_from_avault(exc, prefix="avault") from exc
+        except vault_service.SourceError as exc:
+            raise _vault_field_service_error(exc) from exc
         with engine.begin() as conn:
             if name:
                 if "." in name:
@@ -13025,23 +13110,28 @@ def _persist_avault_cli_path(path: str) -> None:
         raise
 
 
-def _extract_avault_binary(archive_bytes: bytes, output_path: Path, member_name: str = "avault") -> None:
+def _extract_avault_binary(archive_bytes: bytes, output_path: Path, member_name: str = "avault") -> Path | None:
     import io
     import tarfile
+    from core.avault_verification import OP_HELPER_NAME
 
     output_real = output_path.parent.resolve()
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
-        member = next((item for item in archive.getmembers() if item.name == member_name), None)
-        if member is None or not member.isfile():
-            raise ValueError("archive does not contain the avault executable")
-        target = (output_path.parent / member.name).resolve()
-        if target.parent != output_real or target.name != member_name:
-            raise ValueError("archive contains an unsafe avault path")
-        source = archive.extractfile(member)
-        if source is None:
-            raise ValueError("archive does not contain readable avault data")
-        with output_path.open("wb") as out:
-            shutil.copyfileobj(source, out)
+        members = archive.getmembers()
+        binaries = [item for item in members if item.name == member_name]
+        helpers = [item for item in members if member_name == "avault" and OP_HELPER_NAME.fullmatch(item.name)]
+        if len(binaries) != 1 or len(helpers) > 1:
+            raise ValueError("archive does not contain an unambiguous avault executable")
+        for member in binaries + helpers:
+            target = output_path.parent / member.name
+            if not member.isfile() or target.resolve().parent != output_real or target.name != member.name:
+                raise ValueError("archive contains an unsafe avault member")
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError("archive does not contain readable avault data")
+            with source, (output_path if member is binaries[0] else target).open("xb") as out:
+                shutil.copyfileobj(source, out)
+        return output_path.parent / helpers[0].name if helpers else None
 
 
 def _clear_macos_quarantine(path: Path) -> None:
@@ -13067,8 +13157,8 @@ def install_avault(force: bool = False) -> dict:
     """Install (or refresh) avault, the required local custody-core dependency.
 
     Downloads the Avibe-pinned avault release archive, verifies its pinned
-    sha256, safely extracts the single ``avault`` member, and atomically
-    installs it into Avibe's managed CLI location.
+    sha256 and installs the optional digest-named sibling before publishing
+    the binary. An old process can still open its own sibling after an upgrade.
     """
     path, existing_version = _resolve_avault_uncached()
     if path and not force:
@@ -13145,7 +13235,7 @@ def install_avault(force: bool = False) -> dict:
                     "path": None,
                 }
             tmp_path = Path(tmp_dir) / member_name
-            _extract_avault_binary(archive_path.read_bytes(), tmp_path, member_name)
+            helper = _extract_avault_binary(archive_path.read_bytes(), tmp_path, member_name)
             expected_bin = expected_avault_binary_digest(AVAULT_VERSION, target)
             if expected_bin is None:
                 return {
@@ -13175,6 +13265,10 @@ def install_avault(force: bool = False) -> dict:
             if not target.startswith("windows-"):
                 tmp_path.chmod(0o755)
                 _clear_macos_quarantine(tmp_path)
+                if helper is not None:
+                    helper.chmod(0o755)
+                    _clear_macos_quarantine(helper)
+                    os.replace(helper, install_path.with_name(helper.name))
             os.replace(tmp_path, install_path)
         _activate_avault(install_path, had_prior_binary=had_prior_binary)
 
@@ -14378,6 +14472,10 @@ def _deliver_run_needed_authorization(path: str) -> bool:
 
 
 def _agent_secret_payload(secret: dict, *, target_field: str) -> dict:
+    from storage.vault_sources import SourceInput
+
+    if isinstance(secret["envelope"], SourceInput):
+        return {**secret["envelope"].wire(secret["name"]), target_field: secret[target_field]}
     payload = {
         "name": secret["name"],
         target_field: secret[target_field],
@@ -14640,13 +14738,21 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
 
 def avault_agent_deliver_run(
     *,
-    grant_id: str,
+    grant_id: str | None,
     secrets: list[dict],
     command: list[str],
     context: dict | None = None,
 ) -> dict:
-    """Run a child under a protected grant. Plaintext stays inside avault."""
+    """Run a child under a protected grant or with a source. Plaintext stays inside avault."""
     from vibe.avault_agent import AvaultAgentError
+    from vibe import vault_sources
+
+    if vault_sources.has_sources(secrets):
+        result = vault_sources.deliver(dict(type="deliver.run", grant_id=grant_id, command=command,
+            secrets=[_agent_secret_payload(s, target_field="env") for s in secrets], context=context))
+        if type(result.get("exit_code")) is not int:
+            raise AvaultError("avault agent deliver run returned malformed output")
+        return {"exit_code": result["exit_code"]}
 
     if any(s.get("totp") for s in secrets):
         _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=False)
@@ -14710,7 +14816,7 @@ def avault_agent_deliver_fetch(
 
 def avault_agent_deliver_inject(
     *,
-    grant_id: str,
+    grant_id: str | None,
     path: str,
     fmt: str,
     secrets: list[dict],
@@ -14718,6 +14824,13 @@ def avault_agent_deliver_inject(
     """Render a protected-grant secret file inside avault."""
     from vibe.avault_agent import AvaultAgentError
 
+    from vibe import vault_sources
+    if vault_sources.has_sources(secrets):
+        result = vault_sources.deliver(dict(type="deliver.inject", grant_id=grant_id, path=str(path), format=fmt,
+            secrets=[_agent_secret_payload(s, target_field="key") for s in secrets]))
+        if result.get("ok") is not True:
+            raise AvaultError("avault agent inject returned malformed output")
+        return
     _require_avault_grant_delivery_surface("resident agent deliver inject")
     if any(s.get("totp") for s in secrets):
         _require_avault_totp_surface("resident agent TOTP delivery (deliver inject)", resident_agent=True)
@@ -14743,6 +14856,11 @@ def avault_deliver_fetch(name: str, sealed, request: dict) -> dict:
     ``request`` must include ``allowed_hosts`` (avault rejects the target otherwise).
     Returns ``{"status", "headers", "body"}`` — the response only, never the secret.
     """
+    from storage.vault_sources import SourceInput
+    if isinstance(sealed, SourceInput):
+        from vibe import vault_sources
+        response = vault_sources.deliver(dict(type="deliver.fetch", auth=sealed.wire(name), request=request))
+        return {k: response[k] for k in ("status", "headers", "body") if k in response}
     _require_avault_fetch_surface("deliver fetch")
     body = json.dumps(
         {"name": name, "envelope": _envelope_payload(sealed), "request": request}
@@ -14794,7 +14912,14 @@ def _validate_totp_result(result: Any, *, source: str) -> dict:
 
 
 def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
-    """Compute a live RFC 6238 TOTP code inside one-shot avault (Standard tier only)."""
+    """Compute a live RFC 6238 TOTP code for Standard; references require the resident agent."""
+    from storage.vault_sources import SourceInput
+    if isinstance(sealed, SourceInput):
+        from vibe import vault_sources
+        payload = {"type": "totp", **sealed.wire(name)}
+        if min_ttl_secs is not None:
+            payload["min_ttl_secs"] = min_ttl_secs
+        return _validate_totp_result(vault_sources.deliver(payload), source="avault agent totp")
     _require_avault_totp_surface("TOTP code generation")
     req: dict[str, Any] = {
         "name": name,

@@ -657,7 +657,11 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
     # payload builder below.
     from core.scheduled_tasks import UnresolvableSessionTarget
     from storage.migrations import ServiceUpdatePending
+    from storage.vault_service import SourceError
 
+    if isinstance(exc, SourceError):
+        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code, "error": str(exc),
+                **({"retry_after_secs": exc.retry_after_secs} if exc.retry_after_secs is not None else {})}
     if isinstance(exc, ServiceUpdatePending):
         return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
                 "error": str(exc), "execution": "not_executed"}
@@ -6698,6 +6702,8 @@ def _resolve_vault_run_selectors(
         "skills": skill_specs,
     }
     try:
+        from vibe import vault_sources
+        vault_sources.prepare_selection(engine, selector)
         with engine.connect() as conn:
             expanded = vault_service.expand_value_delivery_selector(
                 conn,
@@ -6835,7 +6841,7 @@ def _vault_secret_row(secret: dict) -> dict:
     secret = api.vault_public_capabilities(secret)
     default_field = secret.get("default_field") or "value"
     fields = (secret.get("fields") or [default_field]) if secret.get("kind") != "keypair" else []
-    return _present_fields(
+    row = _present_fields(
         {
             "name": secret["name"],
             "kind": secret.get("kind"),
@@ -6882,6 +6888,10 @@ def _vault_secret_row(secret: dict) -> dict:
             "agent_signable": bool(secret.get("per_use_sign")) or None,
         }
     )
+    if "onepassword" in secret:
+        row.update(source=secret["source"], onepassword=secret["onepassword"], fields=secret["fields"],
+                   default_field=secret["default_field"], field_types=secret["field_types"])
+    return row
 
 
 def cmd_vault_list(args):
@@ -6933,9 +6943,12 @@ def cmd_vault_find(args):
 
     help_command = "vibe vault find --help"
     try:
-        engine = _open_vault_engine(read_only=True)
+        from vibe import vault_sources
         tags = _vault_tag_filters(args)
         query = _vault_query_arg(args, help_command=help_command)
+        engine = _open_vault_engine(read_only=not query)
+        if query:
+            vault_sources.prepare(engine, [query])
         with engine.connect() as conn:
             secrets = vault_service.list_secrets(
                 conn,
@@ -7297,6 +7310,8 @@ def cmd_vault_access(args):
         if not vault_crypto.is_valid_secret_name(_record_secret_name(name)):
             raise TaskCliError(f"invalid secret reference: {name!r}", code="invalid_name", help_command=help_command)
         engine = _open_vault_engine()
+        from vibe import vault_sources
+        vault_sources.prepare(engine, [name])
         with engine.begin() as conn:
             record_meta = vault_service.get_secret_record_meta(conn, name)
             secret_name = str(record_meta["name"])
@@ -8926,7 +8941,8 @@ def cmd_vault_run(args):
             # child stdout/stderr through temporary FIFOs because the resident-agent JSON protocol only
             # returns the exit code.
             try:
-                if grant is not None:
+                from vibe import vault_sources
+                if grant is not None or vault_sources.has_sources(secrets):
                     secret_env_names = {str(secret["env"]) for secret in secrets if secret.get("env")}
                     _validate_protected_agent_env_names(secret_env_names, help_command=help_command)
                     with _AgentRunOutputBridge(
@@ -8945,9 +8961,9 @@ def cmd_vault_run(args):
                         _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                         handoff_started = True
                         result = api.avault_agent_deliver_run(
-                            grant_id=grant["id"],
+                            grant_id=grant["id"] if grant else None,
                             secrets=secrets,
-                            context={"session_id": grant.get("session_id"), "purpose": "run"},
+                            context={"session_id": grant.get("session_id"), "purpose": "run"} if grant else None,
                             command=agent_command,
                         )
                     exit_code = int(result["exit_code"])
@@ -10252,9 +10268,10 @@ def cmd_vault_inject(args):
         # avault writes the 0600 file atomically; if the path is unwritable it raises and no
         # delivery is recorded.
         handoff_started = True
-        if grant is not None:
+        from vibe import vault_sources
+        if grant is not None or vault_sources.has_sources(secrets):
             api.avault_agent_deliver_inject(
-                grant_id=grant["id"],
+                grant_id=grant["id"] if grant else None,
                 path=resolved_out,
                 fmt=fmt,
                 secrets=secrets,
@@ -10480,6 +10497,8 @@ def cmd_vault_totp(args):
                 help_command=help_command,
             )
         engine = _open_vault_engine()
+        from vibe import vault_sources
+        vault_sources.prepare(engine, [ref])
         with engine.connect() as conn:
             row, entry = vault_service.resolve_totp_record_ref(conn, ref, delivery_mode="totp")
             secret_name = str(row["name"])
@@ -10586,6 +10605,11 @@ def cmd_vault_totp(args):
         vault_service.TemporarySecretDeliveryError,
     ) as exc:
         _print_task_error(TaskCliError(str(exc), code="invalid_totp_target", help_command=help_command))
+        return 1
+    except vault_service.SourceError as exc:
+        if engine is not None and one_shot_grants:
+            _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed", engine=engine)
+        _print_task_error(exc, help_command=help_command)
         return 1
     except api.AvaultError as exc:
         if isinstance(exc, api.AvaultPreHandoffError) and engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
