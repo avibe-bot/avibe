@@ -154,6 +154,9 @@ avibe.bot has no part in it.
   Show Page too, can ask for the touch like the waiting page; it gets a question only in a browser that itself waits or is in as the owner.
 - **Not there**: for an organisation, in a page saved to the home screen, in the Desktop app's window to another computer's Avibe, and in the iPhone
   app until it names the capability `homePasskey`, and there only for an address under avibe.bot. There the row says that it can be done in a browser.
+- **Where no answer comes**, the page tells this Avibe the browser's name for it, its words and how long it took, for the log alone. A browser mostly says
+  the same for a sheet that was closed and for one that never came. In the iPhone app an answer within 0.7 seconds is taken for the second, and the page
+  sends him to a browser instead of letting him press again. That number is a guess until a real iPhone has shown it.
 
 ## Going back to an older version
 

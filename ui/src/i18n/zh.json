@@ -10938,6 +10938,7 @@
         "stopped": "退出「{{device}}」后已停用。设备丢失时，请删除并重新创建。",
         "moved": "Avibe 的地址变了，需要重新创建。",
         "removeAsk": "删除后，不能再用它确认新设备。",
+        "neverAsked": "App 没能打开通行密钥。请用浏览器打开 Avibe 再试。",
         "keptAs": "确认新设备 · {{host}}",
         "page": {
           "create": "创建新设备通行密钥",

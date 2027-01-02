@@ -10938,6 +10938,7 @@
         "stopped": "Off since “{{device}}” was signed out. If that device is lost, delete this passkey and create a new one.",
         "moved": "The address of this Avibe has changed. Create a new one.",
         "removeAsk": "Once deleted, it can no longer confirm new devices.",
+        "neverAsked": "The app could not open the passkey. Open Avibe in a browser and try again.",
         "keptAs": "Confirm new devices · {{host}}",
         "page": {
           "create": "Create a passkey for new devices",

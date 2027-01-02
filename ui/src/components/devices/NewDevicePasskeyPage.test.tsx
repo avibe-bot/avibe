@@ -79,6 +79,19 @@ it.each([['again', '验证没有通过，请再试一次。'], ['late', '没有�
   await waitFor(() => expect(replace).toHaveBeenCalled());
 });
 
+it.each([['at once', 0, 'App 没能打开通行密钥。请用浏览器打开 Avibe 再试。'], ['after a while', 900, '没有完成，请再试一次。']])('in the iPhone App it tells a sheet that never came from one he closed (%s)', async (_when, wait, words) => {
+  window.avibeNative = { capabilities: { homePasskey: 1 } } as never;
+  get.mockImplementationOnce(() => new Promise((_, no) => { window.setTimeout(() => no(new DOMException('not associated', 'NotAllowedError')), wait); }));
+  render(<NewDeviceWaitPage />);
+  await screen.findByText('在这台设备上验证');
+  await waitFor(() => expect(asks()).toBe(1));
+  fireEvent.click(press());
+  expect((await screen.findByRole('alert', {}, { timeout: 3_000 })).textContent).toBe(words);
+  const { broken } = JSON.parse(fetched.mock.calls.find(([path]) => path === '/auth/new-device/passkey')![1].body);
+  expect(broken).toMatchObject({ name: 'NotAllowedError', text: 'not associated', do: 'touch' });
+  expect(broken.after >= 700).toBe(wait > 0);
+});
+
 it('offers it no more after the fifth wrong one', async () => {
   home.says = 'spent';
   render(<NewDeviceWaitPage />);
