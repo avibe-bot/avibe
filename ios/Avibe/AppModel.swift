@@ -387,9 +387,11 @@ final class AppModel: ObservableObject {
     /// Active Account-initiated Health connect context; kept alive until
     /// `HealthRequestClaimHandler.handle` completes (not merely until claim handoff).
     private var activeAccountHealthConnect: (instanceID: String, requestID: String)?
-    /// Deferred Health connect prompt draft when the user tapped Connect on Account
-    /// before that Avibe ever had a signed-in session on this phone.
-    private var pendingHealthDraft: (accountID: String, instanceID: String, origin: String, text: String)?
+    /// In-memory wanted Health connection when the owner tapped Allow on Account
+    /// before this phone had a usable device link to that Avibe. Carried on once
+    /// automatically as soon as the Avibe opens and its device link becomes usable;
+    /// forgotten on "Not Now", switching to another Avibe, sign-out, or failure.
+    private var pendingAccountHealthConnect: HealthConnectionTarget?
     private var accountHealthSheetContinuation: CheckedContinuation<HealthAccountStatus, Never>?
     private lazy var liveAIServiceDiscovery = LiveAIServiceDiscoveryClient(
         controlPlaneURL: controlPlane.baseURL,
@@ -668,6 +670,7 @@ final class AppModel: ObservableObject {
             self?.deviceLinkAccountEvent(event)
             // The kept transport keys follow the account too.
             self?.directHomeKeys?.accountEvent(event)
+            self?.aiConsentAccountEvent(event)
         },
         onPreparePushLogout: { [weak self] reason in
             // Signing out or another account: the badge counted this
@@ -1224,7 +1227,10 @@ final class AppModel: ObservableObject {
             // Health's device moves onto the link of its instance (#4510 D7):
             // each accepted manifest there names its grant and history.
             deviceRequests.onManifest = { [weak self] instanceID in
-                Task { await self?.deliverHealthProjection(instanceID: instanceID) }
+                Task {
+                    await self?.deliverHealthProjection(instanceID: instanceID)
+                    await self?.continuePendingAccountHealthConnectIfReady(instanceID: instanceID)
+                }
             }
             healthSync?.onChannelManifestDue = { [weak self] in
                 // One manifest for Health's link (in front only): true only
@@ -1518,6 +1524,25 @@ final class AppModel: ObservableObject {
         healthAccountAPIOverride ?? liveAIServiceDiscovery
     }
 
+    private func aiConsentAccountEvent(_ event: HealthAccountEvent) {
+        switch event {
+        case .signedOut:
+            // Sign-out (by hand, by avibe.bot's word, or account deletion) clears
+            // all stored AI-service consent and other people's Avibe source names
+            // on the same path that clears the account's cookies.
+            if let accountID = sessionCoordinator.currentAccount?.id {
+                aiConsentStore.clearAccount(accountID)
+            }
+            aiConsentStore.clearAll()
+        case .authenticated(let accountID, _):
+            if let store = aiConsentStore as? AIConsentStore {
+                store.retainOnlyAccount(accountID)
+            }
+        case .authorizationUnavailable:
+            break
+        }
+    }
+
     /// Waits for any in-flight AI-service discovery started by `session.selectInstance`
     /// so the tapped instance row keeps its working indicator until the consent sheet
     /// appears or the Avibe opens.
@@ -1585,10 +1610,11 @@ final class AppModel: ObservableObject {
                 }
             }
         } else {
-            // Not now: nothing of that Avibe is loaded, nothing is written to the home;
-            // return to the list and keep any parked voice takes intact for the next opening.
+            // Not now: nothing of that Avibe is loaded, nothing is written to the home
+            // (other than any OIDC session established to read its services); return to
+            // the list and forget any pending Health continuation.
             clearPendingPushOpened()
-            pendingHealthDraft = nil
+            pendingAccountHealthConnect = nil
             runtimeOpenNotice = nil
             runtimeOpenAttempt = nil
             cancelRuntimeOpenTimers()
@@ -1784,21 +1810,45 @@ final class AppModel: ObservableObject {
             storeIdentifier: websiteDataStore.identifier
         )
         // A phone only acquires its device link after opening an Avibe at least once.
-        // If this phone has no device link yet (e.g. sign-in straight to Account > Apple Health),
-        // open that Avibe with the connect prompt ready in the composer rather than failing.
+        // If this phone has no usable device link yet (e.g. sign-in straight to Account
+        // > Apple Health > Allow), remember the wanted connection in memory, open that
+        // Avibe (with its "Before you start" question first), and automatically carry
+        // on with `requestSelfHealthConnect` + claim as soon as its device link is usable.
         if deviceLink.use(accountID: target.accountID, instanceID: target.instanceID) == nil {
-            await openAvibeForHealthDraft(target: target, voiceTarget: voiceTarget)
+            pendingAccountHealthConnect = target
+            isAccountHealthConnecting = false
+            accountHealthSheet = nil
+            finishAccountHealthSheet()
+            let opened = openInstance(
+                accountID: target.accountID,
+                instanceOrigin: target.origin,
+                path: "/"
+            )
+            if !opened {
+                pendingAccountHealthConnect = nil
+                healthSync?.notice = "health.connection_failed"
+            }
             return
         }
 
+        await executeAccountHealthConnect(target: target, voiceTarget: voiceTarget, fromAccountSheet: true)
+    }
+
+    private func executeAccountHealthConnect(
+        target: HealthConnectionTarget,
+        voiceTarget: VoiceCaptureTarget,
+        fromAccountSheet: Bool
+    ) async {
         let outcome = await resolvedHealthAccountAPI().requestSelfHealthConnect(
             target: voiceTarget,
             timeout: 10
         )
         switch outcome {
         case .request(let requestID):
-            isAccountHealthConnecting = false
-            accountHealthSheet = nil
+            if fromAccountSheet {
+                isAccountHealthConnecting = false
+                accountHealthSheet = nil
+            }
             // If Account is presented over a live runtime, dismiss the Account sheet
             // so HealthConsentHost on RootView is never blocked if a second sheet
             // (replacing another phone) or Apple's HealthKit sheet needs to present.
@@ -1807,7 +1857,7 @@ final class AppModel: ObservableObject {
                 _ = returnToRuntime()
                 dismissedCoveringSheet = true
             }
-            if accountSheetDismissDelay > .zero {
+            if fromAccountSheet, accountSheetDismissDelay > .zero {
                 try? await Task.sleep(for: dismissedCoveringSheet ? accountSheetDismissDelay : .milliseconds(150))
             }
             // Keep `activeAccountHealthConnect` alive until `HealthRequestClaimHandler.handle`
@@ -1827,91 +1877,74 @@ final class AppModel: ObservableObject {
             if !opened, activeAccountHealthConnect?.requestID == requestID {
                 activeAccountHealthConnect = nil
                 healthSync?.setAccountPreApprovedRequestID(nil)
-                finishAccountHealthSheet()
+                if fromAccountSheet {
+                    finishAccountHealthSheet()
+                }
             }
         case .alreadyConnected:
-            isAccountHealthConnecting = false
-            accountHealthSheet = nil
-            finishAccountHealthSheet()
-        case .olderHome, .signInRequired:
-            await openAvibeForHealthDraft(target: target, voiceTarget: voiceTarget)
-        case .unavailable(let code) where code == "device_unavailable"
-            || code == "instance_not_eligible"
-            || code == "device_not_linked"
-            || code == "device_channel_not_ready":
-            await openAvibeForHealthDraft(target: target, voiceTarget: voiceTarget)
-        case .forbidden, .unavailable:
-            isAccountHealthConnecting = false
-            accountHealthSheet = nil
-            healthSync?.notice = "health.connection_failed"
-            finishAccountHealthSheet()
-        }
-    }
-
-    private func openAvibeForHealthDraft(
-        target: HealthConnectionTarget,
-        voiceTarget: VoiceCaptureTarget
-    ) async {
-        let promptText = HealthDraftStaging.localizedConnectPrompt()
-        let staged = await resolvedHealthAccountAPI().stageMainBotHealthDraft(
-            target: voiceTarget,
-            text: promptText,
-            timeout: 8
-        )
-        isAccountHealthConnecting = false
-        accountHealthSheet = nil
-        if !staged {
-            // No instance session yet (first open): stage the draft once the Avibe loads.
-            pendingHealthDraft = (
-                accountID: target.accountID,
-                instanceID: target.instanceID,
-                origin: target.origin,
-                text: promptText
+            if fromAccountSheet {
+                isAccountHealthConnecting = false
+                accountHealthSheet = nil
+                finishAccountHealthSheet()
+            }
+        case .olderHome:
+            // An older home without `/api/devices/self/health-connect` (404/405):
+            // stage the connect sentence in the main Bot's composer draft BEFORE
+            // opening the main Bot chat so it loads straight into the field.
+            _ = await resolvedHealthAccountAPI().stageMainBotHealthDraft(
+                target: voiceTarget,
+                text: HealthDraftStaging.localizedConnectPrompt(),
+                timeout: 8
             )
+            if fromAccountSheet {
+                isAccountHealthConnecting = false
+                accountHealthSheet = nil
+                finishAccountHealthSheet()
+            }
+            _ = openInstance(
+                accountID: target.accountID,
+                instanceOrigin: target.origin,
+                path: OpenMainBotIntent.path
+            )
+        case .signInRequired, .forbidden, .unavailable:
+            if fromAccountSheet {
+                isAccountHealthConnecting = false
+                accountHealthSheet = nil
+                finishAccountHealthSheet()
+            }
+            healthSync?.notice = "health.connection_failed"
         }
-        finishAccountHealthSheet()
-        _ = openInstance(
-            accountID: target.accountID,
-            instanceOrigin: target.origin,
-            path: OpenMainBotIntent.path
-        )
     }
 
-    private func flushPendingHealthDraftIfNeeded(for runtime: MobileRuntimeContext) {
-        guard let draft = pendingHealthDraft,
-              draft.accountID == runtime.account.id,
-              draft.instanceID == runtime.instance.id,
-              let origin = WebOrigin.parseConfigured(draft.origin)
+    /// Continues a pending Account-initiated Health connection once the target Avibe
+    /// has opened and its device link has become usable. Runs at most once; forgotten on
+    /// "Not Now", switching to another Avibe, sign-out, or failure.
+    private func continuePendingAccountHealthConnectIfReady(instanceID: String) async {
+        guard let target = pendingAccountHealthConnect,
+              target.instanceID == instanceID,
+              let accountID = sessionCoordinator.settledAccountID,
+              target.accountID == accountID,
+              case .browser(let runtime) = route,
+              runtime.account.id == accountID,
+              runtime.instance.id == instanceID,
+              deviceLink.use(accountID: accountID, instanceID: instanceID) != nil,
+              let origin = WebOrigin.parseConfigured(target.origin)
         else {
             return
         }
-        pendingHealthDraft = nil
+        // Consume once so a failure or subsequent manifest never repeats it.
+        pendingAccountHealthConnect = nil
         let voiceTarget = VoiceCaptureTarget(
-            accountID: draft.accountID,
-            instanceID: draft.instanceID,
+            accountID: target.accountID,
+            instanceID: target.instanceID,
             origin: origin,
-            storeIdentifier: runtime.websiteDataStoreID
+            storeIdentifier: websiteDataStore.identifier
         )
-        let api = resolvedHealthAccountAPI()
-        Task { @MainActor [weak self] in
-            guard await api.stageMainBotHealthDraft(
-                target: voiceTarget,
-                text: draft.text,
-                timeout: 8
-            ) else {
-                return
-            }
-            guard let self,
-                  case .browser(let active) = self.route,
-                  active == runtime
-            else {
-                return
-            }
-            self.runtimeController?.deliverPushOpened(
-                id: UUID().uuidString,
-                path: OpenMainBotIntent.path
-            )
-        }
+        await executeAccountHealthConnect(
+            target: target,
+            voiceTarget: voiceTarget,
+            fromAccountSheet: false
+        )
     }
 
     /// A confirming manifest sweep Health asked for, while it runs.
@@ -4096,7 +4129,6 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
             didFinishRuntimeLoading()
-            flushPendingHealthDraftIfNeeded(for: runtime)
         case .handedOff:
             guard attempt.phase != .documentLoaded,
                   attempt.phase != .failed,
@@ -4993,6 +5025,11 @@ final class AppModel: ObservableObject {
         // closure, and the page for the rendezvous request).
         guard sessionCoordinator.keepsSelectedRuntime(runtime) else {
             return false
+        }
+        if let wanted = pendingAccountHealthConnect,
+           wanted.accountID != runtime.account.id || wanted.instanceID != runtime.instance.id
+        {
+            pendingAccountHealthConnect = nil
         }
         if let pendingPushOpened,
            pendingPushOpened.instanceOrigin
@@ -6296,7 +6333,7 @@ final class AppModel: ObservableObject {
         aiConsentPendingOpen = nil
         aiConsentPrompt = nil
         activeAccountHealthConnect = nil
-        pendingHealthDraft = nil
+        pendingAccountHealthConnect = nil
         isAccountHealthConnecting = false
         accountHealthSheet = nil
         healthSync?.setAccountPreApprovedRequestID(nil)

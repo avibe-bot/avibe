@@ -131,23 +131,24 @@ enum HealthAccountResolver {
             return (status, .ownerConnected(target: target, metrics: metrics))
         }
 
-        // 2. Not connected: prefer the selected Avibe ONLY if the signed-in account owns it;
-        //    otherwise the first Avibe they own; otherwise fall back to the member sheet
-        //    (selected instance if any, else first).
+        // 2. Not connected: prefer an ONLINE Avibe the signed-in account owns (selected if owned
+        //    and online, else first owned and online); if all owned Avibes are offline, fall back
+        //    to an owned one only as unavailable for connect (canConnect: false) or member sheet.
         let selected = snapshot.selectedInstanceID.flatMap { id in
             snapshot.instances.first { $0.id == id }
         }
-        let targetInstance: MobileInstance? =
-            (selected?.relationship == "owner" ? selected : nil)
+        let onlineOwned = (selected?.relationship == "owner" && selected?.available == true ? selected : nil)
+            ?? snapshot.instances.first { $0.relationship == "owner" && $0.available }
+        let anyOwned = (selected?.relationship == "owner" ? selected : nil)
             ?? snapshot.instances.first { $0.relationship == "owner" }
-            ?? selected
-            ?? snapshot.instances.first
+        let targetInstance: MobileInstance? =
+            onlineOwned
+            ?? (anyOwned == nil ? (selected ?? snapshot.instances.first) : nil)
 
         guard let instance = targetInstance,
               let origin = WebOrigin(url: instance.url)?.serialized
         else {
-            // Signed in with no Avibe yet: row is still shown on iOS as Not connected,
-            // with no target Avibe to open until an Avibe is added.
+            // Signed in with no connectable Avibe yet (no instances, or every owned Avibe is offline).
             return (
                 HealthAccountStatus(
                     available: false,

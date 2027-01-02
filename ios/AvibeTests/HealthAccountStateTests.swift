@@ -8,7 +8,8 @@ final class HealthAccountStateTests: XCTestCase {
         id: String,
         name: String,
         host: String,
-        relationship: String = "owner"
+        relationship: String = "owner",
+        available: Bool = true
     ) -> MobileInstance {
         MobileInstance(
             id: id,
@@ -17,7 +18,7 @@ final class HealthAccountStateTests: XCTestCase {
             url: URL(string: "https://\(host)")!,
             relationship: relationship,
             ownerEmail: relationship == "owner" ? nil : "owner@example.com",
-            available: true
+            available: available
         )
     }
 
@@ -151,6 +152,44 @@ final class HealthAccountStateTests: XCTestCase {
                 metrics: HealthQueryWindow.metrics
             )
         )
+    }
+
+    func testOfflineOwnedAvibeIsExcludedAndOnlineOwnedAvibeIsSelected() {
+        let team = makeInstance(id: "inst-team", name: "Team", host: "team.avibe.bot", relationship: "shared", available: true)
+        let offlineOwn = makeInstance(id: "inst-off", name: "Offline Mac", host: "off.avibe.bot", relationship: "owner", available: false)
+        let onlineOwn = makeInstance(id: "inst-on", name: "Online Mac", host: "on.avibe.bot", relationship: "owner", available: true)
+
+        let (s1, f1) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-1",
+                instances: [team, offlineOwn, onlineOwn],
+                selectedInstanceID: "inst-team",
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+        XCTAssertTrue(s1.available && s1.canConnect)
+        if case .ownerNotConnected(let target, _) = f1 {
+            XCTAssertEqual(target.instanceID, "inst-on")
+        } else {
+            XCTFail("Expected online owned Avibe, got \(String(describing: f1))")
+        }
+
+        // When every owned Avibe is offline, do not offer a dead connect button.
+        let (s2, f2) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-1",
+                instances: [offlineOwn],
+                selectedInstanceID: "inst-off",
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+        XCTAssertFalse(s2.available)
+        XCTAssertFalse(s2.canConnect)
+        XCTAssertNil(f2)
     }
 
     func testConnectedPairingFromAnotherAccountDoesNotLeak() {

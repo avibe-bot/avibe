@@ -31,15 +31,33 @@ struct AIVoiceObservation: Codable, Equatable, Sendable {
         instanceKind: .unknown
     )
 
+    /// Stable consent key for this observation's speech service (personal stays per account;
+    /// organization is scoped by `instanceID`; `.unknown` never claims an organization speech
+    /// service or personal speech service and lets the page ask as today).
+    func speechServiceKey(instanceID: String) -> String? {
+        guard available else { return nil }
+        switch consent {
+        case .olderAvibe, .unavailable:
+            return nil
+        case .notAsked, .granted, .declined:
+            switch instanceKind {
+            case .personal:
+                return AIServiceEntry.personalSpeech().key
+            case .organization:
+                return AIServiceEntry.organizationSpeech(instanceID: instanceID).key
+            case .unknown:
+                return nil
+            }
+        }
+    }
+
     /// True when the speech row should appear for an account whose previously accepted keys are
     /// `acceptedKeys` on `instanceID`.
-    /// - Unavailable, viewer 403, or older Avibes (which ask in the page as today) omit it.
+    /// - Unavailable, viewer 403, older Avibes, or unreadable `/api/session` (`.unknown`) omit it.
     /// - `.notAsked` and `.granted` include it.
-    /// - `.declined` includes it ONLY when this speech service's key was NOT accepted before
-    ///   (Product 86598: who once said no and now says yes here has speech on; who already
-    ///   accepted here and later turned speech off in Settings keeps it off).
+    /// - `.declined` includes it ONLY when this speech service's key was NOT accepted before.
     func showsSpeechRow(acceptedKeys: Set<String> = [], instanceID: String = "") -> Bool {
-        guard available else { return false }
+        guard available, instanceKind != .unknown else { return false }
         switch consent {
         case .notAsked, .granted:
             return true
@@ -51,29 +69,13 @@ struct AIVoiceObservation: Codable, Equatable, Sendable {
         }
     }
 
-    /// Stable consent key for this observation's speech service (personal stays per account;
-    /// organization is scoped by `instanceID`).
-    func speechServiceKey(instanceID: String) -> String? {
-        guard available else { return nil }
-        switch consent {
-        case .olderAvibe, .unavailable:
-            return nil
-        case .notAsked, .granted, .declined:
-            switch instanceKind {
-            case .personal:
-                return AIServiceEntry.personalSpeech().key
-            case .organization, .unknown:
-                return AIServiceEntry.organizationSpeech(instanceID: instanceID).key
-            }
-        }
-    }
-
     /// True when accepting the sheet should write `PUT /api/asr/consent` (`{"choice":"granted"}`).
-    /// - Always true for `.notAsked`.
+    /// - Never writes when `instanceKind == .unknown` (no speech row was shown).
+    /// - Always true for `.notAsked` with known `instanceKind`.
     /// - True for `.declined` ONLY when this speech service's key was NOT accepted before.
     /// - Never true for `.granted`, `.olderAvibe`, or `.unavailable`.
     func needsServerGrantWrite(speechKeyWasAlreadyAccepted: Bool = false) -> Bool {
-        guard available else { return false }
+        guard available, instanceKind != .unknown else { return false }
         switch consent {
         case .notAsked:
             return true
@@ -84,10 +86,9 @@ struct AIVoiceObservation: Codable, Equatable, Sendable {
         }
     }
 
-    /// True only when the home explicitly reports `consent: null` (used for background retry
-    /// and raised-disclosure detection; background retry NEVER writes over `.declined`).
+    /// True only when the home explicitly reports `consent: null` with a known `instanceKind`.
     var isServerNotAsked: Bool {
-        available && consent == .notAsked
+        available && instanceKind != .unknown && consent == .notAsked
     }
 }
 
@@ -416,6 +417,41 @@ enum AIServiceDiscoveryParser {
         )
     }
 
+    /// Normalized labels of known makers (matched against owner-typed source display names
+    /// on non-official relays so a default seeded name like "OpenAI" or "Anthropic" on a
+    /// foreign relay URL never appears alone as the official maker).
+    private static let knownMakerLabels: Set<String> = {
+        var labels = Set<String>()
+        for (key, value) in vendorCatalog {
+            labels.insert(key)
+            labels.insert(value.id)
+            labels.insert(value.name.lowercased())
+        }
+        // Catalog Chinese/English preset labels (`vibe/data/api_key_vendors.json`).
+        labels.formUnion([
+            "深度求索",
+            "通义千问",
+            "月之暗面",
+            "智谱",
+            "硅基流动",
+            "火山方舟·豆包",
+            "volcengine ark",
+            "together",
+            "fireworks",
+            "mistral",
+            "google gemini",
+            "claude",
+        ])
+        return labels
+    }()
+
+    static func matchesKnownMakerName(_ name: String) -> Bool {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        if canonicalVendor(normalized) != nil { return true }
+        return knownMakerLabels.contains(normalized)
+    }
+
     static func speechEntry(
         for voice: AIVoiceObservation,
         instanceID: String,
@@ -427,8 +463,10 @@ enum AIServiceDiscoveryParser {
         switch voice.instanceKind {
         case .personal:
             return .personalSpeech()
-        case .organization, .unknown:
+        case .organization:
             return .organizationSpeech(instanceID: instanceID)
+        case .unknown:
+            return nil
         }
     }
 
@@ -543,12 +581,23 @@ enum AIServiceDiscoveryParser {
                     // Custom source or non-official relay: display_name alone; never base_url,
                     // account_label, or billing/plan. Keyed by instanceID so the same name on
                     // another owner's Avibe asks again.
+                    // Gate deputy ruling (87343): when the address is NOT official AND the
+                    // source has no name OR its name matches a known maker (e.g. default seeded
+                    // "OpenAI" on a relay), NEVER show the maker alone — show that name (if
+                    // present) AND append "or another service set up on this Avibe".
                     if let displayName {
-                        let entry = AIServiceEntry.custom(displayName: displayName, instanceID: instanceID)
-                        byKey[entry.key] = entry
+                        if matchesKnownMakerName(displayName) {
+                            let entry = AIServiceEntry.custom(displayName: displayName, instanceID: instanceID)
+                            byKey[entry.key] = entry
+                            needsOther = true
+                        } else {
+                            let entry = AIServiceEntry.custom(displayName: displayName, instanceID: instanceID)
+                            byKey[entry.key] = entry
+                        }
                     } else if let maker {
-                        let entry = AIServiceEntry.vendor(maker.id, displayName: maker.name)
+                        let entry = AIServiceEntry.custom(displayName: maker.name, instanceID: instanceID)
                         byKey[entry.key] = entry
+                        needsOther = true
                     } else {
                         needsOther = true
                     }
@@ -667,6 +716,10 @@ protocol AIConsentStoring: AnyObject {
     func clearVoiceConsentPendingWrite(accountID: String, instanceID: String)
     func hasPendingVoiceConsentWrite(accountID: String, instanceID: String) -> Bool
     func wasVoiceConsentWritten(accountID: String, instanceID: String) -> Bool
+    /// Removes all persisted consent, cached service lists, and voice flags for `accountID`.
+    func clearAccount(_ accountID: String)
+    /// Removes all persisted consent, cached service lists, and voice flags for every account.
+    func clearAll()
 }
 
 /// Persists per-account accepted AI/speech service keys, per-(account, instance) last-known
@@ -789,6 +842,86 @@ final class AIConsentStore: AIConsentStoring {
 
     func wasVoiceConsentWritten(accountID: String, instanceID: String) -> Bool {
         flag(forKey: Self.voiceWrittenKey, accountID: accountID, instanceID: instanceID)
+    }
+
+    func clearAccount(_ accountID: String) {
+        if var acceptedMap = defaults.dictionary(forKey: Self.acceptedServicesKey) as? [String: [String]] {
+            acceptedMap.removeValue(forKey: accountID)
+            if acceptedMap.isEmpty {
+                defaults.removeObject(forKey: Self.acceptedServicesKey)
+            } else {
+                defaults.set(acceptedMap, forKey: Self.acceptedServicesKey)
+            }
+        }
+        let prefix = "\(accountID)|"
+        if let data = defaults.data(forKey: Self.lastKnownServicesKey),
+           var map = try? JSONDecoder().decode([String: [AIServiceEntry]].self, from: data)
+        {
+            map = map.filter { !$0.key.hasPrefix(prefix) }
+            if map.isEmpty {
+                defaults.removeObject(forKey: Self.lastKnownServicesKey)
+            } else if let encoded = try? JSONEncoder().encode(map) {
+                defaults.set(encoded, forKey: Self.lastKnownServicesKey)
+            }
+        }
+        for flagKey in [Self.voiceWrittenKey, Self.voicePendingWriteKey, Self.voiceDisclosureRaisedKey] {
+            if let list = defaults.stringArray(forKey: flagKey) {
+                let remaining = list.filter { !$0.hasPrefix(prefix) }
+                if remaining.isEmpty {
+                    defaults.removeObject(forKey: flagKey)
+                } else {
+                    defaults.set(remaining, forKey: flagKey)
+                }
+            }
+        }
+    }
+
+    func clearAll() {
+        for key in [
+            Self.acceptedServicesKey,
+            Self.lastKnownServicesKey,
+            Self.voiceWrittenKey,
+            Self.voicePendingWriteKey,
+            Self.voiceDisclosureRaisedKey,
+        ] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// Retains only `accountID`'s entries and removes any other account's stored consent/names.
+    func retainOnlyAccount(_ accountID: String) {
+        if var acceptedMap = defaults.dictionary(forKey: Self.acceptedServicesKey) as? [String: [String]] {
+            let otherAccounts = acceptedMap.keys.filter { $0 != accountID }
+            for other in otherAccounts {
+                acceptedMap.removeValue(forKey: other)
+            }
+            if acceptedMap.isEmpty {
+                defaults.removeObject(forKey: Self.acceptedServicesKey)
+            } else {
+                defaults.set(acceptedMap, forKey: Self.acceptedServicesKey)
+            }
+        }
+        let prefix = "\(accountID)|"
+        if let data = defaults.data(forKey: Self.lastKnownServicesKey),
+           let map = try? JSONDecoder().decode([String: [AIServiceEntry]].self, from: data)
+        {
+            let kept = map.filter { $0.key.hasPrefix(prefix) }
+            if kept.isEmpty {
+                defaults.removeObject(forKey: Self.lastKnownServicesKey)
+            } else if let encoded = try? JSONEncoder().encode(kept) {
+                defaults.set(encoded, forKey: Self.lastKnownServicesKey)
+            }
+        }
+        for flagKey in [Self.voiceWrittenKey, Self.voicePendingWriteKey, Self.voiceDisclosureRaisedKey] {
+            if let list = defaults.stringArray(forKey: flagKey) {
+                let kept = list.filter { $0.hasPrefix(prefix) }
+                if kept.isEmpty {
+                    defaults.removeObject(forKey: flagKey)
+                } else {
+                    defaults.set(kept, forKey: flagKey)
+                }
+            }
+        }
     }
 
     private func isVoiceDisclosureRaised(accountID: String, instanceID: String) -> Bool {

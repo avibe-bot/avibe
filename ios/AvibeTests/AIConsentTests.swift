@@ -113,8 +113,35 @@ final class AIConsentTests: XCTestCase {
         }
     }
 
-    func testParserUnnamedRelayShowsMakerOrOtherNeverAddress() throws {
-        let sourcesJSON: [String: Any] = [
+    func testParserUnnamedOrKnownMakerNamedRelayAlwaysAddsOtherServicesNeverMakerAlone() throws {
+        // Case 1: vendor openai + foreign relay address + default seeded name "OpenAI"
+        let seededRelay = try JSONSerialization.data(withJSONObject: [
+            "sources": [
+                [
+                    "id": "src_seeded_relay",
+                    "vendor": "openai",
+                    "display_name": "OpenAI",
+                    "protocol": "openai_responses",
+                    "base_url": "https://third-party-relay.example/v1",
+                ],
+            ]
+        ])
+        let emptyAgents = try JSONSerialization.data(withJSONObject: ["agents": []])
+        let seededResult = AIServiceDiscoveryParser.parse(
+            sourcesData: seededRelay,
+            agentsData: emptyAgents,
+            instanceID: "inst-42"
+        )
+        XCTAssertFalse(seededResult.usedFallback)
+        XCTAssertEqual(seededResult.services.count, 2)
+        XCTAssertEqual(seededResult.services[0].displayName, "OpenAI")
+        XCTAssertNil(seededResult.services[0].vendorID)
+        XCTAssertEqual(seededResult.services[0].key, "custom:inst-42:openai")
+        XCTAssertTrue(seededResult.services[1].isFallbackOther)
+        XCTAssertEqual(seededResult.services[1].key, "fallback:inst-42")
+
+        // Case 2: vendor openai + foreign relay address + NO display_name -> never maker alone, never URL.
+        let unnamedRelay = try JSONSerialization.data(withJSONObject: [
             "sources": [
                 [
                     "id": "src_unnamed_openai",
@@ -131,21 +158,21 @@ final class AIConsentTests: XCTestCase {
                     "base_url": "https://also-never-show.example/v1",
                 ],
             ]
-        ]
-        let sourcesData = try JSONSerialization.data(withJSONObject: sourcesJSON)
-        let agentsData = try JSONSerialization.data(withJSONObject: ["agents": []])
-        let result = AIServiceDiscoveryParser.parse(
-            sourcesData: sourcesData,
-            agentsData: agentsData,
+        ])
+        let unnamedResult = AIServiceDiscoveryParser.parse(
+            sourcesData: unnamedRelay,
+            agentsData: emptyAgents,
             instanceID: "inst-42"
         )
 
-        XCTAssertFalse(result.usedFallback)
-        XCTAssertEqual(result.services.count, 2)
-        XCTAssertEqual(result.services[0], .vendor("openai", displayName: "OpenAI"))
-        XCTAssertTrue(result.services[1].isFallbackOther)
-        XCTAssertEqual(result.services[1].key, "fallback:inst-42")
-        for service in result.services {
+        XCTAssertFalse(unnamedResult.usedFallback)
+        XCTAssertEqual(unnamedResult.services.count, 2)
+        XCTAssertEqual(unnamedResult.services[0].displayName, "OpenAI")
+        XCTAssertNil(unnamedResult.services[0].vendorID)
+        XCTAssertEqual(unnamedResult.services[0].key, "custom:inst-42:openai")
+        XCTAssertTrue(unnamedResult.services[1].isFallbackOther)
+        XCTAssertEqual(unnamedResult.services[1].key, "fallback:inst-42")
+        for service in unnamedResult.services {
             XCTAssertFalse(service.displayName.contains("never-show"))
             XCTAssertFalse(service.displayName.contains("also-never-show"))
         }
@@ -333,6 +360,42 @@ final class AIConsentTests: XCTestCase {
         let obsOlder = AIServiceDiscoveryParser.parseVoiceObservation(asrStatusData: older, sessionData: personalSession)
         XCTAssertFalse(obsOlder.showsSpeechRow(acceptedKeys: [], instanceID: "inst-1"))
         XCTAssertFalse(obsOlder.needsServerGrantWrite(speechKeyWasAlreadyAccepted: false))
+
+        // Unreadable `/api/session` (`.unknown`) must NEVER show "your organization's speech service"
+        // or write speech consent; the page asks as today.
+        let obsUnknown = AIServiceDiscoveryParser.parseVoiceObservation(asrStatusData: notAsked, sessionData: nil)
+        XCTAssertEqual(obsUnknown.instanceKind, .unknown)
+        XCTAssertFalse(obsUnknown.showsSpeechRow(acceptedKeys: [], instanceID: "inst-1"))
+        XCTAssertFalse(obsUnknown.needsServerGrantWrite(speechKeyWasAlreadyAccepted: false))
+        XCTAssertNil(AIServiceDiscoveryParser.speechEntry(for: obsUnknown, instanceID: "inst-1"))
+    }
+
+    func testSignOutClearsAllStoredAIConsentAndSourceNames() {
+        let suite = "AIConsentSignOutTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AIConsentStore(defaults: defaults)
+
+        let res = AIServiceDiscoveryResult(
+            services: [
+                .vendor("openai", displayName: "OpenAI"),
+                .custom(displayName: "Someone Elses Private Relay", instanceID: "inst-shared"),
+            ],
+            usedFallback: false,
+            isComplete: true
+        )
+        store.recordConsent(accountID: "acct-1", instanceID: "inst-shared", result: res)
+        store.markVoiceConsentWritten(accountID: "acct-1", instanceID: "inst-shared")
+        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-1", instanceID: "inst-shared"))
+
+        store.clearAccount("acct-1")
+        XCTAssertFalse(store.hasCachedConsent(accountID: "acct-1", instanceID: "inst-shared"))
+        XCTAssertTrue(store.acceptedKeys(forAccount: "acct-1").isEmpty)
+        XCTAssertNil(store.lastKnownServices(accountID: "acct-1", instanceID: "inst-shared"))
+        XCTAssertFalse(store.wasVoiceConsentWritten(accountID: "acct-1", instanceID: "inst-shared"))
+        XCTAssertNil(defaults.object(forKey: AIConsentStore.acceptedServicesKey))
+        XCTAssertNil(defaults.object(forKey: AIConsentStore.lastKnownServicesKey))
+        XCTAssertNil(defaults.object(forKey: AIConsentStore.voiceWrittenKey))
     }
 
     func testCustomRelayAndOrganizationSpeechKeysAreScopedPerAvibe() {
@@ -561,6 +624,102 @@ final class AIConsentTests: XCTestCase {
         XCTAssertEqual(outbox.entries().count, 0)
     }
 
+    func testVoiceRetrySkipsUnconsentedInstanceAndSendsEligibleOtherInstanceTake() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceRetryOtherInstance-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let outbox = VoiceCaptureOutbox(directory: tempDir.appendingPathComponent("outbox", isDirectory: true))
+        let targetA = VoiceCaptureTarget(
+            accountID: "acct-1",
+            instanceID: "inst-unconsented",
+            origin: WebOrigin.parseConfigured("https://a.avibe.bot")!,
+            storeIdentifier: UUID()
+        )
+        let targetB = VoiceCaptureTarget(
+            accountID: "acct-1",
+            instanceID: "inst-consented",
+            origin: WebOrigin.parseConfigured("https://b.avibe.bot")!,
+            storeIdentifier: UUID()
+        )
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let audioA = tempDir.appendingPathComponent("a.m4a")
+        let audioB = tempDir.appendingPathComponent("b.m4a")
+        try Data([0x01, 0x02]).write(to: audioA)
+        try Data([0x03, 0x04]).write(to: audioB)
+        try outbox.add(
+            VoiceOutboxEntry(
+                id: UUID(), sequence: 1, createdAt: now.addingTimeInterval(-3600),
+                spokenAt: now.addingTimeInterval(-3600),
+                accountID: targetA.accountID, instanceID: targetA.instanceID,
+                origin: targetA.origin.serialized, storeIdentifier: targetA.storeIdentifier,
+                dictationID: "dict-a", capture: "0", timing: "", inBackground: true,
+                reason: VoiceCaptureAttributes.Reason.aiConsent.rawValue
+            ),
+            movingAudioFrom: audioA
+        )
+        try outbox.add(
+            VoiceOutboxEntry(
+                id: UUID(), sequence: 2, createdAt: now.addingTimeInterval(-3500),
+                spokenAt: now.addingTimeInterval(-3500),
+                accountID: targetB.accountID, instanceID: targetB.instanceID,
+                origin: targetB.origin.serialized, storeIdentifier: targetB.storeIdentifier,
+                dictationID: "dict-b", capture: "0", timing: "", inBackground: true,
+                reason: VoiceCaptureAttributes.Reason.offline.rawValue
+            ),
+            movingAudioFrom: audioB
+        )
+
+        let instanceA = StubVoiceInstance()
+        let instanceB = StubVoiceInstance()
+        let env = VoiceCaptureEnvironment(
+            target: { targetB },
+            makeInstance: { target, _ in target.instanceID == "inst-unconsented" ? instanceA : instanceB },
+            makeAudio: { _ in try StubVoiceAudio(directory: tempDir) },
+            microphoneAllowed: { true },
+            activitiesEnabled: { true },
+            requestActivity: { _ in StubVoiceActivity() },
+            existingActivities: { [] },
+            discardLeftoverAudio: {},
+            postFailureNotice: { _ in },
+            pressContext: { "front warm" },
+            isInFront: { true },
+            untilActive: {},
+            captureStarted: { _ in },
+            presentInFront: { _, _ in },
+            endProcessAfterBackgroundCapture: { false },
+            processEverShown: { true },
+            otherWorkInFlight: { nil },
+            waitBeforeEnding: {},
+            holdWhileEnding: { {} },
+            endProcess: {},
+            noteEndDecision: { _ in },
+            holdWhileRetrying: { {} },
+            noteEarlier: { _ in },
+            earlier: { [] },
+            dropEarlier: { _ in },
+            outbox: outbox,
+            scheduleUnsentNotice: { _ in },
+            presentUnsent: { _, _, answer in answer(true) },
+            unsentAlertIsShown: { false },
+            sayInFront: { _ in },
+            now: { now },
+            sleep: { _ in },
+            waitsForConfirmation: { false },
+            aiConsentRequired: { $0.instanceID == "inst-unconsented" }
+        )
+
+        let controller = VoiceCaptureController(environment: env)
+        await controller.restoreOutbox()
+        await controller.sendKept(.retry, showSending: true)
+
+        // Take A stays parked untouched; take B sends cleanly.
+        XCTAssertEqual(instanceA.postCalls, 0)
+        XCTAssertEqual(instanceB.postCalls, 1)
+        XCTAssertEqual(outbox.entries().map(\.instanceID), ["inst-unconsented"])
+    }
+
     // MARK: - AppModel pre-open gate, voice-consent write, retry & never-over-declined
 
     func testAppModelGatesOpenWritesVoiceConsentOnceAndNeverOverwritesDeclined() async throws {
@@ -781,7 +940,7 @@ final class AIConsentTests: XCTestCase {
         XCTAssertEqual(discovery.voiceGrantCalls, ["instance-1"])
     }
 
-    func testAccountHealthBeforeFirstOpenAndBusyIndicatorAndDraftRevisionParsing() async throws {
+    func testAccountHealthBeforeFirstOpenContinuesOnceLinkArrivesAndNotNowForgetsIt() async throws {
         // Verify draft revision extraction (both nested `draft` and top-level shapes).
         let nested = LiveAIServiceDiscoveryClient.extractDraftState(
             from: ["draft": ["text": "hello", "updated_at": "2027-01-02T12:00:00Z"]]
@@ -796,25 +955,146 @@ final class AIConsentTests: XCTestCase {
             isComplete: true
         )
         let healthAPI = StubHealthAccountAPI()
-        healthAPI.connectOutcome = .olderHome
+        let requestID = "dreq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let displayID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let linkEpoch = "cccccccccccccccccccccccccccccccc"
+        healthAPI.connectOutcome = .request(id: requestID)
+
+        let linkStore = MemoryDeviceLinkStore()
+        let channel = FakeDeviceChannel()
+        let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+        let leaseExpires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(60))
+        channel.respond = { request in
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: ["device_channel": 1, "device_id": "dev_1", "link_epoch": linkEpoch],
+                    retryAfter: nil
+                )
+            case .claim:
+                if request.body["request_id"] as? String == requestID {
+                    return DeviceChannelResponse(
+                        status: 200,
+                        body: [
+                            "device_channel": 1,
+                            "requests": [
+                                [
+                                    "id": requestID,
+                                    "operation": "health.connect",
+                                    "instance_id": "instance-1",
+                                    "device_id": "dev_1",
+                                    "link_epoch": linkEpoch,
+                                    "generation": 1,
+                                    "lease_token": "lease-token-first-0123456789abcdef",
+                                    "deadline_at": deadline,
+                                    "lease_expires_at": leaseExpires,
+                                    "display_id": displayID,
+                                    "args": [
+                                        "metrics": ["steps", "sleep"],
+                                        "confirmed_metrics": [] as [String],
+                                        "replaces_device_name": "Previous iPhone",
+                                    ],
+                                ]
+                            ],
+                        ],
+                        retryAfter: nil
+                    )
+                }
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "requests": []], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "ok": true], retryAfter: nil)
+            }
+        }
+        let healthDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HealthFirstOpenTest.\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: healthDir) }
+        let healthSync = HealthSyncCoordinator(directory: healthDir)
+
         let appModel = try await makeConsentAppModel(
             discovery: discovery,
             healthAPI: healthAPI,
+            healthSync: healthSync,
+            deviceLinkStore: linkStore,
+            deviceChannelClient: channel,
             healthDataAvailable: true
         )
 
-        // User has NOT opened instance-1 yet (no device link and no AI consent yet).
-        // Tapping Apple Health -> Allow and Continue must NOT show "connection failed";
-        // it stages the draft and opens instance-1 (which presents the AI consent sheet first).
-        let openTask = Task { @MainActor in
-            await appModel.openHealthFromAccount()
-        }
+        // Part A: No link at Allow -> opens Avibe -> user taps "Not Now" at "Before you start"
+        // -> pending Health connect is FORGOTTEN; a later open + link asks NOTHING of Health.
+        let open1 = Task { @MainActor in await appModel.openHealthFromAccount() }
         try await waitUntil { appModel.accountHealthSheet != nil }
         appModel.confirmAccountHealthConnect()
-        _ = await openTask.value
-        XCTAssertEqual(healthAPI.draftCalls.count, 1)
+        _ = await open1.value
         try await waitUntil { appModel.aiConsentPrompt != nil }
-        XCTAssertEqual(appModel.aiConsentPrompt?.instanceID, "instance-1")
+        appModel.answerAIConsent(false)
+        XCTAssertEqual(healthAPI.connectCalls.count, 0)
+
+        // Later open + link arrival must ask NOTHING of Health since Not Now forgot it.
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-1")
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        appModel.answerAIConsent(true)
+        try await waitUntil {
+            if case .browser(let rt) = appModel.route { return rt.instance.id == "instance-1" }
+            return false
+        }
+        linkStore.records = [
+            DeviceLinkRecord(
+                accountID: "account-1",
+                instanceID: "instance-1",
+                origin: "https://instance-one.example",
+                installationID: "install-first-open",
+                current: DeviceLinkCredential(
+                    bearer: "bearer-first-open-AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    deviceID: "dev_1",
+                    linkEpoch: linkEpoch,
+                    shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        ]
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(healthAPI.connectCalls.count, 0)
+
+        // Part B: Clear link & consent so we start before first opening again; tap Allow,
+        // agree at "Before you start", then link becomes usable -> exactly ONE
+        // `requestSelfHealthConnect` goes out and claims it.
+        linkStore.records = []
+        appModel.aiConsentStore.clearAccount("account-1")
+        appModel.showInstances()
+        let open2 = Task { @MainActor in await appModel.openHealthFromAccount() }
+        try await waitUntil { appModel.accountHealthSheet != nil }
+        appModel.confirmAccountHealthConnect()
+        _ = await open2.value
+        try await waitUntil { appModel.aiConsentPrompt != nil }
+        appModel.answerAIConsent(true)
+        try await waitUntil {
+            if case .browser(let rt) = appModel.route { return rt.instance.id == "instance-1" }
+            return false
+        }
+        // Now the phone's device link to instance-1 becomes usable and sends its manifest.
+        linkStore.records = [
+            DeviceLinkRecord(
+                accountID: "account-1",
+                instanceID: "instance-1",
+                origin: "https://instance-one.example",
+                installationID: "install-first-open",
+                current: DeviceLinkCredential(
+                    bearer: "bearer-first-open-AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    deviceID: "dev_1",
+                    linkEpoch: linkEpoch,
+                    shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        ]
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        try await waitUntil(timeout: .seconds(5)) {
+            healthAPI.connectCalls.count == 1 && healthSync.consent?.replacesName == "Previous iPhone"
+        }
+        XCTAssertEqual(healthAPI.connectCalls.count, 1)
+        healthSync.answerConsent(false)
     }
 
     func testAccountHealthOverOpenAvibeDismissesAccountAndShowsReplacementSheet() async throws {
@@ -944,14 +1224,32 @@ final class AIConsentTests: XCTestCase {
         let discovery = StubAIServiceDiscovery()
         discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
             services: [.vendor("openai", displayName: "OpenAI")],
-            usedFallback: false
+            usedFallback: false,
+            isComplete: true
         )
         let healthAPI = StubHealthAccountAPI()
         healthAPI.connectOutcome = .olderHome
+        let linkStore = MemoryDeviceLinkStore()
+        linkStore.records = [
+            DeviceLinkRecord(
+                accountID: "account-1",
+                instanceID: "instance-1",
+                origin: "https://instance-one.example",
+                installationID: "install-older-home",
+                current: DeviceLinkCredential(
+                    bearer: "bearer-older-home-AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    deviceID: "dev_1",
+                    linkEpoch: "11111111111111111111111111111111",
+                    shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        ]
 
         let appModel = try await makeConsentAppModel(
             discovery: discovery,
             healthAPI: healthAPI,
+            deviceLinkStore: linkStore,
             healthDataAvailable: true
         )
         appModel.aiConsentStore.recordConsent(

@@ -1820,6 +1820,11 @@ final class VoiceCaptureController {
     }
 
     private func belongs(_ take: Take, to scope: KeptScope) -> Bool {
+        // Takes awaiting AI-service consent stay parked without blocking eligible
+        // takes for other already-consented instances.
+        if environment.aiConsentRequired(take.target) {
+            return false
+        }
         switch scope {
         case .byItself: return take.keptAutomatic && isRecent(take)
         case .comingForward: return isRecent(take)

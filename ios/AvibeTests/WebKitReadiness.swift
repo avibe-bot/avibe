@@ -943,6 +943,8 @@ final class PreConsentedAIConsentStore: AIConsentStoring {
     func clearVoiceConsentPendingWrite(accountID: String, instanceID: String) {}
     func hasPendingVoiceConsentWrite(accountID: String, instanceID: String) -> Bool { false }
     func wasVoiceConsentWritten(accountID: String, instanceID: String) -> Bool { true }
+    func clearAccount(_ accountID: String) {}
+    func clearAll() {}
 }
 
 /// Stand-in AI-service discovery client that performs no network or WebKit
