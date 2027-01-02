@@ -23,7 +23,7 @@ vi.mock('./passkeyWay', async (real) => {
   return { ...all, touch, touchesHere: () => here.able, madeFromHere: (remote: boolean) => !remote || here.able };
 });
 
-const question = (what: way.Question['do']) => ({ do: what, n: 'bg', id: 'dQ' });
+const question = (what: way.Question['do']) => ({ do: what, n: 'bg', ...(what === 'touch' ? { id: 'dQ' } : {}) });
 const KEPT: PasskeyWay = { state: 'counts', keeper: '1password', madeAt: '2026-12-29T04:00:00.000Z' };
 let home: { on: boolean; key: PasskeyWay | null };
 
@@ -197,6 +197,13 @@ it('asks for it in the lines after the switch, in one place, and the row keeps t
   await waitFor(() => expect(row()?.textContent).toContain('创建'));
   fireEvent.click(button(/^创建$/));
   expect(await screen.findByText(/^1Password/)).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(row()));
+  // Changed on another page later, with the focus nowhere: the row does not take it.
+  (document.activeElement as HTMLElement).blur();
+  home.key = { ...KEPT, state: 'stopped', stopped: 'iPhone 17 Pro' };
+  act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
+  await waitFor(() => expect(row()?.dataset.passkeyRow).toBe('stopped'));
+  expect(document.activeElement).toBe(document.body);
 });
 
 it('asks anew once a device was signed out, for that ends what was asked before', async () => {

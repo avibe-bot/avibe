@@ -13,6 +13,7 @@ from core import device_channel_release
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_deadlines as deadlines
 from storage.models import remote_account_refs as account_refs
+from storage.models import remote_device_passkey_asks as asks
 from storage.models import remote_device_passkeys as passkeys
 from storage.models import remote_device_sessions as sessions
 from storage import device_activity, device_functions, device_guard, device_health_registry, device_proofs, known_devices
@@ -101,7 +102,7 @@ def retire_every_binding(name, *, now, successor):
     epochs = set()
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        filed = {binding for column in (sessions.c.binding, links.c.binding, account_refs.c.cookie_binding, passkeys.c.binding)
+        filed = {binding for column in (sessions.c.binding, links.c.binding, account_refs.c.cookie_binding, passkeys.c.binding, asks.c.binding)
                  for binding in conn.scalars(select(column).distinct())}
         if device_channel_release.SHIPS_V1:
             from storage import browser_channel_lifecycle, device_channel_registry as channel

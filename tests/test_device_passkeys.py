@@ -154,6 +154,9 @@ def test_whatever_is_sent_is_an_answer_and_no_error(install, monkeypatch, db, an
 
 @pytest.mark.parametrize("object_", [b"", b"\xff", nested(9000), b"\xa1\x80\x00", b"\xa1\x68authData\x41x"])
 def test_a_broken_making_makes_none(db, object_):
+    nameless = new_key()
+    nameless.id = b""
+    assert db.settle({**nameless.made(db.asks_him(passkeys.MAKE)), "rawId": "="}) == "wrong"
     made = new_key().made(db.asks_him(passkeys.MAKE))
     made["response"]["attestationObject"] = text(object_)
     assert db.settle(made) == "wrong" and db.standing() == {"state": "none"}
@@ -326,13 +329,13 @@ def asked_by(person, do, base=ORIGIN):
     given = post(person, "/api/devices/passkeys/ask", {"do": do}, base).get_json()
     if base == ORIGIN:
         question = given["question"]
-        assert set(question) == {"do", "n", "id"}
     else:
         page, _, behind = given["go"].partition("#")
         assert page == f"{ORIGIN}/new-device/passkey"
-        question = dict(zip(("do", "n", "id", "until"), behind.split("."), strict=True))
-        assert 0 < int(question.pop("until")) - time.time() <= passkeys.ASK_SECONDS
-    assert question["do"] == do and len(raw(question["id"])) == (16 if do == "make" else 20)
+        until, *question = behind.split(".")
+        question = dict(zip(("do", "n", "id"), question))
+        assert 0 < int(until) - time.time() <= passkeys.ASK_SECONDS
+    assert question["do"] == do and len(raw(question.pop("id", ""))) == (0 if do == "make" else 20) and set(question) == {"do", "n"}
     return raw(question["n"])
 
 
@@ -415,6 +418,8 @@ def test_who_changes_nothing_takes_no_writers_place(install, monkeypatch, his): 
     makes(his, new_key())
     laptop = knock(install, monkeypatch)
     for_another = new_key().touched(raw(post(laptop, "/auth/new-device/passkey/ask").get_json()["question"]["n"]))
+    after_he_left = new_key().touched(raw(post(laptop, "/auth/new-device/passkey/ask").get_json()["question"]["n"]))
+    post(laptop, "/auth/new-device/leave")
     woken = []
     monkeypatch.setattr(ui_server, "_tell_devices_waiting", lambda: woken.append(1))
     writer = sqlite3.connect(get_cached_sqlite_engine().url.database, isolation_level=None)
@@ -424,20 +429,15 @@ def test_who_changes_nothing_takes_no_writers_place(install, monkeypatch, his): 
             assert post(who, "/auth/new-device/passkey/ask").get_json() == {"state": "none"}
             for said in (new_key().touched(b"x" * 32), for_another):
                 assert post(who, "/auth/new-device/passkey", {"answer": said}).get_json() == {"state": "late"}
-        assert not woken
+        assert post(laptop, "/auth/new-device/passkey", {"answer": after_he_left}).get_json() == {"state": "late"} and not woken
     finally:
         writer.execute("ROLLBACK")
         writer.close()
 
 
-def test_the_browser_is_told_which_key_and_no_making_overwrites_another(install, monkeypatch, his):  # noqa: F811
-    """A store puts a key in the place of one with the same holder. One made on a page that is too old must not take the good one from him."""
-    def given(who, path, body=None):
-        return post(who, path, body).get_json()["question"]["id"]
-
-    assert given(his, "/api/devices/passkeys/ask", {"do": "make"}) != given(his, "/api/devices/passkeys/ask", {"do": "make"})
+def test_the_browser_is_told_which_key_to_ask_for(install, monkeypatch, his):  # noqa: F811
     makes(his, key := new_key())
-    assert raw(given(knock(install, monkeypatch), "/auth/new-device/passkey/ask")) == key.id
+    assert raw(post(knock(install, monkeypatch), "/auth/new-device/passkey/ask").get_json()["question"]["id"]) == key.id
 
 
 def test_he_takes_it_away(install, monkeypatch, his):  # noqa: F811

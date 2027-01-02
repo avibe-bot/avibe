@@ -73,10 +73,9 @@ def offer(conn, binding: str, subject: str) -> bool:
     return bool(conn.execute(insert(state_meta).values(key=_OFFERED, value_json=json.dumps(binding), updated_at="0").on_conflict_do_nothing()).rowcount)
 
 
-def named(conn, binding: str, subject: str | None, do: str) -> str:
-    """What the browser is told beside the question: which key to touch, or under whom a store keeps the new one. That is another one at
-    every making: a store puts a key in the place of one with the same holder, also where this Avibe does not take it."""
-    return text(b64decode(_his(conn, binding, subject)["credential_id"]) if do == TOUCH else secrets.token_bytes(16))
+def which(conn, binding: str, subject: str | None) -> str:
+    """Which key the browser is to ask for, by its identifier."""
+    return text(b64decode(_his(conn, binding, subject)["credential_id"]))
 
 
 def drop_questions(conn) -> None:
@@ -163,6 +162,8 @@ def settle(conn, *, binding: str, subject: str, at: WebAuthnRpContext, browser: 
             said = credential["response"].get("transports")
             keeper = passkey_provider(made, [each for each in said if isinstance(each, str)] if isinstance(said, list) else [])
         except _BROKEN:
+            return "wrong"
+        if not made.credential_id:
             return "wrong"
         conn.execute(keys.delete().where(keys.c.binding == binding))
         conn.execute(keys.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, address=at.rp_id, credential_id=made.credential_id,

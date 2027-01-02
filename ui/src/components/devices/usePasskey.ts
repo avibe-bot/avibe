@@ -47,10 +47,11 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
   }, []);
   useEffect(() => {
     if (!wanted) return undefined;
+    let over = false;
     let timer: number | undefined;
     const again = async () => {
       window.clearTimeout(timer);
-      if (!(await load()).read) timer = window.setTimeout(() => void again(), READ_AGAIN_MS);
+      if (!(await load()).read && !over) timer = window.setTimeout(() => void again(), READ_AGAIN_MS);
     };
     queueMicrotask(() => void again());
     // Made in the browser beside this page, or done on another device of his.
@@ -58,6 +59,7 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
     window.addEventListener(DEVICES_WAITING_EVENT, said);
     const off = onPageReactivated(said);
     return () => {
+      over = true;
       window.clearTimeout(timer);
       window.removeEventListener(DEVICES_WAITING_EVENT, said);
       off();

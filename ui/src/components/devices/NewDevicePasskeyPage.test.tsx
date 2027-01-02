@@ -106,7 +106,7 @@ const opened = (hash: string) => { Object.assign(window.location, { pathname: '/
 
 it('beside the computer: one button makes it, and the question leaves the address first', async () => {
   home.says = 'made';
-  opened(`#make.-_8.BwgJ.${soon()}`);
+  opened(`#${soon()}.make.-_8`);
   const written = vi.spyOn(window.history, 'replaceState');
   render(<NewDevicePasskeyPage />);
   expect(written.mock.calls[0][2]).toBe('/new-device/passkey');
@@ -116,14 +116,14 @@ it('beside the computer: one button makes it, and the question leaves the addres
   expect((await screen.findByRole('heading', { name: '通行密钥已创建' }))).toBeTruthy();
   const asked = create.mock.calls[0][0].publicKey;
   expect(asked).toMatchObject({ rp: { id: 'max-app.avibe.bot' }, attestation: 'none', authenticatorSelection: { residentKey: 'required', userVerification: 'required' } });
-  expect([[...asked.challenge], [...asked.user.id], asked.user.name]).toEqual([[251, 255], [7, 8, 9], '确认新设备 · max-app.avibe.bot']);
+  expect([[...asked.challenge], asked.user.id.length, asked.user.name]).toEqual([[251, 255], 16, '确认新设备 · max-app.avibe.bot']);
   expect(sent()).toEqual({ answer: { rawId: 'AQI', type: 'public-key', response: { clientDataJSON: 'Aw', attestationObject: 'BA', transports: ['internal'] } } });
   expect(screen.queryByRole('button')).toBeNull();
 });
 
 it('beside the computer: the one that was stopped is touched, not made', async () => {
   home.says = 'counts';
-  opened(`#touch.-_8.BwgJ.${soon()}`);
+  opened(`#${soon()}.touch.-_8.BwgJ`);
   render(<NewDevicePasskeyPage />);
   fireEvent.click(screen.getByRole('button', { name: '启用通行密钥' }));
   expect(await screen.findByRole('heading', { name: '通行密钥已启用' })).toBeTruthy();
@@ -131,9 +131,21 @@ it('beside the computer: the one that was stopped is touched, not made', async (
   expect(get).toHaveBeenCalledTimes(1);
 });
 
+it('makes each key under a holder of its own, also from the same question pressed twice', async () => {
+  opened(`#${soon()}.make.-_8`);
+  create.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
+  render(<NewDevicePasskeyPage />);
+  fireEvent.click(screen.getByRole('button'));
+  await screen.findByRole('alert');
+  fireEvent.click(screen.getByRole('button'));
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  const [one, two] = create.mock.calls.map(([asked]) => [...asked.publicKey.user.id].join());
+  expect(one).not.toBe(two);
+});
+
 it('beside the computer: broken off he presses again, and too late it says where to ask anew', async () => {
   home.says = 'late';
-  opened(`#make.-_8.BwgJ.${soon()}`);
+  opened(`#${soon()}.make.-_8`);
   create.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
   render(<NewDevicePasskeyPage />);
   fireEvent.click(screen.getByRole('button'));
@@ -142,7 +154,7 @@ it('beside the computer: broken off he presses again, and too late it says where
   expect(await screen.findByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
 });
 
-it.each(['', '#', '#make', '#drop.a.b.9999999999', '#make...9999999999', '#make.-_8.BwgJ', '#make.-_8.BwgJ.1798704000'])('beside the computer: without a question, or with one that is over, no key is made (%s)', (hash) => {
+it.each(['', '#', '#make', '#9999999999.drop.a', '#9999999999.make', '#9999999999.touch.-_8', '#make.-_8', '#1798704000.make.-_8'])('beside the computer: without a question, or with one that is over, no key is made (%s)', (hash) => {
   opened(hash);
   render(<NewDevicePasskeyPage />);
   expect(screen.getByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
@@ -151,14 +163,14 @@ it.each(['', '#', '#make', '#drop.a.b.9999999999', '#make...9999999999', '#make.
 
 it('beside the computer: the button goes when the question is over, and a lost answer is not called late', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
-  opened(`#make.-_8.BwgJ.${soon()}`);
+  opened(`#${soon()}.make.-_8`);
   render(<NewDevicePasskeyPage />);
   expect(screen.getByRole('button')).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(301_000); });
   expect(screen.getByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
   expect(screen.queryByRole('button')).toBeNull();
   cleanup();
-  opened(`#make.-_8.BwgJ.${soon()}`);
+  opened(`#${soon()}.make.-_8`);
   fetched.mockRejectedValue(new Error('offline'));
   render(<NewDevicePasskeyPage />);
   fireEvent.click(screen.getByRole('button'));

@@ -467,7 +467,7 @@ export function PasskeyPage({ host, state, again = false, onMake }: { host: stri
           {t(state === 'done' && again ? 'devices.guard.passkey.page.doneAgain' : over ? over[0] : again ? 'devices.guard.passkey.enableIt' : 'devices.guard.passkey.createIt')}
         </h1>
         <p className="mt-2 text-[14px] leading-relaxed text-muted">
-          {t(over ? over[1] : 'devices.guard.passkey.ask')}
+          {t(state === 'lost' && again ? 'devices.guard.passkey.page.lostLeadAgain' : over ? over[1] : 'devices.guard.passkey.ask')}
         </p>
         {state === 'failed' && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>}
         {!over && (
@@ -489,13 +489,16 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
   const [removing, setRemoving] = useState(0);
   const { state, busy } = passkey;
   const held = state === 'counts' || state === 'stopped';
+  if (removing > 0 && !held) setRemoving(0);  // Deleted on another page meanwhile.
   const asks = removing > 0 && held;
   // A button that was pressed is gone with the change it made: the focus stays on the row, and does not fall to the page.
   const row = useRef<HTMLDivElement>(null);
   const pressed = useRef(false);
   useEffect(() => {
-    if (pressed.current && !busy && document.activeElement === document.body) row.current?.focus();
-  }, [asks, busy, state]);
+    if (busy || !pressed.current && !passkey.fresh) return;
+    pressed.current = false;
+    if (document.activeElement === document.body) row.current?.focus({ preventScroll: true });
+  }, [asks, busy, passkey.fresh, state]);
   const keeper = held ? vaultPasskeyPlaceName(passkey.keeper, t) : null;
   const made = held && passkey.madeAt ? t('devices.guard.passkey.madeOn', { date: longDay(passkey.madeAt, i18n.language) }) : null;
   // `quiet`: a rare act that stands on the row all the time takes the row's own grey until it is pressed.

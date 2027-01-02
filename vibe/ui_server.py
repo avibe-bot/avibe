@@ -12356,7 +12356,11 @@ def new_device_passkey():
             row = device_guard.of_browser(conn, binding, browser) if browser else None
             return row if row is not None and passkeys.way(conn, row, at) == 'ask' and row['waits_until'] > now else None
         asked = passkeys.asked(conn, binding, credential)
-        return asked if asked is not None and asked['browser'] in (passkeys.HOST, browser) and asked['until'] > now else None
+        if asked is None or asked['until'] <= now:
+            return None
+        if asked['browser'] == passkeys.HOST:
+            return asked if device_guard.owner_of(conn) is not None else None
+        return asked if asked['browser'] == browser and device_guard.by_key(conn, binding, asked['about']) is not None else None
 
     # Anybody can send here: what changes nothing neither waits for the writer's place nor takes it, and wakes no page.
     with get_cached_sqlite_engine().connect() as conn:
@@ -12369,11 +12373,9 @@ def new_device_passkey():
             return _new_device_link_answer({'state': 'none' if asks else 'late'})
         if asks:
             asked = passkeys.ask(conn, binding=binding, about=found['key'], browser=browser, now=now)
-            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked, 'id': passkeys.named(conn, binding, found['subject'], passkeys.TOUCH)}})
+            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked, 'id': passkeys.which(conn, binding, found['subject'])}})
         if found['browser'] == passkeys.HOST:
-            owner = device_guard.owner_of(conn)
-            state = 'late' if owner is None else passkeys.settle(
-                conn, binding=binding, subject=owner, at=at, browser=passkeys.HOST, credential=credential, now=now)
+            state = passkeys.settle(conn, binding=binding, subject=device_guard.owner_of(conn), at=at, browser=passkeys.HOST, credential=credential, now=now)
         else:
             state = passkeys.prove(conn, binding=binding, at=at, browser=browser, credential=credential, now=now)
     _tell_devices_waiting()
@@ -12443,10 +12445,11 @@ def devices_passkeys():
         if asks:
             if do == passkeys.TOUCH and passkeys.standing(conn, binding, his, at)['state'] != 'stopped':
                 return jsonify({'error': 'no_passkeys_here'}), 409
-            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now), 'id': passkeys.named(conn, binding, his, do)}
+            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now),
+                        **({'id': passkeys.which(conn, binding, his)} if do == passkeys.TOUCH else {})}
             # At the computer itself the page is not at this Avibe's address. The browser beside it goes there, with the question behind the `#`.
             return _passkeys_said({'question': question} if viewer[3] else {
-                'go': f"{at.origin}/new-device/passkey#{'.'.join(question.values())}.{now + passkeys.ASK_SECONDS}"})
+                'go': f"{at.origin}/new-device/passkey#{now + passkeys.ASK_SECONDS}.{'.'.join(question.values())}"})
         state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)
         device, name = _caller_device(conn, viewer)
     _tell_devices_waiting()  # His other open pages show the row as well.

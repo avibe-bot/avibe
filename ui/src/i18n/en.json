@@ -10939,7 +10939,8 @@
           "late": "This request has expired",
           "lateLead": "Go back to Settings › Devices in Avibe and start again.",
           "lost": "No answer arrived",
-          "lostLead": "Go back to Settings › Devices in Avibe and see whether it was created."
+          "lostLead": "Go back to Settings › Devices in Avibe and see whether it was created.",
+          "lostLeadAgain": "Go back to Settings › Devices in Avibe and see whether it was turned on."
         }
       }
     }

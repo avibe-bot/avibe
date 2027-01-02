@@ -118,7 +118,7 @@ avibe.bot has no part in it.
 - **Its name is this Avibe's own address** (relying party: the host of the public address). A browser offers it on a page there and
   on no other, so the sign-in at avibe.bot never lists it, and no other Avibe's page can ask for it. `/.well-known/webauthn`, by which an
   address may lend its passkeys to others, is always "not found". A changed address ends the key for good, and the row says so.
-- **One at a time.** A new one takes the place of the one before in the same write. Each is made under a holder of its own, for a store
+- **One at a time.** A new one takes the place of the one before in the same write. The page makes each under a holder of its own, for a store
   overwrites a key whose holder comes again, also where this Avibe did not take the new one. A store lists it as "Confirm new devices" with the
   address, and the row shows where it is kept, as far as the key says so, and the day it was made.
 - **He makes it where he is in**, on a confirmed device of the owner's own, and only while the switch is on: with it off, anybody signed

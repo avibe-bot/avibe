@@ -17,8 +17,8 @@ const keep = (passkey: Asked | null) => window.history.replaceState({ ...window.
 export function NewDevicePasskeyPage() {
   const { t } = useTranslation();
   const [question] = useState<Asked | null>(() => {
-    const [what, n, id, until] = window.location.hash.slice(1).split('.');
-    const asked = n && id && (what === 'make' || what === 'touch') ? { do: what, n, id, until: Number(until) || 0 } as const : kept();
+    const [until, what, n, id] = window.location.hash.slice(1).split('.');
+    const asked = n && (what === 'make' || what === 'touch' && id) ? { do: what, n, id, until: Number(until) || 0 } as const : kept();
     return asked && left(asked) > 0 ? asked : null;
   });
   const [state, setState] = useState<PasskeyPageState>(question ? 'ready' : 'late');

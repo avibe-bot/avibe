@@ -10939,7 +10939,8 @@
           "late": "这个请求已过期",
           "lateLead": "回到 Avibe 的「设置 › 设备」，重新开始。",
           "lost": "没有收到回应",
-          "lostLead": "回到 Avibe 的「设置 › 设备」，看看有没有创建好。"
+          "lostLead": "回到 Avibe 的「设置 › 设备」，看看有没有创建好。",
+          "lostLeadAgain": "回到 Avibe 的「设置 › 设备」，看看有没有启用。"
         }
       }
     }
