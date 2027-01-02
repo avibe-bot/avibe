@@ -165,12 +165,11 @@ class VibeyContextHost:
             ).all()
         return {key: _memo_message(text or "", content) for key, text, content in rows}
 
-    def skill_contents(self, session_id: str, names: Sequence[str]) -> dict[str, tuple[str, str]]:
+    def skill_contents(self, session_id: str, names: Sequence[str], *, cwd: str | None) -> dict[str, tuple[str, str]]:
         """Each of ``names`` as ``vibe skill load`` would print it in the Session's working directory now, with its
         revision (the SHA-256 of that text); one that no longer resolves is absent. The catalog is resolved once."""
         from core.managed_skills import load_skill, render_skill_content, resolve_skills
 
-        cwd = str(self._environment(session_id).get("cwd") or "") or None
         catalog = resolve_skills(cwd, mailbox_session=session_id)
         found: dict[str, tuple[str, str]] = {}
         for name in names:

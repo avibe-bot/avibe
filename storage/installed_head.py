@@ -4,8 +4,11 @@ from __future__ import annotations
 import ast
 from functools import lru_cache
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
+import sqlite3
+import sys
 
 # Freeze the reviewed history (including its merge, bridge and one epoch-4
 # device cut) by *content*, not a filename or highest revision number. Arbitrary
@@ -76,3 +79,63 @@ def installed_head(versions: Path, fingerprint: tuple) -> str | None:
         else:
             return None
     return head if history.hexdigest() == _PREFIX_DIGEST else None
+
+
+def versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
+    entries: list[tuple[str, int, int, int, int, int]] = []
+    with os.scandir(versions_dir) as it:
+        for entry in it:
+            if entry.name.endswith(".py") and entry.is_file():
+                st = entry.stat()
+                entries.append(
+                    (entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino)
+                )
+    entries.sort()
+    return tuple(entries)
+
+
+def has_exact_stamp(db: sqlite3.Connection, head: str) -> bool:
+    return bool(
+        db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='alembic_version'").fetchone()
+        and [row[0] for row in db.execute('SELECT version_num FROM alembic_version LIMIT 2')] == [head]
+    )
+
+
+def matches_unpatched_startup_head(db: sqlite3.Connection, path: Path) -> bool:
+    """Fast-path physical post-cut head match without loading SQLAlchemy/Alembic.
+
+    Only applies when neither ``alembic`` nor ``storage.migrations`` has been
+    imported into this interpreter (so no test or caller could have patched the
+    migration graph or config helpers).
+    """
+    from core import device_channel_release
+    from storage.compatibility import read_compatibility_epoch
+    from storage.registry_binding import RegistryBinding
+
+    if not device_channel_release.SHIPS_V1 or 'alembic' in sys.modules or 'storage.migrations' in sys.modules:
+        return False
+    versions = Path(__file__).resolve().parent / 'alembic' / 'versions'
+    try:
+        head = installed_head(versions, versions_fingerprint(versions))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return False
+    if not head:
+        return False
+    RegistryBinding(path).check()
+    return has_exact_stamp(db, head) and read_compatibility_epoch(db) == HEAD_EPOCH
+
+
+def unpatched_sealing_epochs() -> tuple[int, int] | None:
+    """Return ``(parent_epoch, sealed_epoch)`` for the proven unpatched graph without Alembic."""
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1 or 'alembic' in sys.modules or 'storage.migrations' in sys.modules:
+        return None
+    versions = Path(__file__).resolve().parent / 'alembic' / 'versions'
+    try:
+        head = installed_head(versions, versions_fingerprint(versions))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+    if not head:
+        return None
+    return (3, HEAD_EPOCH)

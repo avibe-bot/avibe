@@ -126,6 +126,7 @@ def _keep(conn, sid, agent, text, turn, name, platform, app_room=None):
     from core.message_mirror import _session_row
     from storage import assistant_history, room_numbers
 
+    text = without_citation_markers(text)
     session = _session_row(conn, sid)
     author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
     # The page has the command among its steps, and shows no second copy of the words (``activity_message_filter``).

@@ -492,7 +492,8 @@ extension DirectIrohMemory {
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },
             fault: { DirectDialFaults.shared.record($0, from: $1) },
-            returned: { DirectMemoryReturns.shared.record($0) }
+            returned: { DirectMemoryReturns.shared.record($0) },
+            requestFault: { DirectRequestFaults.shared.record($0, with: $1) }
         )
     }
 }
@@ -874,6 +875,107 @@ final class DirectDialFaults: @unchecked Sendable {
         lock.withLock {
             for row in rows {
                 let pair = Pair(fault: row.fault, source: row.source)
+                carried[pair] = max(carried[pair] ?? 0, row.through)
+            }
+        }
+    }
+}
+
+// MARK: - Why a rendezvous request ended without an accepted answer
+
+/// One fixed word for a rendezvous request that ended without an accepted
+/// answer, and what stood at that moment: which wait follows depends on
+/// both. Counted here and carried by the next answered request
+/// (`request_faults`): words and counts only, no address, key or time.
+enum DirectRequestFault: String, CaseIterable, Sendable {
+    /// The page was not there to ask through: nothing was asked.
+    case pageNotReady = "page_not_ready"
+    /// The instance asked for a sign-in.
+    case refused401 = "refused_401"
+    case refused403 = "refused_403"
+    /// Any other answer that was not `200`.
+    case refused
+    /// A service worker controlled the page.
+    case controlled
+    /// The network, the page's deadline, a redirect, an answer too large.
+    case failed
+    /// The App's own bound passed.
+    case timedOut = "timed_out"
+    /// Broken off: the App left, or another request replaced it.
+    case cancelled
+    case stale
+    /// An answer came and was not accepted.
+    case rejected
+    case other
+}
+
+enum DirectRequestStanding: String, CaseIterable, Sendable {
+    case path
+    case dial
+    case nothing = "none"
+}
+
+final class DirectRequestFaults: @unchecked Sendable {
+    static let shared = DirectRequestFaults()
+    /// The most rows a request carries (the instance's bound).
+    static let limit = 8
+
+    struct Row: Equatable, Sendable {
+        let fault: DirectRequestFault
+        let standing: DirectRequestStanding
+        let count: Int
+        /// The pair's running total this row was taken at.
+        let through: Int
+
+        var json: String {
+            "{\"word\":\"\(fault.rawValue)\",\"with\":\"\(standing.rawValue)\",\"count\":\(count)}"
+        }
+    }
+
+    private struct Pair: Hashable {
+        let fault: DirectRequestFault
+        let standing: DirectRequestStanding
+    }
+
+    private let lock = NSLock()
+    private var totals: [Pair: Int] = [:]
+    private var carried: [Pair: Int] = [:]
+
+    func record(_ fault: DirectRequestFault, with standing: DirectRequestStanding) {
+        lock.withLock {
+            let pair = Pair(fault: fault, standing: standing)
+            totals[pair] = (totals[pair] ?? 0) &+ 1
+        }
+    }
+
+    /// The counts not yet carried, the largest first, at most `limit` rows.
+    var pending: [Row] {
+        lock.withLock {
+            var rows: [Row] = []
+            for standing in DirectRequestStanding.allCases {
+                for fault in DirectRequestFault.allCases {
+                    let pair = Pair(fault: fault, standing: standing)
+                    let total = totals[pair] ?? 0
+                    let left = total - (carried[pair] ?? 0)
+                    if left > 0 {
+                        rows.append(Row(fault: fault, standing: standing, count: min(left, Int(Int32.max)), through: total))
+                    }
+                }
+            }
+            return Array(
+                rows.enumerated()
+                    .sorted { $0.element.count != $1.element.count ? $0.element.count > $1.element.count : $0.offset < $1.offset }
+                    .prefix(Self.limit)
+                    .map(\.element)
+            )
+        }
+    }
+
+    /// A request that carried `rows` was answered.
+    func answered(_ rows: [Row]) {
+        lock.withLock {
+            for row in rows {
+                let pair = Pair(fault: row.fault, standing: row.standing)
                 carried[pair] = max(carried[pair] ?? 0, row.through)
             }
         }

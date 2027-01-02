@@ -1327,10 +1327,13 @@ def test_native_cli_and_direct_are_not_vibey_channels(tmp_path):
     }) is None
 
 
+@pytest.mark.parametrize("returns_what_it_found", [True, False])
 @pytest.mark.asyncio
-async def test_hop_resolution_states_each_enabled_hosted_tool(tmp_path):
+async def test_hop_resolution_states_each_enabled_hosted_tool(tmp_path, monkeypatch, returns_what_it_found):
     """MH-HOSTED-001: a tool the overlay offers is assumed native with no evidence (nothing is probed); the hop states
-    facts only, never an executor, and a tool the user turned off is absent."""
+    facts only, never an executor, and a tool the user turned off is absent. OpenAI returns no content: searched apart."""
+    if returns_what_it_found:
+        monkeypatch.setattr("core.handlers.model_hub.hosted_tools._forgets_its_search", lambda *_a, **_kw: False)
     primary = _source("src_primary01", "Primary", protocol="openai_responses", model_id="gpt-6-astra")
     primary.models.append(ModelHubModelConfig(id="gpt-image-2", provenance="discovered"))
     service = _vibey_service(tmp_path, [primary])
@@ -1358,8 +1361,10 @@ async def test_hop_resolution_states_each_enabled_hosted_tool(tmp_path):
                 "declaration": {"type": "web_search"},
                 "include": ["web_search_call.action.sources"],
                 "replay": "assumed",
-            },
+            } if returns_what_it_found else {"native": "unsupported", "replay": "unsupported"},
         }
+        if not returns_what_it_found:
+            return
         _assert_mandatory_fields("hop-resolution.schema.json", hop, HOSTED_TOOL_MANDATORY_FIELDS)
         image = {"source_id": "src_primary01", "model_id": "gpt-image-2", "description": "OpenAI images",
                  "params": ["images", "n", "size"], "size_forms": ["pixels"]}

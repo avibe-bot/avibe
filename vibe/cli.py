@@ -14343,7 +14343,7 @@ def _stop_expected_desktop_runtime(runtime_id: str) -> int:
     if result.outcome is runtime.DesktopRuntimeStopOutcome.NOT_OURS:
         _print_stop_json({"reason": result.refusal})
         return 3
-    runtime.desktop_service_lock_presence(while_absent=_stop_model_hub_engine)
+    runtime.desktop_service_lock_presence(while_absent=_stop_engine_and_avault_agent)
     if result.opencode_stopped:
         _report_opencode_stopped()
     # Unlike a full stop, an OpenCode server of this Runtime that survives
@@ -14451,9 +14451,29 @@ def _stop_model_hub_engine() -> None:
         logger.warning("Could not stop a Model Hub engine its service left running", exc_info=True)
 
 
+def _stop_avault_agent() -> None:
+    """End the resident avault agent, and with it the approved Protected windows it holds.
+
+    It outlives its service so that a restart or an update keeps them, neither of which comes here.
+    Called only while holding the free service lock; what is left ends with a later start.
+    """
+
+    try:
+        from vibe.avault_agent import AvaultAgentManager
+
+        AvaultAgentManager().end_with_the_home()
+    except Exception:
+        logger.warning("Could not end the resident avault agent", exc_info=True)
+
+
+def _stop_engine_and_avault_agent() -> None:
+    _stop_model_hub_engine()
+    _stop_avault_agent()
+
+
 def _stop_what_the_service_left() -> None:
     _stop_jobs()
-    _stop_model_hub_engine()
+    _stop_engine_and_avault_agent()
 
 
 def _desktop_managed_stop_refusal_message() -> str:
@@ -17000,6 +17020,8 @@ def _add_message_args(group, description: str) -> None:
 
 def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
+    # What people type at any program to see that it is there; `vibe version` is the command in the help.
+    parser.add_argument("--version", action="version", version=f"avibe-os {__version__}", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser

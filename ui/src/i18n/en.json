@@ -7381,6 +7381,9 @@
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
       "engineIsReplaced": "Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.",
       "engineHasNoRoom": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
+      "engineDoesNotStartMinutes": "Model Hub did not start. It is tried again in {{minutes}} min, and this message is answered by itself once it runs.",
+      "engineDoesNotStartHours": "Model Hub did not start. It is tried again within {{hours}} hours, and this message is answered by itself once it runs.",
+      "engineDoesNotStart": "Model Hub did not start. It is tried again soon, and this message is answered by itself once it runs.",
       "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
@@ -11505,7 +11508,8 @@
         "why": {
           "stranger": "It is not in your contacts, so you see this first.",
           "strangerFirst": "This address is not in Contacts, and no mail was ever exchanged with it.",
-          "automatic": "This answers an automatic mail.",
+          "automatic": "The two of you have answered each other 6 times by themselves. Go on?",
+          "oneAutomatic": "This answers an automatic mail.",
           "complained": "Somebody reported a letter from this Avibe. For 30 days you see each one first."
         },
         "lookalike": "It looks like {{name}} in Contacts ({{address}}), but this is another address.",

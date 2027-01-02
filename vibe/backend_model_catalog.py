@@ -749,11 +749,14 @@ class HostedToolSpec:
 
     ``price`` is None when no list price is known, which is never a price of
     zero. ``include`` lists the Responses ``include`` values the tool needs.
+    ``results_in_history`` is False where the provider never returns what a
+    search brought: only the answer that searched saw it, no later request.
     """
 
     declaration_json: str
     price: HostedToolPrice | None
     include: tuple[str, ...]
+    results_in_history: bool = True
 
     @property
     def declaration(self) -> dict[str, Any]:
@@ -1268,7 +1271,10 @@ def _overlay_model(raw: object) -> ProviderModelOverlay:
 
 
 def _overlay_hosted_tool(raw: object, what: str) -> HostedToolSpec:
-    spec = _overlay_object(raw, what, required=("declaration",), optional=("price", "include"))
+    spec = _overlay_object(raw, what, required=("declaration",), optional=("price", "include", "results_in_history"))
+    kept = spec.get("results_in_history", True)
+    if not isinstance(kept, bool):
+        raise ValueError(f"{what}.results_in_history must be a boolean")
     declaration = spec["declaration"]
     if not isinstance(declaration, dict):
         raise ValueError(f"{what}.declaration must be an object")
@@ -1277,6 +1283,7 @@ def _overlay_hosted_tool(raw: object, what: str) -> HostedToolSpec:
         declaration_json=json.dumps(declaration, ensure_ascii=False, allow_nan=False),
         price=_overlay_price(spec["price"], f"{what}.price") if "price" in spec else None,
         include=_overlay_tokens(spec.get("include", []), f"{what}.include"),
+        results_in_history=kept,
     )
 
 

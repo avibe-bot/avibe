@@ -87,8 +87,67 @@ def collect(args: list[str], cwd: Path = REPO_ROOT) -> list[dict]:
         return json.loads(out.read_text(encoding="utf-8"))
 
 
+class _TargetsOnlyPlugin:
+    """Skip unrelated sibling test files when pytest walks a package directory."""
+
+    def __init__(self, args: list[str]) -> None:
+        targets: set[Path] = set()
+        ancestors: set[Path] = set()
+        dirs: set[Path] = set()
+        for arg in args:
+            if arg.startswith("-"):
+                continue
+            candidate = Path(arg.partition("::")[0])
+            if not candidate.exists():
+                continue
+            abs_path = candidate.absolute()
+            resolved = abs_path.resolve()
+            if resolved.is_dir():
+                dirs.add(abs_path)
+                dirs.add(resolved)
+                ancestors.update(abs_path.parents)
+                ancestors.update(resolved.parents)
+            elif resolved.is_file():
+                targets.add(abs_path)
+                targets.add(resolved)
+                ancestors.update(abs_path.parents)
+                ancestors.update(resolved.parents)
+        self._active = bool(targets) and not dirs
+        self._targets = frozenset(targets)
+        self._ancestors = frozenset(ancestors)
+
+    def pytest_ignore_collect(self, collection_path: Path, config):
+        if not self._active:
+            return None
+        if collection_path in self._targets or collection_path in self._ancestors:
+            return None
+        if collection_path.name in ("__init__.py", "conftest.py") and collection_path.parent in self._ancestors:
+            return None
+        return True
+
+
 def _main() -> None:
     import pytest
 
     out, *args = sys.argv[1:]
-    sys.exit(int(pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", "-o", "addopts=", *args], plugins=[_Recorder(out)])))
+    sys.exit(
+        int(
+            pytest.main(
+                [
+                    "--collect-only",
+                    "-q",
+                    "--assert=plain",
+                    "-p",
+                    "no:cacheprovider",
+                    "-p",
+                    "no:randomly",
+                    "-p",
+                    "no:faulthandler",
+                    "-o",
+                    "addopts=",
+                    *args,
+                ],
+                plugins=[_Recorder(out), _TargetsOnlyPlugin(args)],
+            )
+        )
+    )

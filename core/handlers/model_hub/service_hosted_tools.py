@@ -46,6 +46,7 @@ from .hosted_executor import (
     parse_call,
     provider_charges,
     responses_result,
+    without_page_text,
 )
 from .hosted_images import (
     google_image_request,
@@ -235,7 +236,10 @@ class _ModelHubHostedToolsMixin:
         if engine_release is None:
             reader = getattr(self.adapter, "engine_release", None)
             engine_release = reader() if callable(reader) else self.engine_stamp
-        return HostedEvidence(self.capability_evidence, engine_release or _service().UNKNOWN_ENGINE_RELEASE, self.avibe_release)
+        return HostedEvidence(
+            self.capability_evidence, engine_release or _service().UNKNOWN_ENGINE_RELEASE, self.avibe_release,
+            frozenset(self._searches_itself),
+        )
 
     def hosted_tools_status(self) -> dict:
         """Models → Tools: each tool's settings, saved and effective, and what real use showed."""
@@ -965,6 +969,16 @@ class _ModelHubHostedToolsMixin:
         called = await self._hosted_upstream_call(
             source, model_id, request, stream=stream, deadline=deadline, feed=feed, admitted_now=admitted_now,
         )
+        outcome = called.outcome if called is not None else None
+        if (
+            outcome is not None and outcome.http_status in {400, 422} and not outcome.stream_started
+            and (plain := without_page_text(request)) is not None
+        ):
+            # Refused before an answer began. It may know the search and not the value only this request carries.
+            request, reader = plain, ResponsesStreamReader()
+            called = await self._hosted_upstream_call(
+                source, model_id, request, stream=stream, deadline=deadline, feed=feed, admitted_now=admitted_now,
+            )
         if called is None:
             return None
         source = called.source
@@ -995,10 +1009,20 @@ class _ModelHubHostedToolsMixin:
             and called.refused is None and not called.timed_out
         ):
             moves_on = await self._executor_moves_on(source, model_id, tool, request, outcome)
-        if slot.preferred and (result is None or result.record["status"] != "completed"):
-            # The turn's own Source Google Search is tried first; any failure or empty answer falls back to the
-            # user's saved search order instead of ending the call.
-            moves_on = True
+        if slot.preferred:
+            # The turn's own Source is tried first; any failure or empty answer falls back to the user's saved search
+            # order instead of ending the call.
+            if result is None or result.record["status"] != "completed":
+                moves_on = True
+            elif protocol == "openai_responses" and not any(found.get("snippet") for found in result.record["sources"]):
+                moves_on = True  # Addresses alone are what it forgets by itself.
+            if (
+                protocol == "openai_responses" and outcome is not None and not outcome.stream_started
+                and outcome.http_status in {400, 404, 405, 422}
+            ):
+                # It does not take this request at all: from the next turn on its model searches by itself, as before.
+                self._searches_itself.add(identity_digest(source))
+                logger.info("Model Hub leaves searching to the model itself: source=%s status=%s", source.id, outcome.http_status)
         return _ExecutorAttempt(
             source=source,
             model_id=model_id,

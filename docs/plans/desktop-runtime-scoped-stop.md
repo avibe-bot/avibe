@@ -281,6 +281,11 @@ the refusal.
 - Programs without a role that carry the id, such as agent CLIs, are listed in
   `left_running` and never signalled; they are children of a stopped role
   process.
+- The resident avault agent has no role either and outlives its service, so a
+  restart or a handover keeps the Protected windows the user approved. A stop
+  ends it, the scoped one and the full one, while holding the free service lock:
+  it takes the agent's socket away and the agent ends by itself, unsignalled.
+  An agent that is running a command for `vibe vault run` is left alone.
 - The tunnel connector serves the home, not one Runtime. After a successful
   scoped stop it is stopped through its own files, and only while the stop holds
   the free service lock and no UI of the home is running. A held lock leaves it

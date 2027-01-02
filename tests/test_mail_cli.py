@@ -578,8 +578,9 @@ def test_real_exchange_numbered_cli_reply_across_rename_key_change_and_reassigne
 
     homes = Homes(tmp_path, monkeypatch)
     homes.start()
-    for name in ("One", "Two"):
-        metadata.create_all(homes.use(name).engine)
+    if not getattr(homes, "_full_schema", False):
+        for name in ("One", "Two"):
+            metadata.create_all(homes.use(name).engine)
     parser = cli.build_parser()
 
     def invoke(home_name: str, session: str, argv: list[str], *, stdin: str = ""):

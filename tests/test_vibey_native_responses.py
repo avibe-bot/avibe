@@ -76,7 +76,7 @@ async def test_adapter_uses_only_committed_parent_across_real_turn_admissions(en
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["idle", "context_edit", "compaction", "compaction over http"])
+@pytest.mark.parametrize("boundary", ["idle", "idle, known here", "context_edit", "compaction", "compaction over http"])
 async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine, tmp_path, monkeypatch, boundary):
     from storage.agent_transcript import SQLiteTranscriptStore
     from core.handlers.model_hub.adapter import RawOutcomeKind
@@ -103,13 +103,16 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
             seed = (await _events(adapter, req))[-1]
             assert isinstance(seed, Done) and seed.message.content[0].text == "violet"
             await settle(engine, hub.controller.model_hub_runtime, "turn_seed")
-            if boundary == "idle":
+            if boundary.startswith("idle"):
                 loop = asyncio.get_running_loop()
                 clock = loop.time
                 monkeypatch.setattr(loop, "time", lambda: clock() + 61)
+            if boundary == "idle, known here":
+                from core.agent_core.ai import responses_native
+                responses_native._parents["ses_idle"].until -= 61
             second = await launch(hub, claim(engine, "ses_idle", "turn_after_idle"))
             accept(engine, "turn_after_idle")
-            if boundary != "idle":
+            if not boundary.startswith("idle"):
                 # The loop composes/stages context *after* resolving the hop. The old parent
                 # must not survive this real transcript event; the Turn still owns its full input.
                 await SQLiteTranscriptStore(engine).append_payload(
@@ -133,6 +136,12 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
                           thread_observation=observation, messages=messages)
             terminal = (await _events(adapter, req))[-1]
             assert isinstance(terminal, Done), terminal
+            if boundary == "idle, known here":
+                # Once, on a new connection that the next request builds on; not over HTTP first and there again.
+                assert [(a["mode"], a["reason"], a["outcome"]) for a in observation.attempts] == [("create", "parent_rested", "committed")]
+                assert not calls and len(hub.sockets) == 2 and len(hub.frames[-1]["input"]) == len(messages)
+                assert "previous_response_id" not in hub.frames[-1]
+                return
             first_mode = "create" if boundary.startswith("compaction") else "continue"
             assert [a["mode"] for a in observation.attempts] == [first_mode, "direct_full"]
             assert [a["input_items"] for a in observation.attempts] == [1, len(messages)]

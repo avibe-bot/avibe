@@ -217,7 +217,7 @@ class Host:
             return {row_id: f"typed {row_id}" for row_id in row_ids}
         return {row_id: self.typed[row_id] for row_id in row_ids if row_id in self.typed}
 
-    def skill_contents(self, session_id, names):
+    def skill_contents(self, session_id, names, *, cwd):
         self.rendered.append(list(names))
         return {name: (f"rev-{name}", self.skills[name]) for name in names if name in self.skills}
 

@@ -103,10 +103,29 @@ PREFORK_SAFE_MODULES = (
     "alembic",
     "fastapi",
     "httpx",
+    "httpcore",
+    "h11",
+    "urllib3",
+    "requests",
+    "jwt",
+    "cryptography",
+    "cryptography.x509",
+    "cryptography.hazmat.primitives.asymmetric.ed25519",
+    "cryptography.hazmat.primitives.asymmetric.x25519",
+    "cryptography.hazmat.primitives.ciphers.aead",
+    "uvicorn",
+    "starlette",
+    "starlette.testclient",
+    "dateutil.parser",
+    "dotenv",
+    "markdown_it",
+    "prometheus_client",
+    "ijson",
     "jsonschema",
     "yaml",
     "pytest_asyncio",
 )
+_PRECOMPILE_REPO_DIRS = ("config", "core", "storage", "vibe", "modules")
 
 
 @dataclass
@@ -491,6 +510,45 @@ def _preimport_safe_modules() -> bool:
     if hasattr(gc, "freeze"):
         gc.freeze()
     return True
+
+
+def _precompile_repo_bytecode(lanes: int) -> None:
+    """Compile repo .py files to .pyc once before forking so lanes avoid 4-way cold compiles."""
+    if sys.dont_write_bytecode or os.environ.get("CI_UNIT_TEST_NO_PRECOMPILE") == "1":
+        return
+    cwd = Path.cwd()
+    targets = [str(cwd / name) for name in _PRECOMPILE_REPO_DIRS if (cwd / name).is_dir()]
+    if not targets:
+        return
+    workers = max(1, min(lanes, 4))
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "compileall", "-q", "-j", str(workers), *targets],
+            cwd=cwd,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _make_single_file_collect_plugin(file_path: str):
+    """Prevent pytest Package.collect() from scanning all sibling test files for a single-file run."""
+    abs_target = Path(file_path).absolute()
+    res_target = abs_target.resolve()
+    targets = frozenset({abs_target, res_target})
+    ancestors = frozenset(abs_target.parents) | frozenset(res_target.parents)
+
+    class _SingleFileCollectPlugin:
+        def pytest_ignore_collect(self, collection_path: Path, config):
+            if collection_path in targets or collection_path in ancestors:
+                return None
+            if collection_path.name in ("__init__.py", "conftest.py") and collection_path.parent in ancestors:
+                return None
+            return True
+
+    return _SingleFileCollectPlugin()
 
 
 def _utc_timestamp(epoch_seconds: float | None = None) -> str:
@@ -1021,7 +1079,7 @@ def _run_child_test_file(
         split_batch=split_batch,
     ) as metrics:
         failure_logs = _make_failure_info_log_plugin()
-        plugins = [metrics, failure_logs]
+        plugins = [metrics, failure_logs, _make_single_file_collect_plugin(item.path)]
         if split_batch is not None:
             plugins.append(_make_subfile_slice_plugin(split_batch[0], split_batch[1]))
         exit_code = int(pytest.main(argv, plugins=plugins))
@@ -1089,6 +1147,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     planned = _expand_and_order_tasks(planned_files, lanes)
     effective_lanes = max(1, min(lanes, len(planned)))
     post_exit_drain = _post_exit_drain_seconds()
+    _precompile_repo_bytecode(effective_lanes)
     if not _preimport_safe_modules():
         return _run_subprocess_lanes(shard_index, shard_total, max(1, min(lanes, len(planned_files))))
     os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)

@@ -48,7 +48,7 @@ ANSWER = "检查完成，测试文件包含三个字。"
 
 
 @pytest.fixture
-async def device_home(tmp_path, monkeypatch):
+def device_home(tmp_path, monkeypatch):
     """Keep the whole child environment test-owned and Unix paths below 104 bytes."""
     with tempfile.TemporaryDirectory(prefix="dvse-", dir="/tmp") as directory:
         home = Path(directory).resolve()
@@ -72,8 +72,15 @@ async def device_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def device_codec(device_home, voice_codec):  # noqa: F811
-    return voice_codec
+def device_codec(request):
+    from tests.fixtures.voice_codec import system_opus
+
+    # Keep this wrapper synchronous so pytest-asyncio resolves the async
+    # device_home fixture outside a running event loop on hosts with libopus,
+    # while hosts without libopus skip immediately before initializing SQLite.
+    system_opus()
+    request.getfixturevalue("device_home")
+    return request.getfixturevalue("voice_codec")
 
 
 async def _until(predicate, description, *, timeout=8):

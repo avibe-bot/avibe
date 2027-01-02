@@ -347,12 +347,23 @@ async def test_pipeline_termination_cancels_model_and_synthesis_before_any_late_
                 if end == "abort":
                     await ws.send_json({"type": "abort"})
                 if end == "disconnect":
+                    # Client close and provider cancellation can precede the interrupted turn's final save.
+                    chat_closed = asyncio.Event()
+                    close = controller.device_chat.close
+
+                    async def observe_close(conversation_id):
+                        await close(conversation_id)
+                        chat_closed.set()
+
+                    monkeypatch.setattr(controller.device_chat, "close", observe_close)
                     await ws.close()
                 else:
                     closed = await ws.receive(timeout=5)
                     assert closed.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
                 await asyncio.wait_for(model_cancelled.wait(), 5)
                 await asyncio.wait_for(tts_cancelled.wait(), 5)
+                if end == "disconnect":
+                    await asyncio.wait_for(chat_closed.wait(), 5)
             finally:
                 await ws.close()
         assert controller.device_chat.active is None

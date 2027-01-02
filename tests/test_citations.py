@@ -45,6 +45,7 @@ from core.citations import (
     safe_url,
     source_label,
     unresolved_refs,
+    without_citation_markers,
 )
 from core.reply_enhancer import strip_silent_blocks
 from markdown_it import MarkdownIt
@@ -833,6 +834,11 @@ class TestCodeAndIncompleteMarkers:
         assert [c["ref_id"] for c in citations] == ["turn0view1"]
 
 
+# As the two wrote them inside `vibe send` after a search of their own (2027-01-02).
+CLAUDE = '<' 'cite index="2-1">'
+GROK = '<grok type="render_inline_citation" citation_id="6" />'
+
+
 class TestDetectionAndSpacing:
     @pytest.mark.parametrize(
         "text, expected",
@@ -847,6 +853,24 @@ class TestDetectionAndSpacing:
     )
     def test_has_citation_markers(self, text, expected):
         assert has_citation_markers(text) is expected
+
+    @pytest.mark.parametrize(
+        "text, read",
+        [
+            (f"Out since {CLAUDE}24 December</cite>.", "Out since 24 December."),
+            (f"{CLAUDE}One</cite>, {CLAUDE.replace('2-1', '8-1,9-3:4')}two\nlines</cite>", "One, two\nlines"),
+            (f"{CLAUDE}One</cite>".replace("cite", "antml:" "cite"), "One"),
+            (f"{CLAUDE}Use `cargo`</cite> now", "Use `cargo` now"),
+            (f"Out since 24 December.{GROK}\n\nMore", "Out since 24 December.\n\nMore"),
+            (f"One{marker('turn0view0')}, two{GROK}, {CLAUDE}three</cite>", "One, two, three"),
+            # What somebody meant stays: a mark shown as code, a work's title in HTML, another tag of that name.
+            (f"`{CLAUDE}x</cite>` and\n```\n{GROK}\n```", f"`{CLAUDE}x</cite>` and\n```\n{GROK}\n```"),
+            ("<cite>Hamlet</cite>", "<cite>Hamlet</cite>"),
+            ('<grok type="card" />', '<grok type="card" />'),
+        ],
+    )
+    def test_no_familys_marks_reach_a_reader_of_a_command(self, text, read):
+        assert without_citation_markers(text) == read
 
     @pytest.mark.parametrize(
         "raw, expected",

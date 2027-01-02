@@ -3,13 +3,38 @@ from __future__ import annotations
 import logging
 from logging.config import fileConfig
 import sqlite3
+import threading
+from weakref import WeakKeyDictionary
 
 from alembic import context
 from sqlalchemy import engine_from_config, event, pool
 from sqlalchemy.schema import CreateIndex
 
 from storage.compatibility import BRIDGE_REVISION
+from storage.db import _SHARED_SQLITE_COMPILED_CACHE
 from storage.models import metadata
+
+_SCRIPT_REVISION_SETS_LOCK = threading.Lock()
+_SCRIPT_REVISION_SETS: WeakKeyDictionary[object, tuple[frozenset[str], frozenset[str], frozenset[str]]] = (
+    WeakKeyDictionary()
+)
+
+
+def _script_revision_sets(script) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    with _SCRIPT_REVISION_SETS_LOCK:
+        cached = _SCRIPT_REVISION_SETS.get(script)
+        if cached is not None:
+            return cached
+    script_heads = frozenset(script.get_heads())
+    installed = frozenset(item.revision for item in script.walk_revisions())
+    modern = (
+        frozenset(item.revision for item in script.walk_revisions(base=BRIDGE_REVISION))
+        if BRIDGE_REVISION in installed else frozenset()
+    )
+    result = (script_heads, installed, modern)
+    with _SCRIPT_REVISION_SETS_LOCK:
+        _SCRIPT_REVISION_SETS[script] = result
+    return result
 
 config = context.config
 
@@ -65,6 +90,7 @@ def run_migrations_online() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        execution_options={"compiled_cache": _SHARED_SQLITE_COMPILED_CACHE},
         **({'creator': guard.connect_registry} if guard is not None else {}),
     )
     if binding is not None and guard is None:
@@ -109,14 +135,14 @@ def run_migrations_online() -> None:
             if config.get_main_option("version_locations") and getattr(context, "script", None) is not None
             else _script_directory(config)
         )
-        script_heads = set(script.get_heads())
-        installed = {item.revision for item in script.walk_revisions()}
-        modern = (
-            {item.revision for item in script.walk_revisions(base=BRIDGE_REVISION)}
-            if BRIDGE_REVISION in installed else set()
-        )
+        script_heads, _installed, modern = _script_revision_sets(script)
+        fk_cache_snapshot: tuple[tuple[str, str], ...] | None = None
+        fk_cache_referenced: frozenset[str] = frozenset()
+        run_file_epochs: dict[str, int] = {}
+        installed_boundary_cache: list[tuple[bool, object]] = []
 
         def transactional_steps(heads, migration_context):
+            nonlocal fk_cache_snapshot, fk_cache_referenced
             # SQLite's legacy driver does not BEGIN for DDL. Start the real
             # transaction before Alembic enters each new migration, then let
             # Alembic commit its work and version stamp together. Released
@@ -136,11 +162,21 @@ def run_migrations_online() -> None:
                     raw = connection.connection.driver_connection
                     if raw.in_transaction:
                         raise RuntimeError("new migration unexpectedly entered with an open SQLite transaction")
-                    referenced_tables = {
-                        fk[2].casefold()
-                        for (name,) in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-                        for fk in raw.execute('PRAGMA foreign_key_list("' + name.replace('"', '""') + '")')
-                    }
+                    fk_snapshot = tuple(
+                        raw.execute(
+                            "SELECT name, sql FROM main.sqlite_master "
+                            "WHERE type = 'table' AND instr(upper(coalesce(sql, '')), 'REFERENCES') > 0 "
+                            "ORDER BY name"
+                        ).fetchall()
+                    )
+                    if fk_snapshot != fk_cache_snapshot:
+                        fk_cache_referenced = frozenset(
+                            fk[2].casefold()
+                            for (name, _sql) in fk_snapshot
+                            for fk in raw.execute('PRAGMA main.foreign_key_list("' + name.replace('"', '""') + '")')
+                        )
+                        fk_cache_snapshot = fk_snapshot
+                    referenced_tables = fk_cache_referenced
                     connection.exec_driver_sql("BEGIN IMMEDIATE")
                     original = step.migration_fn
 
@@ -187,8 +223,8 @@ def run_migrations_online() -> None:
                 return
             from storage.compatibility import read_compatibility_epoch, require_supported_compatibility_epoch
             from storage.migrations import (
-                ServiceUpdatePending, _MissingApplicationSchema, _compatible_schema_problem,
-                alembic_config, declared_compatibility_epoch,
+                ServiceUpdatePending, _DEFAULT_DECLARED_COMPATIBILITY_EPOCH, _MissingApplicationSchema,
+                _compatible_schema_problem, alembic_config, declared_compatibility_epoch,
             )
 
             raw = connection.connection.driver_connection
@@ -196,16 +232,23 @@ def run_migrations_online() -> None:
             # Every modern revision is its own transaction. Validate its epoch
             # before each commit, not only the final head: a later failure/crash
             # must not expose a restrictive intermediate schema under an old epoch.
-            if epoch != declared_compatibility_epoch(script, heads):
+            expected_epoch = (
+                declared_compatibility_epoch(script, heads, _file_epoch_cache=run_file_epochs)
+                if declared_compatibility_epoch is _DEFAULT_DECLARED_COMPATIBILITY_EPOCH
+                else declared_compatibility_epoch(script, heads)
+            )
+            if epoch != expected_epoch:
                 raise RuntimeError("compatibility_epoch does not match the committed schema revision")
             # The release-graph guard drives historical version_locations with
             # today's env.py. A historical head must not require today's new
             # columns; only the actual installed head owns this schema check.
             if heads == script_heads or config.attributes.get('parent_ceiling'):
-                from storage.device_migration_target import device_boundary
+                if not installed_boundary_cache:
+                    from storage.device_migration_target import device_boundary
 
-                installed_graph = set(_script_directory(alembic_config()).get_heads()) == script_heads
-                boundary = device_boundary(script) if installed_graph else None
+                    installed_graph = frozenset(_script_directory(alembic_config()).get_heads()) == script_heads
+                    installed_boundary_cache.append((installed_graph, device_boundary(script) if installed_graph else None))
+                installed_graph, boundary = installed_boundary_cache[0]
                 at_parent_target = (config.attributes.get('parent_ceiling') and boundary is not None
                                     and heads == {boundary.down_revision})
                 if installed_graph and (heads == script_heads or at_parent_target):

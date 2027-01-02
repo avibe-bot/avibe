@@ -101,6 +101,7 @@ import {
     type RemoteAuthorizationState,
     shouldDeferRemoteAuthRedirect,
 } from './lib/remoteAuth';
+import { leadsItself } from './lib/signedOutHere';
 import { reportNativePageReloadReason } from './lib/native';
 import { EXPERIMENTS_CHANGED_EVENT } from './lib/experimentsChanged';
 import { invalidateInFlightGets } from './lib/inFlightGets';
@@ -202,7 +203,7 @@ const RemoteLoginGate = ({ target }: { target: string }) => {
     };
 
     useEffect(() => {
-        if (!requireUserAction) navigateToLogin(pathAfterSession(target));
+        if (!requireUserAction && !leadsItself()) navigateToLogin(pathAfterSession(target));
     }, [target, requireUserAction]);
 
     if (requireUserAction) {

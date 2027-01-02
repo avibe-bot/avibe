@@ -563,6 +563,8 @@ describe('TerminalView when the native shell closes connections on a lost path',
     const connections = await import('@/lib/pageConnections');
     connections.installPageFetchCounting();
     const native = await import('@/lib/native');
+    // The page ships without its word; this is what the word stands on.
+    native.directWriteHold.ships = true;
     const { TerminalView } = await import('./TerminalView');
 
     // Start the baseline read and settle it.

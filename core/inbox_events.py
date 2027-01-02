@@ -12,10 +12,12 @@ thread/loop and lands on each subscriber's loop via ``call_soon_threadsafe``.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    import asyncio
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,8 @@ class InboxEventBus:
         self._lock = threading.Lock()
 
     def subscribe(self) -> tuple[int, asyncio.Queue]:
+        import asyncio
+
         loop = asyncio.get_event_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=500)
         with self._lock:
@@ -140,6 +144,8 @@ class InboxEventBus:
         one. Runs on the subscriber's loop thread via ``call_soon_threadsafe``,
         same as the feed that reads the count, so the counter needs no lock.
         """
+
+        import asyncio
 
         try:
             subscription.queue.put_nowait((event_type, data))

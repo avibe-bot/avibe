@@ -1,4 +1,5 @@
-import asyncio
+from __future__ import annotations
+
 import calendar
 import errno
 import getpass
@@ -18,7 +19,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -27,15 +27,13 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Mapping, Callable, NamedTuple
+from typing import TYPE_CHECKING, Mapping, Callable, NamedTuple
 
 import psutil
 
 from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
-from config.v2_config import V2Config
 from core import device_channel_release
-from core.daemon_pool import DaemonPool
 from core.process_isolation import (
     PROCESS_HOME_ENV,
     PROCESS_IDENTITY_ENV,
@@ -44,10 +42,36 @@ from core.process_isolation import (
     processes_carrying_marker,
     stamp_process_home,
 )
-from vibe import switch_proof
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
-from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
+
+if TYPE_CHECKING:
+    from config.v2_config import V2Config
+    from core.daemon_pool import DaemonPool
+    from vibe import switch_proof
+    from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
+
+_LAZY_EXPORTS = {
+    "V2Config": ("config.v2_config", "V2Config"),
+    "DaemonPool": ("core.daemon_pool", "DaemonPool"),
+    "switch_proof": ("vibe.switch_proof", None),
+    "ACK_FD_ENV": ("vibe.service_prewarm", "ACK_FD_ENV"),
+    "GO_FD_ENV": ("vibe.service_prewarm", "GO_FD_ENV"),
+    "ServicePrewarm": ("vibe.service_prewarm", "ServicePrewarm"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    import importlib
+
+    module = importlib.import_module(module_name)
+    value = module if attr_name is None else getattr(module, attr_name)
+    globals()[name] = value
+    return value
 
 
 logger = logging.getLogger(__name__)
@@ -211,7 +235,15 @@ MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
-_lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
+_lease_probes = None
+
+
+def _get_lease_probes():
+    global _lease_probes
+    if _lease_probes is None:
+        pool_cls = sys.modules[__name__].DaemonPool
+        _lease_probes = pool_cls[bool](4, thread_name_prefix='lease-probe')
+    return _lease_probes
 _DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -260,14 +292,14 @@ class ServiceAlreadyRunningError(RuntimeError):
 
 
 def ensure_dirs():
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     paths.ensure_data_dirs()
 
 
 def ensure_config():
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     config_path = paths.get_config_path()
@@ -283,7 +315,7 @@ def ensure_config():
         if not config_path.exists():
             # The same first-run shape the CLI seeds, whichever process starts first.
             settings_service.default_config().save(config_path)
-    return V2Config.load(config_path)
+    return sys.modules[__name__].V2Config.load(config_path)
 
 
 def _service_start_failure_path() -> Path:
@@ -1145,10 +1177,12 @@ def current_process_owns_service_instance(*, cached: bool = False) -> bool:
 
 async def check_service_lease(live: Callable[[], bool]) -> bool:
     """Abandon only the admission read on stop, never an admitted operation."""
+    import asyncio
+
     handle = _SERVICE_INSTANCE_LOCK_HANDLE
     if handle is not None and _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
         return False  # An inherited pool has no live workers.
-    probe = asyncio.wrap_future(_lease_probes.submit(current_process_owns_service_instance))
+    probe = asyncio.wrap_future(_get_lease_probes().submit(current_process_owns_service_instance))
     try:
         while live() and handle is _SERVICE_INSTANCE_LOCK_HANDLE:
             if probe.done():
@@ -3546,9 +3580,10 @@ def _start_scoped_service_result(
 def service_environment(base: Mapping[str, str]) -> dict[str, str]:
     """Use the same daemon markers on both sides of a restart handoff."""
     env = {**base, "VIBE_DISABLE_STDOUT_LOGGING": "1", SHUTDOWN_INTENT_ENV: "1"}
-    env.pop(GO_FD_ENV, None)
-    env.pop(ACK_FD_ENV, None)
-    env.pop(switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
+    mod = sys.modules[__name__]
+    env.pop(mod.GO_FD_ENV, None)
+    env.pop(mod.ACK_FD_ENV, None)
+    env.pop(mod.switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
     return env
 
 
@@ -3874,6 +3909,9 @@ def _is_timeout_error(exc: BaseException) -> bool:
 
 
 def _ui_server_probe_status(host: str, port: int, timeout: float = 0.5) -> str:
+    # The device staging child uses only the synchronous service lock helpers.
+    import urllib.request
+
     for health_url in _ui_health_urls(host, port):
         try:
             with urllib.request.urlopen(health_url, timeout=timeout) as response:
@@ -3961,6 +3999,10 @@ def wait_for_desktop_startup_ready(
     same 30-minute hard cap as ``wait_for_service_ready``. Giving up mid-update
     would roll the start back and kill the update, so every retry would begin the
     copy again and stop at the same point. The phase never counts as readiness.
+
+    It never gives up on a silence of its own: when the deadline passed while
+    nobody was asked (a stalled disk, a computer that slept), it asks once more.
+    Giving up rolls the start back and ends a service that may be answering.
     """
 
     # Start the budget before lazy imports so module loading cannot silently
@@ -4005,22 +4047,24 @@ def wait_for_desktop_startup_ready(
     async def wait(previous_tick: float, was_migrating: bool):
         nonlocal deadline
         current_pid = service_pid
+        asked_at = None
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
             while True:
                 now = time.monotonic()
                 # Charge the elapsed interval to the phase observed at its start.
                 if was_migrating:
                     deadline = min(hard_deadline, deadline + (now - previous_tick))
-                if now >= deadline:
-                    return None
                 previous_tick = now
                 was_migrating = migrating()
                 owner_pid = resolve_service_owner_pid(include_starting=False)
                 if owner_pid is not None:
                     current_pid = owner_pid
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                now = time.monotonic()
+                last = now >= deadline
+                # Normally a tenth of a second and the look-ups above lie between two questions.
+                if last and asked_at is not None and now - asked_at < 1.0:
                     return None
+                remaining = DESKTOP_READY_PROBE_TIMEOUT_SECONDS if last else deadline - now
                 try:
                     # Bound the entire request including headers and streamed
                     # body, not a fresh socket timeout for each received byte.
@@ -4029,10 +4073,11 @@ def wait_for_desktop_startup_ready(
                     )
                 except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, OSError):
                     ready = False
-                if ready and time.monotonic() < deadline:
+                asked_at = time.monotonic()
+                if ready:
                     if owner_pid is not None or service_instance_started(current_pid):
                         return current_pid
-                if not pid_alive(current_pid) and owner_pid is None:
+                if last or not pid_alive(current_pid) and owner_pid is None:
                     return None
                 await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 

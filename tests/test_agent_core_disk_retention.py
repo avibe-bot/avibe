@@ -88,8 +88,11 @@ def _make_prompt_dir(
     return total
 
 
-def test_default_finished_job_retention_is_72_hours() -> None:
-    assert FINISHED_JOB_RETENTION_S == 72 * 3600
+def test_default_finished_job_retention_is_24_hours_with_2048_pass_batch() -> None:
+    import inspect
+
+    assert FINISHED_JOB_RETENTION_S == 24 * 3600
+    assert inspect.signature(prune_finished_jobs).parameters["max_entries_per_pass"].default == 2048
 
 
 def test_prune_finished_jobs_deletes_old_terminal_and_preserves_live_recent_and_unsettled(
@@ -627,7 +630,7 @@ def test_run_agent_core_disk_retention_pass_enforces_j5_and_protects_running_and
         sqlite_db.dispose_cached_sqlite_engines(db_path)
 
     assert len(probes) >= 2 and set(probes) == {(probes[0][0], False)}
-    assert not any("payload_blobs" in sql or "SAVEPOINT" in sql for sql in statements)
+    assert not any("SAVEPOINT" in sql or ("payload_blobs" in sql and "data" in sql.lower()) for sql in statements)
 
     assert has_more is False
     # J5: only settled & non-watch-owned job is deleted.
@@ -809,3 +812,276 @@ def test_run_agent_core_disk_retention_pass_fails_closed_on_mid_pass_query_error
         assert (jobs_dir / "job_settled01").is_dir()
     if failure_mode == "agent_sessions":
         assert (prompts_dir / "ses_idle_old").is_dir()
+
+
+def test_prune_finished_jobs_drains_sustained_backlog_without_starving_old_items(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Old settled jobs finish draining within one worklist rotation even under continuous arrivals."""
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+
+    now = 1_800_000_000.0
+    old_mtime = now - 25 * 3600
+    recent_mtime = now - 6 * 3600
+    unsettled_id = "job_unsettled00"
+    watched_id = "job_watched00"
+    live_id = "job_live00"
+    unknown_meta_id = "job_unknownmeta00"
+
+    aged_settled_ids = [f"job_old{i:03d}" for i in range(45)]
+    for jid in aged_settled_ids:
+        _make_job_dir(jobs_dir, jid, old_mtime, exited=True)
+    for i in range(15):
+        _make_job_dir(jobs_dir, f"job_recent{i:03d}", recent_mtime, exited=True)
+    _make_job_dir(jobs_dir, unsettled_id, old_mtime, exited=True)
+    _make_job_dir(jobs_dir, watched_id, old_mtime, exited=True)
+    _make_job_dir(jobs_dir, live_id, old_mtime, exited=False, pid=os.getpid())
+    # Corrupted meta.json (unknown state) must be preserved fail-closed.
+    _make_job_dir(jobs_dir, unknown_meta_id, old_mtime, exited=True)
+    (jobs_dir / unknown_meta_id / "meta.json").write_text("{not-json", encoding="utf-8")
+    os.utime(jobs_dir / unknown_meta_id / "meta.json", (old_mtime, old_mtime))
+
+    def settled(meta: dict) -> bool:
+        return meta.get("job_id") != unsettled_id
+
+    # Drain the first worklist in bounded pages while new arrivals keep entering the directory.
+    total_deleted = 0
+    passes = 0
+    arrivals = 0
+    while True:
+        passes += 1
+        # Simulate continuous new arrivals during the rotation (must never reset or starve the worklist).
+        for _ in range(3):
+            arrivals += 1
+            _make_job_dir(jobs_dir, f"job_arrival{arrivals:03d}", now - 60, exited=True)
+        stats = prune_finished_jobs(
+            jobs_dir,
+            settled=settled,
+            max_entries_per_pass=12,
+            unsettled_watches=lambda names: {watched_id}.intersection(names),
+            now=now,
+        )
+        total_deleted += stats.deleted
+        if not stats.has_more:
+            break
+        assert passes < 20, "worklist rotation failed to terminate"
+
+    # Every aged settled job was reclaimed in a single rotation; none starved behind new arrivals.
+    assert total_deleted == len(aged_settled_ids)
+    for jid in aged_settled_ids:
+        assert not (jobs_dir / jid).exists()
+    # Protected jobs and unknown-state entries remain intact.
+    for preserved in (unsettled_id, watched_id, live_id, unknown_meta_id):
+        assert (jobs_dir / preserved).is_dir()
+    for i in range(15):
+        assert (jobs_dir / f"job_recent{i:03d}").is_dir()
+
+    # Advance clock past 24h: arrivals from the previous rotation are now discovered and reclaimed cleanly.
+    later = now + 25 * 3600
+    second_deleted = 0
+    while True:
+        stats = prune_finished_jobs(
+            jobs_dir,
+            settled=settled,
+            max_entries_per_pass=20,
+            unsettled_watches=lambda names: {watched_id}.intersection(names),
+            now=later,
+        )
+        second_deleted += stats.deleted
+        if not stats.has_more:
+            break
+    assert second_deleted == 15 + arrivals
+    for preserved in (unsettled_id, watched_id, live_id, unknown_meta_id):
+        assert (jobs_dir / preserved).is_dir()
+
+
+def test_has_call_instance_result_fails_closed_on_missing_blob_and_missing_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Controller J5 settlement rejects missing blobs and unversioned inline rows without reading blob data."""
+    from storage.agent_transcript import has_call_instance_result
+    from storage.models import payload_blobs
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    db_path = state_dir / "vibe.sqlite"
+    engine = sqlite_db.create_sqlite_engine(db_path)
+    metadata.create_all(engine)
+    now_iso = "2027-01-01T00:00:00Z"
+
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.insert().values(
+                id="ses_j5",
+                scope_id=None,
+                agent_id=None,
+                agent_name="vibey",
+                agent_backend="vibey",
+                agent_variant="vibey",
+                session_anchor="anchor_ses_j5",
+                native_session_id="native_ses_j5",
+                status="active",
+                visibility="foreground",
+                pinned=0,
+                agent_status="idle",
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        # 1. Valid inline tool_result (version=1) -> True with zero payload_blobs queries.
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_inline_ok",
+                session_id="ses_j5",
+                platform="avibe",
+                context_seq=2,
+                event_type="tool_result",
+                visibility="context",
+                content_json=json.dumps(
+                    {
+                        "version": 1,
+                        "message": {
+                            "role": "tool_result",
+                            "tool_call_id": "call_inline_ok",
+                            "tool_name": "bash",
+                            "content": [],
+                            "is_error": False,
+                        },
+                        "details": {},
+                    }
+                ),
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        # 2. Inline tool_result missing version -> False (fail-closed).
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_missing_ver",
+                session_id="ses_j5",
+                platform="avibe",
+                context_seq=3,
+                event_type="tool_result",
+                visibility="context",
+                content_json=json.dumps(
+                    {
+                        "message": {
+                            "role": "tool_result",
+                            "tool_call_id": "call_missing_ver",
+                            "tool_name": "bash",
+                            "content": [],
+                            "is_error": False,
+                        },
+                        "details": {},
+                    }
+                ),
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        # 3. Compacted tool_result with existing blob -> True without reading payload_blobs.data.
+        ok_payload = {
+            "version": 1,
+            "message": {
+                "role": "tool_result",
+                "tool_call_id": "call_blob_ok",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "a" * 8192}],
+                "is_error": False,
+            },
+            "details": {},
+        }
+        compacted_ok = compact_tool_result(conn, json.dumps(ok_payload), created_at=now_iso)
+        assert compacted_ok is not None
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_blob_ok",
+                session_id="ses_j5",
+                platform="avibe",
+                context_seq=4,
+                event_type="tool_result",
+                visibility="context",
+                content_json=compacted_ok[0],
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        # 4. Compacted tool_result whose payload_blobs row is missing -> False (fail-closed).
+        missing_payload = {
+            "version": 1,
+            "message": {
+                "role": "tool_result",
+                "tool_call_id": "call_blob_missing",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "b" * 8192}],
+                "is_error": False,
+            },
+            "details": {},
+        }
+        compacted_missing = compact_tool_result(conn, json.dumps(missing_payload), created_at=now_iso)
+        assert compacted_missing is not None
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_blob_missing",
+                session_id="ses_j5",
+                platform="avibe",
+                context_seq=5,
+                event_type="tool_result",
+                visibility="context",
+                content_json=compacted_missing[0],
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        conn.execute(payload_blobs.delete().where(payload_blobs.c.sha256 == compacted_missing[1]))
+
+    statements: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def record(_conn, _cursor, sql, _params, *_):
+        statements.append(sql)
+
+    try:
+        with engine.connect() as conn:
+            assert has_call_instance_result(conn, "ses_j5", 1, "call_inline_ok") is True
+            assert not any("payload_blobs" in sql for sql in statements)
+            assert has_call_instance_result(conn, "ses_j5", 1, "call_missing_ver") is False
+            assert has_call_instance_result(conn, "ses_j5", 1, "call_blob_ok") is True
+            assert has_call_instance_result(conn, "ses_j5", 1, "call_blob_missing") is False
+            assert not any("SAVEPOINT" in sql or ("payload_blobs" in sql and "data" in sql.lower()) for sql in statements)
+    finally:
+        engine.dispose()
+
+    # End-to-end controller retention pass preserves jobs whose transcript result is missing a version or blob.
+    jobs_dir = state_dir / "agent_core" / "jobs"
+    old_mtime = time.time() - 26 * 3600
+    for jid, cid in (
+        ("job_okinline01", "call_inline_ok"),
+        ("job_okblob01", "call_blob_ok"),
+        ("job_nover01", "call_missing_ver"),
+        ("job_noblob01", "call_blob_missing"),
+    ):
+        _make_job_dir(
+            jobs_dir,
+            jid,
+            old_mtime,
+            extra_meta={"session_id": "ses_j5", "response_id": "resp_1", "response_seq": 1, "tool_call_id": cid},
+        )
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+    try:
+        assert _run_agent_core_disk_retention_pass() is False
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    assert not (jobs_dir / "job_okinline01").exists()
+    assert not (jobs_dir / "job_okblob01").exists()
+    assert (jobs_dir / "job_nover01").is_dir()
+    assert (jobs_dir / "job_noblob01").is_dir()

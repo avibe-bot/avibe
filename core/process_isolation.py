@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import hashlib
 import hmac
@@ -1388,6 +1387,8 @@ async def terminate_process_tree(
     terminate_timeout: float = DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS,
 ) -> None:
     """Terminate a managed subprocess without signaling the service group."""
+    import asyncio
+
     if getattr(process, "returncode", None) is not None:
         return
 
@@ -1413,6 +1414,8 @@ async def terminate_and_communicate(
     terminate_timeout: float = DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS,
 ) -> tuple[bytes, bytes]:
     """Terminate a process tree and drain stdout/stderr."""
+    import asyncio
+
     if getattr(process, "returncode", None) is None:
         signal_process_tree(process, signal.SIGTERM, logger, label)
     try:

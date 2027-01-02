@@ -766,45 +766,85 @@ def test_desktop_readiness_waits_out_a_database_update(monkeypatch, migrating_fo
         assert time.monotonic() - started >= migrating_for
 
 
+@pytest.mark.parametrize("answers_ready", [True, False])
 @pytest.mark.parametrize(
-    ("initially_migrating", "setup_seconds", "expected"),
-    [(True, 60, 1234), (False, 60, None), (True, runtime.SERVICE_MIGRATION_TIMEOUT_SECONDS + 1, None)],
+    ("initially_migrating", "setup_seconds", "budget_left"),
+    [(True, 60, True), (False, 60, False), (True, runtime.SERVICE_MIGRATION_TIMEOUT_SECONDS + 1, False)],
 )
-def test_desktop_readiness_accounts_for_client_setup(monkeypatch, initially_migrating, setup_seconds, expected):
-    """The update can finish while the HTTP client is opening, before its first poll."""
+def test_desktop_readiness_accounts_for_client_setup(
+    monkeypatch, initially_migrating, setup_seconds, budget_left, answers_ready
+):
+    """The update can finish while the HTTP client is opening, before its first poll.
+
+    Where opening it took the whole budget, one question is still asked: a
+    service that answers is not ended, one that is not ready gets no more time.
+    """
     import httpx
     import time
 
-    offset = 0
+    offset = [0]
     requests = []
 
     def ready(request):
         requests.append(request.url.path)
-        return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":true}'))
+        if answers_ready:
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":true}'))
+        offset[0] += 4  # so that a budget of 10 s ends by itself
+        return httpx.Response(503, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":false}'))
 
     class Client(httpx.AsyncClient):
         async def __aenter__(self):
-            nonlocal offset
-            offset = setup_seconds
+            offset[0] = setup_seconds
             return await super().__aenter__()
 
     # Advance only the startup wait's clock, not asyncio's request deadline.
-    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0]))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: Client(transport=httpx.MockTransport(ready), **kw))
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kw: 1234)
-    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: initially_migrating and offset == 0)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: initially_migrating and offset[0] == 0)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: True)
     result = runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=10)
-    assert result == expected
-    assert requests == (["/ready"] if expected is not None else [])
+    assert result == (1234 if answers_ready else None)
+    if answers_ready or not budget_left:
+        assert requests == ["/ready"]
+    else:
+        assert len(requests) == 3
+
+
+def test_desktop_readiness_asks_once_more_when_time_was_lost_after_a_question(monkeypatch):
+    """The disk stalled, or the computer slept, between two questions: the answer from before says nothing."""
+    import httpx
+    import time
+
+    offset = [0.0]
+    asked = []
+
+    def reply(request):
+        asked.append(request.url.path)
+        ready = b"true" if len(asked) > 1 else b"false"
+        return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":' + ready + b"}"))
+
+    def look_up(**_kwargs):
+        if len(asked) == 1:
+            offset[0] = 300.0  # far beyond the budget, in the middle of a look-up
+        return 1234
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0]))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(reply), **kw))
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", look_up)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: False)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: True)
+    assert runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=10) == 1234
+    assert asked == ["/ready", "/ready"]
 
 
 @pytest.mark.parametrize(
-    ("import_seconds", "budget_seconds", "expect_probes"),
-    [(1.2, 1.0, False), (0.6, 1.0, True)],
+    ("import_seconds", "budget_seconds", "most_probes"),
+    [(1.2, 1.0, 1), (0.6, 1.0, 2)],
 )
 def test_desktop_readiness_charges_import_time_against_budget(
-    monkeypatch, import_seconds, budget_seconds, expect_probes
+    monkeypatch, import_seconds, budget_seconds, most_probes
 ):
     """Lazy imports inside wait_for_desktop_startup_ready must not extend timeout."""
     import builtins
@@ -839,12 +879,9 @@ def test_desktop_readiness_charges_import_time_against_budget(
 
     result = runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=budget_seconds)
     assert result is None
-    if expect_probes:
-        # 0.6 s spent importing leaves only 0.4 s of the 1.0 s budget (2 probes at +0.25 s each),
-        # not a fresh 1.0 s (which would allow 4+ probes).
-        assert 1 <= len(observations) <= 2
-    else:
-        assert observations == []
+    # 0.6 s spent importing leaves only 0.4 s of the 1.0 s budget (2 probes at +0.25 s each),
+    # not a fresh 1.0 s (which would allow 4+ probes). Nothing left still allows one.
+    assert 1 <= len(observations) <= most_probes
 
 
 @pytest.mark.parametrize(

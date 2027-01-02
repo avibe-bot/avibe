@@ -74,6 +74,7 @@ def test_migration_tests_still_begin_without_seeded_state():
     assert not paths.get_sqlite_state_path().exists()
 
 
+@pytest.mark.no_sqlite_template
 def test_raw_schema_copies_match_fresh_migrations_and_preserve_isolation(
     tmp_path, sqlite_schema_db_factory, _sqlite_schema_template_factory,
 ):

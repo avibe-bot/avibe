@@ -1336,9 +1336,42 @@ process_table() {
     local key=""
     local value=""
     local ppid=""
+    local py_out=""
 
     # Linux also names each executable, which a relative argv[0] hides.
     if [ -r /proc/self/cmdline ]; then
+        if command -v python3 >/dev/null 2>&1 && py_out="$(python3 -I -c '
+import os, sys
+lines = []
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    base = "/proc/" + name
+    try:
+        with open(base + "/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\x00", b" ").rstrip(b"\n")
+    except OSError:
+        continue
+    ppid = b"0"
+    try:
+        with open(base + "/status", "rb") as f:
+            for line in f:
+                if line.startswith(b"PPid:\t"):
+                    ppid = line[6:].strip()
+                    break
+    except OSError:
+        pass
+    exe = b""
+    try:
+        exe = os.fsencode(os.readlink(base + "/exe"))
+    except OSError:
+        pass
+    lines.append(name.encode("ascii") + b" " + ppid + b" " + cmd + (b" (" + exe + b")" if exe else b"") + b"\n")
+sys.stdout.buffer.write(b"".join(lines))
+' 2>/dev/null)" && [ -n "$py_out" ]; then
+            printf '%s\n' "$py_out"
+            return 0
+        fi
         for dir in /proc/[0-9]*; do
             [ -r "$dir/cmdline" ] || continue
             ppid=0

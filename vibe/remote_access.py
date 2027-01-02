@@ -114,6 +114,7 @@ _AUTHORIZATION_REVISION_CACHE: _AuthorizationRevisionCache | None = None
 _AUTHORIZATION_REVISION_SYNC_LOCK = threading.Lock()
 _AUTHORIZATION_REVISION_POLL_LOCK = threading.Lock()
 _AUTHORIZATION_REVISION_POLL_STARTED = False
+_RESET_WAIT_NOTED: tuple[str, str] | None = None
 _AUTHORIZATION_REFRESH_LOCK = threading.Lock()
 _AUTHORIZATION_REFRESH_FAILURES: dict[tuple[str, str, str, str, int], float] = {}
 _AUTHORIZATION_REFRESH_RESULTS: dict[
@@ -2855,6 +2856,22 @@ def _desktop_replay_delay() -> int:
         return 15
 
 
+def _note_reset_wait(reason: str | None) -> None:
+    """Say once where an unbinding or reset stands still. Only the phase and a fixed code, never an exception's text."""
+    global _RESET_WAIT_NOTED
+    from vibe import binding_reset
+    noted = None
+    if reason is not None:
+        try:
+            noted = (binding_reset._read()['phase'], reason)
+        except Exception:
+            noted = ('unreadable', reason)
+    if noted is not None and noted != _RESET_WAIT_NOTED:
+        logger.log(logging.INFO if reason == 'waiting' else logging.WARNING,
+                   "Clearing this computer's binding has not finished: step=%s reason=%s", *noted)
+    _RESET_WAIT_NOTED = noted
+
+
 def _drive_pending_pairing() -> tuple[bool, int]:
     """One scheduled recovery step; a journal always preempts probing the old key.
 
@@ -2865,12 +2882,15 @@ def _drive_pending_pairing() -> tuple[bool, int]:
     from vibe.binding_admission import reset_in_progress
     if reset_in_progress():
         from vibe import binding_reset
+        from vibe.personal_claim_client import ClaimError
         try:
-            binding_reset.resume()
-        except Exception:
+            outcome = binding_reset.resume()
+        except Exception as exc:
             # Leave unreadable, stale or interrupted intents fenced. Do not log
             # journal contents or interpret a recovery error as a credential verdict.
+            _note_reset_wait(exc.code if isinstance(exc, ClaimError) else type(exc).__name__)
             return True, 60
+        _note_reset_wait('waiting' if outcome == {'state': 'unbinding'} else None)
         return True, 1
     record, error = _read_pending_pairing_record()
     if error:
@@ -8716,9 +8736,11 @@ def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
 
 def revoke_browser_session_with_cleanup(
     payload: Mapping[str, Any], *, logout: bool = False, account: bool = False, proof: tuple[str, str] | None = None,
-    proof_generation: str | None = None,
+    proof_generation: str | None = None, on_ended: Callable[[], None] = lambda: None,
 ) -> tuple[bool, bool]:
     """Durably sign one browser session out; report revocation and deferred cleanup separately.
+
+    ``on_ended``: this very call ended a live session; one that was out already is recorded the same and ends nothing.
 
     ``account``: avibe.bot is asked to end the sign-in of this browser there as well, with the computer's proof of
     ``proof_generation`` (``credential_scope``).
@@ -8751,7 +8773,7 @@ def revoke_browser_session_with_cleanup(
             proof=proof,
             binding=payload.get("_device_binding"),
             subject=payload.get("sub"),
-            on_revoked=lambda: publish_browser_session_revoked(session_id),
+            on_revoked=lambda: (publish_browser_session_revoked(session_id), on_ended()),
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)
@@ -8760,6 +8782,19 @@ def revoke_browser_session_with_cleanup(
         from vibe.account_signout_worker import notify_committed
         notify_committed()
     return True, bool(deferred)
+
+
+def account_sign_in_is_known(payload: Mapping[str, Any]) -> bool:
+    """Whether this Avibe itself can end the avibe.bot sign-in behind this session. In doubt yes: then nothing goes on from here."""
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_account_signout import is_known
+
+    try:
+        with get_cached_sqlite_engine().connect() as conn:
+            return is_known(conn, payload.get(_SESSION_BROWSER_ID_KEY))
+    except Exception:
+        logger.warning("could not look up the account sign-in of a session", exc_info=True)
+        return True
 
 
 def publish_browser_session_revoked(session_id: str) -> None:

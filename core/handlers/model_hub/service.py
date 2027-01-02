@@ -297,11 +297,15 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_BUSY_SECONDS,
+    ENGINE_DOES_NOT_START,
     ENGINE_HAS_NO_ROOM,
     ENGINE_IS_REPLACED,
     ENGINE_MISSING,
     ENGINE_MISSING_RETRY_SECONDS,
     ENGINE_SOON_SECONDS,
+    ENGINE_TRIES_APART_SECONDS,
+    ENGINE_WAIT_INSIDE_CLAUDE_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
@@ -1162,14 +1166,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._latest_source_attempt_generation: dict[str, int] = {}
         self._model_attempts: dict[tuple[str, str], tuple[int, tuple]] = {}
         self._source_fences: dict[str, int] = {}
+        # Refusals of older attempts are void: a newer one was answered, a pause was lifted, or the key is a new one.
+        self._model_fences: dict[tuple[str, str], int] = {}
         self._latest_manual_test: dict[str, int] = {}
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
         self._engine_preparation_failure_reason: str | None = None
         self._engine_preparation_failure_cause: str | None = None
+        self._searches_itself: set[str] = set()  # HostedEvidence.searches_itself
         self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._first_engine_task: asyncio.Task[None] | None = None
+        # An engine that was given up: who waits for it, and the one loop that tries it for them all.
+        self._engine_waiters = 0
+        self._engine_again_task: asyncio.Task[None] | None = None
+        self._engine_next_try: Any = None
+        self._engine_asked = False  # By a message that has just come.
+        self._engine_tried: float | None = None
+        self.only_waits_for_the_engine: Callable[[], bool] = lambda: True  # Of all the work in this Avibe.
         self._first_engine_has_no_room = False
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
@@ -1743,6 +1757,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if source is not None:
             self._source_attempt_identities[source_id] = source_identity(source)
             if model_id is not None:
+                before = self._model_attempts.get((source_id, model_id))
+                if before is not None and before[1] != source_identity(source):
+                    self._model_fences[source_id, model_id] = generation
                 self._model_attempts[source_id, model_id] = generation, source_identity(source)
         return generation
 
@@ -1772,6 +1789,22 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 return "stale_generation"
             identity = self._source_attempt_identities.get(source.id, source_identity(source))
         return None if identity == source_identity(source) else "source_changed"
+
+    def _refusal_counts(self, source: ModelHubSourceConfig, generation: int, model_id: str) -> bool:
+        """Whether an attempt may put its Source to rest although a newer one is out.
+
+        A newer attempt outranks it by its answer, not by being sent. Dropped, the older refusal leaves no rest, so its
+        chat asks again at once and is the newest itself: two chats whose refusals cross would go on like that.
+        """
+        attempt = self._model_attempts.get((source.id, model_id))
+        return (
+            source.supply_channel == "hub"  # Nobody here asks again for a program on its own sign-in.
+            and attempt is not None and attempt[1] == source_identity(source)
+            and generation >= self._source_fences.get(source.id, generation)
+            and generation >= self._model_fences.get((source.id, model_id), generation)
+            # Whoever tries it at the end of a rest, or asks for a person, is about to say how it stands.
+            and not self.recovery.on_trial(source.id, model_id)
+        )
 
     def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str | None], SourceRecoveryAnnotation]:
         """Read live health once; preview/guard drafts cannot mutate its owner."""
@@ -2160,6 +2193,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if first_engine is not None and not first_engine.done():
             self.recovery.notify()  # Drained like the resume: it ends after the attempt it is in.
             await asyncio.gather(await_owned_task(first_engine), return_exceptions=True)
+        again, self._engine_again_task = self._engine_again_task, None
+        if again is not None and not again.done():
+            self.recovery.notify()
+            await asyncio.gather(await_owned_task(again), return_exceptions=True)
         discovery, self._background_discovery_task = self._background_discovery_task, None
         viewed, self._viewed_discovery_task = self._viewed_discovery_task, None
         balance, self._balance_task = self._balance_task, None
@@ -8673,6 +8710,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         target = target_model_id or model_id
         observed_at = None
         self.balance.served(source_id)
+        if tested_source is None and generation is not None:
+            self._model_fences[source_id, target] = max(generation, self._model_fences.get((source_id, target), generation))
         if tested_source is None and generation is not None and not self.recovery.has_pending_state(source_id, target):
             # A probe may yield. Never let its latency qualify an observation
             # for a newer hold, and check live and persisted health after it.
@@ -8860,7 +8899,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 current = self._source(config, source.id)
             except ModelHubError:
                 return event_reason, False
-            if not self._settlement_current(current, generation, target):
+            if not self._settlement_current(current, generation, target) and not (
+                settlement_rule.status == "cooldown" and self._refusal_counts(current, generation, target)
+            ):
                 return event_reason, False
             if current.state.status in {"needs_action", "error"} or not source_settlement_allowed(
                 current.state_for(target).status, event_reason,
@@ -8881,6 +8922,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         retry_delays=decision.retry_delays,
                         provider_reset=quota_reset_evidence(decision, outcome),
                     )
+                    if recovery_request is not None and quota is not None and event_reason == "quota_exhausted":
+                        # With the time at which it is asked again, which may be later than the one it named.
+                        recovery_request.quota = self.recovery.waiting_quota(current, target) or quota
                 if not changed:
                     return event_reason, False
                 if not settlement_rule.may_write_health or not decision.write_health:
@@ -9069,8 +9113,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             quota_cut=quota_cut,
         )
 
-    @staticmethod
     def _attempt_quota_cut(
+        self,
         *,
         model_id: str,
         source_id: str,
@@ -9079,6 +9123,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         decision: ResolutionDecision,
         outcome: RawCallOutcome,
         resolution: ModelHubTurnResolution,
+        generation: int | None = None,
     ) -> QuotaCutEvidence | None:
         """A surfaced attempt's quota cut, unless its route owes the user an action once the cut hop cools.
 
@@ -9099,6 +9144,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return None
         return attempt_quota_cut(
             decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
+            reset_at=self.recovery.quota_until(source_id, source_model_id, decision, outcome, generation=generation),
         )
 
     @staticmethod
@@ -9355,7 +9401,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     resolution=resolution, model_id=resolved.requested_model_id,
                     source_id=resolved.source_id, source_model_id=resolved.model_id,
                     source_label=resolved.source_label,
-                    decision=decision, outcome=outcome,
+                    decision=decision, outcome=outcome, generation=resolved.settlement_generation,
                 )
                 if quota_cut is not None:
                     record_quota_cut(quota_cut)
@@ -10287,6 +10333,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 settlement_generation = generation
                 inventory_member = listed
                 if recovery_request is not None:
+                    recovery_request.sent = True
                     recovery_request.claim = source.id, target_model, generation
                     recovery_request.owed_hops.discard((source.id, target_model))
                     recovery_request.attempt_count += 1
@@ -10661,6 +10708,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         lambda: attempt_quota_cut(
                             decision, outcome, requested_model=model_id, source_id=source.id,
                             source_label=source.display_name,
+                            reset_at=self.recovery.quota_until(
+                                source.id, target_model, decision, outcome, generation=settlement_generation,
+                            ),
                         ),
                         context=f"backend={backend} source={source.id}",
                     )
@@ -10864,6 +10914,92 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if waiting.started is not None:
                 waiting.clear()
 
+    async def _next_engine_try(self) -> Any:
+        ask = getattr(self.adapter, "next_engine_try", None)
+        return await ask() if callable(ask) else None
+
+    async def _try_the_engine_again(self) -> None:
+        """While somebody waits for an engine that was given up: when its time has come, or a message has just come.
+
+        One whose start Avibe itself did not outlive is never brought forward by a message, or each of them would stop
+        everybody's work. Once it was cut off every time, it waits for a moment in which there is none.
+        """
+        while self._engine_waiters:
+            changed = self.recovery.changed
+            due = self._engine_next_try = await self._next_engine_try()
+            if due is None:
+                return  # It runs, perhaps by a person's Retry, or it was taken back.
+            if self._runtime_resume_stopped or not self.store.load().enabled:
+                raise ModelHubError("engine_down", status=503)
+            wait = 0.0 if self._engine_asked and not due.cut_off else due.at - self.now().timestamp()
+            if self._engine_tried is not None:
+                wait = max(wait, self._engine_tried + ENGINE_TRIES_APART_SECONDS - self.recovery.monotonic())
+            if wait <= 0 and due.when_quiet and not self.only_waits_for_the_engine():
+                wait = ENGINE_MISSING_RETRY_SECONDS
+            if wait > 0:
+                await self.recovery.wait(min(wait, ENGINE_MISSING_RETRY_SECONDS), changed)
+                continue
+            self._engine_tried = self.recovery.monotonic()
+            try:
+                await self.retry_locked_engine()
+                await self._prepare_engine_for_demand(wait_for_resume=False)
+                await self._engine_call(self.adapter.start())
+            except ModelHubError as exc:
+                logger.warning("Model Hub engine did not start when it was tried again: %s", exc.code)
+            self._engine_asked = False  # Who came meanwhile shares this try.
+
+    @property
+    def had_an_engine(self) -> bool:
+        return self._engine_was_ready
+
+    async def has_no_engine(self) -> bool:
+        """Whether a request would wait for one: it was given up, or a new machine has none yet."""
+        return await self._next_engine_try() is not None or (
+            not self._engine_was_ready and (await self.adapter.status()).installed_version is None
+        )
+
+    async def wait_for_an_engine(self, observer: Callable[[dict | None], None] | None) -> None:
+        """For a message that has not been handed to its program yet."""
+        while await self.has_no_engine():
+            if await self._next_engine_try() is not None:
+                await self._wait_for_an_engine_that_does_not_start(observer)
+                continue
+            try:
+                await self._wait_for_the_first_engine(observer)
+            except ModelHubError:
+                if await self._next_engine_try() is None:
+                    raise
+
+    async def _wait_for_an_engine_that_does_not_start(
+        self, observer: Callable[[dict | None], None] | None, *, until: float | None = None,
+    ) -> None:
+        """As on a new machine: the request stays, says why, and goes on by itself. A Stop ends its waiting at once."""
+        waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_DOES_NOT_START)
+        waiting.start()
+        self._engine_waiters += 1
+        self._engine_asked = True
+        said = None
+        try:
+            trying = self._engine_again_task
+            if trying is None or trying.done():
+                trying = self._engine_again_task = asyncio.create_task(
+                    self._try_the_engine_again(), name="model-hub-engine-again",
+                )
+                trying.add_done_callback(lambda task: task.cancelled() or task.exception())
+            else:
+                self.recovery.notify()
+            while not (await asyncio.wait({trying}, timeout=ENGINE_SOON_SECONDS))[0]:
+                if until is not None and self.recovery.monotonic() >= until:
+                    raise ModelHubError("engine_down", status=503)
+                if (due := self._engine_next_try) is not None and due != said:
+                    said = due
+                    waiting.publish("waiting", next_eligible_at=datetime.fromtimestamp(due.at, timezone.utc).isoformat())
+            await asyncio.shield(trying)
+        finally:
+            self._engine_waiters -= 1
+            if said is not None:
+                waiting.clear()
+
     def _request_quota_cut(
         self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
     ) -> QuotaCutEvidence | None:
@@ -10910,8 +11046,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return await self.resolve(**kwargs)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
+        started_again, busy_since = False, None
+        until = self.recovery.monotonic() + ENGINE_WAIT_INSIDE_CLAUDE_SECONDS if kwargs.get("backend") == "claude" else None
         try:
             while True:
+                pending.sent = False
                 try:
                     resolved = await self.resolve(**kwargs, recovery_request=pending)
                     pending.claim = None  # The handle's owner settles it.
@@ -10945,6 +11084,22 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         unavailable = await self._read_unavailable_native_sources(self.store.load(), kwargs["backend"])
                         if self.recovery.may_ask(asking):
                             raise self._question_lost(asking, pending, unavailable, **kwargs) from exc
+                    if exc.code == "engine_down" and not pending.sent:
+                        if await self._next_engine_try() is not None:
+                            await self._wait_for_an_engine_that_does_not_start(recovery_observer, until=until)
+                            pending.started = busy_since = None  # No provider was waited for meanwhile.
+                            continue
+                        if exc.data.get("reason") == ENGINE_INSTALL_ALREADY_RUNNING:
+                            # Busy is not down: another request starts it at this moment, or an update puts a new one in place.
+                            busy_since = self.recovery.monotonic() if busy_since is None else busy_since
+                            if self.recovery.monotonic() - busy_since < ENGINE_BUSY_SECONDS:
+                                await self.recovery.wait(1.0, self.recovery.changed)
+                                continue
+                            raise
+                        # It may have worked until now. The second failure decides, before he hears of one.
+                        if not started_again and not pending.expired:
+                            started_again = True
+                            continue
                     projection = exc.turn_outcome
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
@@ -10992,6 +11147,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         )
                         for hop in waitable
                         if hop.recovery != "in_flight" and hop.retry_at
+                        and not self.recovery.rests_briefly(hop.source_id, hop.model_id)
                     ]
                     selected = min(waits, key=lambda item: item[0]) if waits else None
                     delay = selected[0] if selected is not None else pending.remaining

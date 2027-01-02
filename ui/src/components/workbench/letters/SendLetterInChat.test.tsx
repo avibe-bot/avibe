@@ -102,6 +102,16 @@ describe('a letter that waits, in the chat', () => {
     expect(decided()).toEqual([{ id: 'L', answer: 'decline', digest: 'd1' }]);
   });
 
+  it.each([
+    ['automatic', '你们俩已经自动来回 6 次了，要不要接着回？'],
+    ['one_automatic', '这是给一封自动邮件的回信。'],
+  ])('says why an answer to a machine asks him, and only what is true (%s)', async (asksWhy, words) => {
+    state.letter = waits({ asksWhy, first: false });
+    show();
+    expect(await screen.findByText(words)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '发送' })).toBeTruthy();
+  });
+
   it('sends nothing when the words are not those any more, and shows the new ones', async () => {
     show();
     state.decide = async () => { state.letter = waits({ text: '别的话', digest: 'd2' }); return answer({ error: 'changed' }, 409); };

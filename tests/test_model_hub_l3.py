@@ -6265,7 +6265,7 @@ def test_opencode_overlay_projects_menu_identity_to_exact_hop_model(tmp_path: Pa
     assert provider["npm"] == "@ai-sdk/openai"
     assert provider["options"] == {
         "apiKey": "gateway-token",
-        "baseURL": "http://127.0.0.1:19000/v1",
+        "baseURL": "http://127.0.0.1:19000/v1", "headerTimeout": False,
     }
     assert provider["models"]["menu-model"]["id"] == "menu-model"
     assert provider["models"]["menu-model"]["variants"] == {
@@ -6600,7 +6600,7 @@ def test_opencode_empty_menu_writes_the_empty_overlay(tmp_path: Path) -> None:
                 "npm": "@ai-sdk/openai",
                 "options": {
                     "apiKey": "gateway-token",
-                    "baseURL": "http://127.0.0.1:19000/opencode/v1",
+                    "baseURL": "http://127.0.0.1:19000/opencode/v1", "headerTimeout": False,
                 },
             }
         },
@@ -10518,7 +10518,8 @@ def test_shared_source_cooldown_emits_only_on_state_transition(
         )
         return first_persisted, repeated_persisted
 
-    assert asyncio.run(cool_twice()) == (True, True)
+    # Refused while it rests, and for no longer: there is nothing new to save.
+    assert asyncio.run(cool_twice()) == (True, False)
 
     events = service.list_events(limit=20)
     assert len(events) == 1

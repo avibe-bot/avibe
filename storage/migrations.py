@@ -19,6 +19,7 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from alembic.config import Config
@@ -39,14 +40,18 @@ from storage.compatibility import (
     BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
+from storage.dev_state_guard import (  # noqa: F401 - the guard's public names stay importable here
+    ALLOW_DEV_STATE_MIGRATION_ENV,
+    UnsafeDefaultStateMigrationError,
+    guard_source_checkout_default_state_bootstrap,
+    guard_source_checkout_default_state_migration,
+)
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
-from storage.installed_head import HEAD_EPOCH, installed_head
+from storage.installed_head import HEAD_EPOCH, installed_head, versions_fingerprint
 from storage.interrupted_first_start import InterruptedFirstStartError, interrupted_first_start
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
-
-_SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
 @lru_cache(maxsize=1)
@@ -93,7 +98,6 @@ INITIAL_REVISION = "20260501_0001"
 # (e.g. `drop index if exists` before `create index`) rather than assume a virgin table.
 LATEST_SCHEMA_REVISION = "20260622_0023"
 REMOVE_LEGACY_DEFAULT_AGENT_REVISION = "20260530_0008"
-ALLOW_DEV_STATE_MIGRATION_ENV = "AVIBE_ALLOW_DEV_STATE_MIGRATION"
 INITIAL_TABLES = {
     "state_meta",
     "agents",
@@ -103,10 +107,6 @@ INITIAL_TABLES = {
     "agent_sessions",
     "runtime_records",
 }
-
-
-class UnsafeDefaultStateMigrationError(RuntimeError):
-    """Raised when source-checkout code would migrate the user's default state."""
 
 
 class DatabaseDiskFullError(RuntimeError):
@@ -175,6 +175,7 @@ class MigrationPreflight:
     skip_snapshot: bool = False
     recovered_hot_journal: bool = False
     clone_first_backup: bool = False
+    allow_backup_omission: bool = False
     backup_omitted: bool = False
     imports_complete: bool = False
     fresh_registry: bool = False
@@ -475,23 +476,10 @@ def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | No
     return cfg
 
 
-def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
-    entries: list[tuple[str, int, int, int, int, int]] = []
-    with os.scandir(versions_dir) as it:
-        for entry in it:
-            if entry.name.endswith(".py") and entry.is_file():
-                st = entry.stat()
-                entries.append(
-                    (entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino)
-                )
-    entries.sort()
-    return tuple(entries)
-
-
 @lru_cache(maxsize=8)
 def _installed_script_directory(
     location: str,
-    versions_fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
+    fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
 ) -> ScriptDirectory:
     # An installed binary's graph is immutable. Keying on each version file's
     # stat metadata keeps isolated source/test graphs honest on additions,
@@ -523,7 +511,7 @@ def _script_directory(cfg: Config) -> ScriptDirectory:
     ):
         versions_dir = Path(location) / "versions"
         if versions_dir.is_dir():
-            return _installed_script_directory(location, _versions_fingerprint(versions_dir))
+            return _installed_script_directory(location, versions_fingerprint(versions_dir))
     return sys.modules[__name__].ScriptDirectory.from_config(cfg)
 
 
@@ -543,7 +531,7 @@ def _startup_head() -> str | None:
         return None
     versions = alembic_dir() / 'versions'
     try:
-        return installed_head(versions, _versions_fingerprint(versions))
+        return installed_head(versions, versions_fingerprint(versions))
     except (OSError, SyntaxError, ValueError, RecursionError):
         return None
 
@@ -637,6 +625,23 @@ def _run_alembic_stamp(cfg: Config, revision: str) -> None:
         script.run_env()
 
 
+_SCRIPT_BRIDGE_ANCESTRY_LOCK = threading.Lock()
+_SCRIPT_BRIDGE_ANCESTRY: WeakKeyDictionary[ScriptDirectory, dict[frozenset[str], tuple]] = WeakKeyDictionary()
+
+
+def _bridge_ancestry(script: ScriptDirectory, revisions: set[str]) -> tuple:
+    key = frozenset(revisions)
+    with _SCRIPT_BRIDGE_ANCESTRY_LOCK:
+        per_script = _SCRIPT_BRIDGE_ANCESTRY.get(script)
+        if per_script is not None and key in per_script:
+            return per_script[key]
+    items = tuple(script.iterate_revisions(tuple(revisions), BRIDGE_REVISION, inclusive=True))
+    with _SCRIPT_BRIDGE_ANCESTRY_LOCK:
+        per_script = _SCRIPT_BRIDGE_ANCESTRY.setdefault(script, {})
+        per_script[key] = items
+    return items
+
+
 @lru_cache(maxsize=512)
 def _cached_file_migration_epoch(
     path: str, mtime_ns: int, ctime_ns: int, size: int, dev: int, ino: int
@@ -644,10 +649,18 @@ def _cached_file_migration_epoch(
     return sys.modules[__name__].declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
 
 
-def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -> int:
+def declared_compatibility_epoch(
+    script: ScriptDirectory,
+    revisions: set[str],
+    *,
+    _file_epoch_cache: dict[str, int] | None = None,
+) -> int:
     """Epoch at an exact bridge-or-later revision set, using the Alembic graph."""
     epochs = []
-    for item in script.iterate_revisions(tuple(revisions), BRIDGE_REVISION, inclusive=True):
+    for item in _bridge_ancestry(script, revisions):
+        if _file_epoch_cache is not None and item.revision in _file_epoch_cache:
+            epochs.append(_file_epoch_cache[item.revision])
+            continue
         path = Path(item.path)
         st = path.stat()
         try:
@@ -659,8 +672,14 @@ def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -
         # Module-level annotations/defaults and opaque breaking helpers can
         # mutate module attributes. The literal source is the contract that
         # commit validation must enforce, regardless of those Python effects.
-        epochs.append(epoch or 1)
+        resolved = epoch or 1
+        if _file_epoch_cache is not None:
+            _file_epoch_cache[item.revision] = resolved
+        epochs.append(resolved)
     return max(epochs)
+
+
+_DEFAULT_DECLARED_COMPATIBILITY_EPOCH = declared_compatibility_epoch
 
 
 def is_proven_additive_successor(
@@ -895,15 +914,22 @@ def _run_migrations_locked(
         _current_revisions, target_revisions = backup_revisions
         try:
             backup_path = create_sqlite_migration_backup(
-                target_db, to_revisions=target_revisions, clone_first=decision.clone_first_backup,
+                target_db,
+                to_revisions=target_revisions,
+                clone_first=decision.clone_first_backup,
+                fallback_migration_space=(decision.clone_first_backup and not decision.allow_backup_omission),
                 binding=_migration_binding(target_db, cfg),
             )
-        except BackupCopySpaceUnavailableError:
-            if not decision.clone_first_backup:
-                raise
+        except BackupCopySpaceUnavailableError as exc:
+            if not decision.allow_backup_omission:
+                # Clone preparation may have checkpointed WAL; never omit a required
+                # non-epoch-3 backup, and report nothing_changed=False honestly without
+                # asserting crash recovery ran.
+                raise InsufficientMigrationSpaceError(exc.plan, nothing_changed=False) from exc
             # Only capacity admission after an unsupported/busy clone attempt
-            # can omit the copy. Never reinterpret disk I/O or corruption errors.
-            # The receipt is written by 0089 inside its DDL/epoch transaction.
+            # on the proven epoch-3 boundary can omit the copy. Never reinterpret
+            # disk I/O or corruption errors. The receipt is written by 0089
+            # inside its DDL/epoch transaction.
             cfg.attributes["epoch3_backup_omitted"] = target_db.stat().st_size
             decision = replace(decision, backup_omitted=True)
         except InsufficientMigrationSpaceError as exc:
@@ -919,7 +945,7 @@ def _run_migrations_locked(
         _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
-    rollback_witness = _epoch3_transaction_state(target_db) if decision.clone_first_backup else None
+    rollback_witness = _epoch3_transaction_state(target_db) if decision.allow_backup_omission else None
     from storage.device_empty_move import DeviceDataAppeared, finish_empty
     binding = _migration_binding(target_db, cfg)
     if binding is not None:
@@ -1050,7 +1076,7 @@ def preflight_for_write(db_path: Path, *, cfg: Config | None = None, revision: s
             # coordinated reserve, despite unchanged available capacity.
             decision = replace(
                 preflight_database(db_path, cfg=cfg, revision=revision),
-                recovered_hot_journal=True, clone_first_backup=False,
+                recovered_hot_journal=True, clone_first_backup=False, allow_backup_omission=False,
             )
     require_upgrade_space(db_path, decision)
     return decision
@@ -1064,15 +1090,19 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     """
     if (
         decision.compatible_open or decision.backup_revisions is None
-        or decision.skip_snapshot or decision.clone_first_backup or decision.backup_omitted
+        or decision.skip_snapshot or decision.allow_backup_omission or decision.backup_omitted
     ):
         return None
     from storage.migration_space import plan_space
 
     current, target = decision.backup_revisions
-    plan = plan_space(db_path, migration=True, coordinated=(
+    coordinated = (
         not decision.recovered_hot_journal and current == {"20261112_0088"} and target == {"20261114_0089"}
-    )).require(recovered=decision.recovered_hot_journal)
+    )
+    clone_backed = decision.clone_first_backup and not decision.recovered_hot_journal
+    plan = plan_space(
+        db_path, migration=True, coordinated=coordinated, clone_backed=clone_backed,
+    ).require(recovered=decision.recovered_hot_journal)
     logger.info("SQLite upgrade space admission: %s", plan.to_dict())
     return plan
 
@@ -1217,6 +1247,7 @@ def preflight_database(
     current_revisions: set[str] = set()
     skip_snapshot = False
     clone_first_backup = False
+    allow_backup_omission = False
     backup_omitted = False
     imports_complete = False
     try:
@@ -1350,7 +1381,8 @@ def preflight_database(
                 # Importer repair is independent of 0089 and already runs
                 # without a new snapshot on the released 0088 startup path.
                 # Completion permits skipping that work, never controls S2.
-                clone_first_backup = _compatible_schema_problem(conn, script=script) is None
+                allow_backup_omission = _compatible_schema_problem(conn, script=script) is None
+                clone_first_backup = allow_backup_omission
                 imports_complete = completed_sqlite_imports(conn)
             if epoch == 3 and current_revisions == target_revisions == {"20261114_0089"}:
                 from storage.importer import completed_sqlite_imports
@@ -1389,11 +1421,27 @@ def preflight_database(
         (current_revisions, target_revisions)
         if tables - {"alembic_version"} and current_revisions != target_revisions else None
     )
+    unproven_epoch3_edge = (
+        not allow_backup_omission
+        and current_revisions == {"20261112_0088"}
+        and target_revisions == {"20261114_0089"}
+    )
+    if (
+        not clone_first_backup
+        and not unproven_epoch3_edge
+        and backup is not None
+        and not skip_snapshot
+        and not backup_omitted
+    ):
+        from storage.migration_space import supports_filesystem_clone
+
+        clone_first_backup = supports_filesystem_clone(db_path)
     return MigrationPreflight(
         effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
         compatibility_epoch=epoch, backup_revisions=backup, skip_snapshot=skip_snapshot,
         imports_complete=imports_complete, move_after_parent=move_after_parent, fresh_registry=fresh_registry,
-        clone_first_backup=clone_first_backup, backup_omitted=backup_omitted,
+        clone_first_backup=clone_first_backup, allow_backup_omission=allow_backup_omission,
+        backup_omitted=backup_omitted,
     )
 
 
@@ -1409,7 +1457,7 @@ def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirecto
             return True
         # Normal readiness uses the installed graph, not a URL for a second DB.
         location = alembic_dir()
-        script = _installed_script_directory(str(location), _versions_fingerprint(location / 'versions'))
+        script = _installed_script_directory(str(location), versions_fingerprint(location / 'versions'))
     boundary = device_boundary(script)
     return boundary is not None and epoch >= cut_epoch(boundary)
 
@@ -1541,56 +1589,6 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             if not _agent_runs_managed_indexes_ready(conn):
                 _ensure_agent_runs_managed_indexes(conn)
             conn.commit()
-
-
-def guard_source_checkout_default_state_migration(
-    db_path: Path | None = None, *, state_dir: Path | None = None
-) -> None:
-    if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
-        return
-    if not _running_from_source_checkout():
-        return
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
-    default_dirs = _default_user_state_dir_candidates()
-    # Resolve the DB and JSON/backup roots independently: vibe.sqlite itself may be a symlink.
-    if any(target_db == (root / "vibe.sqlite").resolve() for root in default_dirs):
-        target = f"DB at {target_db}"
-    elif state_dir is not None:
-        source = state_dir.expanduser().resolve()
-        if not any(source.is_relative_to(root.resolve()) for root in default_dirs):
-            return
-        target = f"directory at {source}"
-    else:
-        return
-
-    raise UnsafeDefaultStateMigrationError(
-        "Refusing to run SQLite migrations from an Avibe source checkout "
-        f"against the default user state {target}. "
-        f"Source root: {_SOURCE_ROOT}. "
-        "Set AVIBE_HOME to an isolated development directory before running "
-        "worktree/source CLI commands. If you intentionally need to migrate the "
-        f"default local state from source, set {ALLOW_DEV_STATE_MIGRATION_ENV}=1."
-    )
-
-
-def guard_source_checkout_default_state_bootstrap() -> None:
-    guard_source_checkout_default_state_migration()
-
-
-def _running_from_source_checkout() -> bool:
-    return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
-
-
-def _default_user_state_dir_candidates() -> tuple[Path, Path]:
-    home = Path.home().expanduser().resolve()
-    return home / paths.AVIBE_HOME_DIRNAME / "state", home / paths.LEGACY_HOME_DIRNAME / "state"
-
-
-def _env_flag_enabled(name: str) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return False
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None = None) -> None:

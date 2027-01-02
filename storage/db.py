@@ -12,8 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import url2pathname
 
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.util._collections import LRUCache
 
 from config import paths
 from storage import loop_writers
@@ -59,6 +61,63 @@ SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 #: explicitly execute ``PRAGMA synchronous = FULL`` (2). Non-WAL rollback-journal
 #: databases are never lowered from SQLite's ``FULL`` default.
 SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4096
+SQLITE_COMPILED_CACHE_CAPACITY = 1000
+
+
+class _SharedSQLiteCompiledCache(LRUCache):
+    """Thread-safe SQLAlchemy compiled-SQL cache shared across identical SQLite engines.
+
+    SQLAlchemy includes the per-engine dialect object at ``key[0]``, so each fresh
+    SQLite engine would otherwise recompile the same Core statements from scratch.
+    Normalizing unmodified ``SQLiteDialect_pysqlite`` instances to their immutable
+    compilation configuration allows safe reuse without sharing engine, pool, or
+    dialect event state.
+    """
+
+    @staticmethod
+    def _normalize_key(key):
+        if isinstance(key, tuple) and key and type(key[0]) is SQLiteDialect_pysqlite:
+            dialect = key[0]
+            if (
+                dialect._json_serializer is None
+                and dialect._json_deserializer is None
+            ):
+                token = (
+                    "sqlite+pysqlite",
+                    dialect.server_version_info,
+                    dialect.paramstyle,
+                    dialect.supports_statement_cache,
+                    dialect.label_length,
+                    dialect.max_identifier_length,
+                    dialect.native_datetime,
+                    dialect.default_schema_name,
+                )
+                return (token, *key[1:])
+        return key
+
+    def get(self, key, default=None):
+        return super().get(self._normalize_key(key), default)
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._normalize_key(key))
+
+    def __setitem__(self, key, value):
+        return super().__setitem__(self._normalize_key(key), value)
+
+    def __delitem__(self, key):
+        return super().__delitem__(self._normalize_key(key))
+
+    def __contains__(self, key):
+        return super().__contains__(self._normalize_key(key))
+
+    def pop(self, key, *args):
+        return super().pop(self._normalize_key(key), *args)
+
+    def setdefault(self, key, default=None):
+        return super().setdefault(self._normalize_key(key), default)
+
+
+_SHARED_SQLITE_COMPILED_CACHE = _SharedSQLiteCompiledCache(SQLITE_COMPILED_CACHE_CAPACITY)
 
 
 @contextmanager
@@ -200,6 +259,7 @@ def _create_sqlite_engine(
         pool_size=pool_size,
         max_overflow=SQLITE_MAX_OVERFLOW,
         connect_args={"factory": loop_writers.CensusConnection},
+        execution_options={"compiled_cache": _SHARED_SQLITE_COMPILED_CACHE},
     )
 
     if binding is not None:

@@ -620,8 +620,6 @@ class LoopbackTLSProxy:
         self._active_event_streams: dict[int, tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = {}
         self._total_event_streams_opened = 0
         self._total_event_streams_closed = 0
-        self._probe_dir = os.environ.get("AVIBE_SMOKE_NETWORK_PROBE")
-        self._probe_rows: list[dict[str, Any]] = []
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -685,11 +683,6 @@ class LoopbackTLSProxy:
     ) -> None:
         upstream_writer: asyncio.StreamWriter | None = None
         stream_id: int | None = None
-        probe = None
-        if self._probe_dir:
-            peer = client_writer.get_extra_info("peername")
-            probe = {"peer": peer[1] if peer else None, "tls_ms": time.time_ns() // 1_000_000}
-            self._probe_rows.append(probe)
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15)
             head_text = raw_head[:-4].decode("latin-1")
@@ -699,10 +692,6 @@ class LoopbackTLSProxy:
             request_line = lines[0]
             _method, target, _version = request_line.split(" ", 2)
             path = urllib.parse.urlsplit(target).path
-            if probe is not None:
-                from tests.e2e.drivers.main_flow_netlog import route
-
-                probe.update(route=route(path), request_ms=time.time_ns() // 1_000_000)
 
             is_upgrade = False
             is_chunked = False
@@ -799,31 +788,15 @@ class LoopbackTLSProxy:
                     await upstream_writer.drain()
                     remaining -= len(chunk)
 
-            # Observe the ordinary response without introducing another read or
-            # changing how bytes are relayed. Never put raw headers in a row.
-            head = bytearray()
             while True:
                 chunk = await upstream_reader.read(65536)
                 if not chunk:
-                    if probe is not None:
-                        probe["upstream_eof_ms"] = time.time_ns() // 1_000_000
                     break
                 client_writer.write(chunk)
-                if probe is not None and "status" not in probe and len(head) < 65536:
-                    head.extend(chunk[:65536 - len(head)])
-                    if b"\r\n\r\n" in head:
-                        from tests.e2e.drivers.main_flow_netlog import response_fields
-
-                        lines = head.partition(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
-                        probe.update(response_fields(lines), headers_ms=time.time_ns() // 1_000_000)
-                        head.clear()
                 await client_writer.drain()
-        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.CancelledError) as exc:
-            if probe is not None:
-                probe["exception"] = type(exc).__name__
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.CancelledError):
+            pass
         finally:
-            if probe is not None:
-                probe["close_called_ms"] = time.time_ns() // 1_000_000
             if stream_id is not None:
                 self._active_event_streams.pop(stream_id, None)
                 self._total_event_streams_closed += 1
@@ -882,10 +855,6 @@ class LoopbackTLSProxy:
         if self._thread is not None:
             self._thread.join(timeout=3)
             self._thread = None
-        if self._probe_dir:
-            with suppress(OSError):
-                dest = Path(self._probe_dir) / f"proxy-{os.getpid()}-{self.port}.json"
-                dest.write_text(json.dumps({"port": self.port, "rows": self._probe_rows}), encoding="utf-8")
 
 
 def output_tail(path: Path, *, literal_secrets: tuple[str, ...] = ()) -> str:

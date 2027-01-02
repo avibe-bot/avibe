@@ -2206,7 +2206,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 logger.debug(f"Failed to snapshot OpenCode messages before prompt: {err}")
 
             if baseline_messages is not None:
-                if requires_message_order_repair(baseline_messages):
+                # Caller-assigned IDs identify attempts, not their creation order.
+                if not writes_stable_v1_message_id(server) and requires_message_order_repair(baseline_messages):
                     if resume:
                         raise RuntimeError("OpenCode restart would need a fork")
                     session_id = await self._session_manager.repair_message_order(

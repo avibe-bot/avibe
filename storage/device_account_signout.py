@@ -108,6 +108,11 @@ def end_with(conn, sid, now, proof_generation):
         _job(conn, row, now, proof_generation)
 
 
+def is_known(conn, sid):
+    """Whether the avibe.bot sign-in this session was made with can be ended from here, or has ended: only the owner's is ever named."""
+    return conn.scalar(select(refs.c.sid).where(refs.c.sid == sid, or_(refs.c.reference.is_not(None), refs.c.status == 'accepted'))) is not None
+
+
 def receipt_group(viewer_subject, subject, login_role):
     """Whose device a receipt was, for this viewer: ``mine``, ``others`` or unknown (``None``).
 

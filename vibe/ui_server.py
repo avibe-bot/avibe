@@ -4627,6 +4627,42 @@ def _direct_ingress_host_is_current(host: str) -> bool:
     return _normalized_host(host) == _remote_access_public_host(config)
 
 
+def _declared_route_template(scope: Any) -> str:
+    """The template of the route that will answer ``scope``, as the code declares it.
+
+    ``/api/sessions/{session_id}/read``, never the address that was asked for:
+    a request that no route answers is ``none``. For the one line that says
+    which request was a direct link's first write.
+    """
+    for route in app.router.routes:
+        try:
+            matched, _ = route.matches(scope)
+        except Exception:
+            continue
+        if matched == Match.FULL:
+            template = getattr(route, "path", None)
+            return template if isinstance(template, str) and template else "other"
+    return "none"
+
+
+def _first_write_answer_noted(send: Any, named: str) -> Any:
+    """``send``, which also logs the status of the first response start it passes on."""
+    from vibe.direct_rendezvous import log_first_write_answer
+
+    began = time.monotonic_ns()
+    noted = False
+
+    async def passing(message: Any) -> None:
+        nonlocal noted
+        if not noted and isinstance(message, dict) and message.get("type") == "http.response.start":
+            noted = True
+            with suppress(Exception):
+                log_first_write_answer(named, message.get("status"), (time.monotonic_ns() - began) // 1_000_000)
+        await send(message)
+
+    return passing
+
+
 class _DirectIngressLiveHostMiddleware:
     """Answer a direct-ingress request only for the instance's current hostname.
 
@@ -4649,7 +4685,11 @@ class _DirectIngressLiveHostMiddleware:
 
                     ua = next((v for k, v in scope.get("headers") or () if k == b"user-agent"), b"")
                     client = direct_path_use.client_from_user_agent(ua.decode("latin-1")) or "web"
-                    rendezvous.note_write(scope[DIRECT_INGRESS_SCOPE_KEY]["peer"], client)
+                    named = rendezvous.note_write(
+                        scope[DIRECT_INGRESS_SCOPE_KEY]["peer"], client, lambda: _declared_route_template(scope))
+                    if named is not None:
+                        # A link's first write, once: its answer's status gets a line of its own.
+                        send = _first_write_answer_noted(send, named)
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
             if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":
@@ -12770,7 +12810,8 @@ def _cloud_token_response(result: dict[str, Any]):
 def remote_access_logout():
     from storage import device_proofs
     from vibe import remote_access
-    from vibe.account_session_revoke import credential_scope
+    from vibe.account_session_revoke import credential_scope, way_out
+    from vibe.system_secrets import request_credentials
 
     config = _load_remote_access_config()
     # Desktop can retire an obsolete path without the user signing out.
@@ -12795,6 +12836,8 @@ def remote_access_logout():
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
+    go = None
+    ended = []
     body = request.json if isinstance(request.json, dict) else {}
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
@@ -12802,10 +12845,14 @@ def remote_access_logout():
         # Asked for by the person in the page: who opens this browser next is not in with one press. An app
         # that only ends its own session here says nothing of the account.
         account = not keep and body.get("account") is True
+        # A sign-in at avibe.bot that this Avibe cannot name ends by way of the browser itself, where that can go there.
+        passes = account and body.get("goes_on") is True and not remote_access.account_sign_in_is_known(identity)
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
             identity, logout=not keep, account=account, proof=proof,
-            proof_generation=credential_scope(config)[1] if account else None,
+            proof_generation=credential_scope(config)[1] if account else None, on_ended=lambda: ended.append(True),
         )
+        if passes and ended and revocation_recorded and (credentials := request_credentials(config.remote_access.vibe_cloud)):
+            go = way_out(credentials, _effective_request_host())
     elif proof:
         device_proofs.forget_cookie(proof)
     if signed_in:
@@ -12827,7 +12874,7 @@ def remote_access_logout():
     # The cookie is cleared either way; a sign-out that could not be recorded
     # says so, because a copy of the cookie would still be accepted.
     if revocation_recorded:
-        response = jsonify({"ok": True, **({"health_cleanup_pending": True} if deferred else {})})
+        response = jsonify({"ok": True, **({"health_cleanup_pending": True} if deferred else {}), **({"go": go} if go else {})})
     else:
         response = jsonify({"ok": False, "error": "remote_logout_unavailable"})
         response.status_code = 503
@@ -14458,12 +14505,13 @@ def _session_runtime_projection(
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_MISSING
+        from core.handlers.model_hub.retry import ENGINE_DOES_NOT_START, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_MISSING
 
         # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
         # is still being fetched, or finds no room, is no provider's matter, and has words of its own on the page.
+        ours = {ENGINE_MISSING, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_DOES_NOT_START}
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED} else None}
+            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in ours else None}
             for wait in waits if isinstance(wait, dict)
         ]
     return projection
@@ -14539,8 +14587,8 @@ async def sessions_bootstrap(session_id: str):
     # existence and access before dispatching any controller work.
     try:
         session = await asyncio.to_thread(_bootstrap_session, session_id, authorization_context)
-    except LookupError as err:
-        return jsonify({"error": str(err)}), 404
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
 
     async def runtime():
         if (person := await _person_of(session_id)) is None:

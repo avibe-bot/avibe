@@ -57,6 +57,7 @@ import { messageAuthorAgent } from './sessionAgentName';
 import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
+import { EngineDoesNotStartSteps } from './EngineDoesNotStartSteps';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
 import { useSeenSign } from './useSeenSign';
@@ -2501,6 +2502,7 @@ export const Transcript = memo(function Transcript({
               onDepart={motion.depart}
             />
           ) : null}
+          {(showActivityCard || showThinking) && recovery.engineDoesNotStart && <EngineDoesNotStartSteps />}
           {footer}
         </div>
         </div>

@@ -288,13 +288,13 @@ def test_declared_compatibility_epoch_cache_invalidates_and_preserves_errors(
 
 
 def test_installed_head_proof_rejects_ambiguous_history(tmp_path: Path) -> None:
-    from storage.installed_head import installed_head
+    from storage.installed_head import installed_head, versions_fingerprint
 
     versions = tmp_path / 'versions'
     shutil.copytree(migrations.alembic_dir() / 'versions', versions)
 
     def prove():
-        return installed_head(versions, migrations._versions_fingerprint(versions))
+        return installed_head(versions, versions_fingerprint(versions))
 
     head = ScriptDirectory.from_config(migrations.alembic_config()).get_current_head()
     assert prove() == head, (

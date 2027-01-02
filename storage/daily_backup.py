@@ -108,8 +108,10 @@ def clone_live_database(source: Path, target: Path) -> None:
             try:
                 binding.check()
                 _clone_file(binding.path, staged)
-                if (written := Path(f"{binding.path}-wal")).exists():
-                    _clone_file(written, wal)
+                try:
+                    _clone_file(Path(f"{binding.path}-wal"), wal)
+                except FileNotFoundError:
+                    pass
             finally:
                 live.execute("ROLLBACK")
         with closing(sqlite3.connect(staged)) as copy:

@@ -2191,7 +2191,8 @@ scenarios:
     test: tests/scenarios/auth_setup/test_sign_out_scenario.py::test_signing_out_in_the_page_leads_nobody_back_in
     reason: >-
       A browser goes through the real login, callback and logout routes over the real store, with the reference in the
-      claims of the exchange, and the real worker sends what is queued. Only avibe.bot's answers are fixtures.
+      claims of the exchange, and the real worker sends what is queued. For a guest the real request asks for the way by
+      avibe.bot. Only avibe.bot's answers are fixtures.
     supporting_tests:
       - tests/test_known_devices.py
       - tests/test_device_account_signout.py

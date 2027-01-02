@@ -999,7 +999,16 @@ Consecutive failed HTTP attempts on the same Hub Source identity use:
 - network: 1, 2, 4, 8, 16, 30 seconds;
 - server error: 30, 60, 120 seconds;
 - rate limit: 60, 120, 240, 300 seconds;
-- quota exhaustion: 300 seconds.
+- quota exhaustion: 300 seconds where the provider does not say when it returns;
+  where it does, until then, and at least 120, 300, 600, 1200, 1800 seconds.
+
+The last row is the gate deputy's and Product's decision of 2027-01-02: the
+provider is taken at its word, with two minutes as the least. Only a refusal at
+the end of a rest moves to the next least wait: what was under way when the rest
+began does not, nor does a person's question during it. Chat and Models page show
+this time, not the provider's. A request does not sit out a quota rest under five
+minutes inside itself; its chat is held, and held chats go one after another. A
+`Retry-After` header alone says nothing about a quota and cannot shorten the 300.
 
 Each family stays at its final value. Positive jitter adds at most 20%, capped
 at that family's local maximum, and never makes a local delay shorter. A valid
@@ -1039,6 +1048,10 @@ waiting Sessions. A waiter whose walk admits no attempt of its own ends as
 settlement fencing reuse the existing attempt-start generation. Cancellation
 releases that owner only after transport cleanup; old generations and replaced
 endpoint/credential identities cannot clear or extend the new identity's state. A
+newer attempt outranks an older refusal by its answer, not by being sent: while
+it is only out, the older refusal begins the rest, or its chat would ask again at
+once and two chats whose refusals cross would never stop. Refusals heard while the
+Source rests are one step of the streak together with the one that began it. A
 valid recovery clears the streak and emits one `recover`; mere timer expiry emits
 none. Live reads expose optional `recovery: eligible | in_flight` on AgentChain
 hops. `in_flight` is not runnable; with no stronger blocker it is temporary
@@ -1494,7 +1507,7 @@ switch, remedy, or message branch absent from it.
 | `turn.streamed_refusal` | `failed_terminal` | a Source refused the request after output | no replay or Source change | name the refusing Source |
 | `turn.request_nonfallback` | `failed_terminal` | any non-fallback request-level failure, plus optional `upstream_detail`: the upstream error envelope's `message`, credential-redacted, whitespace-collapsed, and bounded to 400 characters by L1 | the attempted Source remains runnable and no switch occurred | without `upstream_detail`: `models.launch.request_incompatible`: this request is incompatible; switching Sources will not help. With it: `models.launch.request_incompatible_detail`, the same claim followed by the upstream text verbatim so the user can act on the real cause (for example a client-version floor) |
 | `turn.engine_down` | `failed_terminal` | local `engine_down` at any request phase, including after an upstream attempt or streamed output | no Source is blamed or mutated; no replay or next-hop walk occurs | `models.errors.engine_down`; after output began it also states that this turn's output may be incomplete |
-| `turn.engine_locked` | `failed_terminal` | local `engine_down` while the engine's journal says that it was given up | as `turn.engine_down`; only a person's Retry (in Models, or under the message) starts that engine again, so the answer is final (400 for Codex, 424 for the others) and no client asks again | `models.launch.engine_locked`, with Models as the next step |
+| `turn.engine_locked` | `failed_terminal` | local `engine_down` while the engine's journal says that it was given up, for a request that does not wait | as `turn.engine_down`; every other request waits (`engine_does_not_start`) while the engine is tried again ever more rarely, or a person's Retry starts it, so the answer here is final (400 for Codex, 424 for the others) and no client asks again | `models.launch.engine_locked`, with Models as the next step |
 | `turn.streamed_fallback` | `failed_terminal` | streamed fallback-class Source failure, plus `source_transition_persisted: boolean` recording whether its cooldown or `needs_action` transition was committed | replay is forbidden. When `source_transition_persisted=true`, render `models.launch.retry` only when live inspection of the same effective chain makes a different hop current for the next turn; otherwise no switch exists. When `false`, attempt history remains committed, no switch/current change is claimed, and the existing config-recovery warning owns remediation | persisted with a different current hop: “The next turn has switched Sources; retry.” Persisted with no runnable hop: use the same `waiting`/`interrupted` rendering selected for `exhausted`. Not persisted: `modelHub.errors.stream_interrupted`, with no route-change or new-remedy claim |
 | `turn.no_candidate.unconfigured` | `no_candidate` | configured chain is empty | no Source was attempted because no hop is configured; sending the same input again cannot succeed until a Route is configured, so it waits for an explicit retry instead of automatic startup retries | `models.launch.route_unconfigured`, naming the requested model and pointing to Models |
 | `turn.no_candidate.set_aside` | `no_candidate` | configured chain is empty because the route's only Sources were set aside on downgrade | no Source was attempted because this version cannot use the set-aside Source(s); sending the same input again cannot succeed until Avibe is updated or another model is chosen, so it waits for an explicit retry instead of automatic startup retries | `models.launch.route_set_aside`, naming the requested model and set-aside Source(s) and pointing to Models |

@@ -793,7 +793,7 @@ describe('ChatPage conversation snapshot', () => {
 
     await act(async () => live.reject(Object.assign(new Error('Session not found'), { status: 404 })));
 
-    await screen.findByText('Session not found');
+    await screen.findByText('chat.notFound');
     expect(screen.queryByText('cached answer')).toBeNull();
   });
 });
@@ -1427,7 +1427,7 @@ describe('ChatPage history this device saved', () => {
     mount();
     await screen.findByText('history 20');
     await act(async () => live.reject(Object.assign(new Error('Session not found'), { status: 404 })));
-    await screen.findByText('Session not found');
+    await screen.findByText('chat.notFound');
     expect(screen.queryByText('history 20')).toBeNull();
     expect(screen.queryByText('chat.offline.notice')).toBeNull();
   });

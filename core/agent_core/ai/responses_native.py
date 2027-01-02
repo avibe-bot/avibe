@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from core.agent_core.messages import AssistantMessage
-from core.handlers.model_hub.native_content import classify, pin_headers
+from core.handlers.model_hub.native_content import PARENT_KEPT_SECONDS, classify, pin_headers
 from core.handlers.model_hub.native_error import ReceivedUpstreamError
 
 from ._common import (
@@ -31,6 +31,7 @@ class Parent:
     route: tuple
     ref: dict
     history: HistoryWitness
+    until: float  # The gateway gives its connection up then.
 
 
 # Across short-lived per-run adapters. Claim atomically, compare-and-swap on terminal. No sockets or grants retained.
@@ -59,13 +60,14 @@ def ineligible(req, wire):
     prior = req.thread_observation and _parents.get(req.thread_observation.session_id) is _HTTP_NEXT
     # Inspect canonical history as well as the complete HTTP rendering, before slicing any suffix. The
     # transformer may already have rendered an opaque item portably; that is not native replay evidence.
-    used = any(isinstance(m, AssistantMessage) and (m.hosted_summary or m.hosted_call_unretained) for m in req.messages)
+    # What a finished search left behind is in the rendering, and judged there. One whose record was not kept is not.
+    lost = any(isinstance(m, AssistantMessage) and m.hosted_call_unretained for m in req.messages)
     return tuple(bit for bit, failed in (
         ('not_hub', not ep.via_hub), ('no_grant', not ep.native_responses_grant),
         ('scheme', url.scheme not in ('http', 'https')), ('non_loopback', url.hostname not in ('127.0.0.1', '::1')),
         ('url_userinfo', url.username is not None or url.password is not None), ('missing_source', not ep.source_id),
         ('missing_identity', not ep.source_identity), ('portable', ep.portable),
-        ('hosted_history', used), ('unreusable_parent', prior),
+        ('hosted_history', lost), ('unreusable_parent', prior),
     ) if failed) + content.refusals
 
 
@@ -201,9 +203,12 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
     owner, prev = claim(session)
     route = (ep.base_url, ep.model_id, ep.source_id, ep.source_identity, obs.carry_projection)
     try:
+        # Asked for a parent it has given up, the gateway costs the whole conversation over HTTP, and once more for the
+        # new connection after it.
+        rested = prev is not None and time.monotonic() >= prev.until
         offset = (
             await asyncio.to_thread(prev.history.append_offset, full)
-            if prev and prev.route == route and not obs.ordinary_retry
+            if prev and prev.route == route and not rested and not obs.ordinary_retry
             else None
         )
         parent = prev.ref if offset is not None else None
@@ -216,6 +221,8 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             if not prev
             else "route_changed"
             if prev.route != route
+            else "parent_rested"
+            if rested
             else "history_changed"
         )
         window = RecoveryWindow()
@@ -286,7 +293,7 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                             elif e.message.stop_reason in ("stop", "tool_use"):
                                 witness = await asyncio.to_thread(HistoryWitness.record, full, render_reply(e.message))
                                 if witness and _parents.get(session) is owner and not cancel.cancelled:
-                                    _parents[session] = Parent(route, receipt, witness)
+                                    _parents[session] = Parent(route, receipt, witness, time.monotonic() + PARENT_KEPT_SECONDS)
                             yield e
                             return
                         if isinstance(e, ProviderError):

@@ -41,6 +41,7 @@ DEFAULT_AGENT_SOCKET_TIMEOUT = 20.0
 DEFAULT_AGENT_START_TIMEOUT = 5.0
 DEFAULT_AGENT_IDLE_TIMEOUT_SECS = 3600
 DEFAULT_AGENT_DRAIN_GRACE_SECS = 5.0
+AGENT_END_WAIT_SECS = 2.0
 RESET_DEFERRED = object()
 
 
@@ -296,8 +297,11 @@ class AvaultAgentManager:
         return self.socket_path.with_name(f"{self.socket_path.name}.lock")
 
     @contextmanager
-    def lifecycle_lock(self, *, create_parent: bool = True) -> Iterator[None]:
-        """Serialize resident-agent lifecycle transitions across threads and processes."""
+    def lifecycle_lock(self, *, create_parent: bool = True, wait: bool = True) -> Iterator[None]:
+        """Serialize resident-agent lifecycle transitions across threads and processes.
+
+        With ``wait=False``, a lock another process holds raises ``BlockingIOError``.
+        """
         with self._lock:
             if fcntl is None:
                 yield
@@ -319,7 +323,7 @@ class AvaultAgentManager:
                 return
             fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self._file_lock_fd = fd
                 self._file_lock_depth = 1
                 try:
@@ -510,6 +514,30 @@ class AvaultAgentManager:
         reaped += _reap_matching_agent_processes(self.socket_path, keep_pids=keep_pids)
         return reaped
 
+    def end_with_the_home(self) -> bool:
+        """End the resident agent of a home that was stopped for good; True once it is gone.
+
+        It loses its socket and ends by itself, which finishes a secret file it is writing and wipes the
+        keys it holds. Signalling nothing, it acts only on the verified agent that owns this socket. An
+        agent running a command (``vibe vault run`` in a terminal) keeps it: ending would cancel the command.
+        """
+        try:
+            with self.lifecycle_lock(create_parent=False, wait=False):
+                owner, _ = _probe_socket_owner_pid(self.socket_path)
+                if owner is None:
+                    return False
+                born = dict(_matching_agent_processes(self.socket_path)).get(owner)
+                if born is None or _agent_runs_a_command(owner) or not self.quarantine_for_drain():
+                    return False
+        except BlockingIOError:
+            return False  # Somebody is starting or using it at this moment.
+        deadline = time.monotonic() + AGENT_END_WAIT_SECS
+        while _still_runs(owner, born):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
     def _has_existing_agent_locked(self) -> bool:
         if self._process is not None and self._process.poll() is None:
             return True
@@ -666,7 +694,7 @@ class AvaultAgentManager:
     def serves_current_binary(self, *, fingerprint: str | None = None) -> bool:
         """Whether the resident agent was started here from the binary resolved now.
 
-        A resident agent outlives the service and keeps running the executable it
+        A resident agent outlives a restart of the service and keeps running the executable it
         was started from, so a binary replaced on disk (or an agent this code did
         not start) says nothing about the code behind the socket.
         """
@@ -1494,6 +1522,28 @@ def _terminate_verified_agent_pid(
                     pass
             return True
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+
+
+def _agent_runs_a_command(pid: int) -> bool:
+    """Whether the agent has a child, which is a command it delivers secrets to; unreadable counts as yes."""
+    import psutil
+
+    try:
+        return bool(psutil.Process(pid).children())
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, OSError):
+        return True
+
+
+def _still_runs(pid: int, born: float) -> bool:
+    import psutil
+
+    try:
+        proc = psutil.Process(pid)
+        return abs(proc.create_time() - born) < 1e-3 and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
         return False
 
 

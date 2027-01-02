@@ -727,12 +727,13 @@ def test_send_number_is_local_and_only_an_exact_original_sender_can_be_answered(
     assert _operation(homes, "One", ALICE, send, address="alice@one", message="hello")["own"]
     assert _operation(homes, "One", ALICE, send, address="lost@one", message="hello")["bot"] is None
     assert _operation(homes, "One", ALICE, send, address="bob@two", message=" ")["code"] == "no_text"
-    sent = _operation(homes, "One", ALICE, send, address="bob@two", message="first")
+    mark = '<grok type="render_inline_citation" citation_id="6" />'  # Of its model's own search: no reader has a use for it.
+    sent = _operation(homes, "One", ALICE, send, address="bob@two", message=f"first{mark}")
     assert sent["outcome"] == "accepted" and sent["number"] == 1
     homes.tick("One")
     homes.tick("Two")
     incoming, = homes.received()
-    assert not incoming.subject
+    assert incoming.body == "first" and not incoming.subject
     for sid, address in ((CAROL, "alice@one/1"), ("ses_bob", "other@one/1"), ("ses_bob", "alice@one/2")):
         assert _operation(homes, "Two", sid, send, address=address, message="bad")["code"] == "wrong_answer"
     assert _operation(homes, "Two", "ses_bob", send, address="alice@one/1", message="no")["code"] == "unread_answer"

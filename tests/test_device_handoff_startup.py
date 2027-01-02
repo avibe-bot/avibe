@@ -649,7 +649,9 @@ def test_unpublished_ui_never_turns_timeout_into_permission(tmp_path, monkeypatc
             assert birth
             previous = handoff.processes.Generation(child.pid, birth, role)
             restarts = []
-            monkeypatch.setattr(handoff, '_BUDGET', 0.4)
+            # _bounded_prepare reserves 0.1s and _drained halves the remaining budget,
+            # so 0.65s keeps the drain floor comfortably above 0.2s even for a fast child.
+            monkeypatch.setattr(handoff, '_BUDGET', 0.65)
             monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {previous})
             monkeypatch.setattr(handoff.processes, 'has_listener', lambda _: serving)
             monkeypatch.setattr(supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))

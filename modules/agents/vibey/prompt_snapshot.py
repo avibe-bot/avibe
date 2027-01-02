@@ -396,7 +396,7 @@ def frozen_hosted(endpoint: ModelEndpoint, saved: Mapping[str, Any]) -> dict[str
             if live is not None:
                 routes[name] = live
             continue
-        if live is not None and (live.refused or live.route_switch):
+        if live is not None and (live.refused or live.route_switch or live.searches_itself):
             routes[name] = live
         else:
             routes[name] = HostedToolRoute(

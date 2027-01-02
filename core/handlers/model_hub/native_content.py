@@ -6,10 +6,14 @@ from dataclasses import dataclass
 
 from .hosted_admission import PIN_SOURCE_HEADER
 
+#: How long a connection that answered is kept between two requests. Who asks later opens a new one.
+PARENT_KEPT_SECONDS = 60.0
+
 
 @dataclass(frozen=True)
 class NativeContent:
     search: bool
+    searched: bool  # A finished search stands in the conversation.
     refusals: tuple[str, ...]
 
 
@@ -39,17 +43,22 @@ def classify(body, pins, source):
         reasons.append('missing_source_pin')
     if any(k == PIN_SOURCE_HEADER and (not search or not source or v != source) for k, v in pins):
         reasons.append('source_pin_mismatch')
-    # The adapter renders only these local conversation item forms. Never pass unknown opaque items, even
-    # beside a safe declaration or when the declaration was removed. Raw text inputs have no hosted item.
+    # The adapter renders only these local conversation item forms, and a finished search beside its own declaration,
+    # as over HTTP. Never pass unknown opaque items, even beside a safe declaration or when the declaration was
+    # removed. Raw text inputs have no hosted item.
+    def finished_search(item):
+        return search and _wire_kind(item) == 'web_search_call' and item.get('status') == 'completed'
+
     items = body.get('input')
+    searched = isinstance(items, list) and any(map(finished_search, items))
     if not isinstance(items, list) or any(not (isinstance(i, str) or isinstance(i, dict) and (
-        _wire_kind(i) in ('reasoning', 'function_call', 'function_call_output') or
+        finished_search(i) or _wire_kind(i) in ('reasoning', 'function_call', 'function_call_output') or
         _wire_kind(i) in (None, 'message') and i.get('role') in ('user', 'assistant', 'developer', 'system')
     )) for i in items):
         reasons.append('unproven_input')
     if 'service_tier' in body:
         reasons.append('tier_override')
-    return NativeContent(search, tuple(reasons))
+    return NativeContent(search, searched, tuple(reasons))
 
 
 def replayable_search_event(event):

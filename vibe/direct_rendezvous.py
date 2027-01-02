@@ -439,27 +439,33 @@ _DIAL_FAULT_WORDS = (
 _DIAL_FAULT_SOURCES = ("memory", "answer")
 
 
-def log_dial_faults(entries: Any) -> None:
-    """Log the App's count of dials that ended without a link, by word and source.
+def _log_fault_counts(entries: Any, key: str, words: tuple[str, ...], values: tuple[str, ...], line: str) -> None:
+    """Log one batch of the App's fault counts, or nothing.
 
-    ``dial_faults`` is 1 to 8 rows of exactly ``word``, ``from`` and
-    ``count``; a word and source pair may appear once. No address, key or
-    time. A malformed batch is ignored in full and changes nothing else.
+    A batch is 1 to 8 rows of exactly ``word``, ``key`` and ``count``; a pair
+    of word and ``key`` value may appear once. No address, key or time. A
+    malformed batch is ignored in full and changes nothing else.
     """
     if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
         return
     seen: set[tuple[str, str]] = set()
     for row in entries:
-        if not isinstance(row, dict) or row.keys() != {"word", "from", "count"}:
+        if not isinstance(row, dict) or row.keys() != {"word", key, "count"}:
             return
-        word, source, count = row["word"], row["from"], row["count"]
-        if (not isinstance(word, str) or word not in _DIAL_FAULT_WORDS
-                or not isinstance(source, str) or source not in _DIAL_FAULT_SOURCES
-                or type(count) is not int or not 1 <= count < 2**31 or (word, source) in seen):
+        word, value, count = row["word"], row[key], row["count"]
+        if (not isinstance(word, str) or word not in words
+                or not isinstance(value, str) or value not in values
+                or type(count) is not int or not 1 <= count < 2**31 or (word, value) in seen):
             return
-        seen.add((word, source))
+        seen.add((word, value))
     for row in entries:
-        logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
+        logger.info(line, row["word"], row[key], row["count"])
+
+
+def log_dial_faults(entries: Any) -> None:
+    """Log the App's count of dials that ended without a link, by word and source (``from``)."""
+    _log_fault_counts(entries, "from", _DIAL_FAULT_WORDS, _DIAL_FAULT_SOURCES,
+                      "direct rendezvous dial_fault word=%s from=%s count=%d client=ios")
 
 
 # Why a rendezvous request of the iPhone App ended without an accepted answer,
@@ -482,26 +488,9 @@ _REQUEST_FAULT_STANDING = ("path", "dial", "none")
 
 
 def log_request_faults(entries: Any) -> None:
-    """Log the App's count of rendezvous requests that ended without an accepted answer.
-
-    ``request_faults`` is 1 to 8 rows of exactly ``word``, ``with`` and
-    ``count``; a pair of word and what stood may appear once. No address, key
-    or time. A malformed batch is ignored in full and changes nothing else.
-    """
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
-        return
-    seen: set[tuple[str, str]] = set()
-    for row in entries:
-        if not isinstance(row, dict) or row.keys() != {"word", "with", "count"}:
-            return
-        word, standing, count = row["word"], row["with"], row["count"]
-        if (not isinstance(word, str) or word not in _REQUEST_FAULT_WORDS
-                or not isinstance(standing, str) or standing not in _REQUEST_FAULT_STANDING
-                or type(count) is not int or not 1 <= count < 2**31 or (word, standing) in seen):
-            return
-        seen.add((word, standing))
-    for row in entries:
-        logger.info("direct rendezvous request_fault word=%s with=%s count=%d client=ios", row["word"], row["with"], row["count"])
+    """Log the App's count of rendezvous requests that ended without an accepted answer, by word and what stood (``with``)."""
+    _log_fault_counts(entries, "with", _REQUEST_FAULT_WORDS, _REQUEST_FAULT_STANDING,
+                      "direct rendezvous request_fault word=%s with=%s count=%d client=ios")
 
 
 _MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
@@ -685,6 +674,16 @@ PUBLIC_TRIAL = "public-trial-v1"
 PUBLIC_TRIAL_RELAYS = frozenset(f"https://{region}-1.relay.n0.iroh.link./" for region in ("use1", "usw1", "euc1", "aps1"))
 
 AdmissionListener = Callable[[str, int, int], None]
+# A route's template as the code declares it (``/api/sessions/{session_id}/read``), or one fixed word.
+_ROUTE_NAME = re.compile(r"[A-Za-z0-9_/{}.:\-]{1,120}")
+# The App's own request, made from inside its WebView: the page's hold does not hold it.
+RENDEZVOUS_ROUTE = "/api/direct/rendezvous"
+
+
+def log_first_write_answer(named: str, status: Any, after_ms: int) -> None:
+    """One line for how the instance answered a link's first write: the status and nothing of the answer."""
+    code = status if type(status) is int and 100 <= status <= 599 else 0
+    logger.info("direct first_write answered status=%d after_ms=%d%s", code, max(0, min(after_ms, 600000)), named)
 # V2 observers refresh unchanged paths at least every five seconds.
 _PATH_MAX_AGE = 10.0
 
@@ -735,6 +734,14 @@ class _PeerHistory:
     closed: int | None = None
     yes: int | None = None
     forgotten_links: int = 0
+    # What this key, and no other, was last told: the generation a ready answer named, and
+    # when an answer last named one it had not been told before. A client that is told a new
+    # generation lets its link go and dials what it was told.
+    generation: str | None = None
+    told_new: int | None = None
+    # When its newest link opened, and the word that link had when it closed.
+    opened: int | None = None
+    closed_word: tuple[str, int] | None = None
 
 
 @dataclass
@@ -744,6 +751,7 @@ class _Link:
     asked_ms: int
     word: tuple[str, int] | None
     written: bool = False
+    told: str = "none"
 
 
 class _FirstWrites:
@@ -763,13 +771,15 @@ class _FirstWrites:
                 self.last_lost_offer = max(self.last_lost_offer or 0, lost.offered)
         return history
 
-    def path(self, peer: str, ordinal: int, phase: str) -> None:
+    def path(self, peer: str, ordinal: int, phase: str, client: str | None = "ios") -> None:
         key = (peer, ordinal)
         if phase == "close":
             history = self.peer(peer)
-            if self.links.pop(key, None) is None and history.forgotten_links:
+            closing = self.links.pop(key, None)
+            if closing is None and history.forgotten_links:
                 history.forgotten_links -= 1
             history.closed, history.yes = monotonic_ns(), None
+            history.closed_word = closing.word if closing is not None else None
         elif phase == "open" and key not in self.links:
             history = self.peer(peer)
             now = monotonic_ns()
@@ -780,9 +790,33 @@ class _FirstWrites:
             kind = "asked" if offered is not None and offered >= since else "memory"
             if offered is None and self.last_lost_offer is not None and self.last_lost_offer >= since:
                 kind = "unknown"
-            asked_ms = -1 if offered is None else (now - offered) // 1_000_000
+            if kind == "memory" and client != "ios":
+                # Only the iPhone App dials what it remembers. The desktop app has no memory:
+                # its link was asked for, also where the answer came before its last link
+                # closed (it asks over the old link, lets it go and dials what it was told).
+                # Where the admission's kind is not known, the line calls the link neither.
+                kind = "asked" if client == "desktop" else "unknown"
+            # What this key was told since its previous link opened, before this opening:
+            # a generation it had not been told before (`new`), only the one it knew (`same`),
+            # or nothing (`none`). Told a new one, the client let that link go and dialled the
+            # answer: this link was asked for, whichever of the answer and the close came first,
+            # and the stay's word, given while the old link stood, is this link's too. An answer
+            # that repeats what the key knew changes nothing: a return inside the answer's
+            # lifetime stays a link from memory.
+            # Nothing is dialled under an answer that has run out: an older one says nothing here.
+            told_since = max(history.opened if history.opened is not None else since,
+                             now - RENDEZVOUS_TTL_SECONDS * 1_000_000_000)
+            told = "none"
+            if offered is not None and offered >= told_since:
+                told = "new" if history.told_new is not None and history.told_new >= told_since else "same"
             word = ("yes", history.yes) if history.yes is not None else None
-            self.links[key] = _Link(now, kind, asked_ms, word)
+            if told == "new" and kind == "memory":
+                kind = "asked"
+                if word is None:
+                    word = history.closed_word
+            history.opened, history.closed_word = now, None
+            asked_ms = -1 if offered is None else (now - offered) // 1_000_000
+            self.links[key] = _Link(now, kind, asked_ms, word, told=told)
             if len(self.links) > 64:  # sidecar connection limit
                 (old_peer, _), _ = self.links.popitem(last=False)
                 self.peer(old_peer).forgotten_links += 1
@@ -793,9 +827,16 @@ class _FirstWrites:
             history.closed = history.yes = None
             history.forgotten_links = 0
 
-    def offered(self, peer: str, *, direct_ingress: bool) -> None:
+    def offered(self, peer: str, *, direct_ingress: bool, generation: str | None = None) -> None:
         now = monotonic_ns()
-        self.peer(peer).offered = now
+        history = self.peer(peer)
+        history.offered = now
+        if generation is not None and generation != history.generation:
+            # New to this key only where it is known what the key was told before: its first
+            # answer here (a fresh process, a history that was dropped) proves no change.
+            if history.generation is not None:
+                history.told_new = now
+            history.generation = generation
         if not direct_ingress:
             for (owner, _), link in self.links.items():
                 if owner == peer and link.word is None:
@@ -810,7 +851,7 @@ class _FirstWrites:
             if link.word is None:
                 link.word = ("yes", now)
 
-    def take(self, peer: str) -> tuple[str, int, int, str, int, str] | None:
+    def take(self, peer: str) -> tuple[str, int, int, str, int, str, str] | None:
         # The stream names a peer, not an ordinal. Consume all candidates
         # together so no later write can be mistaken for their first.
         links = [link for (owner, _), link in self.links.items() if owner == peer]
@@ -820,13 +861,13 @@ class _FirstWrites:
             link.written = True
         history = self.history.get(peer)
         if len(links) != 1 or (history and history.forgotten_links) or links[0].kind == "unknown":
-            return "unknown", -1, -1, "none", -1, "na"
+            return "unknown", -1, -1, "none", -1, "na", "none"
         link = links[0]
         now = monotonic_ns()
         word, at = link.word or ("none", None)
         word_ms = -1 if at is None else (now - at) // 1_000_000
         before = "na" if link.kind == "asked" else "yes" if at is None else "no"
-        return link.kind, (now - link.opened) // 1_000_000, link.asked_ms, word, word_ms, before
+        return link.kind, (now - link.opened) // 1_000_000, link.asked_ms, word, word_ms, before, link.told
 
 
 class DirectRendezvous:
@@ -961,7 +1002,8 @@ class DirectRendezvous:
             response = self._offer_locked(base, now, subject, client_endpoint_id, is_owner, session, session_kind)
             if response["status"] == "ready":
                 with suppress(Exception):  # Observations must not cost a ready answer.
-                    self._first_writes.offered(client_endpoint_id, direct_ingress=direct_ingress)
+                    self._first_writes.offered(
+                        client_endpoint_id, direct_ingress=direct_ingress, generation=response.get("generation"))
                 if self._name_lasting(client_endpoint_id, subject, session, session_kind, lasting):
                     response["client"]["lasting"] = True
             summary = self._log_summary(response, self._generation)
@@ -1216,15 +1258,33 @@ class DirectRendezvous:
         with self._lock:
             self._first_writes.confirmed()
 
-    def note_write(self, peer: str, client: str) -> None:
+    def note_write(self, peer: str, client: str, route: Callable[[], str] | None = None) -> str | None:
+        """Log a link's first write. ``route`` names the request, asked only for that one.
+
+        It is called after the lock is given back: under the lock nothing but memory.
+        Its answer is logged only as a route's own fixed template, never an address or a value,
+        and with it whether the request was the App's own rendezvous request. Returns what was
+        logged behind the line (for the line of its answer), or None when this was no first write.
+        """
         with self._lock:
             sample = self._first_writes.take(peer)
-        if sample is not None:
-            logger.info(
-                "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
-                "word=%s word_before_write_ms=%d before_yes=%s",
-                client if client in ("ios", "desktop") else "web", *sample,
-            )
+        if sample is None:
+            return None
+        name = ""
+        if route is not None:
+            try:
+                found = route()
+            except Exception:
+                found = "other"
+            if not isinstance(found, str) or not _ROUTE_NAME.fullmatch(found):
+                found = "other"
+            name = f" route={found} rendezvous={'yes' if found == RENDEZVOUS_ROUTE else 'no'}"
+        logger.info(
+            "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
+            "word=%s word_before_write_ms=%d before_yes=%s told=%s%s",
+            client if client in ("ios", "desktop") else "web", *sample, name,
+        )
+        return name
 
     def clear_paths(self, *, publisher: object | None = None) -> None:
         with self._lock:
@@ -1241,9 +1301,9 @@ class DirectRendezvous:
             if publisher is not self._publisher:
                 return "unknown"
             # The transport peer and ordinal do not require a session label.
-            with suppress(Exception):
-                self._first_writes.path(peer, ordinal, phase)
             admission = self._admissions.get(peer)
+            with suppress(Exception):
+                self._first_writes.path(peer, ordinal, phase, admission.client if admission else None)
             if (not admission or not admission.session or not epoch or admission.epoch != epoch
                     or admission.until <= self._clock() or not key_limited_ttl(self._retire_at, 1)):
                 return "unknown"
