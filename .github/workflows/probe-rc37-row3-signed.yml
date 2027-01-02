@@ -49,21 +49,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
-          ROW3_V1_LABEL: 3.3.1rc8
-          ROW3_V1_TAG: gh-v3.3.1rc8
-          ROW3_V1_DMG: Avibe_3.3.1-rc.8_aarch64-apple-darwin.dmg
-          ROW3_V1_SHA256: efd1b11212d82790b8344f6d21f09c339e9e0ac65d3f449cfe5c851edc313e8a
-          ROW3_V2_LABEL: 3.3.1rc10
-          ROW3_V2_TAG: gh-v3.3.1rc10
-          ROW3_V2_DMG: Avibe_3.3.1-rc.10_aarch64-apple-darwin.dmg
-          ROW3_V2_SHA256: f839afd01e985d5c098dfe4612f2683d68b05cee5e21e369d04b3dcc26821db6
+          ROW3_V1_LABEL: 3.3.1rc10
+          ROW3_V1_TAG: gh-v3.3.1rc10
+          ROW3_V1_DMG: Avibe_3.3.1-rc.10_aarch64-apple-darwin.dmg
+          ROW3_V1_SHA256: f839afd01e985d5c098dfe4612f2683d68b05cee5e21e369d04b3dcc26821db6
+          ROW3_V2_LABEL: 3.3.1rc11
+          ROW3_V2_TAG: gh-v3.3.1rc11
+          ROW3_V2_DMG: Avibe_3.3.1-rc.11_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 43613ebc7a41d7cd3b0d8550e8a070bd8438dadbe1313512147e5132391c9541
           ROW3_V2_RUN_ID: ""
           ROW3_V2_ARTIFACT_NAME: ""
           ROW3_ARTIFACT_ONLY: "0"
           ROW3_VERIFY_RC2_EXTRAS: "0"
           ROW3_VERIFY_APPSHELL_ONLY: "0"
           ROW3_BOUND_HOME: "1"
-          ROW3_EXPECT_DB_SUBSTR: "0169"
+          ROW3_EXPECT_DB_SUBSTR: "0170"
           ROW3_EXPECT_DAILY_COPY: "1"
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
