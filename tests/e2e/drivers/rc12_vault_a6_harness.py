@@ -252,6 +252,20 @@ print(json.dumps({{'digest': digest, 'context': ctx}}, ensure_ascii=False))
             raise RuntimeError(f"build_p2wpkh_context failed: {sp.stderr}")
         return json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
+    def query_secret_public_key(self, name: str) -> dict[str, Any]:
+        """Read ONLY the public_meta signing_public_key column from vault_secrets (never private material)."""
+        db_path = self.avibe_home / "state" / "vibe.sqlite"
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT public_meta FROM vault_secrets WHERE name = ?", (name,)).fetchone()
+            if not row or not row[0]:
+                return {"public_key": None, "curve": None}
+            meta = json.loads(row[0])
+            spk = meta.get("signing_public_key") or {}
+            return {"public_key": spk.get("public_key"), "curve": spk.get("curve")}
+        finally:
+            con.close()
+
     def query_vault_db(self, request_id: str | None = None) -> dict[str, Any]:
         db_path = self.avibe_home / "state" / "vibe.sqlite"
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -338,6 +352,11 @@ def main() -> int:
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            if parsed.path == "/__control/secret-pubkey":
+                qs = parse_qs(parsed.query)
+                name = (qs.get("name") or [""])[0]
+                self._send(200, {"ok": True, **ctrl.query_secret_public_key(name)})
+                return
             if parsed.path == "/__control/vault-db":
                 qs = parse_qs(parsed.query)
                 req_id = (qs.get("request_id") or [None])[0]

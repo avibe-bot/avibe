@@ -652,11 +652,12 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
     expect(keyRow?.protection, 'PROTECTED_SIGN_KEY must be protected').toBe('protected');
     expect(keyRow?.kind, 'PROTECTED_SIGN_KEY must be keypair').toBe('keypair');
 
-    const pubMeta = (keyRow?.signing_public_key ?? (keyRow?.public_meta as Record<string, unknown> | undefined)?.signing_public_key) as
-      | { curve?: string; public_key?: string }
-      | undefined;
+    const pubRes = await ctrlGet<{ public_key?: string; curve?: string }>(
+      harness.ready.control_url,
+      `/__control/secret-pubkey?name=${encodeURIComponent(PROTECTED_SIGN_KEY)}`,
+    );
     const addresses = (keyRow?.signing_addresses ?? {}) as { eth?: string };
-    signPublicKeyHex = String(pubMeta?.public_key ?? '');
+    signPublicKeyHex = String(pubRes.public_key ?? '');
     signEthAddress = String(addresses.eth ?? '');
     expect(signPublicKeyHex, 'Protected signing key public_key missing').toMatch(/^(02|03)[0-9a-f]{64}$/);
     expect(signEthAddress, 'Protected signing key eth address missing').toMatch(/^0x[0-9a-fA-F]{40}$/);
