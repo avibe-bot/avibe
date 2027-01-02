@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -1320,6 +1321,9 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 grant = request.endpoint.native_responses_grant
                 if grant:
                     reasons = responses_native.ineligible(request, wire)
+                # Eligibility still inspects the original messages. From here on, continuation
+                # and handback use the rendered wire; keep only the request's control fields.
+                request = replace(request, messages=())
                 if grant and not reasons:
                     driver = responses_native.drive(self._client, request, wire, cancel, assembler, translate,
                         lambda m: _message_to_response(m, request), self._served_hop_resolver)
@@ -1334,6 +1338,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         await driver.aclose()
                 else:
                     responses_native.forget(observation.session_id)
+            else:
+                request = replace(request, messages=())
             input_items = len(wire.body["input"])
 
             def full_http_sent(n: int) -> None:

@@ -128,16 +128,22 @@ async def test_native_header_and_byte_waits_follow_the_gateway_http_budget(monke
         return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, stream=Delayed())
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        requests = []
 
         async def run():
             adapter = OpenAIResponsesAdapter(client=client, gateway=True)
-            return [e async for e in adapter.stream(req, CancelToken())][-1]
+            owned = replace(req)
+            requests.append(ref(owned))
+            stream = adapter.stream(owned, CancelToken())
+            del owned
+            return [e async for e in stream][-1]
 
         task = asyncio.create_task(run())
         try:
             for expected, gap in (("headers", 610), ("bytes", 180), ("bytes", 180), ("bytes", 180)):
                 assert await asyncio.wait_for(reading.get(), 2) == expected
                 assert len(transformed) == 1 and transformed[0]() is None
+                assert requests[0]() is None
                 elapsed += gap
                 await asyncio.sleep(0)
                 proceed.put_nowait(None)
