@@ -63,7 +63,8 @@ def _our_database(real: str) -> bool:
             return False
     try:
         with closing(sqlite3.connect(Path(real).as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-            return conn.execute("select 1 from sqlite_master where type = 'table' and name = 'vault_secrets'").fetchone() is not None
+            return conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table' AND
+                name IN ('vault_secrets','archived_sessions','archived_chunks') LIMIT 1""").fetchone() is not None
     except sqlite3.Error:  # Broken, or sealed by somebody: nothing that we could name.
         return False
 

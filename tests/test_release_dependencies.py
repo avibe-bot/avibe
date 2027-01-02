@@ -359,6 +359,27 @@ def test_without_pypi_nobody_is_led_back_to_an_older_release(monkeypatch, signed
     assert release._official_wheel(newest, running)[1] == "a" * 64  # A version somebody names is taken.
 
 
+@pytest.mark.parametrize(
+    ("running", "version", "taken"),
+    [("3.3.1rc10", None, False), ("3.3.0", None, True), ("3.2.9", None, True), ("", None, True), ("0.0.0.dev0", None, True), ("3.3.1rc10", "3.3.0", True)],
+)
+def test_pypi_leads_nobody_back_from_a_preview_to_an_older_stable(monkeypatch, signed, running, version, taken):
+    """`vibe upgrade` names no version when the check before it got no answer."""
+    name = "avibe_os-3.3.0-py3-none-any.whl"
+    url = f"https://files.pythonhosted.org/{name}"
+    metadata = {"urls": [{"filename": name, "url": url, "digests": {"sha256": "a" * 64}}]}
+
+    def get(asked, limit):
+        return json.dumps(metadata).encode() if "pypi.org" in asked else signed(release_list("a" * 64, "v3.3.0"))
+
+    monkeypatch.setattr(release, "_get", get)
+    if taken:
+        assert release._official_wheel(version, running) == (url, "a" * 64)
+    else:
+        with pytest.raises(ValueError, match="no release as new as"):
+            release._official_wheel(version, running)
+
+
 def test_an_upgrade_tells_the_resolver_which_version_runs(monkeypatch, tmp_path):
     asked = []
     monkeypatch.setattr("vibe.__version__", "3.4.0")

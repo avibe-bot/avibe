@@ -279,6 +279,30 @@ async def test_words_he_chose_are_named_and_get_a_clearer_line(talk, here, turn,
     assert await teller() is None and len(wakes) == since + 1 and await lines(engine, wakes[-1]) == []
 
 
+@pytest.mark.parametrize('cold_topic', [True, False])
+async def test_cold_partner_delivery_does_not_reopen_a_topic_todo(talk, turn, cold_topic):  # noqa: F811
+    from pathlib import Path
+    from tests.test_archive_reads import freeze
+
+    engine, owner, wakes = talk
+    room = create(owner, 'main')
+    row, _ = await _one(talk, room, turn)
+    _say(owner, room, 'Maybe A', 'part', {'message_id': row['id'], 'text': 'A or B'})
+    await lines(engine, wakes[-1])
+    before = todo(engine, row)
+    assert before['state'] == 'answered'
+    path = Path(engine.url.database)
+    if cold_topic:
+        freeze(path, room)
+    cold = freeze(path, PERSON, kinds=('message_deliveries',))
+    assert todo(engine, row) == before
+    with engine.connect() as conn:
+        assert message_todos.listed(conn, None)['todos'][0]['answered_at'] == before['answered_at']
+        cold.unlink()
+        data = message_todos.listed(conn, None)
+        assert data['archive_unavailable']['affected_session_ids'] == [room]
+
+
 async def test_every_input_that_answers_it_names_it_until_it_is_struck(talk, here, turn):  # noqa: F811
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)

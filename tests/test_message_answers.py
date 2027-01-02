@@ -103,6 +103,23 @@ def answer_route(isolated_state, tmp_path, monkeypatch):
 
 
 @in_every_room
+def test_cold_answer_retries_the_same_operation_after_sibling_returns(answer_route):
+    from tests.test_archive_reads import freeze
+
+    r = answer_route
+    cold = freeze(Path(r['engine'].url.database), r['session'])
+    parked = cold.rename(cold.with_suffix('.away'))
+    response = r['post']()
+    assert response.status_code == 503 and response.get_json()['code'] == 'archive_unavailable'
+    with r['engine'].connect() as conn:
+        assert not conn.exec_driver_sql('SELECT 1 FROM message_answer_operations').first()
+    parked.rename(cold)
+    assert r['post']().status_code in (201, 202)
+    assert r['post']().get_json()['answer']['outcome'] == 'duplicate'
+    assert len(r['dispatches']) == 1
+
+
+@in_every_room
 @pytest.mark.parametrize("second", ["choice", "text", "legacy", "replay"])
 def test_concurrent_answers_reserve_before_dispatch(answer_route, second):
     """MESSAGE-DELIVERY-340: concurrent surfaces reserve one answer before dispatch."""

@@ -4143,6 +4143,17 @@ def carry_accepted_inputs(
             if eligible and own_words:  # An archive stops the Turn too, and nothing said before it starts again.
                 eligible = conn.scalar(select(agent_sessions.c.status).where(
                     agent_sessions.c.id == turn["session_id"])) != "archived"
+        unread = stopped and eligible
+        if (envelope is not None and turn['backend'] == 'vibey' and ordinary and not continues_context(row)
+                and (eligible or prior.get('unread') and row['turn_role'] == 'steer')):
+            if last_response is None:
+                last_response = _last_carry_response(conn, turn)
+            seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row['message_id']))
+            # Older failures did not record the live read boundary. A materialized
+            # but unconsumed row is decisive even without that evidence.
+            unread = seq is None or ((READ_THROUGH_KEY in provenance or last_response)
+                                     and seq > max(last_response, provenance.get(READ_THROUGH_KEY) or 0))
+            eligible = eligible or unread
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
@@ -4177,7 +4188,7 @@ def carry_accepted_inputs(
             continuing = continues_context(row)
             retained = prior.get('context_input') if continuing else (
                 _carry_context(conn, turn, row, snapshot, metadata)
-                if ordinary and run_ids and depth <= 3 and (provider_failed or row['turn_role'] == 'steer') else None)
+                if ordinary and not unread and run_ids and depth <= 3 and (provider_failed or row['turn_role'] == 'steer') else None)
             # Keep the request with the response it preceded, even on a real
             # replay. A shared continuation fact is never the original request.
             keep_request = False
@@ -4191,7 +4202,7 @@ def carry_accepted_inputs(
                     ))
                     keep_request = seq is not None and seq < last_response
             # A refusal may be about the last letter itself. Only continue earlier work.
-            if not provider_failed and not keep_request:
+            if not provider_failed and not keep_request and not (retained and provenance.get(READ_THROUGH_KEY)):
                 retained = None
             # Carry this distinction through passing errors, not through a real replay after a checkpoint.
             answered_steer = retained and (not provider_failed or (continuing and prior.get('answered_steer')))
@@ -4211,7 +4222,9 @@ def carry_accepted_inputs(
             carried_id = str(row["id"]) + "~carry"
             # The original's time keeps its place in the queue, ahead of later inputs.
             insert_delivery(
-                conn, delivery_id=carried_id, session_id=str(row["session_id"]), priority="p3", state="queued",
+                conn, delivery_id=carried_id, session_id=str(row["session_id"]),
+                # P0 has spent its interrupt; only P1 and P3 are claimable in the queue.
+                priority='p1' if unread and row['priority'] in ('p0', 'p1') else 'p3', state='queued',
                 snapshot=snapshot, dispatch_text=str(envelope[1] or ""), now=row["submitted_at"],
                 history_event=next(
                     (event for event in history["events"] if event.get("kind") == "admission"), None
@@ -4232,7 +4245,7 @@ def carry_accepted_inputs(
                     **({'context_input': retained} if retained else {}),
                     **({'answered_steer': True} if answered_steer else {}),
                     **({'keep_request': True} if keep_request else {}),
-                    **({'unread': True} if stopped else {}),
+                    **({'unread': True} if unread else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },

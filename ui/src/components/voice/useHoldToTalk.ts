@@ -362,6 +362,8 @@ type Take = {
   /** The permission answer before opening: a release before the pipeline starts is a prompt then. */
   granted: boolean;
   heard: { text: string; stash: string };
+  /** True once a long hold-to-send take entered in-place streaming cleanup on release. */
+  streamingCleanup?: boolean;
   /** How many endings this take has logged (a take retried after an interruption ends again). */
   reports: number;
   /** The App's take this one takes: a hold the App recognised itself, recording since touch-down. */
@@ -451,6 +453,18 @@ const joinVoiceText = (prefix: string, next: string): string => {
     return `${a}${b}`;
   }
   return `${a} ${b}`;
+};
+
+/** Combines a resumed-take prefix with a streamed cleanup stretch without trimming
+ *  trailing spaces or newlines (paragraph/list breaks) at the moving seam. */
+const joinStreamedVoiceText = (prefix: string, tidied: string, following: string): string => {
+  const a = prefix.trim();
+  if (!a) return tidied;
+  const nextHead = tidied || following;
+  if (!nextHead) return a;
+  const needsSpace = !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/.test(a)
+    && !/^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\s]/.test(nextHead);
+  return needsSpace ? `${a} ${tidied}` : `${a}${tidied}`;
 };
 
 /** A hold's outcome as the reliability log names it. */
@@ -676,6 +690,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const settleForRef = useRef<HoldSettleFor | null>(null);
   const [canDetachSend, setCanDetachSend] = useState(false);
   const [sendOut, setSendOut] = useState(false);
+  const [streamingTidy, setStreamingTidy] = useState(false);
   const [interruptReason, setInterruptReason] = useState<HoldInterruptReason | null>(null);
   const [text, setText] = useState('');
   const [stash, setStash] = useState('');
@@ -1015,6 +1030,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setSettleForState(null);
     setCanDetachSend(false);
     setSendOut(false);
+    setStreamingTidy(false);
     setGeoState(null);
     updateText('');
     updateStash('');
@@ -1456,13 +1472,21 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         else end('cancelled');
         return;
       }
-      if (!combined.trim()) {
+      const finalWords = combined.trim();
+      if (!finalWords) {
         end('too-short');
         return;
       }
-      void deliver(combined.trim());
+      if (current.streamingCleanup && mounted.current) {
+        // Flip the final stretch to normal ink before sending (the server stops one
+        // character shy of the end when streaming, so non-composer cards would
+        // otherwise keep the last words muted during the POST).
+        updateText(finalWords);
+        updateStash('');
+      }
+      void deliver(finalWords);
     });
-  }, [deliver, end, interrupt, landEdit, resolveCombinedWords]);
+  }, [deliver, end, interrupt, landEdit, resolveCombinedWords, updateStash, updateText]);
 
   const fail = useCallback((current: Take, error: unknown) => {
     if (take.current !== current || current.ending === 'cancel' || current.ending === 'undo-hold') return;
@@ -1710,6 +1734,12 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
           if (phaseRef.current === 'listening' || phaseRef.current === 'starting') toPhase('recording');
         }
       },
+      onCleanupProgress: (progress) => {
+        if (take.current !== current || current.ending !== 'send' || !mounted.current) return;
+        if (!current.streamingCleanup) return;
+        updateText(joinStreamedVoiceText(current.prefixText, progress.text, progress.rest));
+        updateStash(progress.rest);
+      },
     });
     const current: Take = {
       dictation,
@@ -1737,6 +1767,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clearLiveTimers();
     if (mounted.current) {
       setWeakConnection(false);
+      setStreamingTidy(false);
       setMicStarting(alreadyPastGrace);
       setAwaitingLiveState(awaitingLive);
       setCaptureState(alreadyNoSound ? 'no_sound' : 'live');
@@ -2258,18 +2289,37 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       // Commit the settling-edit state synchronously inside the release/tap gesture so avatar
       // edit cards already have their textarea mounted when `onEditStart` focuses it for iOS.
       flushSync(() => {
+        setStreamingTidy(false);
         setFinalizing(true);
         setSettleFor('edit');
         toPhase('settling');
       });
       latest.current.onEditStart?.();
     } else {
+      const spokenCurrent = `${current.heard.text}${current.heard.stash}`.trim();
+      const minStreamChars = current.dictation.streamCleanupMinChars?.() ?? null;
+      if (how === 'send' && minStreamChars !== null && spokenCurrent.length >= minStreamChars) {
+        // Long take on a streaming-cleanup-capable server: keep spoken words in place,
+        // turned lighter (in `stash`), so VoiceCard scrolls to line 1 and replaces them
+        // sentence by sentence as tidied stretches arrive.
+        current.streamingCleanup = true;
+        setStreamingTidy(true);
+        updateText(joinStreamedVoiceText(current.prefixText, '', spokenCurrent));
+        updateStash(spokenCurrent);
+      } else if (how === 'send') {
+        // Short take or older server: stay in normal ink, unchanged from today.
+        setStreamingTidy(false);
+        updateText(joinVoiceText(current.prefixText, spokenCurrent));
+        updateStash('');
+      } else {
+        setStreamingTidy(false);
+      }
       setFinalizing(true);
       setSettleFor('send');
       toPhase('settling');
     }
     current.dictation.finish();
-  }, [clearLiveTimers, clearUndo, deliver, end, interrupt, landEdit, offerUndo, releasePointer, reset, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
+  }, [clearLiveTimers, clearUndo, deliver, end, interrupt, landEdit, offerUndo, releasePointer, reset, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase, updateStash, updateText]);
   useEffect(() => {
     finishTakeRef.current = finishTake;
   }, [finishTake]);
@@ -3292,6 +3342,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     acceptsPress,
     /** The words have left as a message and its answer is awaited; not while it waits behind an earlier one. */
     sendOut: phase === 'settling' && settleFor === 'send' && sendOut,
+    /** True while a long hold-to-send take is streaming tidied stretches in place on the settling card. */
+    streamingTidy: phase === 'settling' && streamingTidy,
     over,
     liveStore,
     retarget,

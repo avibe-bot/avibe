@@ -105,6 +105,7 @@ export function MainBotHoldActiveOverlay({
       captureState={hold.captureState}
       starting={hold.micStarting}
       onCancel={hold.cancelSettling}
+      streamTidy={hold.streamingTidy}
       actions={
         showRetry || showDesktopSend ? (
           <>

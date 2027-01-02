@@ -191,6 +191,14 @@ def upgrade_download_help(method: str, language: str = "en") -> str:
     )
 
 
+def upgrade_failure_help(failure: Exception, method: str, language: str = "en") -> str:
+    """What a person can do about an update that failed with this error."""
+    from vibe.i18n import t
+    from vibe.release_dependencies import WrongFile
+
+    return t("update.wrongFile", language) if isinstance(failure, WrongFile) else upgrade_download_help(method, language)
+
+
 def package_space_detail(required: int, available: int, path: str, language: str = "en") -> str:
     from vibe.i18n import t
 
@@ -2427,6 +2435,8 @@ def get_latest_version_info(
     ``listed_only`` (with ``announced_only``) is an unprompted read: it offers
     only releases the index lists as announced, and nothing while the index
     cannot be read; it reuses recent release-index and package-metadata reads.
+    ``previews_unread`` is set when release candidates were asked for, nothing
+    else is newer, and the release index could not be read.
     """
 
     result = {"current": current_version, "latest": None, "has_update": False, "error": None}
@@ -2491,6 +2501,10 @@ def get_latest_version_info(
         if candidate and (not result["latest"] or has_newer_version(candidate[0], result["latest"])):
             result["latest"], result["package_spec"] = candidate
             result["has_update"] = has_newer_version(candidate[0], current_version)
+
+    if prereleases and index is None and not result["has_update"]:
+        # Only the stable releases were looked at: that is not "nothing newer".
+        result["previews_unread"] = True
 
     if announced_only:
         result["announced"] = listed.get(str(result["latest"] or "")) is False

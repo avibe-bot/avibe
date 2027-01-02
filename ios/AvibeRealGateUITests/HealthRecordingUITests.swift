@@ -235,6 +235,9 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
         var openedFromList = false
         while Date() < readyDeadline {
             _ = dismissSystemAlertsIfPresent()
+            if acceptAIConsentIfPresent(in: app, captureScreenshot: false) {
+                continue
+            }
             // auth onboarding: "Continue with email", "Sign in with password", password field.
             if webView.buttons["Continue with email"].firstMatch.exists
                 || webView.buttons["Sign in with password"].firstMatch.exists
