@@ -404,6 +404,8 @@ def _classify_unstreamed(
         and dict(outcome.thread_error_fields).get("error_code") == THREAD_UNSUPPORTED
     ):
         return ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
+    if outcome.local_model_unregistered and outcome.engine_still_starting:
+        return ResolutionDecision("fallback", reason="network", cooldown_seconds=30)  # Out of reach for now, not missing.
     if outcome.local_model_unregistered:
         return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
     credit_402 = _classify_credit_402(outcome)
