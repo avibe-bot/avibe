@@ -3138,6 +3138,7 @@ def start_authorization_revision_polling(
         monitor = RevisionMonitor(interval_seconds=interval_seconds)
         retry_delay = 1
         retry_at = 0.
+        waiting_since: float | None = None
         while True:
             # Pairing replay/reset can publish a new binding in SQLite. Keep
             # the watermark transport, but defer replay and credential verdicts.
@@ -3153,10 +3154,19 @@ def start_authorization_revision_polling(
                     pending, delay = _drive_pending_pairing()
                 except Exception:
                     pending, delay = True, 0
+                now = time.monotonic()
                 if pending:
-                    retry_at = time.monotonic() + max(retry_delay, delay)
-                    retry_delay = min(60, retry_delay * 2)
+                    # An unbinding waits until avibe.bot sees the connector gone, on Windows more than a
+                    # minute. Ask steadily for that long, so its end is not slept through.
+                    if _RESET_WAIT_NOTED is None or _RESET_WAIT_NOTED[1] != 'waiting':
+                        waiting_since = None
+                    elif waiting_since is None:
+                        waiting_since = now
+                    steady = waiting_since is not None and now - waiting_since < 180
+                    retry_at = now + max(min(retry_delay, 5) if steady else retry_delay, delay)
+                    retry_delay = min(5 if steady else 60, retry_delay * 2)
                 else:
+                    waiting_since = None
                     retry_delay = 1
                     retry_at = 0.
             if pending:
