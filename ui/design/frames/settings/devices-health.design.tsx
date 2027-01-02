@@ -12,16 +12,18 @@ import { settingsFixtures, settingsPage } from './fixtures';
 
 const ago = (minutes: number) => new Date(DESIGN_NOW - minutes * 60_000).toISOString();
 const DAY = 24 * 60;
+/** One number on the whole page. */
+const VERSION = '3.3.2';
 // The same people as on mobile-app/members-health: the Avibe "Zhou Family" is Zhou Min's, and Max is a member of it.
 const account = 'zhou.min@example.com';
 
 const mac: Device = {
-  id: 'host', group: 'mine', kind: 'host', name: 'MacBook Pro', client: { kind: 'runtime', version: '3.3.2', platform: 'macOS' },
+  id: 'host', group: 'mine', kind: 'host', name: 'MacBook Pro', client: { kind: 'runtime', version: VERSION, platform: 'macOS' },
   functions: [{ kind: 'notifications', on: true, canChange: true }],
 };
 const his: Device = {
   id: 'iphone', group: 'mine', kind: 'iphone', name: 'iPhone 17 Pro', account, self: true,
-  client: { kind: 'app', version: '3.3.2', platform: 'iOS 26.1' }, signedInAt: ago(40 * DAY),
+  client: { kind: 'app', version: VERSION, platform: 'iOS 26.1' }, signedInAt: ago(40 * DAY),
   functions: [
     { kind: 'notifications', on: true, canChange: true },
     { kind: 'health', on: true, canChange: true, data: ['steps', 'sleep', 'heart_rate'], syncedAt: ago(22) },
@@ -31,7 +33,7 @@ const his: Device = {
 /** He connected once, hardly opens the App, and never allowed notifications. */
 const max: Device = {
   id: 'max', group: 'others', kind: 'iphone', name: 'iPhone 13', account: 'max@example.com', person: 'max@example.com',
-  client: { kind: 'app', version: '3.3.2', platform: 'iOS 26.1' }, signedInAt: ago(12 * DAY), lastActiveAt: ago(9 * DAY),
+  client: { kind: 'app', version: VERSION, platform: 'iOS 26.1' }, signedInAt: ago(12 * DAY), lastActiveAt: ago(9 * DAY),
   functions: [
     { kind: 'notifications', on: false, canChange: false },
     { kind: 'health', on: true, canChange: false, data: ['steps', 'sleep', 'heart_rate'], syncedAt: ago(73) },
@@ -49,7 +51,7 @@ const page = (name: string, title: string, others: Device[], size: { width: numb
   status: 'proposed' as const,
   themes: ['light' as const],
   route: '/settings/remote-access',
-  fixtures: settingsFixtures({}, app ? { nativeShell: IOS_APP_CAPABILITIES } : {}),
+  fixtures: settingsFixtures({ '/api/version': { current: VERSION, latest: VERSION, has_update: false, error: null } }, app ? { nativeShell: IOS_APP_CAPABILITIES } : {}),
   render: settingsPage('remote-access', (
     <DevicesPageView
       reach={{ state: 'on', host: 'zhou-family-app.avibe.bot', tunnel: 'up', ms: 46, direct: true, account }}
