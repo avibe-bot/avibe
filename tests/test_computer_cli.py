@@ -1810,7 +1810,7 @@ def test_format_human_result_renders_observe_session_summary_and_json() -> None:
                     "type": "text",
                     "text": (
                         "Window control is available; whole desktop observation and input are not available. "
-                        "Missing: Allow full desktop control is off in Avibe Settings -> Computer Use."
+                        "Blocked by: Allow full desktop control is off in Avibe Settings -> Computer Use."
                     ),
                 }
             ],

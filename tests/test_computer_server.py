@@ -4642,3 +4642,58 @@ async def test_observe_session_windows_omits_permissions_and_reports_lock_elevat
         assert sc["whole_desktop_available"] is False
         assert sc["screen_unlocked"] is expected_unlocked
         assert sc["missing"] == expected_missing
+
+    # 4. Windows starting/error with lock/elevation reason must not duplicate the blocker.
+    for status_name in ("starting", "error"):
+        current_status = ComputerUseStatus(status_name, "session_locked", state)
+        result = await server.call_tool("get_session_state", {"session": "ses-win"})
+        sc = result["structuredContent"]
+        assert "session_locked" not in sc["missing"]
+        assert "screen_locked" in sc["missing"]
+        if status_name == "starting":
+            assert "starting" in sc["missing"]
+            assert "still starting" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_observe_session_never_renders_bare_internal_reason_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    macos_menu_host,
+) -> None:
+    from core.computer_cli import _COMPUTER_REASON_I18N_KEYS
+
+    state_path, state = _state(
+        tmp_path,
+        snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json"),
+    )
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
+    monkeypatch.setattr(computer_server, "macos_console_state", lambda: "unlocked")
+
+    all_reasons = sorted({
+        *_COMPUTER_REASON_I18N_KEYS,
+        "state_unverified",
+        "lock_unverified",
+        "pipe_unverified",
+        "unknown_future_fault",
+    })
+    for reason in all_reasons:
+        status_kind = (
+            "needs_permission"
+            if reason in {"accessibility", "screen_recording"}
+            else "needs_runtime"
+            if reason in {"runtime_unavailable", "desktop_runtime_unavailable", "runtime_too_old"}
+            else "off"
+            if reason in {"never_enabled", "toggle_off"}
+            else "error"
+        )
+        server = ComputerUseServer(
+            state_path=state_path,
+            status_reader=lambda s=status_kind, r=reason: ComputerUseStatus(s, r, state),
+            upstream_factory=lambda _state: asyncio.sleep(0, result=FakeUpstream()),
+        )
+        result = await server.call_tool("get_session_state", {"session": "ses-reasons"})
+        summary = result["content"][0]["text"]
+        assert f"Blocked by: {reason}." not in summary, f"bare code leaked for {reason}: {summary}"
+        if reason in {"ax_capability", "capture_failed", "unknown_future_fault"}:
+            assert "not a missing permission" in summary or "not a permission finding" in summary

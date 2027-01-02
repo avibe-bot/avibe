@@ -47,7 +47,7 @@
         },
         {
           "file": "patches/0012-macos-desktop-observe-stability.patch",
-          "sha256": "aa6abe07aed6df453bc41892fc7728cacc382df82d3a178173d6585dc845a0fa"
+          "sha256": "3634fb7645d2a9dc9b79a1410786b480f2690c222f9e2458805d555023cc72f7"
         }
       ],
       "patch_order": [

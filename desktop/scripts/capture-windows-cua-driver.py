@@ -132,19 +132,53 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--patch-0001-sha256", required=True)
-    parser.add_argument("--patch-0002-sha256", required=True)
+    parser.add_argument("--args-json", type=Path)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--source-commit")
+    parser.add_argument("--patch-0001-sha256")
+    parser.add_argument("--patch-0002-sha256")
     parser.add_argument("--patch-0007-sha256")
     parser.add_argument("--patch-0010-sha256")
     parser.add_argument("--patch-0013-sha256")
     parser.add_argument("--desktop-control-policy", type=Path)
     parser.add_argument("--desktop-control-snapshot", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.args_json is not None:
+        raw = json.loads(args.args_json.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise RuntimeError("--args-json must contain a JSON object")
+        path_keys = {
+            "binary",
+            "output_dir",
+            "desktop_control_policy",
+            "desktop_control_snapshot",
+        }
+        for key, value in raw.items():
+            if not hasattr(args, key) or key == "args_json":
+                raise RuntimeError(f"unknown capture argument in --args-json: {key!r}")
+            if getattr(args, key) is None and value is not None:
+                setattr(args, key, Path(value) if key in path_keys else str(value))
+    missing = [
+        flag
+        for attr, flag in (
+            ("binary", "--binary"),
+            ("output_dir", "--output-dir"),
+            ("source_commit", "--source-commit"),
+            ("patch_0001_sha256", "--patch-0001-sha256"),
+            ("patch_0002_sha256", "--patch-0002-sha256"),
+        )
+        if not getattr(args, attr)
+    ]
+    if missing:
+        parser.error(f"the following arguments are required: {', '.join(missing)}")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
 
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Windows Cua Driver metadata capture requires a hosted Windows job")

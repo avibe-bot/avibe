@@ -490,3 +490,29 @@ def test_native_evidence_upload_is_bounded():
         "junit-*.xml",
         "logs/**",
     ]
+
+
+def test_capture_windows_driver_accepts_args_json_for_short_logon_cmdline(tmp_path: Path):
+    capture = runpy.run_path(str(ROOT / "desktop/scripts/capture-windows-cua-driver.py"))
+    args_file = tmp_path / "capture-args.json"
+    args_file.write_text(
+        json.dumps({
+            "binary": str(tmp_path / "cua-driver.exe"),
+            "output_dir": str(tmp_path / "out"),
+            "source_commit": "a" * 40,
+            "patch_0001_sha256": "1" * 64,
+            "patch_0002_sha256": "2" * 64,
+            "patch_0007_sha256": "7" * 64,
+            "patch_0010_sha256": "a" * 64,
+            "patch_0013_sha256": "d" * 64,
+            "desktop_control_policy": str(tmp_path / "policy.yaml"),
+            "desktop_control_snapshot": str(tmp_path / "tools.json"),
+        }),
+        encoding="utf-8",
+    )
+    parsed = capture["parse_args"](["--args-json", str(args_file)])
+    assert parsed.binary == tmp_path / "cua-driver.exe"
+    assert parsed.output_dir == tmp_path / "out"
+    assert parsed.patch_0013_sha256 == "d" * 64
+    assert parsed.desktop_control_policy == tmp_path / "policy.yaml"
+    assert parsed.desktop_control_snapshot == tmp_path / "tools.json"

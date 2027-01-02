@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import sys
 import threading
@@ -78,7 +79,7 @@ def macos_console_state() -> str | None:
     Returns `"unlocked"`, `"locked"`, or `"unavailable"` on macOS, and `None` on
     non-macOS hosts.
     """
-    if sys.platform != "darwin":
+    if platform.system() != "Darwin":
         return None
     try:
         cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")

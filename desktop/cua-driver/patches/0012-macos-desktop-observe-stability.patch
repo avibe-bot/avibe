@@ -19,7 +19,7 @@ index b659d77..72d2836 100644
              Self::AuditUnavailable => "desktop_audit_unavailable",
              Self::TargetChanged => "desktop_target_changed",
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-index 88ff04e..e0638db 100644
+index 88ff04e..cbe288f 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 @@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
@@ -103,7 +103,7 @@ index 88ff04e..e0638db 100644
  ) -> ToolResult {
      let message = match reason {
 -        Refusal::DesktopSceneUnavailable => "The desktop or its existing permissions are unavailable.",
-+        Refusal::DesktopSceneUnavailable => "Avibe could not observe the desktop.",
++        Refusal::DesktopSceneUnavailable => "Avibe could not observe or operate the desktop.",
 +        Refusal::DesktopUnavailable => "The desktop is locked or unavailable.",
          Refusal::DesktopDisabled => "Desktop control is not enabled for this Avibe instance.",
          Refusal::AuditUnavailable => "Avibe cannot write the local desktop input audit.",

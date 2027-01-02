@@ -35,6 +35,7 @@ if __package__ in {None, ""}:
 
 from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import (
+    _COMPUTER_REASON_I18N_KEYS,
     FILE_SELECTION_SETTLEMENT_QUERY,
     dialog_identity,
     session_cli_arguments_allowed,
@@ -1462,9 +1463,18 @@ _OBSERVE_SESSION_MISSING_LABELS: Mapping[str, str] = {
     "desktop_app_update_required": "Avibe Desktop needs an update for whole-desktop control",
     "daemon_unreachable": "the Computer Use driver is not reachable",
     "driver_health_unavailable": "the Computer Use driver did not return permission status",
-    "needs_runtime": "the Computer Use runtime is not installed",
+    "needs_runtime": "the Avibe service needs a restart or update for Computer Use",
+    "runtime_unavailable": "the Avibe service is restarting or unavailable (not a missing permission)",
+    "desktop_runtime_unavailable": "Avibe Desktop is not running on this host",
+    "runtime_too_old": "the Avibe service does not support this Computer Use contract",
     "starting": "Computer Use is still starting",
+    "error": "Computer Use reported a startup or runtime error (not a missing permission)",
     "platform_unsupported": "Computer Use is not supported on this platform",
+    "ax_capability": "Computer Use driver Accessibility check failed (ax_capability); this is not a missing permission",
+    "capture_failed": "Computer Use driver screen capture check failed (capture_failed); this is not a missing permission",
+    "state_unverified": "the Computer Use state file could not be verified",
+    "lock_unverified": "the Avibe Desktop lock file could not be verified",
+    "pipe_unverified": "the Windows Computer Use pipe could not be verified",
 }
 _WHOLE_DESKTOP_ONLY_BLOCKERS = frozenset({
     "full_desktop_switch",
@@ -1472,6 +1482,19 @@ _WHOLE_DESKTOP_ONLY_BLOCKERS = frozenset({
     "config_unreadable",
     "desktop_app_update_required",
 })
+
+
+def _observe_session_missing_label(code: str) -> str:
+    """Return a plain-English label for every blocker code, never a bare internal code."""
+    label = _OBSERVE_SESSION_MISSING_LABELS.get(code)
+    if label:
+        return label
+    reason_key = _COMPUTER_REASON_I18N_KEYS.get(code)
+    if reason_key:
+        translated = i18n_t(reason_key, "en")
+        if translated and translated != reason_key:
+            return translated
+    return f"Computer Use driver fault ({code}); this is not a permission finding"
 
 
 def _parse_health_report_tcc(result: Mapping[str, Any]) -> tuple[bool | None, bool | None]:
@@ -1524,19 +1547,19 @@ def _format_observe_session_summary(
 ) -> str:
     if whole_desktop_available:
         return "Whole desktop observation and input are available now."
-    phrases = [_OBSERVE_SESSION_MISSING_LABELS.get(item, item) for item in missing]
+    phrases = [_observe_session_missing_label(item) for item in missing]
     missing_text = "; ".join(phrases) if phrases else "unknown condition"
     if whole_desktop_observe_available:
         return (
             "Whole desktop observation is available, but desktop input is not available. "
-            f"Missing: {missing_text}."
+            f"Blocked by: {missing_text}."
         )
     if window_control_available:
         return (
             "Window control is available; whole desktop observation and input are not available. "
-            f"Missing: {missing_text}."
+            f"Blocked by: {missing_text}."
         )
-    return f"Whole desktop and window control are not available. Missing: {missing_text}."
+    return f"Whole desktop and window control are not available. Blocked by: {missing_text}."
 
 
 class ComputerUseServer:
@@ -2307,8 +2330,16 @@ class ComputerUseServer:
                 add_missing("platform_unsupported")
             else:
                 add_missing(reason or "computer_use_unavailable")
+        elif status.status == "starting":
+            add_missing("starting")
+            if status.reason and status.reason not in {"session_locked", "session_unavailable", "elevated_runtime"}:
+                add_missing(status.reason)
         else:
-            add_missing(status.reason or status.status)
+            if status.reason in {"session_locked", "session_unavailable", "elevated_runtime"}:
+                if not is_windows:
+                    add_missing(status.reason)
+            else:
+                add_missing(status.reason or status.status)
 
         if not switch_on:
             add_missing(switch_blocker or "full_desktop_switch")

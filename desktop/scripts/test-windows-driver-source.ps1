@@ -559,18 +559,24 @@ try {
         $captureSnapshot = Join-Path $bin 'desktop-control-tools-windows.json'
         Copy-Item -LiteralPath $desktopControlPolicy -Destination $capturePolicy -Force
         Copy-Item -LiteralPath $desktopControlSnapshot -Destination $captureSnapshot -Force
+        $captureArgsPath = Join-Path $bin 'capture-args.json'
+        # Pass metadata paths and patch hashes via a JSON file so CreateProcessWithLogonW
+        # never exceeds Windows' 1,024-character lpCommandLine limit.
+        [ordered]@{
+            binary = $captureBinary
+            output_dir = $productionWork
+            source_commit = $provenance.source_commit
+            patch_0001_sha256 = $provenance.patch_0001.sha256
+            patch_0002_sha256 = $provenance.patch_0002.sha256
+            patch_0007_sha256 = $provenance.patch_0007.sha256
+            patch_0010_sha256 = $provenance.patch_0010.sha256
+            patch_0013_sha256 = $provenance.patch_0013.sha256
+            desktop_control_policy = $capturePolicy
+            desktop_control_snapshot = $captureSnapshot
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $captureArgsPath -Encoding UTF8
         foreach ($argument in @(
             $captureScript,
-            '--binary', $captureBinary,
-            '--output-dir', $productionWork,
-            '--source-commit', $provenance.source_commit,
-            '--patch-0001-sha256', $provenance.patch_0001.sha256,
-            '--patch-0002-sha256', $provenance.patch_0002.sha256,
-            '--patch-0007-sha256', $provenance.patch_0007.sha256,
-            '--patch-0010-sha256', $provenance.patch_0010.sha256,
-            '--patch-0013-sha256', $provenance.patch_0013.sha256,
-            '--desktop-control-policy', $capturePolicy,
-            '--desktop-control-snapshot', $captureSnapshot
+            '--args-json', $captureArgsPath
         )) { $capturePsi.ArgumentList.Add([string]$argument) }
         $captureProcess = [Diagnostics.Process]::new()
         $captureProcess.StartInfo = $capturePsi

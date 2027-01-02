@@ -58,9 +58,9 @@ partly sent). The CLI exits 1; `--json` prints no next step:
   first.
 - `target_busy` / `desktop_busy`: another call holds the desktop; wait and
   observe.
-- `desktop_scene_unavailable`: check `vibe computer observe session`; ask for a
+- `desktop_scene_unavailable`: run `vibe computer observe session`; ask for a
   permission only if reported missing, else retry or report.
-- `desktop_unavailable`: screen locked or unavailable; ask user to unlock or
-  reconnect.
+- `desktop_unavailable`: screen locked or unavailable; ask the user to unlock
+  or reconnect; stop until ready.
 - `protected_window`, `administrator_runtime_refused` (Windows): see `SKILL.md`.
 - `desktop_audit_unavailable`: cannot record input; stop and tell the user.
