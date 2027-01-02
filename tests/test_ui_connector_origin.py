@@ -210,7 +210,7 @@ def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkey
     assert known(_Program(21, 1.0, managed)) and not known(_Program(21, 1.0, configured))
     state.write_text(json.dumps({'schema_version': 2, 'binary_path': str(configured)}))
     assert known(_Program(21, 1.0, configured))
-    # A marker alone names a number and no start: then the program the settings name decides.
+    # With no record, only a marker, which names a number and no start: the program the settings name is the connector's too.
     state.unlink()
     remote_access._pid_path().write_text('21')
     assert not known(_Program(21, 1.0, configured))
@@ -221,7 +221,7 @@ def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkey
     assert not known(_Program(21, 1.0, psutil.AccessDenied(21)))
     state.write_text(json.dumps({'schema_version': 2, 'active': {'pid': 21, 'started_at': 1.0}}))
     assert known(_Program(21, 1.0, psutil.AccessDenied(21)))
-    # Where the record holds the start the system itself names (macOS), that decides and the wall clock is not asked.
+    # Where the record holds the start the system itself names (macOS), that decides; elsewhere the wall clock does.
     state.write_text(json.dumps({'schema_version': 2, 'active': {
         'pid': 31, 'started_at': 100.0, 'network_policy': {'start': repr(123.5)}}}))
     exact = sys.platform == 'darwin'
@@ -241,7 +241,7 @@ async def test_connector_after_a_restart_does_not_answer_for_a_waiting_device(co
     monkeypatch.setattr(local_caller, '_kept_with_ours', lambda process, roots: False)
     if blind:
         # The listener's look at this connection ends without an answer, which never refuses by itself.
-        monkeypatch.setattr(local_origin, '_inspect', AsyncMock(return_value=local_origin._Origin.UNAVAILABLE))
+        monkeypatch.setattr(local_origin._Connection, '_run', AsyncMock(return_value=local_origin._Origin.UNAVAILABLE))
     await asyncio.to_thread(ensure_sqlite_state)
     answer = dict(method='POST', path='/api/devices/waiting/none', body=json.dumps({'yes': True}),
                   headers={'Content-Type': 'application/json'})

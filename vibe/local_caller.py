@@ -126,15 +126,15 @@ def _is_connector(line: list[psutil.Process]) -> bool:
 
     After that restart it has no parent among the roots and carries no mark, and it is no person: what comes through it comes from
     elsewhere. The listener knows it already (``vibe/local_origin.py``), and this asks what that asks, from the same records: the
-    number with the start written beside it, in the record or its markers; and the program file, Avibe's own copy, the one the record
-    names or the one the settings name. A number whose recorded start is another program's by now is none. What a record says comes
-    first: it costs no look at a file.
+    number with the start written beside it in the record; and the program file, Avibe's own copy, the one the record names or the
+    one the settings name. A number whose recorded start is another program's by now is none. What the record says comes first: it
+    costs no look at a file or at the settings.
     """
     from vibe import local_origin
 
     local_origin._prepare()
     unread: list = []
-    hints, files = local_origin._generation(unread)
+    hints, _ = local_origin._generation(unread, settings=False)
     for process in line:
         starts, _, tokens = hints.get(process.pid, ((), None, ()))
         try:
@@ -145,7 +145,7 @@ def _is_connector(line: list[psutil.Process]) -> bool:
                 return True
         except (psutil.Error, OSError, ValueError):
             continue
-    programs = local_origin._Binaries(files, unread.append)
+    programs = local_origin._Binaries(local_origin._generation(unread)[1], unread.append)
     for process in line:
         try:
             if programs.matches(os.path.normcase(process.exe())):
