@@ -95,6 +95,9 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
 
     /// Epoch seconds: when the screen the last `waitForLanding` returned was first seen.
     private var landingSeenAt = 0
+    /// Epoch seconds: when the AI-service consent sheet was accepted during `waitForLanding`
+    /// (`0` if no sheet appeared), so opening time excludes the time the sheet stood.
+    private var aiConsentAcceptedAt = 0
     private var roundIdentity: (index: Int, arm: String)?
     private var roundApp: XCUIApplication?
     private var printedLanding = false
@@ -192,6 +195,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             return
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
+        // Exclude time the AI consent sheet stood from the measured opening window.
+        let effectiveTapAt = max(firstRow.tappedAt, aiConsentAcceptedAt)
         // An open that settled on neither screen: when its wait ended.
         let landedAt = landingSeenAt > 0 ? landingSeenAt : Int(Date().timeIntervalSince1970)
         // The landing is read at once, while the screen is the one the wait ended on.
@@ -206,7 +211,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         if let reach {
             line += " " + reach.text
         }
-        line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(firstRow.tappedAt) landed_at=\(landedAt)"
+        line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(effectiveTapAt) landed_at=\(landedAt)"
         print(line)
         printedLanding = true
     }
@@ -477,14 +482,26 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     /// page of an instance the account does not own gets one Continue, as in the gate.
     private func waitForLanding(in app: XCUIApplication, host: String) -> Landed {
         landingSeenAt = 0
+        aiConsentAcceptedAt = 0
         let webView = app.webViews.firstMatch
-        let end = Date().addingTimeInterval(Self.outcomeSeconds)
+        var end = Date().addingTimeInterval(Self.outcomeSeconds)
         var workbenchSince: Date?
         var workbenchObservations = 0
         var signInSince: Date?
         var consentTapped = false
         while Date() < end {
             _ = dismissSystemAlertsIfPresent()
+            // The native "Before you start" AI-consent sheet is not a failed or slow open;
+            // accept it and exclude the time it stood from both `outcomeSeconds` and `tap_at`.
+            let sheetStart = Date()
+            if acceptAIConsentIfPresent(in: app, captureScreenshot: false) {
+                end = end.addingTimeInterval(Date().timeIntervalSince(sheetStart))
+                aiConsentAcceptedAt = Int(Date().timeIntervalSince1970)
+                workbenchSince = nil
+                workbenchObservations = 0
+                signInSince = nil
+                continue
+            }
             if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists
                 || app.descendants(matching: .any)["runtime-open-timeout-notice"].firstMatch.exists {
                 return .other

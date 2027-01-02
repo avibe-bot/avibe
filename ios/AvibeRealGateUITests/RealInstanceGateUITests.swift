@@ -72,10 +72,38 @@ final class RealInstanceGateUITests: RealGateUITestCase {
         }
         summary["openInstance"] = openResult
 
+        // Prove the AI consent sheet contract on the real App: appeared exactly once on first
+        // opening, and does not appear on a second opening in the same run.
+        let firstOpenAIConsentCount = (openResult["aiConsentCount"] as? Int) ?? 0
+        summary["firstOpenAIConsentCount"] = firstOpenAIConsentCount
+        var secondOpenOK = true
+        if (openResult["ok"] as? Bool) == true {
+            XCTAssertEqual(
+                firstOpenAIConsentCount,
+                1,
+                "Stage 3 (open-instance): expected AI consent sheet exactly once on first open, saw \(firstOpenAIConsentCount)"
+            )
+            let secondOpen = XCTContext.runActivity(named: "03b-second-open-no-ai-consent") { _ in
+                verifySecondOpenSkipsAIConsent(in: avibe, host: config.instanceHost, deadline: globalDeadline)
+            }
+            summary["secondOpen"] = secondOpen
+            let secondCount = (secondOpen["aiConsentCount"] as? Int) ?? 0
+            summary["secondOpenAIConsentCount"] = secondCount
+            XCTAssertEqual(
+                secondCount,
+                0,
+                "Stage 3 (open-instance): AI consent sheet must not appear on second opening in the same run (saw \(secondCount))"
+            )
+            secondOpenOK = (secondOpen["ok"] as? Bool) == true
+                && firstOpenAIConsentCount == 1
+                && secondCount == 0
+        }
+
         if config.legs == .throughOpenInstance {
             let stagesOK = (seedResult["ok"] as? Bool) == true
                 && (signInResult["ok"] as? Bool) == true
                 && (openResult["ok"] as? Bool) == true
+                && secondOpenOK
             summary["verdict"] = stagesOK ? "stages_01_03_passed" : "failed"
             summary["note"] = "device-channel legs not exercised"
             summary["foregroundGate"] = [
@@ -102,6 +130,7 @@ final class RealInstanceGateUITests: RealGateUITestCase {
         let allOK = (seedResult["ok"] as? Bool) == true
             && (signInResult["ok"] as? Bool) == true
             && (openResult["ok"] as? Bool) == true
+            && secondOpenOK
             && (gateResult["ok"] as? Bool) == true
         summary["verdict"] = allOK ? "all_stages_passed" : "failed"
         if allOK {
@@ -170,10 +199,60 @@ extension RealInstanceGateUITests {
         _ = app.wait(for: .runningForeground, timeout: 30)
         let workbenchEnd = min(deadline, Date().addingTimeInterval(Self.workbenchWaitSeconds))
         while classifyGateScreen(in: app) != .workbench && Date() < workbenchEnd {
+            _ = acceptAIConsentIfPresent(in: app, captureScreenshot: false)
             Thread.sleep(forTimeInterval: 1)
         }
         reportScreenEvidence(in: app, screenshotName: GateEvidence.timeoutShot, allowWorkbenchShot: false)
         print("[real-gate] coldRelaunched=true")
+    }
+
+    /// Reopens the remembered Avibe once in the same run (keeping signed-in state and consent)
+    /// and verifies the AI consent sheet does not appear on the second opening.
+    func verifySecondOpenSkipsAIConsent(in app: XCUIApplication, host: String, deadline: Date) -> [String: Any] {
+        let start = Date()
+        let before = aiConsentAcceptedCount
+        app.terminate()
+        Thread.sleep(forTimeInterval: 1.5)
+        app.activate()
+        guard app.wait(for: .runningForeground, timeout: 30) else {
+            XCTFail("Stage 3b (second-open): Avibe did not reach runningForeground within 30s")
+            return [
+                "ok": false,
+                "aiConsentCount": aiConsentAcceptedCount - before,
+                "elapsedSeconds": roundElapsed(since: start),
+            ]
+        }
+        let webView = app.webViews.firstMatch
+        let reopenBudget: TimeInterval = 45
+        let reopenEnd = min(deadline, Date().addingTimeInterval(reopenBudget))
+        var tappedFromList = false
+        var sawWorkbench = false
+        while Date() < reopenEnd {
+            _ = dismissSystemAlertsIfPresent()
+            if acceptAIConsentIfPresent(in: app, captureScreenshot: false) {
+                continue
+            }
+            let screen = classifyGateScreen(in: app)
+            if screen == .workbench {
+                sawWorkbench = true
+                break
+            }
+            if screen == .instanceList, !tappedFromList,
+               let row = findInstanceRow(matchingHost: host, in: webView),
+               row.isHittable {
+                row.tap()
+                tappedFromList = true
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        if !sawWorkbench {
+            XCTFail("Stage 3b (second-open): workbench did not reappear within \(Int(reopenBudget))s")
+        }
+        return [
+            "ok": sawWorkbench,
+            "aiConsentCount": aiConsentAcceptedCount - before,
+            "elapsedSeconds": roundElapsed(since: start),
+        ]
     }
 }
 
@@ -198,6 +277,11 @@ class RealGateUITestCase: XCTestCase {
     /// signed-in surfaces out of its result bundle turns it off.
     var capturesScreenshots: Bool { true }
 
+    /// Tracks how many times the shared helper accepted the native AI-consent sheet
+    /// during this test run, and ensures its screenshot is taken at most once.
+    private(set) var aiConsentAcceptedCount = 0
+    private var aiConsentShotCaptured = false
+
     enum GateLegs: String {
         case all
         case throughOpenInstance = "through_open_instance"
@@ -215,7 +299,43 @@ class RealGateUITestCase: XCTestCase {
     override func setUp() {
         super.setUp()
         continueAfterFailure = false
+        aiConsentAcceptedCount = 0
+        aiConsentShotCaptured = false
         XCUIDevice.shared.orientation = .portrait
+    }
+
+    /// True when the native "Before you start" AI-service consent sheet is currently on screen.
+    func isAIConsentVisible(in app: XCUIApplication) -> Bool {
+        app.buttons["ai-consent-agree"].firstMatch.exists
+    }
+
+    /// Shared helper for every real-App UI test suite: when the native AI-service consent sheet
+    /// appears while opening an Avibe, captures its screenshot once (when `captureScreenshot` and
+    /// `capturesScreenshots` are both true), taps "Agree and Continue" (`ai-consent-agree`), and
+    /// waits briefly for dismissal. Harmless no-op returning `false` when no sheet is shown.
+    @discardableResult
+    func acceptAIConsentIfPresent(
+        in app: XCUIApplication,
+        captureScreenshot: Bool = true
+    ) -> Bool {
+        let agree = app.buttons["ai-consent-agree"].firstMatch
+        guard agree.exists else { return false }
+        if captureScreenshot && !aiConsentShotCaptured {
+            aiConsentShotCaptured = true
+            attachScreenshot(named: GateEvidence.aiConsentShot)
+        }
+        let hittableEnd = Date().addingTimeInterval(3)
+        while !agree.isHittable && agree.exists && Date() < hittableEnd {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        guard agree.exists else { return true }
+        agree.tap()
+        aiConsentAcceptedCount += 1
+        let dismissEnd = Date().addingTimeInterval(5)
+        while agree.exists && Date() < dismissEnd {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        return true
     }
 
     // MARK: - Configuration
@@ -767,6 +887,7 @@ class RealGateUITestCase: XCTestCase {
     ) -> [String: Any] {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
+        let aiConsentBefore = aiConsentAcceptedCount
         var openIterations = 0
         // Only the Health recording's phase A sets `reopenOnceOnSignIn`; the real gate never does
         // and keeps reporting the sign-in page as a failure.
@@ -864,6 +985,17 @@ class RealGateUITestCase: XCTestCase {
             openIterations += 1
             _ = dismissSystemAlertsIfPresent()
 
+            // Handle the native "Before you start" AI-service consent sheet when shown;
+            // time spent on the sheet is excluded from open-budget and stability checks.
+            let sheetStart = Date()
+            if acceptAIConsentIfPresent(in: app, captureScreenshot: captureEvidence) {
+                openDeadline = min(deadline, openDeadline.addingTimeInterval(Date().timeIntervalSince(sheetStart)))
+                stableSince = nil
+                stableObservations = 0
+                awaitingUserSince = nil
+                continue
+            }
+
             // Fail fast on explicit native/instance-open failures.
             if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists {
                 return finish("Stage 3 (open-instance): native listener recovery failure screen appeared while opening '\(host)'")
@@ -945,7 +1077,11 @@ class RealGateUITestCase: XCTestCase {
                 stableObservations += 1
                 if stableObservations >= GateEvidence.minStableObservations
                     && observedAt.timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
-                    return finish(nil, ["host": host, "consentTapped": consentTappedAt != nil])
+                    return finish(nil, [
+                        "host": host,
+                        "consentTapped": consentTappedAt != nil,
+                        "aiConsentCount": aiConsentAcceptedCount - aiConsentBefore,
+                    ])
                 }
             } else {
                 stableSince = nil
@@ -972,6 +1108,8 @@ class RealGateUITestCase: XCTestCase {
 
     enum GateEvidence {
         static let afterOpenShot = "03-after-open"
+        /// Shares the `"03-after-open"` prefix already allowlisted in `ios-real-instance-gate.yml`.
+        static let aiConsentShot = "03-after-open-ai-consent"
         static let timeoutShot = "04-timeout"
         static let consentNotPassed = "Stage 3 (open-instance): consent page not passed"
         /// avibe.bot's consent page: "<instance> isn't one of your instances. If you continue, ..."
