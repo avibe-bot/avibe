@@ -206,6 +206,32 @@ def test_corrupt_optional_clock_is_ignored():
     assert tracker.begin(request(), (), now=100)["idle_s"] is None
 
 
+def test_pending_prefix_keeps_unsampled_boundaries_until_the_served_route_is_known():
+    from core.agent_core.harness.cache_metrics import valid_record
+
+    tracker = CacheTracker()
+    history = tuple(user(f"message {i}") for i in range(600))
+    original = replace(request(), messages=history[:13])
+    prior = tracker.begin(original, (), now=100)
+    served = replace(assistant(), origin=replace(assistant().origin, model="served"), usage=Usage(input_tokens=1234))
+    tracker.finish(prior, served)
+    current = replace(original, messages=history)
+    # A provisional attempt can be audited without finish. Its whole prefix must already be JSON lists.
+    unfinished = tracker.begin(current, (), now=101)
+    assert valid_record(unfinished) and len(unfinished["prefix"]) == 602
+    pending = tracker.begin(current, (), now=101, defer_prefix_lists=True)
+    assert pending["expected_read"] == 0
+    assert all(type(part) is tuple for part in pending["prefix"])
+    assert [list(part) for part in pending["prefix"]] == unfinished["prefix"]
+    tracker.finish(pending, served)
+    assert pending["expected_read"] == 1234 and pending["expected_read_basis"] == "reported_input"
+    assert valid_record(pending) and len(pending["prefix"]) <= 32
+    assert prior["prefix"][-1][2] not in {part[2] for part in pending["prefix"]}
+    failed = tracker.begin(original, (), now=102, defer_prefix_lists=True)
+    tracker.finish(failed, None)
+    assert valid_record(failed) and failed["prefix"] == prior["prefix"]
+
+
 def test_sampled_prefix_is_bounded_but_keeps_exact_reuse_and_fork_clock():
     # Long histories used to append every message hash to every response row.
     tracker = CacheTracker()

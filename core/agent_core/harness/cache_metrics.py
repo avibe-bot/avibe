@@ -12,6 +12,7 @@ import json
 import math
 import re
 from dataclasses import asdict
+from itertools import chain
 from typing import Any, Mapping, Sequence
 
 from core.agent_core.ai._common import native_hosted_tools
@@ -32,30 +33,35 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(utf8(body)).hexdigest()[:32]
 
 
-def _prefix_and_tools(request: ModelRequest) -> tuple[list[list[Any]], list[list[str]] | None]:
+def _prefix_and_tools(
+    request: ModelRequest, *, defer_lists: bool,
+) -> tuple[list[Sequence[Any]], list[list[str]] | None]:
     native = native_hosted_tools(request)
     definitions = [dict(native[tool.name].declaration or {}) if tool.name in native else asdict(tool) for tool in request.tools]
-    parts = [(definitions, request_tokens("", request.tools, (), native)),
-             (request.system, request_tokens(request.system, (), ()))]
-    parts.extend((message_to_dict(message), message_tokens(message)) for message in request.messages)
-    chain, digest, tokens = [], "", 0
-    for index, (part, size) in enumerate(parts):
+    static = ((definitions, request_tokens("", request.tools, (), native)),
+              (request.system, request_tokens(request.system, (), ())))
+    messages = ((message_to_dict(message), message_tokens(message)) for message in request.messages)
+    prefix: list[Sequence[Any]] = []
+    digest, tokens = "", 0
+    for index, (part, size) in enumerate(chain(static, messages)):
         digest = _digest([digest, part])
         tokens += size
-        chain.append([digest, tokens, index])
+        # CPython can stop tracing tuples of scalars during a long stream. Keep every
+        # boundary until we know which provider's previous request to compare against.
+        prefix.append((digest, tokens, index) if defer_lists else [digest, tokens, index])
     names = [tool.name for tool in request.tools]
     tools = None
     if len(names) <= MAX_TOOLS and all(safe_tool_name(name) for name in names) and len(set(names)) == len(names):
         tools = [[name, _digest(decl)] for name, decl in zip(names, definitions)]
-    return chain, tools
+    return prefix, tools
 
 
-def compact_prefix(prefix: list[list[Any]]) -> list[list[Any]]:
+def compact_prefix(prefix: list[Sequence[Any]]) -> list[list[Any]]:
     """Keep tools, system and the exact final boundary, plus bounded partial-prefix samples."""
-    if len(prefix) <= MAX_PREFIX_BOUNDARIES:
-        return prefix
-    stride = math.ceil((len(prefix) - 3) / (MAX_PREFIX_BOUNDARIES - 3))
-    return [*prefix[:2], *prefix[2:-1:stride], prefix[-1]]
+    if len(prefix) > MAX_PREFIX_BOUNDARIES:
+        stride = math.ceil((len(prefix) - 3) / (MAX_PREFIX_BOUNDARIES - 3))
+        prefix = [*prefix[:2], *prefix[2:-1:stride], prefix[-1]]
+    return [list(part) for part in prefix]
 
 
 def _route(request: ModelRequest) -> list[Any]:
@@ -178,11 +184,12 @@ class CacheTracker:
 
     def begin(
         self, request: ModelRequest, rows: Sequence[ContextEntry], *, now: float,
-        causes: Sequence[Mapping[str, Any]] = (), fork: bool = False,
+        causes: Sequence[Mapping[str, Any]] = (), fork: bool = False, defer_prefix_lists: bool = False,
     ) -> dict[str, Any]:
+        """Defer JSON lists only when the record cannot be published before finish."""
         endpoint = request.endpoint
         route = _route(request)
-        prefix, tools = _prefix_and_tools(request)
+        prefix, tools = _prefix_and_tools(request, defer_lists=defer_prefix_lists)
         record = {
             "version": 1, "started_at": now, "provider": endpoint.provider,
             "protocol": endpoint.protocol, "model": endpoint.model_id, "source_id": endpoint.source_id,
