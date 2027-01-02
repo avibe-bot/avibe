@@ -3427,3 +3427,39 @@ def test_an_exact_plan_installs_the_named_sources_instead_of_index_pins(monkeypa
             assert f"avibe-os=={PREVIEW_VERSION}" not in command
         assert "--upgrade" not in plan.command
         assert FORCES_THE_INSTALL[plan.method] in plan.command
+
+
+def test_the_release_index_is_signed_and_never_older_than_the_last_one_read(monkeypatch, tmp_path):
+    from tests.test_program_layer_loader import Key
+    from vibe import release_dependencies
+
+    root, layer = Key("root"), Key("layer")
+    monkeypatch.setattr(release_dependencies, "ROOTS", {"root": root.public.hex()})
+    monkeypatch.setattr(vibe_upgrade.config_paths, "get_state_dir", lambda: tmp_path)
+    monkeypatch.delenv("AVIBE_RELEASE_INDEX_URL", raising=False)
+
+    def index(sequence, keys_version=1, key=layer):
+        envelope = json.loads(key.seal("releases", {"repository": "avibe-bot/avibe", "sequence": sequence, "releases": []}))
+        keys = json.loads(root.seal("keys", {"version": keys_version, "keys": [layer.entry()]}))
+        return json.dumps({**envelope, "keys": keys}).encode()
+
+    read = vibe_upgrade._read_release_index
+    assert read(index(5))["releases"] == read(index(5))["releases"] == []
+    assert read(index(7))["sequence"] == 7
+    with pytest.raises(ValueError, match="older"):
+        read(index(6))
+    with pytest.raises(ValueError, match="does not match"):
+        read(index(99, key=Key("layer")))
+    assert read(index(8))["sequence"] == 8  # A list that was refused is not remembered.
+    # After the root threw a key out, whatever that key had signed no longer counts.
+    assert read(index(1, keys_version=2))["sequence"] == 1
+    with pytest.raises(ValueError, match="older"):
+        read(index(9))
+    (tmp_path / "release-list.json").write_text("broken", encoding="utf-8")
+    assert read(index(3))["sequence"] == 3
+    # A developer's own index is taken as it is; the one from our mirror never is without a signature.
+    plain = json.dumps({"schema_version": 1, "repository": "avibe-bot/avibe", "releases": []}).encode()
+    with pytest.raises(ValueError):
+        read(plain)
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", "http://127.0.0.1:1/index.json")
+    assert read(plain)["releases"] == []

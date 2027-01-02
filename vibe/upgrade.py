@@ -57,7 +57,7 @@ DEFAULT_UPDATE_METADATA_URL = f"https://pypi.org/pypi/{PACKAGE_NAME}/json"
 # The download mirror's release index (docs/plans/release-download-mirror.md).
 # Release candidates are GitHub-only `gh-vX.Y.ZrcN` releases, never on PyPI;
 # their wheels are mirrored beside the index at `<root>releases/<tag>/<asset>`.
-DEFAULT_RELEASE_INDEX_URL = "https://dl.avibe.bot/index/releases.json"
+DEFAULT_RELEASE_INDEX_URL = "https://dl.avibe.bot/index/releases.signed.json"
 RELEASE_INDEX_REPOSITORY = "avibe-bot/avibe"
 _PRERELEASE_TAG_RE = re.compile(r"gh-v(?P<version>\d+\.\d+\.\d+rc\d+)")
 SHOW_RUNTIME_SKIP_ENV = "VIBE_INSTALL_SKIP_SHOW_RUNTIME"
@@ -1947,6 +1947,36 @@ def get_release_index_url() -> str:
     return os.environ.get("AVIBE_RELEASE_INDEX_URL", DEFAULT_RELEASE_INDEX_URL)
 
 
+def _read_release_index(raw: bytes) -> object:
+    """The release index from our mirror: signed, and never older than the last one read here.
+
+    Without the second check an old list with a true signature could hide a
+    release, or offer one that was taken back. An index named by this process's
+    own environment is a developer's and is taken as it is.
+    """
+
+    if get_release_index_url() != DEFAULT_RELEASE_INDEX_URL:
+        return json.loads(raw)
+    from vibe.release_dependencies import signed_releases
+
+    index = signed_releases(raw)
+    age = [index["keys_version"], index["sequence"]]
+    path = config_paths.get_state_dir() / "release-list.json"
+    try:
+        seen = json.loads(read_snapshot(path, encoding="utf-8"))["age"]
+        older = age < seen
+    except (OSError, ValueError, KeyError, TypeError):
+        seen, older = None, False
+    if older:
+        raise ValueError("the release list is older than the last one read")
+    if age != seen:
+        try:
+            write_atomic(path, json.dumps({"age": age}))
+        except OSError as exc:
+            logger.debug("Could not remember the release list: %s", exc)
+    return index
+
+
 def prerelease_updates_enabled() -> bool:
     """The instance's ``update.prereleases`` setting; off when unreadable.
 
@@ -1970,8 +2000,8 @@ def select_latest_prerelease(
 ) -> tuple[str, str] | None:
     """The newest release candidate ``sees`` admits with a mirrored core wheel, and its install spec.
 
-    The spec pins the wheel's mirrored URL and SHA-256 from the index, so pip
-    and uv verify the bytes they install.
+    The spec pins the wheel's mirrored URL and SHA-256 from the signed index, so
+    pip and uv verify the bytes they install.
     """
 
     if index.get("schema_version") != 1 or index.get("repository") != RELEASE_INDEX_REPOSITORY:
@@ -2093,6 +2123,7 @@ def _complete_remote_feed_fetch(
     cache: dict[str, tuple[float, _CachedFeedValue]],
     ttls: tuple[float, float],
     invalid_message: str,
+    read: Callable[[bytes], object],
     seq: int,
     own_flight: _InFlightFeedRead,
     inflight: dict[tuple[str, str], _InFlightFeedRead],
@@ -2107,7 +2138,7 @@ def _complete_remote_feed_fetch(
     try:
         req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
         with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+            payload = read(resp.read())
         if not isinstance(payload, Mapping):
             raise ValueError(invalid_message)
         result = payload
@@ -2191,6 +2222,7 @@ def _fetch_remote_feed(
     cache: dict[str, tuple[float, _CachedFeedValue]],
     ttls: tuple[float, float],
     invalid_message: str,
+    read: Callable[[bytes], object] = json.loads,
     cached: bool = False,
     warmup: bool = False,
 ) -> Mapping[str, object]:
@@ -2243,6 +2275,7 @@ def _fetch_remote_feed(
                         "cache": cache,
                         "ttls": ttls,
                         "invalid_message": invalid_message,
+                        "read": read,
                         "seq": seq,
                         "own_flight": own_flight,
                         "inflight": inflight,
@@ -2276,6 +2309,7 @@ def _fetch_remote_feed(
         cache=cache,
         ttls=ttls,
         invalid_message=invalid_message,
+        read=read,
         seq=seq,
         own_flight=own_flight,
         inflight=inflight,
@@ -2296,6 +2330,7 @@ def _fetch_release_index(*, cached: bool = False, warmup: bool = False) -> tuple
         cache=_release_index_reads,
         ttls=_RELEASE_INDEX_TTL_SECONDS,
         invalid_message="invalid release index",
+        read=_read_release_index,
         cached=cached,
         warmup=warmup,
     )

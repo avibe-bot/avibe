@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_program_layer_loader import Key
 from vibe import release_dependencies as release
 from vibe.upgrade import UpgradePlan, UpgradePythonError, _check_pip_python, execute_upgrade_plan
 
@@ -28,6 +30,21 @@ def wheel(tmp_path, version="3.2.6", constraints=PINS, headers=""):
         if constraints is not None:
             archive.writestr(release.CONSTRAINT_MEMBER, constraints)
     return target
+
+
+@pytest.fixture
+def signed(monkeypatch):
+    """Sign a release list as the mirror's signer does, with keys this resolver accepts for the test."""
+    root, layer = Key("root"), Key("layer")
+    monkeypatch.setattr(release, "ROOTS", {root.key_id: root.public.hex()})
+    monkeypatch.setattr(release, "OLDEST_FIRST_INSTALL", "3.2.6")
+
+    def sign(metadata, *, key=layer, kind="releases", named=(layer,), by=root, sequence=7):
+        envelope = json.loads(key.seal(kind, {"repository": "avibe-bot/avibe", "sequence": sequence, **metadata}))
+        keys = json.loads(by.seal("keys", {"version": 1, "keys": [item.entry() for item in named]}, key_id="root"))
+        return json.dumps({**envelope, "keys": keys}).encode()
+
+    return sign
 
 
 def test_reads_target_wheel_without_importing_it(tmp_path):
@@ -82,7 +99,7 @@ def test_explicit_release_url_hash_is_enforced(monkeypatch, tmp_path, pep508):
         release.prepare_release(spec, tmp_path / "out")
 
 
-def test_missing_pypi_uses_only_first_party_release_index(monkeypatch):
+def test_missing_pypi_uses_only_the_signed_release_list(monkeypatch, signed):
     calls = []
     metadata = {"repository": "avibe-bot/avibe", "schema_version": 1, "releases": [
         {"tag": "gh-v9.0.0rc1", "prerelease": True, "assets": [{"name": "avibe_os-9.0.0rc1-py3-none-any.whl", "sha256": "b" * 64}]},
@@ -93,15 +110,15 @@ def test_missing_pypi_uses_only_first_party_release_index(monkeypatch):
         calls.append(url)
         if "pypi.org" in url:
             raise OSError("unreachable")
-        return json.dumps(metadata).encode()
+        return signed(metadata)
 
     monkeypatch.setattr(release, "_get", get)
     assert release._official_wheel(None) == ("https://dl.avibe.bot/releases/v3.2.6/avibe_os-3.2.6-py3-none-any.whl", "a" * 64)
-    assert calls == ["https://pypi.org/pypi/avibe-os/json", release.RELEASE_INDEX]
+    assert calls == ["https://pypi.org/pypi/avibe-os/json", release.RELEASE_LIST]
 
 
 @pytest.mark.parametrize("tags", [["v3.2.6", "v3.2.6.post1"], ["v3.2.6.post1"], ["gh-v9.0.0", "v3.2.6.post1"]])
-def test_mirror_latest_includes_official_post_releases(monkeypatch, tags):
+def test_mirror_latest_includes_official_post_releases(monkeypatch, signed, tags):
     from scripts.release_package_version import package_version_from_release_tag
 
     metadata = {"schema_version": 1, "repository": "avibe-bot/avibe", "releases": [
@@ -109,16 +126,16 @@ def test_mirror_latest_includes_official_post_releases(monkeypatch, tags):
             "name": f"avibe_os-{package_version_from_release_tag(tag)}-py3-none-any.whl", "sha256": "a" * 64,
         }]} for tag in tags
     ]}
-    monkeypatch.setattr(release, "_get", lambda *_: json.dumps(metadata).encode())
+    monkeypatch.setattr(release, "_get", lambda *_: signed(metadata))
     assert release._mirror_wheel(None)[0] == "https://dl.avibe.bot/releases/v3.2.6.post1/avibe_os-3.2.6.post1-py3-none-any.whl"
 
 
-def test_explicit_mirror_tag_normalizes_package_filename(monkeypatch):
+def test_explicit_mirror_tag_normalizes_package_filename(monkeypatch, signed):
     metadata = {"schema_version": 1, "repository": "avibe-bot/avibe", "releases": [{
         "tag": "gh-v3.2.5-dev1", "prerelease": True,
         "assets": [{"name": "avibe_os-3.2.5.dev1-py3-none-any.whl", "sha256": "a" * 64}],
     }]}
-    monkeypatch.setattr(release, "_get", lambda *_: json.dumps(metadata).encode())
+    monkeypatch.setattr(release, "_get", lambda *_: signed(metadata))
     assert release._mirror_wheel("3.2.5.dev1")[0] == "https://dl.avibe.bot/releases/gh-v3.2.5-dev1/avibe_os-3.2.5.dev1-py3-none-any.whl"
 
 
@@ -250,6 +267,84 @@ def test_artifact_cdn_failure_retries_same_version_not_latest(monkeypatch, tmp_p
     _, constraints = release.prepare_release("avibe-os", tmp_path / "out")
     assert constraints.read_text() == PINS
     assert seen == ["3.2.6"]
+
+
+def release_list(digest, tag="v3.2.6"):
+    version = tag.removeprefix("gh-v").removeprefix("v")
+    return {"releases": [{"tag": tag, "prerelease": tag.startswith("gh-"), "assets": [
+        {"name": f"avibe_os-{version}-py3-none-any.whl", "sha256": digest}]}]}
+
+
+def test_a_signed_list_names_the_wheel_and_any_other_is_refused(signed):
+    metadata, stranger = release_list("a" * 64), Key("layer")
+    assert release.signed_releases(signed(metadata))["releases"] == metadata["releases"]
+    plain = {"schema_version": 1, "repository": "avibe-bot/avibe", **metadata}
+    changed = json.loads(signed(metadata))
+    changed["payload"] = json.loads(signed(release_list("b" * 64)))["payload"]
+    for raw in (
+        json.dumps(plain).encode(),  # Today's list, without a signature.
+        json.dumps({**plain, "keys": json.loads(signed(metadata))["keys"]}).encode(),
+        json.dumps(changed).encode(),  # Another list under a true signature.
+        signed(metadata, key=stranger),  # Signed by a key the root did not name, under the name of one it did.
+        signed(metadata, key=stranger, named=(stranger,), by=Key("root")),  # Named by a root that is not ours.
+        signed(metadata, kind="index"),  # A small update's index, signed by the right key.
+        signed(metadata, kind="layer"),
+        signed({**metadata, "repository": "avibe-bot/askill"}),
+        signed({"releases": None}),
+        signed(metadata, sequence=0),
+        signed(metadata, sequence="7"),
+        b"[]",
+        b"",
+    ):
+        with pytest.raises(ValueError):
+            release.signed_releases(raw)
+
+
+def test_a_signed_list_never_passes_as_a_small_update(signed):
+    spec = importlib.util.spec_from_file_location("loader", ROOT / "desktop/program-layer/_avibe_program_layer.py")
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    layer = Key("layer")
+    raw = signed(release_list("a" * 64), key=layer, named=(layer,))
+    assert loader.opened("releases", raw, {"layer": layer.public.hex()})
+    for kind in ("index", "layer", "keys"):
+        with pytest.raises(loader.Refused):
+            loader.opened(kind, raw, {"layer": layer.public.hex()})
+
+
+def test_the_resolver_trusts_the_root_keys_the_app_carries():
+    roots = json.loads((ROOT / "desktop/program-layer/roots.json").read_text(encoding="utf-8"))["roots"]
+    assert release.ROOTS == {root["key_id"]: root["public_key"] for root in roots}
+
+
+def test_the_mirror_cannot_replace_the_digest_pypi_gave(monkeypatch, tmp_path, signed):
+    ours, other = wheel(tmp_path).read_bytes(), wheel(tmp_path, headers="Summary: other\n").read_bytes()
+    primary = "https://files.pythonhosted.org/avibe_os-3.2.6-py3-none-any.whl"
+    metadata = {"urls": [{"filename": "avibe_os-3.2.6-py3-none-any.whl", "url": primary, "digests": {"sha256": hashlib.sha256(ours).hexdigest()}}]}
+    served = {"wheel": other}
+
+    def get(url, limit):
+        if url == primary:
+            raise OSError("blocked CDN")
+        if "pypi.org" in url:
+            return json.dumps(metadata).encode()
+        # Even a list with a true signature does not overrule PyPI's digest.
+        return signed(release_list(hashlib.sha256(served["wheel"]).hexdigest())) if url == release.RELEASE_LIST else served["wheel"]
+
+    monkeypatch.setattr(release, "_get", get)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        release.prepare_release("avibe-os==3.2.6", tmp_path / "out")
+    served["wheel"] = ours
+    assert Path(release.prepare_release("avibe-os==3.2.6", tmp_path / "out")[0]).read_bytes() == ours
+
+
+def test_a_first_install_takes_no_release_older_than_its_installer(monkeypatch, signed):
+    monkeypatch.setattr(release, "_get", lambda *_: signed(release_list("a" * 64)))
+    assert release._mirror_wheel(None)[1] == "a" * 64
+    monkeypatch.setattr(release, "OLDEST_FIRST_INSTALL", "3.3.0")
+    with pytest.raises(ValueError, match="as new as this installer"):
+        release._mirror_wheel(None)
+    assert release._mirror_wheel("3.2.6")[1] == "a" * 64  # A version somebody names is taken.
 
 
 def test_missing_constraints_does_not_invoke_installer(tmp_path):
