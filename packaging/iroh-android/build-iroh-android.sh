@@ -17,6 +17,10 @@ source "$SCRIPT_DIR/versions.env"
 [[ -f "$UPSTREAM_AAR" ]] || { echo "upstream AAR does not exist: $UPSTREAM_AAR" >&2; exit 1; }
 mkdir -p "$OUTPUT_DIR"
 
+SOURCE_DIR=$(cd "$SOURCE_DIR" && pwd)
+UPSTREAM_AAR="$(cd "$(dirname "$UPSTREAM_AAR")" && pwd)/$(basename "$UPSTREAM_AAR")"
+OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
+
 echo "$UPSTREAM_AAR_SHA256  $UPSTREAM_AAR" | sha256sum --check --strict
 
 if ! git -C "$SOURCE_DIR" apply --check "$SCRIPT_DIR/iroh-ffi-no-portmapper.patch"; then

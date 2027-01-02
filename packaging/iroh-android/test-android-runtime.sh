@@ -45,6 +45,7 @@ shutil.copytree(repo / "ios" / "scripts", dest / "ios" / "scripts")
 shutil.copytree(repo / "packaging" / "iroh-apple", dest / "packaging" / "iroh-apple")
 shutil.copytree(repo / "scripts", dest / "scripts")
 shutil.copytree(repo / "vibe", dest / "vibe")
+shutil.copytree(repo / "assets", dest / "assets")
 if (repo / "Dockerfile").is_file():
     shutil.copy2(repo / "Dockerfile", dest / "Dockerfile")
 shutil.copytree(
@@ -310,40 +311,91 @@ export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
 mkdir -p "$ANDROID_AVD_HOME"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 
+read -r EMU_PORT ADB_PORT < <(python3 - <<'PY'
+import socket
+
+def can_bind(port: int) -> bool:
+    for family, host in ((socket.AF_INET, "127.0.0.1"),):
+        s = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return False
+
+emu_port = None
+for candidate in range(5560, 5680, 2):
+    if can_bind(candidate) and can_bind(candidate + 1):
+        emu_port = candidate
+        break
+if emu_port is None:
+    raise SystemExit("could not allocate an unused emulator port pair")
+
+adb_port = None
+for candidate in range(5040, 5140):
+    if candidate != 5037 and can_bind(candidate):
+        adb_port = candidate
+        break
+if adb_port is None:
+    raise SystemExit("could not allocate an unused ADB server port")
+
+print(emu_port, adb_port)
+PY
+)
+
+export ANDROID_ADB_SERVER_PORT="$ADB_PORT"
+export ADB_SERVER_SOCKET="tcp:127.0.0.1:$ADB_PORT"
+export ADB_MDNS_AUTO_CONNECT=0
+export ANDROID_SERIAL="emulator-${EMU_PORT}"
+ADB_BIN="$ANDROID_HOME/platform-tools/adb"
+adb_cmd=("$ADB_BIN" -P "$ADB_PORT" -s "$ANDROID_SERIAL")
+
 echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
   --force --name iroh_gate --package "$ANDROID_EMULATOR_IMAGE" --device pixel_6
 
 EMULATOR_PID=""
+ADB_SERVER_STARTED=0
 cleanup() {
+  set +e
   if [[ -n "$EMULATOR_PID" ]]; then
-    adb emu kill >/dev/null 2>&1 || true
+    "${adb_cmd[@]}" emu kill >/dev/null 2>&1 || true
     kill "$EMULATOR_PID" >/dev/null 2>&1 || true
     wait "$EMULATOR_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ "$ADB_SERVER_STARTED" -eq 1 ]]; then
+    "$ADB_BIN" -P "$ADB_PORT" kill-server >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
-emulator -avd iroh_gate -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot \
+"$ADB_BIN" -P "$ADB_PORT" start-server
+ADB_SERVER_STARTED=1
+
+emulator -avd iroh_gate -port "$EMU_PORT" -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader_indirect > "$WORK_ROOT/emulator.log" 2>&1 &
 EMULATOR_PID=$!
 
-timeout 300 adb wait-for-device
+timeout 300 "${adb_cmd[@]}" wait-for-device
 booted=0
 for _ in $(seq 1 150); do
-  if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]]; then
+  if [[ "$("${adb_cmd[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]]; then
     booted=1
     break
   fi
   sleep 2
 done
 [[ "$booted" -eq 1 ]] || { echo "emulator failed to boot" >&2; tail -n 80 "$WORK_ROOT/emulator.log" >&2; exit 1; }
+[[ "$("${adb_cmd[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" = "1" ]]
 sleep 15
 
-adb root
+"${adb_cmd[@]}" root
 sleep 4
-adb wait-for-device
-adb shell which tcpdump
-adb shell ip route
+"${adb_cmd[@]}" wait-for-device
+"${adb_cmd[@]}" shell which tcpdump
+"${adb_cmd[@]}" shell ip route
 
 EXPECTED_RESULT='iroh=context, endpoint bind, CONNECT, stream/connection close and read-after-close OK'
 
@@ -354,10 +406,10 @@ run_capture() {
   local inst_log="$WORK_ROOT/${label}-instrument.log"
   local cap_log="$OUTPUT_DIR/${label}-capture.log"
 
-  adb uninstall bot.avibe.android.irohprobe >/dev/null 2>&1 || true
+  "${adb_cmd[@]}" uninstall bot.avibe.android.irohprobe >/dev/null 2>&1 || true
   local installed=0
   for _ in $(seq 1 12); do
-    if adb install -r "$apk"; then
+    if "${adb_cmd[@]}" install -r "$apk"; then
       installed=1
       break
     fi
@@ -365,23 +417,23 @@ run_capture() {
   done
   [[ "$installed" -eq 1 ]] || { echo "failed to install $label APK" >&2; exit 1; }
 
-  adb shell "rm -f /data/local/tmp/${label}.pcap"
-  adb shell "tcpdump -i any -n -w /data/local/tmp/${label}.pcap >/dev/null 2>&1 & echo started"
+  "${adb_cmd[@]}" shell "rm -f /data/local/tmp/${label}.pcap"
+  "${adb_cmd[@]}" shell "tcpdump -i any -n -w /data/local/tmp/${label}.pcap >/dev/null 2>&1 & echo started"
   sleep 3
 
-  adb shell am instrument -w bot.avibe.android.irohprobe/bot.avibe.android.IrohProbe \
+  "${adb_cmd[@]}" shell am instrument -w bot.avibe.android.irohprobe/bot.avibe.android.IrohProbe \
     | tr -d '\r' | tee "$inst_log"
 
   sleep 2
-  adb shell 'pkill -INT tcpdump || pkill tcpdump || true'
+  "${adb_cmd[@]}" shell 'pkill -INT tcpdump || pkill tcpdump || true'
   for _ in $(seq 1 10); do
-    if [[ -z "$(adb shell 'pidof tcpdump 2>/dev/null' | tr -d '\r')" ]]; then
+    if [[ -z "$("${adb_cmd[@]}" shell 'pidof tcpdump 2>/dev/null' | tr -d '\r')" ]]; then
       break
     fi
     sleep 1
   done
   sleep 1
-  adb pull "/data/local/tmp/${label}.pcap" "$pcap"
+  "${adb_cmd[@]}" pull "/data/local/tmp/${label}.pcap" "$pcap"
 
   grep -Fq "INSTRUMENTATION_RESULT: $EXPECTED_RESULT" "$inst_log" || {
     echo "ERROR: $label IrohProbe did not report expected success result" >&2
