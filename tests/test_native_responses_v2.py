@@ -1,14 +1,19 @@
 """The opted-in Hub requires v2 before any create; not a test of the engine's provider writer."""
 
+import asyncio
 import json
+from types import SimpleNamespace
 from uuid import UUID
 
 import aiohttp
 import pytest
 from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.server import serve
 
+from core.handlers.model_hub.responses_sockets import NATIVE_PROTOCOL
 from tests import test_native_responses_gateway as gw
 from tests.test_vibey_agent import engine  # noqa: F401
+from vibe.model_hub_runtime import native_responses_wire as wire
 
 
 @pytest.mark.parametrize('fault', ['v1-only', 'bare-ready', 'wrong-type', 'cap-case', 'cap-list', 'version',
@@ -104,3 +109,32 @@ async def test_managed_version_is_pinned_through_the_write_and_commit(engine, tm
             gw.assert_http_handback(outcome)
             assert not hub.frames
         assert len(hub.offers) == (0 if when == 'after-grant' else 1) and not hub.gateway._native.pool._entries
+
+
+async def test_an_answer_outlasts_a_standstill_of_ours(monkeypatch) -> None:
+    """The WebSocket library pings every 20 seconds and hangs up when nothing answers within 20. The engine does answer,
+    but while Avibe stands still nobody reads it: every answer under way was then cut off and asked for again."""
+    opened = wire._NoRedirect.__init__
+
+    def with_a_fast_clock(self, *args, **kwargs):
+        kwargs.setdefault("ping_interval", 0.1)  # The library's own are 20 and 20; what dial() says itself stands.
+        kwargs.setdefault("ping_timeout", 0.1)
+        opened(self, *args, **kwargs)
+
+    monkeypatch.setattr(wire._NoRedirect, "__init__", with_a_fast_clock)
+    pieces = list(range(50))
+
+    async def answer(socket) -> None:
+        for piece in pieces:
+            await socket.send(str(piece))
+        await socket.wait_closed()
+
+    async with serve(answer, "127.0.0.1", 0, subprotocols=[NATIVE_PROTOCOL], compression=None) as server:
+        connection = SimpleNamespace(
+            base_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", gateway_token="fixture")
+        socket = await wire.dial(SimpleNamespace(connection=connection, prefix="prefix", routed_model="prefix/model"))
+        read = [int(await socket.recv())]
+        await asyncio.sleep(1)
+        read += [int(await socket.recv()) for _ in pieces[1:]]
+        await socket.close()
+    assert read == pieces
