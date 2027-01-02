@@ -16754,7 +16754,7 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     """
     from core import reactions
     from core.reaction_emojis import known
-    from storage import message_reactions, messages_service
+    from storage import message_reactions, message_todos, messages_service
     from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
     from storage.background import run_update_event_transaction
     from storage.topic_list import put_away
@@ -16802,8 +16802,9 @@ async def sessions_message_reaction(session_id: str, message_id: str):
                 return None
             else:
                 changed = reactions.put_on_words(conn, where, session_id, target, who, emoji, words["text"], words["nth"], speaker=speaker)
+            listed = bool(changed) and message_todos.open_on(conn, message_id)
         with engine.connect() as conn:
-            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed, reactions.at_hand(conn, who)
+            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed, listed, reactions.at_hand(conn, who)
 
     try:
         done = await asyncio.to_thread(put)
@@ -16815,13 +16816,15 @@ async def sessions_message_reaction(session_id: str, message_id: str):
         return _coded_error_response("message_changed", "This message has just changed.", 409)
     if done is None or done[0] is None:
         return _coded_error_response("not_found", "There is no such message in this chat.", 404)
-    row, changed, at_hand = done
+    row, changed, listed, at_hand = done
     if changed is None:
         return _coded_error_response("words_not_found", "These words do not stand in the message.", 409)
     if changed:
         _reaction_teller.wake()
         try:
             broker.publish("message.updated", row)
+            if listed:  # It is a reply to a to-do, or was one.
+                message_todos.publish(engine, session_id)
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
     return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "marks": row.get("marks") or [],

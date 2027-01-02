@@ -76,6 +76,15 @@ async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, 
         f"The user ended the topic {topic}." if place == 0 else f"The user wants to go on with the topic {topic}."]
 
 
+async def test_an_emoji_decides_nothing(talk, topic, turn):  # noqa: F811
+    """Its two buttons do. Gone pale it would leave his list after three days, with nothing decided."""
+    engine, owner, _ = talk
+    _, row = await ask(talk, topic, turn)
+    assert owner("PUT", f"/api/sessions/{topic}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    assert todo(engine, row)["state"] == "waits"
+    assert press(owner, topic, row, 1).status_code == 200
+
+
 async def test_a_members_choice_answers_the_whole_mark_in_their_own_name(talk, topic, turn, management_http):  # noqa: F811
     _, owner, _ = talk
     _, row = await ask(talk, topic, turn)
