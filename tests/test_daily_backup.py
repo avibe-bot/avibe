@@ -391,6 +391,7 @@ def test_migration_backup_sweeps_deleting_remnants_when_live_clone_verify_fails(
     monkeypatch.setattr(gu, "GENTLE_UNLINK_CHUNK_BYTES", 1024)
     monkeypatch.setattr(gu, "GENTLE_UNLINK_PAUSE_SECONDS", 0.0)
     monkeypatch.setattr(daily_backup, "_clone_file", shutil.copyfile)
+    monkeypatch.setattr(backups, "supports_filesystem_clone", lambda *_a, **_kw: True)
     monkeypatch.setattr(backups, "_try_clone_sqlite_snapshot", lambda *_a, **_kw: False)
 
     real_connect = daily_backup.sqlite3.connect

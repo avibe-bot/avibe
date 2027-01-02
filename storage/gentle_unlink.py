@@ -199,8 +199,12 @@ def gentle_unlink(
             os.replace(path, discard)
         except FileNotFoundError:
             return False
-        _fsync_dir_best_effort(path.parent)
         target = discard
+
+    # Persist the discarded directory entry before any chunked truncation so a
+    # concurrent sweeper can never truncate blocks while the pre-rename backup
+    # name is still un-synced on disk.
+    _fsync_dir_best_effort(target.parent)
 
     flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:

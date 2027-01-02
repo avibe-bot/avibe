@@ -183,3 +183,72 @@ def test_nothing_is_unlinked_while_we_hold_it_open(tmp_path: Path, monkeypatch: 
 
     assert gu.gentle_unlink(target, threshold_bytes=100, chunk_bytes=1000, pause_seconds=0) is True
     assert not target.exists()
+
+
+def test_sweeper_persists_directory_entry_before_truncating(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    discarded = tmp_path / f"{gu.DELETING_PREFIX}old.sqlite.1.abcd"
+    discarded.write_bytes(b"z" * 4096)
+    events: list[str] = []
+    real_ftruncate = os.ftruncate
+
+    monkeypatch.setattr(gu, "_fsync_dir_best_effort", lambda _d: events.append("fsync_dir"))
+    monkeypatch.setattr(gu.os, "ftruncate", lambda fd, size: (events.append("ftruncate"), real_ftruncate(fd, size)))
+
+    assert gu.sweep_deleting_files(tmp_path, threshold_bytes=100, chunk_bytes=1024, pause_seconds=0) == 1
+    assert not discarded.exists()
+    assert events[0] == "fsync_dir"
+    assert "ftruncate" in events[1:]
+
+
+def test_offline_restore_reclaims_discarded_staging_before_and_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    target = state / "vibe.sqlite"
+    with closing(sqlite3.connect(target)) as db:
+        db.execute("CREATE TABLE t (x INT)")
+        db.execute("INSERT INTO t VALUES (1)")
+        db.commit()
+    backup_dir = state / "backups" / "sqlite-migration-test"
+    backup_dir.mkdir(parents=True)
+    with closing(sqlite3.connect(backup_dir / "vibe.sqlite")) as db:
+        db.execute("CREATE TABLE t (x INT)")
+        db.execute("INSERT INTO t VALUES (2)")
+        db.commit()
+    (backup_dir / "manifest.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_THRESHOLD_BYTES", 100)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_CHUNK_BYTES", 1024)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_PAUSE_SECONDS", 0)
+
+    # Plant both a stale .restoring file and a previously discarded .deleting.* remnant.
+    stale = state / "vibe.sqlite.restoring"
+    stale.write_bytes(b"s" * 4096)
+    prev_discarded = state / f"{gu.DELETING_PREFIX}vibe.sqlite.restoring.99.abcd"
+    prev_discarded.write_bytes(b"d" * 4096)
+
+    seen_deleting_during_backup: list[list[str]] = []
+    real_connect = backups.sqlite3.connect
+
+    def checking_connect(arg, *a, **kw):
+        if Path(str(arg)) == stale:
+            seen_deleting_during_backup.append(
+                [p.name for p in state.iterdir() if p.name.startswith(gu.DELETING_PREFIX)]
+            )
+        return real_connect(arg, *a, **kw)
+
+    monkeypatch.setattr(backups.sqlite3, "connect", checking_connect)
+    backups._restore_sqlite_backup_locked(backup_dir, target)
+    assert seen_deleting_during_backup == [[]]
+    assert not [p for p in state.iterdir() if p.name.startswith(gu.DELETING_PREFIX)]
+    with closing(sqlite3.connect(target)) as db:
+        assert db.execute("SELECT x FROM t").fetchall() == [(2,)]
+
+    # Also verify a failed offline restore reclaims its own partial staging copy without masking the error.
+    monkeypatch.setattr(backups.sqlite3, "connect", real_connect)
+    monkeypatch.setattr(backups, "_fsync_file", lambda _p: (_ for _ in ()).throw(OSError("simulated disk full")))
+    with pytest.raises(OSError, match="simulated disk full"):
+        backups._restore_sqlite_backup_locked(backup_dir, target)
+    assert not stale.exists()
+    assert not [p for p in state.iterdir() if p.name.startswith(gu.DELETING_PREFIX)]

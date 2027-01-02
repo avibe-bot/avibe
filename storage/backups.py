@@ -2046,6 +2046,9 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
 
     for stale in staged_paths:
         gentle_unlink.retire_for_deletion(stale)
+    # Restore runs offline without the controller's background sweep thread; reclaim
+    # discarded staging files before allocating a new full replacement copy.
+    gentle_unlink.sweep_deleting_files(target.parent)
     check_passed = False
     try:
         with closing(sqlite3.connect(f"{source_db.as_uri()}?mode=ro", uri=True)) as source:
@@ -2063,7 +2066,14 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     except (sqlite3.Error, OSError) as error:
         Path(f"{source_db}-shm").unlink(missing_ok=True)
         for stale in staged_paths:
-            gentle_unlink.retire_for_deletion(stale)
+            try:
+                gentle_unlink.retire_for_deletion(stale)
+            except OSError:
+                pass
+        try:
+            gentle_unlink.sweep_deleting_files(target.parent)
+        except OSError:
+            pass
         # SQLITE_CORRUPT/NOTADB and our non-ok check result use DatabaseError;
         # OperationalError (FULL, BUSY, CANTOPEN, IOERR) and target fsync/chmod
         # failures are not evidence against this backup. Do not hide a healthy
