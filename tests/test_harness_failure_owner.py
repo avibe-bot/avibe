@@ -471,6 +471,48 @@ def test_self_bound_task_failure_reaches_owner_and_policy_change_closes_old_inci
     assert sqlite.get_run(next_fire.id)['metadata'][OWED_FAILURE_NOTICE_KEY]['ack_evidence'] == 'session_run'
 
 
+@pytest.mark.parametrize('ending', ['interrupted', 'quota', 'safety', 'refusal', 'mixed', 'other'])
+def test_a_callback_has_its_own_reason_not_the_letters(tmp_path, ending):
+    """HFR-509: the callback failed for a different reason. Retained history and owner copy must agree."""
+    from vibe.i18n import t
+
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    _workbench_session('sesAuthor', project='proj-callback')
+    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), 'en')
+    if ending == 'interrupted':
+        run = requests.enqueue_agent_run(session_id='sesAuthor', message='work')
+        requests.claim(run.id)
+        requests.settle_without_result(run.id, error='private reason', metadata={'interrupt_reason': 'evicted'})
+        asyncio.run(service._drain_failure_notices())
+        [row] = _persisted_messages()
+        assert row['content_text'] == t('harness.notice.interrupted', 'en', name='sesAuthor', reason='its session was evicted')
+        return
+    parent = requests.enqueue_agent_run(session_id='sesWorker', message='result', source_kind='agent',
+                                        source_actor='sesAuthor', callback_session_id='sesAuthor')
+    requests.complete(requests.claim(parent.id), ok=False, error='database is locked')
+    callback = requests.enqueue_agent_run(session_id='sesAuthor', message='deliver result',
+                                          source_kind='callback', parent_run_id=parent.id)
+    sqlite.update_callback_status(parent.id, status='sent', callback_run_id=callback.id)
+    requests.claim(callback.id)
+    refusal = t('vibeyAgent.error.refusal', 'en')
+    safety = t('vibeyAgent.error.safetyForSender', 'en')
+    error = {'quota': 'Individual quota reached', 'safety': safety, 'refusal': refusal}.get(ending)
+    if not error:
+        error = t(f'vibeyAgent.refusalNotice.{ending}', 'en', provider='/private/path', who='private sender')
+    requests.settle_without_result(callback.id, error=error, metadata={'turn_id': 'callback-turn'})
+    asyncio.run(service._drain_failure_notices())
+    rows = _persisted_messages()
+    assert {row['session_id'] for row in rows} == {'sesAuthor', WORKSPACE_NOTICE_SESSION_ID}
+    headline = t('harness.notice.botSessionFailedFallback', 'en', session='sesAuthor')
+    for row in rows:
+        expected = headline if ending == 'quota' else safety if ending == 'safety' else refusal
+        if row['session_id'] == WORKSPACE_NOTICE_SESSION_ID and ending != 'quota':
+            expected = headline + '\n' + expected
+        assert row['content_text'] == expected
+        assert 'local_error_detail' not in json.loads(row['metadata_json'])
+
+
 def test_failed_callback_target_has_a_separate_owner_receipt(tmp_path):
     """HFR-509: a failed callback does not require another model Turn to report it."""
     _migrated_state_db()
