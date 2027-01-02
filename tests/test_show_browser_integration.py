@@ -736,7 +736,7 @@ async def test_show_worker_updates_across_homes(show_browser_env, monkeypatch, c
             if message["type"] == "http.response.start":
                 if b"clear-site-data" in dict(message["headers"]):
                     clears.append(path)
-                if path.endswith("/worker.js"):
+                if path.endswith("/worker.js") or path.startswith("/show/sesgone/fresh-"):
                     checks.append([path, dict(headers).get(b"service-worker", b"").decode(), message["status"]])
             await send(message)
 
