@@ -318,27 +318,53 @@ def retire_foreign_slot(*, config: V2Config | None = None) -> MailKeySnapshot:
 _HANDOVER = 'mail.receive-key-handover.v1'
 
 
-def _verified_owner(reg, slot, predecessor):
+def _verified_registration(reg, slot):
     # Written by remember() only after the live owner and the relay's registered
     # key agreed. A Health observation by itself says nothing about a mail key.
     from core import mail_friends, mail_handover
+    from storage.device_health_source import valid_digest
 
     address = dict(backend_origin=slot.backend_origin, local_instance_id=slot.instance_id)
     row = mail_friends._entry(reg, address, mail_handover.KIND, '')
     fact = json.loads(row.payload_json) if row else {}
-    if predecessor and fact.get('epoch') == predecessor and fact.get('key_id') == slot.key_id:
-        return fact.get('owner')
+    # The retained key can predate several pairings. Its own registration
+    # identifies the issuing epoch and owner, not the last settings change.
+    if fact.get('key_id') == slot.key_id and valid_digest(fact.get('epoch')) and valid_digest(fact.get('owner')):
+        return fact['epoch'], fact['owner']
     return None
 
 
-def finish_handover() -> None:
+def handover_pending(config: V2Config, foreign: MailForeignSlotError) -> bool:
+    """Only defer a held-key decision the background worker can actually make."""
+    from core import device_channel_release
+    from storage.device_pool_erase import _get
+
+    receipt = config.remote_access.vibe_cloud._health_handover
+    if not device_channel_release.SHIPS_V1 or not receipt:
+        return False
+    prior, successor, publication = receipt.split(':')
+    if not prior or prior == 'foreign':
+        return False
+    with _locked_state(config) as (scope, _, raw):
+        if scope.pairing_epoch != successor or scope.backend_origin != foreign.backend_origin:
+            return False
+        current, candidate = _slots(raw)
+        if candidate:
+            return False  # An unfinished registration cannot be retired automatically.
+        if not current or current.key_id != foreign.key_id:
+            return True  # The worker already replaced the file since read_snapshot.
+        with get_cached_sqlite_engine().connect() as reg:
+            return (_get(reg, _HANDOVER + '.checked') != publication
+                    and _verified_registration(reg, current) is not None)
+
+
+def finish_handover() -> bool | None:
     """Forget replay admissions only *after* retiring their exact foreign receive key."""
     from storage.db import try_admitted_sqlite_writer
     from storage.device_pool_erase import _get, _remove, _set
     from storage.models import mail_decisions
 
     from core import mail_handover
-    from storage.device_health_source import valid_digest
     from storage.mobile_read_proof import _scope as pairing_scope, suspend_elapsed
 
     cfg = V2Config.load()
@@ -371,14 +397,13 @@ def finish_handover() -> None:
                     _remove(reg, _HANDOVER)
                     _set(reg, done, publication)
             return
-        if order:
-            if old.instance_id != order['instance']:
-                return
-            prior = order['prior']
-        with get_cached_sqlite_engine().connect() as reg:
-            owner = _verified_owner(reg, old, prior)
-        if not valid_digest(owner):
+        if order and (old.instance_id != order['instance'] or old.backend_origin != order['origin']):
             return
+        with get_cached_sqlite_engine().connect() as reg:
+            registration = _verified_registration(reg, old)
+        if registration is None:
+            return
+        _, owner = registration
         started = suspend_elapsed()
         subject = mail_handover._owner(cfg)  # Same representation as remember().
     # Same lock order as candidate creation, including its out-of-process step.
@@ -389,14 +414,14 @@ def finish_handover() -> None:
             return
         if deciding:
             with try_admitted_sqlite_writer() as reg:
-                if (_get(reg, _HANDOVER) != order or _verified_owner(reg, old, prior) != owner
+                if (_get(reg, _HANDOVER) != order or _verified_registration(reg, old) != registration
                         or not 0 <= suspend_elapsed() - started < 180):
                     return
                 if subject == owner:
                     _remove(reg, _HANDOVER)
                     _set(reg, done, publication)
-                    return
-                order = dict(instance=old.instance_id, key=old.key_id, prior=prior, publication=publication,
+                    return True
+                order = dict(instance=old.instance_id, key=old.key_id, publication=publication,
                              origin=scope.backend_origin)
                 _set(reg, _HANDOVER, order)
             _publish(scope, raw, None, None)
@@ -409,6 +434,7 @@ def finish_handover() -> None:
                 mail_decisions.c.recipient_key_id == order['key']))
             _set(reg, done, order['publication'])
             _remove(reg, _HANDOVER)
+        return True
 
 
 def create_candidate(*, config: V2Config | None = None) -> MailKeySnapshot:

@@ -1658,7 +1658,10 @@ class ScheduledTaskService:
             logger.warning('retired device storage cleanup unavailable')
         try:
             from vibe.mail_identity import finish_handover
-            await self._run_runtime_sync(finish_handover)
+            if await self._run_runtime_sync(finish_handover):
+                exchange = getattr(self.controller, 'mail_exchange', None)
+                if exchange is not None:
+                    exchange.wake()
         except Exception:
             logger.warning('retired receive key cleanup unavailable')
 

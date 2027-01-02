@@ -140,12 +140,14 @@ def _decide(cfg, scope, publication, stack):
         source = _candidate(reg, binding, publication)
         if source is None:
             return
-        if _successor_work(reg, binding):
-            if pool._get(reg, RETAINED) != publication:
-                with try_admitted_sqlite_writer() as writer:
-                    _retain(writer, publication)
+        keep = _successor_work(reg, binding)
+        if keep and pool._get(reg, RETAINED) == publication:
             return
-        store = source.existing_store()
+        store = None if keep else source.existing_store()
+    if keep:
+        with try_admitted_sqlite_writer() as writer:
+            _retain(writer, publication)
+        return
     previous = subject = None
     if store is not None:
         db = stack.enter_context(closing(store.open_reader(0)))

@@ -84,7 +84,13 @@ def test_same_person_keeps_every_day_under_new_name_key_and_instance(home, road)
         cfg.save()
         remote_access.rotate_session_secret(cfg)
     rebind(home)
+    if road == 'off':
+        cfg = V2Config.load()
+        cfg.remote_access.vibe_cloud.enabled = True
+        cfg.save()
+    home.calls.clear()
     tick()
+    assert 'inst_B' in home.calls
     assert days(home.store) == home.before
 
 
@@ -227,9 +233,22 @@ def test_failed_cleanup_is_durable_and_a_new_scheduler_finishes(home, monkeypatc
 
 
 def test_recovery_publishes_order_with_credentials_and_off_preserves_it(home, monkeypatch):
+    from queue import Queue
+    from core import inbox_events
     from tests.test_pairing_recovery import _fail_config_publication_once
-    from vibe import api
+    from vibe import api, internal_client
 
+    # Stop at the transport boundary: a recovery must also wake the service,
+    # and the published settings must already be readable when it does.
+    hints = Queue()
+
+    def send(event, payload, **kwargs):
+        if event == inbox_events.DEFINITIONS_UPDATED_EVENT and payload == {'definition_type': 'binding-handover'}:
+            hints.put((V2Config.load(recover=False).remote_access.vibe_cloud._health_handover,
+                       remote_access.pending_pairing_record_exists()))
+
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: False)
+    monkeypatch.setattr(internal_client, 'publish_event_sync', send)
     before = V2Config.load().remote_access.vibe_cloud
     _fail_config_publication_once(monkeypatch)
     assert not remote_access.pair('new-key', 'https://avibe.bot')['ok']
@@ -240,6 +259,7 @@ def test_recovery_publishes_order_with_credentials_and_off_preserves_it(home, mo
     assert remote_access.pair('', 'https://avibe.bot')['ok']
     order = V2Config.load().remote_access.vibe_cloud._health_handover
     assert order and order != before._health_handover
+    assert hints.get(timeout=5) == (order, False)
     api.save_config({'remote_access': {'vibe_cloud': {'_health_handover': ''}}}, validate_remote_access_network=False)
     remote_access.rotate_session_secret(V2Config.load())
     assert V2Config.load().remote_access.vibe_cloud._health_handover == order
@@ -299,7 +319,8 @@ def test_no_deletion_on_cached_or_missing_owner_proof(home):
     assert not home.store.path.exists()
 
 
-@pytest.mark.parametrize('case', ['different', 'same', 'unverified', 'interrupted', 'superseded', 'returning'])
+@pytest.mark.parametrize('case', ['different', 'same', 'unverified', 'interrupted', 'superseded', 'returning',
+                                   'rapid', 'preserved', 'rapid_return'])
 def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monkeypatch, case):
     from core import mail as letters, mail_handover, mail_notice
     from tests.test_agent_mailbox import box, read
@@ -329,8 +350,12 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
             snapshot=old, scope=old.scope, binding=peer.binding, engine=engine, store=peer, config=V2Config.load(),
             exchange=SimpleNamespace(owner_at=0), commit=lambda write: write(),
             relay=SimpleNamespace(get=lambda: SimpleNamespace(on=True, key_id=key))))
-    home.subject = 'owner' if case == 'same' else 'other'
+    home.subject = 'owner' if case in ('same', 'preserved') else 'other'
     rebind(home)
+    if case == 'preserved':
+        tick()
+        with pytest.raises(identity.MailForeignSlotError):
+            identity.read_snapshot()
     if case in ('returning', 'superseded'):
         def denied(*args):
             raise OSError('interrupted before publication')
@@ -340,7 +365,9 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
             tick()
         with engine.connect() as reg:
             assert reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (identity._HANDOVER,)).first()
-        home.subject = 'owner' if case == 'returning' else 'third'
+    third = case in ('superseded', 'returning', 'rapid', 'preserved', 'rapid_return')
+    if third:
+        home.subject = 'owner' if case in ('returning', 'rapid_return') else 'third'
         monkeypatch.setattr(remote_access, '_json_request', lambda *a, **kw: _response('inst_C'))
         assert remote_access.pair('third-key', 'https://avibe.bot')['ok']
     if case == 'interrupted':
@@ -358,7 +385,7 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
             assert reg.scalar(select(mail_decisions.c.recipient_key_id)) == key
     caplog.clear()
     tick()
-    if case in ('same', 'unverified', 'returning'):
+    if case in ('same', 'unverified', 'returning', 'rapid_return'):
         with pytest.raises(identity.MailForeignSlotError) as exc:
             identity.read_snapshot()
         assert exc.value.key_id == key
@@ -367,7 +394,7 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
             assert not reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (identity._HANDOVER,)).first()
         return
     new = identity.install_candidate(identity.create_candidate())
-    assert new.scope.instance_id == ('inst_C' if case == 'superseded' else 'inst_B')
+    assert new.scope.instance_id == ('inst_C' if third else 'inst_B')
     assert new.current.key_id != key
     assert not PeerMailStore(mail, Binding(new.scope.backend_origin, new.scope.instance_id), 'b').has_held(key)
     tick()
@@ -385,6 +412,7 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
 
 @pytest.mark.parametrize('same', [True, False])
 def test_mail_exchange_after_publication_with_a_hold(homes, monkeypatch, same):
+    from core import mail_names
     from core.mail_exchange import State
     from tests.test_mail_exchange import _hold_after_rotation, uid
     from vibe import mail_identity as identity
@@ -406,14 +434,28 @@ def test_mail_exchange_after_publication_with_a_hold(homes, monkeypatch, same):
                         lambda config: {'owner_subject': 'owner' if same else 'another'})
     # The relay fixture creates a mail-only metadata DB, not a migrated
     # service registry. The paired-home cases exercise writer admission.
-    monkeypatch.setattr('storage.db.try_admitted_sqlite_writer', homes.use('Two').engine.begin)
-    identity.finish_handover()
+    service = homes.use('Two')
+    monkeypatch.setattr('storage.db.try_admitted_sqlite_writer', service.engine.begin)
+    assert homes.tick('Two') == State.RETRY
+    assert mail_names.waiting(service.engine) == ('later', None)
+    assert not service.retry_at and not homes.relay.live('Third')
+    assert identity.mail_key_path().read_bytes() == before
+    wakes = []
+    scheduler = ScheduledTaskService.__new__(ScheduledTaskService)
+    scheduler.controller = SimpleNamespace(mail_exchange=SimpleNamespace(wake=lambda: wakes.append(True)))
+    scheduler._run_runtime_sync = asyncio.to_thread
+    # Keep the mail-only home out of unrelated device maintenance.
+    monkeypatch.setattr('storage.device_health_handover.reconcile', lambda: None)
+    monkeypatch.setattr('storage.device_pool_erase.cleanup', lambda: None)
+    asyncio.run(scheduler._retry_retired_device_cleanup())
+    assert wakes == [True]
     if same:
         assert homes.tick('Two') == State.OWNER
         assert identity.mail_key_path().read_bytes() == before
         assert not homes.relay.live('Third')
     else:
         assert homes.tick('Two') == State.READY
+        assert mail_names.waiting(service.engine) == (None, None)
         assert homes.relay.live('Third')
         assert identity.read_snapshot().current.instance_id == 'Third'
         assert len(homes.received()) == 1
