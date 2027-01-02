@@ -49,6 +49,19 @@ async def ask(talk, topic, turn, why=WHY):  # noqa: F811
     return out, said(owner, topic)[-1] if said(owner, topic) else None
 
 
+async def test_cold_question_is_restored_in_its_topic_before_validation(talk, topic, turn):  # noqa: F811
+    from pathlib import Path
+    from tests.test_archive_reads import freeze
+
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    before = len(wakes)
+    freeze(Path(engine.url.database), topic)
+    answer = press(owner, topic, row, 0, from_a_notice=True)
+    assert answer.status_code == 200 and answer.get_json()['answer']['outcome'] == 'accepted'
+    assert len(wakes) == before and topic not in listed(owner)
+
+
 @pytest.mark.parametrize("place", [0, 1], ids=["he ends it", "he goes on"])
 async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, place):  # noqa: F811
     engine, owner, wakes = talk

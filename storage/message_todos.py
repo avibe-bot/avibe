@@ -121,7 +121,8 @@ def _rooms(conn, ids, context, *, todo):
             continue  # The partner is gone.
         if not manager and not access.get_effective_session_role(conn, context, sid, bot_conversation=True):
             continue
-        result[sid] = dict(session_id=sid, partner=rooms.address_of(person, conn=conn) if person else None, topic=title if topic else None,
+        result[sid] = dict(session_id=sid, person=person or sid, partner=rooms.address_of(person, conn=conn) if person else None,
+                           topic=title if topic else None,
                            title=title, agent_backend=backend, ended=status == 'archived', archived=meta.get('archived') or {})
     return result
 
@@ -167,16 +168,21 @@ def answered_in(conn, delivery_ids) -> list[str]:
     return list(conn.scalars(select(t.message_id).where(t.answered_delivery_id.in_(delivery_ids), t.n == 0, t.struck_at.is_(None))))
 
 
-def _answer(conn, row, body, source, decided_by):
-    from vibe.authorization import context_from_session_payload
-
+def _answer_ids(conn, row):
     ids = _answers(row)
     if not row.n and not ids:
         ids = list(conn.exec_driver_sql('''SELECT delivery_id FROM message_answer_operations
             WHERE session_id=? AND request_id=? AND delivery_id IS NOT NULL''', (row.session_id, row.message_id)).scalars())
+    return ids
+
+
+def _answer(conn, row, body, source, decided_by, answers):
+    from vibe.authorization import context_from_session_payload
+
+    ids = _answer_ids(conn, row)
     for did in ids:
-        if deliveries.words_of_his(conn, did) not in ('unsent', 'back'):
-            delivery = deliveries.get_delivery(conn, did)
+        delivery = answers.get(did) or deliveries.get_delivery(conn, did)
+        if delivery and delivery['state'] != 'retired':
             snapshot = deliveries.message_for_delivery(conn, delivery) or delivery['snapshot_json']
             context = context_from_session_payload(deliveries.admitted_authority(snapshot) or {})
             return delivery['submitted_at'], reactions.person(context)
@@ -214,46 +220,57 @@ def _rows(conn, marks, context=None, *, failed=None, cutoff=None):
     if not marks:
         return
     chats = _rooms(conn, {r.session_id for r in marks}, context, todo=True)
+    answers = {}
     with archive_reads.snapshot(conn) as db:
-        if db is not None and cutoff is not None:
-            # The SQL anti-join already removed old hot answers. Seek just the
-            # answering Delivery before loading any cold question or transcript.
-            live = session_archive.pointers(db, chats)
+        if db is not None:
+            # A partner's Turn owns the Delivery even if the topic owns the
+            # question. Seek that one verified answer, not the partner's chat.
+            people = {sid: chat['person'] for sid, chat in chats.items()}
+            live = session_archive.pointers(db, set(people.values()) | set(chats))
             kept = []
             for r in marks:
-                if r.session_id in live and r.answered_delivery_id and not r.struck_at and r.session_id not in failed:
+                room = r.session_id
+                person = people.get(room)
+                if person and (room in live or person in live) and not (failed and room in failed):
                     try:
-                        answer = deliveries.get_delivery(conn, r.answered_delivery_id) or archive_reads.native_row(
-                            db, 'delivery_id', r.answered_delivery_id, target=r.session_id)
-                        if answer and answer['state'] != 'retired' and deliveries._utc_instant(answer['submitted_at']) < cutoff:
-                            continue
-                    except session_archive.ArchiveUnavailable:
-                        failed.add(r.session_id)
+                        for did in _answer_ids(conn, r):
+                            answer = answers.get(did) or deliveries.get_delivery(conn, did) or archive_reads.native_row(
+                                db, 'delivery_id', did, target=person if person in live else room)
+                            if answer and answer['state'] != 'retired':
+                                answers[did] = answer
+                                break
+                    except session_archive.ArchiveUnavailable as exc:
+                        if failed is None:
+                            raise session_archive.ArchiveUnavailable(sessions=[room]) from exc
+                        failed.add(room)
+                    latest = answers.get(r.answered_delivery_id)
+                    if cutoff and not r.struck_at and latest and deliveries._utc_instant(latest['submitted_at']) < cutoff:
+                        continue
                 kept.append(r)
             marks = kept
         owners = {r.session_id for r in marks if r.session_id in chats}
-        kinds = {'messages', 'agent_events', 'message_revisions', 'message_deliveries'}
+        kinds = {'messages', 'agent_events', 'message_revisions'}
         scope = (archive_reads.projection(conn, owners, kinds=kinds) if failed is None else
                  archive_reads.list_projection(conn, owners, failed, kinds=kinds))
         with scope:
             targets = {(r.session_id, r.message_id) for r in marks if r.session_id in chats and not (failed and r.session_id in failed)}
             with quotes._sources(conn, targets, gone=True) as sources:
-                yield from _render_rows(conn, marks, context, chats, sources, failed)
+                yield from _render_rows(conn, marks, context, chats, sources, failed, answers)
 
 
-def _render_rows(conn, marks, context, chats, sources, failed):
+def _render_rows(conn, marks, context, chats, sources, failed, answers):
     decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
     for r in marks:
         chat, source = chats.get(r.session_id), sources.get((r.session_id, r.message_id))
         if chat and failed and r.session_id in failed:
-            if r.struck_by != 'moved':
+            if r.struck_at is None and not chat['ended']:
                 yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, session_id=r.session_id,
                            title=chat['title'], at=r.put_at, line=None, archive_unavailable=True)
             continue
         if not chat or not source or (body := json.loads(source['content_json'] or '{}')).get('withdrawn'):
             continue
         words = _words(source, r.words_json)
-        answered, who = _answer(conn, r, body, source, decisions.get(r.message_id))
+        answered, who = _answer(conn, r, body, source, decisions.get(r.message_id), answers)
         state = 'struck' if r.struck_at else 'gone' if chat['ended'] else 'answered' if answered else 'waits'
         yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, room=r.session_id, state=state,
                    session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], title=chat['title'],

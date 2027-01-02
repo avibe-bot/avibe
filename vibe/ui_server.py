@@ -17519,6 +17519,11 @@ async def sessions_messages_create(session_id: str):
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, answers if where.topic else current_session, user_context)
+            if answer is not None:
+                # The room owns the question, even when another Session owns
+                # the answering Turn. A negative admission is itself durable.
+                from storage.archive_writes import rehydrate
+                rehydrate(conn, session_id, reserved=True)
             if answer is not None and answer.quick and where.topic:
                 from core.topic_ending import press
 

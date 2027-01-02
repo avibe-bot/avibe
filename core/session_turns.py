@@ -8791,9 +8791,30 @@ class SessionTurnManager:
         state_meta.c.key >= _OUTAGE_ACTION_PREFIX, state_meta.c.key < "harness_outage_action;",
     )
 
+    _CARRY_NOTICE_PREFIX = 'harness_carry_notice:'
+    _PENDING_NOTICES = or_(_PENDING_OUTAGE_ACTIONS, and_(
+        state_meta.c.key >= _CARRY_NOTICE_PREFIX, state_meta.c.key < 'harness_carry_notice;',
+    ))
+
     def has_pending_outage_action_summaries(self) -> bool:
         with self._sqlite_engine().connect() as reader:
-            return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
+            return reader.scalar(select(state_meta.c.key).where(self._PENDING_NOTICES).limit(1)) is not None
+
+    @staticmethod
+    def _enqueue_carry_notice(conn, sender, callback_id, first, kind, prompt, metadata, now):
+        from core.scheduled_tasks import resolve_session_id_target
+        from storage.background import enqueue_run_in_connection
+
+        target = resolve_session_id_target(sender, _serving_conn=conn)
+        enqueue_run_in_connection(conn, {
+            'id': callback_id, 'run_type': 'agent_run', 'status': 'queued', 'source_kind': 'callback',
+            'source_actor': f'{first}{delivery_store.TURN_CARRY_NOTICE_ACTOR_MARKER}{kind}',
+            'parent_run_id': first, 'session_policy': 'existing',
+            'session_id': target.session_id, 'legacy_session_key': target.session_key.to_key(),
+            'agent_id': target.agent_id, 'agent_name': target.agent_name,
+            'agent_backend': target.agent_backend, 'model': target.model, 'reasoning_effort': target.reasoning_effort,
+            'prompt': prompt, 'metadata_json': json.dumps(metadata), 'created_at': now, 'updated_at': now,
+        })
 
     def _close_recovered_outage(self, conn: Connection, claim: dict[str, Any]) -> None:
         """Last successful trial, under the terminal writer. Pending actions own their own close."""
@@ -8914,6 +8935,8 @@ class SessionTurnManager:
         from storage.background import enqueue_run_in_connection
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
+        from storage.session_archive import ArchiveUnavailable
+
         def decode(key: str, raw: str) -> tuple[dict[str, Any], list[Any]] | str:
             # Return only fixed reasons for malformed payloads. Storage and
             # target failures must still retry, not quarantine valid work.
@@ -8952,12 +8975,18 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as reader:
             busy: dict[str, bool] = {}
-            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_OUTAGE_ACTIONS)
+            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_NOTICES)
             keys = []
+            retry = getattr(self, '_archive_notice_retry', {})
             with reader.execute(pending) as rows:
                 for row in rows:
-                    decoded = decode(row.key, row.value_json)
-                    if isinstance(decoded, str) or ready(reader, decoded[0], busy):
+                    # Do not spin the failure-notice worker on a missing sibling.
+                    # Periodic drains and a restart still retry the durable debt.
+                    if probe_only and retry.get(row.key, 0) > time.monotonic():
+                        continue
+                    carry = row.key.startswith(self._CARRY_NOTICE_PREFIX)
+                    decoded = None if carry else decode(row.key, row.value_json)
+                    if carry or isinstance(decoded, str) or ready(reader, decoded[0], busy):
                         if probe_only:
                             return True
                         keys.append(row.key)
@@ -8965,11 +8994,28 @@ class SessionTurnManager:
             return False
         enqueued = False
         quarantined = []
+        deferred = {}
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             entries = conn.execute(select(state_meta).where(state_meta.c.key.in_(keys))).mappings().all()
             busy = {}
             for row in entries:
+                key = row['key']
+                if key.startswith(self._CARRY_NOTICE_PREFIX):
+                    # Resolve the current recipient again; keep the originating
+                    # principal and callback id. Enqueue and ack in this TX.
+                    notice = json.loads(row['value_json'])
+                    try:
+                        self._enqueue_carry_notice(conn, **notice)
+                    except ArchiveUnavailable:
+                        deferred[key] = time.monotonic() + 30
+                        continue
+                    except UnresolvableSessionTarget:
+                        pass  # Removed since the settlement.
+                    else:
+                        enqueued = True
+                    conn.execute(state_meta.delete().where(state_meta.c.key == key))
+                    continue
                 decoded = decode(row["key"], row["value_json"])
                 if isinstance(decoded, str):
                     # Rechecked under the writer lock. Preserve the original value for diagnosis.
@@ -9000,7 +9046,7 @@ class SessionTurnManager:
                         notice_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
                     kind = "outageRetainedWithAction" if retained else "outageAction"
                     now = datetime.now(timezone.utc).isoformat()
-                    enqueue_run_in_connection(conn, {
+                    values = {
                         "id": uuid.uuid4().hex[:12], "run_type": "agent_run", "status": "queued",
                         "source_kind": "callback",
                         "source_actor": f"{entry['episode']}:{caller}{delivery_store.OUTAGE_ACTION_ACTOR_SUFFIX}",
@@ -9012,7 +9058,12 @@ class SessionTurnManager:
                         "prompt": i18n_t(f"harness.turnCarry.{kind}", self._controller_language(), runs=", ".join(run_ids)),
                         "metadata_json": json.dumps(notice_metadata),
                         "created_at": now, "updated_at": now,
-                    })
+                    }
+                    try:
+                        enqueue_run_in_connection(conn, values)
+                    except ArchiveUnavailable:
+                        deferred[key] = time.monotonic() + 30
+                        continue  # No episode close or done tombstone for this recipient.
                     enqueued = True
                 if route is not None:
                     delivery_store.close_outage_episode(conn, route, entry["episode"])
@@ -9020,6 +9071,7 @@ class SessionTurnManager:
                 conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(
                     key=row["key"].replace(self._OUTAGE_ACTION_PREFIX, "harness_outage_action_done:", 1), value_json="{}",
                 ))
+        self._archive_notice_retry = deferred
         for key, reason in quarantined:
             logger.warning("Quarantined outage summary %r: %s", key, reason)
         return enqueued
@@ -9346,15 +9398,11 @@ class SessionTurnManager:
 
         routed_exhausted_inputs: set[str] = set()
         if owed:
-            from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
-            from storage.background import enqueue_run_in_connection
+            from core.scheduled_tasks import UnresolvableSessionTarget
+            from storage.session_archive import ArchiveUnavailable
 
             now = datetime.now(timezone.utc).isoformat()
             for (kind, sender, _authority_key), entry in owed.items():
-                try:
-                    target = resolve_session_id_target(sender, _serving_conn=conn)
-                except UnresolvableSessionTarget:
-                    continue
                 if kind == "parked":
                     inputs = ", ".join(dict.fromkeys(entry["inputs"]))
                     prompt = f"{delivery_store.TURN_CARRY_PARKED_NOTICE}\n{inputs}"
@@ -9382,18 +9430,16 @@ class SessionTurnManager:
                     metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = entry["authority"]
                 first = entry["run_ids"][0]
                 callback_run_id = uuid.uuid4().hex[:12]
-                enqueue_run_in_connection(conn, {
-                    "id": callback_run_id, "run_type": "agent_run", "status": "queued",
-                    "source_kind": "callback",
-                    "source_actor": f"{first}{delivery_store.TURN_CARRY_NOTICE_ACTOR_MARKER}{kind}",
-                    "parent_run_id": first, "session_policy": "existing",
-                    "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
-                    "agent_id": target.agent_id, "agent_name": target.agent_name,
-                    "agent_backend": target.agent_backend, "model": target.model,
-                    "reasoning_effort": target.reasoning_effort,
-                    "prompt": prompt,
-                    "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
-                })
+                notice = dict(sender=sender, callback_id=callback_run_id, first=first, kind=kind,
+                              prompt=prompt, metadata=metadata, now=now)
+                try:
+                    self._enqueue_carry_notice(conn, **notice)
+                except UnresolvableSessionTarget:
+                    continue
+                except ArchiveUnavailable:
+                    # This outbox owns the callback now, not the generic drain.
+                    conn.execute(state_meta.insert().values(key=self._CARRY_NOTICE_PREFIX + callback_run_id,
+                                                            value_json=json.dumps(notice), updated_at=now))
                 if kind == "exhausted":
                     routed_exhausted_inputs.update(entry["inputs"])
                     # Mark each parent Run's callback as delivered so the turn's

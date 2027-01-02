@@ -775,9 +775,11 @@ def run_migrations(
                 if absent and not any(os.path.lexists(f'{target_db}{s}') for s in _DB_FILES):
                     made = _build_first_database(target_db, binding)
                     if target_db == paths.get_sqlite_state_path().resolve():
+                        from storage import archive_wait
                         from vibe.system_secrets import note_new_home
 
                         note_new_home()
+                        archive_wait.note_new_home()
                     return made
                 if binding is not None and not candidate:
                     cfg = alembic_config(original, binding=binding)
