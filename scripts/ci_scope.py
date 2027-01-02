@@ -35,6 +35,14 @@ REHEARSAL_CONTRACT_FILES = frozenset({
 })
 
 
+def windows_source_pair_route(scope: Scope) -> str:
+    # Only PRs changing this protocol need to build a synthetic Rust/Go pair.
+    # The native staging, handles and IPC tests also run on every backstop.
+    from scripts.ci_fast_pr import WINDOWS_SOURCE_PATHS
+
+    return "run" if not scope.verified_checkout or not WINDOWS_SOURCE_PATHS.isdisjoint(scope.verified_paths) else "skip"
+
+
 def rehearsal_contract_route(scope: Scope | None) -> str:
     # Use the complete, verified range (not GitHub's bounded path-filter list).
     # A master backstop or unverified range must still check the contract.
@@ -957,6 +965,8 @@ def main() -> int:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
                 stream.write(f"desktop_clippy={desktop_clippy}\n")
                 stream.write(f"rehearsal_contract={rehearsal_contract}\n")
+                if mode == 'PR':
+                    stream.write(f"windows_source_pair={windows_source_pair_route(scope)}\n")
                 stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")

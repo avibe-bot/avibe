@@ -9,14 +9,42 @@ Avibe side** — how the Python daemon integrates avault — and stays in sync w
 
 ## Connected 1Password accounts (external sources)
 
-A browser seals a service-account token to the resident agent, bound to a home-issued
+A browser seals a service-account token to avault, bound to a home-issued
 one-use challenge and a new source id. Only a bound Owner may connect, replace or
 forget it. See avault DESIGN §10.1a and Appendix C. The only reusable credential
 Avibe stores for a source is its machine-sealed **source envelope**, behind the
 existing data-query fence. It never becomes a local value envelope. The verified
-binary's keyless `source helper` reports capability and the sibling basename;
-Python transports the sibling, only avault verifies or starts it. No Windows or
+binary's keyless `source helper` reports capability, the sibling basename and
+full digest; a version alone is insufficient. Python transports the sibling;
+only avault verifies it for launch and starts it. The Unix resident path has no
 one-shot fallback. The release pin and browser changes ship independently.
+
+**Windows service contract.** A command job cannot own the shared session. The
+controller service owns startup, retirement and the lifetime pipe; the UI server
+and CLI are separate processes. Keep the one-use protected challenge receiver
+only in service memory. Never persist it or return it to the browser. Windows
+sources require the user-DPAPI envelope scheme in both layers. A failed open
+leaves the existing source intact. Ordinary local secret custody is unchanged.
+
+- Serialize starts with retirement per source. Revalidate the current sealed
+  source before ensuring a session. Launch through the verified one-shot binary
+  with only the lifetime read handle. Track process exit, not just a PID, and
+  end sessions on disconnect, replacement, shutdown, reset or generation change.
+  Never replace a busy executable in place.
+- Commands perform their own authorized run, fetch or TOTP exchange. Never relay
+  a command, its output or a field through the service. For a Windows source run
+  use `source exchange --run-stdio` with the private request reader and result
+  writer from avault Appendix C. Preserve the caller's stdin, stdout and stderr
+  for the command. Never retry the old form on refusal: piped input can itself
+  be valid control JSON. Reject any source-to-file plan before dispatch.
+- Count every start and use frame once, including errors and single-use sessions.
+  Only pre-admission busy is retriable. A successful short TOTP read returns a
+  boundary, not a code; wait cancellably outside the service and reconnect once
+  after revalidation. Never replay an uncertain delivery.
+- Check the staged pair, challenge consumption, cancellation, accounting and
+  lifecycle with synthetic fixtures and hosted Windows processes. The installed
+  service, credential binding, fault and real provider checks are separate from
+  the build and must precede enabling a signed managed pair.
 
 - Keep one Standard policy/ACL and global name per reference in `vault_secrets`.
   Preserve names across title edits; tombstone missing ids, including fields.

@@ -8932,7 +8932,19 @@ def cmd_vault_run(args):
             # returns the exit code.
             try:
                 from vibe import vault_sources
-                if grant is not None or vault_sources.has_sources(secrets):
+                if os.name == "nt" and vault_sources.has_sources(secrets):
+                    # Windows has no resident agent or Unix FIFOs. The one-shot
+                    # client runs the original argv in this job, preserving
+                    # all three streams and using separate pipes for control.
+                    if grant is not None or any(s.get("tier") == "protected" for s in secrets):
+                        raise vault_service.SourceError("wrong_kind", operation="deliver.run")
+                    _validate_protected_agent_env_names((s["env"] for s in secrets), help_command=help_command)
+                    _check_vault_temporary_handoff(engine, audit_identities, mode="run")
+                    handoff_started = True
+                    result = api.avault_agent_deliver_run(grant_id=None, secrets=secrets, command=command_argv)
+                    exit_code = int(result["exit_code"])
+                    delivered = True
+                elif grant is not None or vault_sources.has_sources(secrets):
                     secret_env_names = {str(secret["env"]) for secret in secrets if secret.get("env")}
                     _validate_protected_agent_env_names(secret_env_names, help_command=help_command)
                     with _AgentRunOutputBridge(

@@ -1,9 +1,10 @@
-"""The resident-only 1Password wire. No generic unseal, SDK text or blind-box persistence."""
+"""The 1Password wire. No generic unseal, SDK text or blind-box persistence."""
 from __future__ import annotations
 
 import base64
 import json
 import logging
+import os
 import secrets
 import time
 from typing import Any, Callable
@@ -40,8 +41,10 @@ def _available() -> None:
     _require(api.avault_supports_onepassword(), "helper_unavailable")
 
 
-def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
+def _exchange(engine: Engine, ids: set[str], payload: dict, *, initial_list: bool = False) -> dict:
     """Busy alone proves refusal before source admission or any handoff."""
+    if os.name == "nt":
+        return _windows_exchange(engine, ids, payload, initial_list=initial_list)
     for delay in (2, 4):
         try:
             return _exchange_once(engine, ids, payload)
@@ -54,6 +57,71 @@ def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
         if not payload["type"].startswith("source."):
             _require_current_sources(engine, payload)
     return _exchange_once(engine, ids, payload)
+
+
+def _session(request: dict) -> dict:
+    from vibe.internal_client import windows_source_session_sync
+
+    # The service charges launch frames even if the caller disappears.
+    return _unwrap(request, windows_source_session_sync(request))
+
+
+def _windows_exchange(engine: Engine, ids: set[str], payload: dict, *, initial_list: bool = False) -> dict:
+    from vibe import windows_source as wire
+
+    op = payload["type"]
+    if op == "source.forget":
+        return _session(payload)
+    if op == "source.connect":
+        # Taking the protected receiver is single-use, including on failure.
+        return _session(dict(payload, generation=wire.verified_pair().launch.sha256))
+    if op not in {"source.list", "source.item", "source.status", "deliver.run", "deliver.fetch", "totp"}:
+        raise SourceError("not_to_file" if op == "deliver.inject" else "wrong_kind")
+    _require(not payload.get("grant_id"), "wrong_kind")
+    starts = []
+    for attempt in range(2):
+        for delay in (0, 2, 4):
+            if delay:
+                time.sleep(delay)
+            once = {}
+            try:
+                pair = wire.verified_pair()
+                if not op.startswith("source."):
+                    _require(_require_current_sources(engine, payload) == ids, "not_found")
+                # Initial lists run on the session just opened by connect. The
+                # candidate is not committed yet, so it must not be restarted.
+                if not initial_list:
+                    for sid in sorted(ids):
+                        launch = _session(dict(type="source.ensure", source_id=sid, generation=pair.launch.sha256))
+                        if launch.get("once") is not None:
+                            once[sid] = _id(launch["once"])
+                            starts.append(sid)
+                frame = wire.exchange(pair, payload, once=once)
+                _record_costs(engine, ids, frame)
+                result = _unwrap(payload, frame)
+                break
+            except SourceError as exc:
+                if exc.code != "busy" or delay == 4:
+                    raise
+            finally:
+                for sid, suffix in once.items():
+                    try:
+                        _session(dict(type="source.release", source_id=sid, once=suffix))
+                    except SourceError:
+                        # A lost cleanup acknowledgement cannot undo a handoff.
+                        log.warning("Could not confirm private source helper exit")
+        if op != "totp" or "next_period" not in result:
+            if starts:
+                result["one_shot_sources"] = starts
+            return result
+        end = result["next_period"]
+        _require(not attempt and set(result) == {"next_period"} and _number(end))
+        wait = end - time.time()
+        _require(wait <= 60)
+        # No connection, helper lease or service lock spans this cancellable wait.
+        time.sleep(max(0.0, wait + 0.025))
+        payload = dict(payload, after_wait=True)
+    raise SourceError("failed")
 
 
 def _exchange_once(engine: Engine, ids: set[str], payload: dict) -> dict:
@@ -71,6 +139,11 @@ def _exchange_once(engine: Engine, ids: set[str], payload: dict) -> dict:
         raise SourceError("agent_required") from None
     except ValueError:
         raise SourceError("failed") from None
+    _record_costs(engine, ids, frame)
+    return _unwrap(payload, frame)
+
+
+def _record_costs(engine: Engine, ids: set[str], frame: dict) -> None:
     costs = frame.get("requests_by_source")
     if not isinstance(costs, dict) and len(ids) == 1:
         costs = {next(iter(ids)): frame.get("requests")}
@@ -83,6 +156,11 @@ def _exchange_once(engine: Engine, ids: set[str], payload: dict) -> dict:
         except Exception:
             # Never turn a completed non-idempotent delivery into a retry.
             log.warning("Could not record source request count")
+
+
+def _unwrap(payload: dict, frame: dict) -> dict:
+    from vibe import api
+
     if frame.get("ok") is not True:
         statuses = frame.get("statuses")
         if isinstance(statuses, list):
@@ -157,8 +235,9 @@ def _remote_rows(rows: Any, *, field: bool = False) -> list[dict]:
     return rows
 
 
-def _listing(engine: Engine, sealed: dict, vid: str) -> dict:
-    data = _exchange(engine, {sealed["source"]}, {"type": "source.list", "envelope": sealed, "vault_id": vid})
+def _listing(engine: Engine, sealed: dict, vid: str, *, initial: bool = False) -> dict:
+    data = _exchange(engine, {sealed["source"]}, {"type": "source.list", "envelope": sealed, "vault_id": vid},
+                     initial_list=initial)
     _require(_number(data.get("content_version")))
     _read_title(data)
     for entry in _remote_rows(data.get("entries")):
@@ -187,11 +266,16 @@ def challenge(engine: Engine, data: dict, *, user_context: Any, binding: str) ->
     sid, old = _target(data)
     _require(binding and not set(data) - {"source_id", "replace_source_id"})
     _available()
-    key = api.avault_agent_pubkey()
+    if os.name != "nt":
+        key = api.avault_agent_pubkey()
     nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
     now = int(time.time())
     end = now + 300
     record = dict(nonce=nonce, expires_at_unix=end, binding=binding, replaces=old)
+    if os.name == "nt":
+        from vibe.windows_source import verified_pair
+        key = _session(dict(type="source.challenge", source_id=sid, approval=dict(nonce=nonce, expires_at_unix=end),
+                            binding=binding, replaces=old, generation=verified_pair().launch.sha256))
     with engine.begin() as conn:
         c = state_meta.c
         valid = case((func.json_valid(c.value_json), c.value_json), else_="{}")
@@ -252,16 +336,25 @@ def connect(engine: Engine, data: dict, *, user_context: Any, binding: str) -> d
         _require(raw and json.loads(raw) == {**approval, "binding": binding, "replaces": old})
         _require(conn.execute(state_meta.delete().where(key, state_meta.c.value_json == raw)).rowcount == 1)
         _require(not conn.scalar(select(accounts.c.source_id).where(accounts.c.source_id == sid)))
-    result = _exchange(engine, {sid}, dict(type="source.connect", source_id=sid, blind_box=box, approval=approval))
+    request = dict(type="source.connect", source_id=sid, blind_box=box, approval=approval)
+    if os.name == "nt":
+        request.update(binding=binding, replaces=old)
+    try:
+        result = _exchange(engine, {sid}, request)
+    except Exception:
+        if os.name == "nt":
+            _discard(engine, sid)
+        raise
     try:
         sealed = result.get("envelope")
         ids = sorted(v["id"] for v in _remote_rows(result.get("vaults")))
         _require(0 < len(ids) <= 64 and result.get("source_id") == sid and isinstance(sealed, dict))
-        expected = dict(v=1, domain="external-source", provider="onepassword", scheme="machine-aesgcm-v1", source=sid, vaults=ids)
+        scheme = "machine-dpapi-aesgcm-v1" if os.name == "nt" else "machine-aesgcm-v1"
+        expected = dict(v=1, domain="external-source", provider="onepassword", scheme=scheme, source=sid, vaults=ids)
         _require(set(sealed) == set(expected) | {"ciphertext", "nonce", "wrap_meta"})
         _require(all(sealed[k] == v for k, v in expected.items()))
         _require(all(isinstance(sealed[k], str) and sealed[k] for k in ("ciphertext", "nonce", "wrap_meta")))
-        changes = {vid: _listing(engine, sealed, vid) for vid in ids}
+        changes = {vid: _listing(engine, sealed, vid, initial=True) for vid in ids}
         now = int(time.time())
         with engine.begin() as conn:
             conn.execute(accounts.insert().values(source_id=sid, connected_by=context.subject or "",
