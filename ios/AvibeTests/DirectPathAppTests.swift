@@ -7341,6 +7341,8 @@ final class DirectPathAppTests: XCTestCase {
         }
         let provider = try XCTUnwrap(app.directPreferenceProvider)
         XCTAssertEqual(provider.read(instance), .automatic)
+        // No page's word is taken, so none is told `direct` 4.
+        XCTAssertNil(provider.writesHeld)
         // Another origin's page is not the open instance's.
         let other = try XCTUnwrap(WebOrigin.parseConfigured("https://instance-two.example"))
         XCTAssertNil(provider.read(other))
