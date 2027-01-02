@@ -466,9 +466,10 @@ class VibeyAgent(BaseAgent):
                     return
             # Stop has an event; service shutdown has a flag. Check the latter
             # without making another SQLite attempt on each check.
-            until = time.monotonic() + delay
+            loop = asyncio.get_running_loop()
+            until = loop.time() + delay
             while not turn.stop_event.is_set() and not interrupted():
-                remaining = until - time.monotonic()
+                remaining = until - loop.time()
                 if remaining <= 0:
                     return
                 try:

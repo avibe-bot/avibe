@@ -1402,6 +1402,9 @@ async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
     loop = asyncio.get_running_loop()
     elapsed = 0
     monkeypatch.setattr(agent_transcript, "monotonic", lambda: elapsed, raising=False)
+    # The model continuation clock stands still between provider calls
+    # (as in native search recovery). Writer waits must still expire.
+    monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
 
     def on_busy(context):
         nonlocal elapsed
@@ -1465,6 +1468,7 @@ async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
         holder.close()
         event.remove(engine, "handle_error", on_busy)
         event.remove(engine, "checkout", no_wait)
+        running.cancel()
         await asyncio.gather(running, return_exceptions=True)
 
 
