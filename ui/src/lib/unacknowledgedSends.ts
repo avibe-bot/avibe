@@ -133,8 +133,10 @@ function parse(raw: string | null): UnacknowledgedSend | null {
 
 /** Keep a send on the device until its answer settles it (``settleSend``). */
 export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'principal' | 'homeMark' | 'sentAt'>): void {
-  const confirmed = getConfirmedHomeIdentity();
-  const remoteScope = confirmed && confirmed.homeMark !== LOCAL_HOME_MARK ? confirmed : null;
+  // Use activeRemoteScope() (confirmed identity OR verified display owner while
+  // resuming) so a remote Send pressed before /api/session finishes still
+  // persists a marked v2 recovery record under its originating home+person.
+  const remoteScope = activeRemoteScope();
   const rawOwner = getLocalSnapshotPrincipal();
   const parsedOwner = parseOwnerKey(rawOwner);
   const principal = remoteScope?.principal ?? parsedOwner?.principal ?? rawOwner;

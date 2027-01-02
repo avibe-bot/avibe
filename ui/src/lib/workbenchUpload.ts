@@ -9,9 +9,11 @@ import {
   isOriginMismatchRejection,
   isRemoteHostContext,
   originHeadersFor,
+  parseOwnerKey,
   quarantineRefusedWork,
   type HomeIdentity,
 } from './homeIdentity';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 
 // Product safety limit, enforced again by core/workbench_media.py. This is an
 // Avibe attachment policy, not an upstream proxy limit.
@@ -70,13 +72,16 @@ export async function uploadWorkbenchAttachment(
   if (file.size > MAX_WORKBENCH_ATTACHMENT_BYTES) {
     throw new WorkbenchUploadError('too_large', 'File exceeds the attachment size limit', 413);
   }
+  const capturedOrigin = origin !== undefined
+    ? origin
+    : (getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()));
   if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
     await ensureConfirmedHomeIdentity();
   }
-  const effectiveOrigin = origin !== undefined ? origin : getConfirmedHomeIdentity();
+  const effectiveOrigin = capturedOrigin ?? getConfirmedHomeIdentity();
   const qKey = `attachment:${effectiveOrigin ? `${effectiveOrigin.homeMark}:${effectiveOrigin.principal}` : 'unmarked'}:${sessionId}:${uploadId}`;
   if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
-    throw new WorkbenchUploadError('upload_failed', 'Session identity not confirmed for upload', 409);
+    throw new WorkbenchUploadError('upload_failed', '', 409);
   }
 
   const form = new FormData();

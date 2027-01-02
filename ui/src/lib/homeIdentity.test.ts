@@ -523,4 +523,40 @@ describe('H3 home + person identity contract', () => {
       { quiet: true },
     );
   });
+
+  it('persists marked v2 send recovery records while remote confirmation is paused and uses localized fallback error when account changes', async () => {
+    const docA = await freshDocument(HOME_A);
+    // Display owner known (resuming tab), live confirmation still paused.
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(docA.homeIdentity.getConfirmedHomeIdentity()).toBeNull();
+
+    // Pressing Send while resuming still persists a marked v2 recovery record under Alice + Home A.
+    docA.unacked.rememberSend({ sessionId: 'ses_main', clientId: 'cid-paused', text: 'sent while resuming', attachments: [] });
+    const encA = encodeURIComponent(HOME_A);
+    const encAlice = encodeURIComponent('remote:alice');
+    expect(
+      Object.keys(window.localStorage).some(
+        (k) => k.startsWith(`${docA.unacked.UNACKNOWLEDGED_SEND_MARKED_PREFIX}${encA}:${encAlice}:`),
+      ),
+    ).toBe(true);
+
+    // If revalidation confirms a DIFFERENT account (Bob on Home A), Alice's pending topic creation
+    // refuses cleanly using the caller's localized fallbackError (zero hardcoded English).
+    docA.homeIdentity.registerLiveSessionRevalidator(async () =>
+      docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob')),
+    );
+    const createSession = vi.fn();
+    const entry = docA.pendingTopic.startPendingTopicCreate({
+      api: { createSession, discardEmptySession: vi.fn() },
+      partner: 'main',
+      projectId: null,
+      fallbackError: '无法开始对话',
+    });
+    await entry.promise;
+    expect(createSession).not.toHaveBeenCalled();
+    expect(entry.status).toBe('failed');
+    expect(entry.error).toBe('无法开始对话');
+  });
 });

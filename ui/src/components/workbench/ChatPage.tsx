@@ -153,6 +153,7 @@ import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
 import {
+  canSendWorkForOrigin,
   ensureConfirmedHomeIdentity,
   getConfirmedHomeIdentity,
   isDocumentHomeMismatched,
@@ -4072,18 +4073,27 @@ export const ChatPage: React.FC = () => {
         // content and metadata only), so gating the send would trade the gap for
         // the very latency this optimistic path removes — a slow PATCH would make
         // Enter feel dead. Atomic admission belongs to the server.
+        const capturedOrigin = getConfirmedHomeIdentity()
+          ?? (readerHomeMark && readerPrincipal
+            ? { homeMark: readerHomeMark, principal: readerPrincipal }
+            : null);
         if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
           await ensureConfirmedHomeIdentity();
         }
-        const sendOrigin = getConfirmedHomeIdentity();
-        const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...originHeadersFor(sendOrigin),
-          },
-          body: JSON.stringify(requestBody),
-        });
+        const sendOrigin = capturedOrigin ?? getConfirmedHomeIdentity();
+        const response = canSendWorkForOrigin(sendOrigin)
+          ? await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...originHeadersFor(sendOrigin),
+              },
+              body: JSON.stringify(requestBody),
+            })
+          : new Response(JSON.stringify({ ok: false, code: 'origin_mismatch' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            });
         const body = await response.json().catch(() => null);
         if (isOriginMismatchRejection(response.status, body?.code ?? body?.error)) {
           quarantineRefusedWork(`msg:${sendOrigin ? `${sendOrigin.homeMark}:${sendOrigin.principal}` : 'unmarked'}:${sessionId}:${clientId}`);
@@ -5925,10 +5935,18 @@ export const ChatPage: React.FC = () => {
         });
       }
       try {
+        const capturedOrigin = pendingTopic?.origin
+          ?? getConfirmedHomeIdentity()
+          ?? (readerHomeMark && readerPrincipal
+            ? { homeMark: readerHomeMark, principal: readerPrincipal }
+            : null);
         if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
           await ensureConfirmedHomeIdentity();
         }
-        const sendOrigin = getConfirmedHomeIdentity();
+        const sendOrigin = capturedOrigin ?? getConfirmedHomeIdentity();
+        if (!canSendWorkForOrigin(sendOrigin)) {
+          return false;
+        }
         const response = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/messages`, {
           method: 'POST',
           headers: {

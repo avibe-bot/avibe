@@ -544,6 +544,12 @@ function formatCreateError(err: unknown, fallbackError: string, partnerGoneError
   if ((code === 'bot_unavailable' || code === 'unknown_bot') && partnerGoneError) {
     return partnerGoneError;
   }
+  if (
+    code === 'origin_revalidation_paused'
+    || (err instanceof ApiError && isOriginMismatchRejection(err.status, code))
+  ) {
+    return fallbackError;
+  }
   const serverMessage = serverLocalizedRejectionMessage(rejection);
   if (serverMessage) return serverMessage;
   if (err instanceof Error && err.message.trim()) return err.message;
@@ -609,7 +615,7 @@ function runCreate(
   const startCreate = (): Promise<WorkbenchSession> => {
     const qKey = `pending-topic:${entry.origin ? `${entry.origin.homeMark}:${entry.origin.principal}` : 'unmarked'}:${entry.id}`;
     if (!canSendWorkForOrigin(entry.origin, qKey)) {
-      return Promise.reject(new ApiError('Session identity not confirmed', 409, 'origin_revalidation_paused'));
+      return Promise.reject(new ApiError('', 409, 'origin_revalidation_paused'));
     }
     return api.createSession(payload, { quiet: true }).catch((err: unknown) => {
       if (err instanceof ApiError && isOriginMismatchRejection(err.status, err.code)) {

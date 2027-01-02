@@ -384,7 +384,14 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
   expect(legacyPut.originInstance).toBeUndefined();
   expect(legacyPut.originPrincipal).toBeUndefined();
 
-  // Now type a NEW draft after the update (while offline -> stored marked under Home A's v2 key).
+  // Clear and settle the pre-update legacy draft so no unmarked v1 record remains,
+  // then type a brand-new post-update draft (while offline -> stored marked under Home A's v2 key).
+  await page.getByRole('textbox').first().fill('');
+  await expect
+    .poll(async () =>
+      page.evaluate(() => localStorage.getItem('avibe.session-draft.v1.ses_main')),
+    )
+    .toBeNull();
   homeA.failDraftPut = true;
   await page.getByRole('textbox').first().fill('post-update draft on Home A');
   await expect
