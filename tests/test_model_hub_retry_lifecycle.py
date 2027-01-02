@@ -895,7 +895,7 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
     ({"5h": 18000, "7d": 604800}, {"Retry-After": "60"}, 604800),
     ({"5h": 18000}, {"Retry-After": "24000", "Retry-After-Ms": "25000000"}, 18000),
     ({"5h": 18000}, {"Retry-After": "25000", "Retry-After-Ms": "24000000"}, 18000),
-    ({"5h": 20}, {}, 300),  # A short upstream reset cannot shorten the quota ladder.
+    ({"5h": 20}, {}, 120),  # Taken at its word, with two minutes as the least.
 ])
 def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
     tmp_path, monkeypatch, caplog, stream, backend, windows, advice, expected,

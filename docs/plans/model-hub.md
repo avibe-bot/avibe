@@ -999,7 +999,16 @@ Consecutive failed HTTP attempts on the same Hub Source identity use:
 - network: 1, 2, 4, 8, 16, 30 seconds;
 - server error: 30, 60, 120 seconds;
 - rate limit: 60, 120, 240, 300 seconds;
-- quota exhaustion: 300 seconds.
+- quota exhaustion: 300 seconds where the provider does not say when it returns;
+  where it does, until then, and at least 120, 300, 600, 1200, 1800 seconds.
+
+The last row is the gate deputy's and Product's decision of 2027-01-02: the
+provider is taken at its word, with two minutes as the least. Only a refusal at
+the end of a rest moves to the next least wait: what was under way when the rest
+began does not, nor does a person's question during it. Chat and Models page show
+this time, not the provider's. A request does not sit out a quota rest under five
+minutes inside itself; its chat is held, and held chats go one after another. A
+`Retry-After` header alone says nothing about a quota and cannot shorten the 300.
 
 Each family stays at its final value. Positive jitter adds at most 20%, capped
 at that family's local maximum, and never makes a local delay shorter. A valid

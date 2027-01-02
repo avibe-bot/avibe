@@ -46,6 +46,7 @@ capability:
     - tests/test_model_hub_retry_advice.py
     - tests/test_model_hub_google_quota.py
     - tests/test_model_hub_person_asks.py
+    - tests/test_model_hub_short_quota.py
     - tests/test_model_hub_retry_policy.py
     - tests/test_model_hub_unlisted_backoff.py
     - tests/test_model_hub_retry_lifecycle.py
@@ -1041,6 +1042,15 @@ scenarios:
     kind: recovery
     layer: e2e
     test: tests/e2e/test_model_hub_google_quota.py::test_a_chat_with_every_google_source_used_up_goes_on_by_itself
+  - id: MH-RETRY-ADVICE-007
+    name: A provider's short quota time is taken at its word from two minutes up, the chat names the real time, and repeated refusals space the tries
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_short_quota.py::test_the_chat_names_the_time_at_which_it_goes_on
+    related_tests:
+      - tests/test_model_hub_short_quota.py::test_refused_again_at_the_end_it_is_asked_ever_more_rarely
+      - tests/test_model_hub_short_quota.py::test_who_comes_during_a_short_rest_is_held_and_does_not_rush_in_at_its_end
   - id: MH-PERSON-ASKS-001
     name: A person's message asks a used-up Source once before its reset, and an answer ends the wait for everybody
     status: covered

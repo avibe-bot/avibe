@@ -8897,6 +8897,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         retry_delays=decision.retry_delays,
                         provider_reset=quota_reset_evidence(decision, outcome),
                     )
+                    if recovery_request is not None and quota is not None and event_reason == "quota_exhausted":
+                        # With the time at which it is asked again, which may be later than the one it named.
+                        recovery_request.quota = self.recovery.waiting_quota(current, target) or quota
                 if not changed:
                     return event_reason, False
                 if not settlement_rule.may_write_health or not decision.write_health:
@@ -9085,8 +9088,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             quota_cut=quota_cut,
         )
 
-    @staticmethod
     def _attempt_quota_cut(
+        self,
         *,
         model_id: str,
         source_id: str,
@@ -9095,6 +9098,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         decision: ResolutionDecision,
         outcome: RawCallOutcome,
         resolution: ModelHubTurnResolution,
+        generation: int | None = None,
     ) -> QuotaCutEvidence | None:
         """A surfaced attempt's quota cut, unless its route owes the user an action once the cut hop cools.
 
@@ -9115,6 +9119,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return None
         return attempt_quota_cut(
             decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
+            reset_at=self.recovery.quota_until(source_id, source_model_id, decision, outcome, generation=generation),
         )
 
     @staticmethod
@@ -9371,7 +9376,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     resolution=resolution, model_id=resolved.requested_model_id,
                     source_id=resolved.source_id, source_model_id=resolved.model_id,
                     source_label=resolved.source_label,
-                    decision=decision, outcome=outcome,
+                    decision=decision, outcome=outcome, generation=resolved.settlement_generation,
                 )
                 if quota_cut is not None:
                     record_quota_cut(quota_cut)
@@ -10678,6 +10683,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         lambda: attempt_quota_cut(
                             decision, outcome, requested_model=model_id, source_id=source.id,
                             source_label=source.display_name,
+                            reset_at=self.recovery.quota_until(
+                                source.id, target_model, decision, outcome, generation=settlement_generation,
+                            ),
                         ),
                         context=f"backend={backend} source={source.id}",
                     )
@@ -11114,6 +11122,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         )
                         for hop in waitable
                         if hop.recovery != "in_flight" and hop.retry_at
+                        and not self.recovery.rests_briefly(hop.source_id, hop.model_id)
                     ]
                     selected = min(waits, key=lambda item: item[0]) if waits else None
                     delay = selected[0] if selected is not None else pending.remaining
