@@ -89,6 +89,16 @@ def main():
         dump = adb("shell", "dumpsys", "notification", "--noredact")
         return dump.split("Notification List:", 1)[-1].split("  Snoozed notifications", 1)[0]
 
+    def tap(text):
+        adb("shell", "cmd", "statusbar", "expand-notifications")
+        time.sleep(0.6)
+        layout = "/data/local/tmp/avibe-push-probe.xml"
+        adb("shell", "uiautomator", "dump", layout)
+        xml = ElementTree.fromstring(adb("exec-out", "cat", layout))
+        node = next(n for n in xml.iter("node") if n.get("text") == text)
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+        adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+
     def settings(page):
         evaluate(page, "document.querySelector('a[href=\"/inbox\"]').click()")
         press(page, "Notification settings")
@@ -142,14 +152,7 @@ def main():
         time.sleep(0.3)
         assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1
         print("No plaintext or local duplicate; encrypted data, duplicate and quiet replacement: one notification")
-        adb("shell", "cmd", "statusbar", "expand-notifications")
-        time.sleep(0.6)
-        layout = "/data/local/tmp/avibe-push-probe.xml"
-        adb("shell", "uiautomator", "dump", layout)
-        xml = ElementTree.fromstring(adb("exec-out", "cat", layout))
-        node = next(n for n in xml.iter("node") if n.get("text") == "Updated words")
-        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
-        adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        tap("Updated words")
         time.sleep(1)
         forward()
         page = wait(lambda: target(ORIGIN + "chat/ses_main"), "notification tap opens the conversation")
@@ -167,21 +170,20 @@ def main():
         print("Disable revoked the provider and registration; re-enable sent a fresh token")
         wait(lambda: evaluate(page, "[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Disable' && !b.disabled)"),
              "fresh subscription confirmed")
-        fresh = relay()["message"]
+        fresh = relay()
         adb("shell", "am", "force-stop", PACKAGE)
-        inject(fresh)
+        inject(fresh["message"])
         wait(lambda: "Hello from the fixture" in tray(), "background delivery after process death")
-        adb("shell", "cmd", "statusbar", "expand-notifications")
-        time.sleep(0.6)
-        adb("shell", "uiautomator", "dump", layout)
-        xml = ElementTree.fromstring(adb("exec-out", "cat", layout))
-        node = next(n for n in xml.iter("node") if n.get("text") == "Hello from the fixture")
-        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
-        adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        tap("Hello from the fixture")
         time.sleep(1)
         forward()
         wait(lambda: target(ORIGIN + "chat/ses_main"), "cold tap opens the conversation")
         print("Process restart restored encrypted keys and opened the correct conversation")
+        inject(fresh["device"])
+        wait(lambda: "A new device signed in" in tray(), "new-device notification")
+        tap("A new device signed in")
+        wait(lambda: target(ORIGIN + "settings/remote-access"), "new-device tap opens the devices page")
+        print("New-device notification opened remote access settings")
     finally:
         adb("uninstall", PACKAGE)
         adb("forward", "--remove", "tcp:19547")

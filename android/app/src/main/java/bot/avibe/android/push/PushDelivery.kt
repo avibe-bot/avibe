@@ -79,6 +79,7 @@ internal class PushDelivery(private val store: PushStore, private val tray: Push
         val session = payload.opt("session_id") as? String
         return when {
             uri.rawPath in setOf("/contacts", "/harness", "/inbox", "/") -> path
+            path == "/settings/remote-access" -> path
             uri.rawPath.matches(Regex("/mobile/health/[A-Za-z0-9_-]{1,200}")) && uri.rawQuery == null -> path
             session != null && session.matches(Regex("[A-Za-z0-9_-]{1,200}")) && uri.rawPath == "/chat/$session" -> {
                 val message = payload.opt("message_id") as? String
