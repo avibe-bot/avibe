@@ -1,4 +1,4 @@
-name: "UI walk, case q: the old pages and the new"
+name: "UI walk, case r: code cut on its way, old pages and new"
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -17,10 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-Cr-Desktop-old, pages: old, kind: part2, browser: chromium, device: desktop, only: 'q', hold_engine: '0' }
-          - { label: Part2-Cr-Desktop-new, pages: new, kind: part2, browser: chromium, device: desktop, only: 'q', hold_engine: '0' }
-          - { label: Part2-WK-Phone-old, pages: old, kind: part2, browser: webkit, device: phone, only: 'q', hold_engine: '0' }
-          - { label: Part2-WK-Phone-new, pages: new, kind: part2, browser: webkit, device: phone, only: 'q', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop-old, pages: old, kind: part2, browser: chromium, device: desktop, only: 'r', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop-new, pages: new, kind: part2, browser: chromium, device: desktop, only: 'r', hold_engine: '0' }
+          - { label: Part2-WK-Phone-old, pages: old, kind: part2, browser: webkit, device: phone, only: 'r', hold_engine: '0' }
+          - { label: Part2-WK-Phone-new, pages: new, kind: part2, browser: webkit, device: phone, only: 'r', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: matrix.pages == 'new'
         with:
-          ref: d32d47e3d0678a5e47d702a8374e94b4c4308977
+          ref: 7ca5896f834d316570df41b5a8228172bb249276
           path: new-pages
       - name: The pages of the change over the wheel's
         if: matrix.pages == 'new'

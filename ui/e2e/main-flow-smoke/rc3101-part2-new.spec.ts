@@ -1776,4 +1776,62 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await ctx.close().catch(() => {}); await direct.close().catch(() => {});
     }
   });
+
+  // ==========================================================================
+  // CASE r: a page whose code was cut on its way opens by itself when the line is back; nothing asks for a reload
+  // ==========================================================================
+  test('r: a page opened without a line opens when it is back, and the idle fetch goes on', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('r'), 'P2_ONLY excludes r');
+    test.setTimeout(180_000);
+    const home = new URL(ready.base_url);
+    let down = false;
+    const lines = new Set<net.Socket>();
+    const proxy = net.createServer((near) => {
+      if (down) { near.destroy(); return; }
+      const far = net.connect(Number(home.port), home.hostname);
+      near.pipe(far).pipe(near);
+      for (const s of [near, far]) { lines.add(s); s.on('error', () => {}); s.on('close', () => { lines.delete(s); near.destroy(); far.destroy(); }); }
+    });
+    await new Promise<void>((done) => { proxy.listen(0, '127.0.0.1', done); });
+    const base = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
+    const cut = (off: boolean) => { down = off; if (off) for (const s of lines) s.destroy(); };
+    const ctx = await makeContext(browser, device, { theme: 'light', engine });
+    const page = await ctx.newPage();
+    const got = new Set<string>();
+    page.on('requestfinished', (one) => { const path = new URL(one.url()).pathname; if (path.startsWith('/assets/')) got.add(path); });
+    const RELOAD = /刷新后即可继续|这部分没能加载/;
+    const text = () => page.evaluate(() => document.body.innerText);
+    const facts: Record<string, unknown> = {};
+    let ok = false;
+    try {
+      // The line goes as soon as the first screen stands: before the idle fetch is through.
+      await page.goto(`${base}/inbox`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.getByRole('tab', { name: /全部/ }).first().waitFor({ timeout: 20_000 });
+      cut(true);
+      facts.filesBefore = got.size;
+      await page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, '/skills');
+      for (const s of [2, 5, 10]) { await page.waitForTimeout((s === 2 ? 2 : s === 5 ? 3 : 5) * 1_000); facts[`away${s}`] = RELOAD.test(await text()); }
+      await shot(page, outDir, 'r1-opened-without-a-line');
+      const back = Date.now(); cut(false);
+      await expect.poll(text, { timeout: 20_000, message: '[R_OPENS] the page he opened is there' }).toMatch(/技能[\s\S]*(Skill|安装|浏览|添加)/);
+      facts.opensAfterMs = Date.now() - back;
+      await shot(page, outDir, 'r2-line-back');
+      expect([facts.away2, facts.away5, facts.away10], '[R_NO_RELOAD] nothing asks for a reload').toEqual([false, false, false]);
+      expect(RELOAD.test(await text()), '[R_NO_RELOAD] after the return').toBe(false);
+      await page.waitForTimeout(25_000);
+      facts.filesAfter = got.size;
+      // Everything he may open next has come by itself: no line is needed for it now.
+      cut(true);
+      await page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, '/settings/messages');
+      await expect.poll(text, { timeout: 8_000, message: '[R_IDLE_FETCH] Settings is here without a line' }).toMatch(/返回应用|快捷键|通讯平台/);
+      await shot(page, outDir, 'r3-settings-without-a-line');
+      expect(RELOAD.test(await text()), '[R_NO_RELOAD] Settings').toBe(false);
+      ok = true;
+    } finally {
+      await writeCaseReport(outDir, 'r', { case: 'r', ok, facts });
+      console.log(`CASE r ${engine} ${device} ok=${ok} ${JSON.stringify(facts)}`);
+      proxy.close(); for (const s of lines) s.destroy();
+      await ctx.close().catch(() => {});
+    }
+  });
 });
