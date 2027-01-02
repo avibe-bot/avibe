@@ -15,7 +15,10 @@ day reducer could pick a different phone for each day of one person's series.
 * Scope replacement, replay, uploads, refresh and withdrawal by person. Filter
   **before** ranking. A member or owner can explicitly select another person;
   a viewer cannot read, but retains the right to stop or clear their own data.
-  Local commands act for the owner. Connect remains owner-only at both doors.
+  Local commands act for the owner. Every member and the owner connect their own, by command or on the
+  iPhone; a viewer does not.
+  The App clears a non-owner's data at `POST /api/devices/self/health-clear` alone:
+  a version that still deletes everybody's days refuses it (403).
 * Keep disconnect distinct from clear. Record a durable personal decision before
   private cleanup, scoped to the selected store. Follow a person's proven series
   through a rebind by the same owner. A damaged receipt cannot authorize a
@@ -35,5 +38,9 @@ self-only refresh and same/different/uncertain owner handover. Existing single-s
 checks cannot detect cross-person displacement, a stale cache endorsing the wrong
 producer, or a retry widening its deletion to a sibling or successor.
 
-The ordered member-access decision and its seven-day retention rule are a separate
-change. No cloud lookup or wider connection permission here.
+The ordered member-access decision and its seven-day retention rule stand in
+`storage/device_health_access.py`.
+
+Health is available only on personal Avibes, where changing owners requires a new
+binding; before allowing an in-place transfer, add recovery for a transfer first
+observed outside a Health sweep, since a later observation cannot settle it.

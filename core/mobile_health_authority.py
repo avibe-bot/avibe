@@ -1,7 +1,7 @@
 """Health admission checks that an invocation belongs to this installation.
 
-Any recognized account may stop or clear its own Health. Reading requires a
-member or owner, and connecting requires the owner. Standalone local execution
+Any recognized account may stop or clear its own Health. Reading, and connecting
+one's own, require a member or owner. Standalone local execution
 (``instance_owner_context()``) acts as the owner. Refused: a context with no or an
 unknown role (remote or not), a declared remote caller without valid claims,
 or one whose claims name another instance, binding or instance kind than this
@@ -53,13 +53,13 @@ def require_health_authority(context: AuthorizationContext | None) -> None:
         raise _refused() from None
 
 
-HEALTH_OWNER_ONLY = {'connect': 'health_connect_owner_only'}
+HEALTH_CONNECT_MEMBERS_ONLY = 'health_connect_members_only'
 
 
-def require_health_owner(context: AuthorizationContext | None, action: str) -> None:
-    """The person at this machine or the account the instance belongs to, after ``require_health_authority``."""
-    if context is None or not context.owns_instance:
-        raise MobileError(HEALTH_OWNER_ONLY[action], 403)
+def require_health_member(context: AuthorizationContext | None) -> None:
+    """Who may connect his own Health: everybody who can chat here, after ``require_health_authority``."""
+    if context is None or not context.can_chat:
+        raise MobileError(HEALTH_CONNECT_MEMBERS_ONLY, 403)
 
 
 def resolve_health_command_context() -> AuthorizationContext:

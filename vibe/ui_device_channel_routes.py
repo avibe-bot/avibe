@@ -100,6 +100,22 @@ def _close(token, code):
         changed()
 
 
+def _live_role(context):
+    """What this person may do here at this moment. Never from cache or the grace of an outage."""
+    from vibe import remote_access
+    from vibe.authorization import context_from_session_payload
+    from vibe.ui_server import _load_remote_access_config, g
+
+    answer = remote_access.resolve_current_authorization(
+        _load_remote_access_config(), getattr(g, 'remote_session_identity', None) or {}, require_live=True)
+    if answer.state == 'unavailable':
+        raise MobileError('instance_eligibility_unavailable', 503)
+    live = context_from_session_payload(answer.payload) if answer.current else None
+    if live is None or (live.subject, live.instance_id) != (context.subject, context.instance_id):
+        raise MobileError('instance_not_eligible', 403)
+    return live
+
+
 def guard_workbench_document(scope, send):
     if scope['type'] != 'http':
         return send
@@ -196,6 +212,10 @@ def register_device_channel_routes(app):
                 if signed:
                     data = await body(request, optional=path == SIGNED_HEALTH_CONNECT_PATH, limit=4096)
                     context = _request_authorization_context()
+                    if path != SIGNED_LINK_PATH and context is not None and not context.owns_instance:
+                        # His role as avibe.bot has it now, not as this session remembers it. For the owner the
+                        # handler asks avibe.bot itself.
+                        context = await asyncio.to_thread(_live_role, context)
                     if path == SIGNED_APPROVAL_PATH:
                         result = await asyncio.to_thread(devices.issue_health_approval, context, viewer, data, open_source=open_paired_source)
                     elif path == SIGNED_HEALTH_CONNECT_PATH:

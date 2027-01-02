@@ -1,0 +1,44 @@
+{
+  "request": {
+    "body": {
+      "allow_create": true,
+      "exclude": [],
+      "wait_seconds": 0
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/claim"
+  },
+  "response": {
+    "device_channel": 1,
+    "requests": [
+      {
+        "args": {
+          "confirmed_metrics": [],
+          "metrics": [
+            "steps",
+            "activity",
+            "workouts",
+            "sleep",
+            "heart_rate",
+            "resting_heart_rate",
+            "hrv"
+          ],
+          "notice": 2
+        },
+        "deadline_at": "2026-12-01T12:15:01.000Z",
+        "device_id": "73acf9fc46217dd0e432a97ee410e058a454249814fc088dfa6631a53820d6dd",
+        "display_id": "87b74a7432009b3e0ef2af678e6e35d8",
+        "generation": 1,
+        "id": "dreq_8d44ddd96e86b58a73c35d32f784de44",
+        "instance_id": "inst_fixture_001",
+        "item_id": null,
+        "lease_expires_at": "2026-11-30T12:16:01.000Z",
+        "lease_token": "cDV_mrcFLEXmH1LJes3Eixn9LSEc6fH3bv0QLztr2vU",
+        "link_epoch": "20b4c9f4ec00b4fda6ee6e9166a6d649",
+        "operation": "health.connect",
+        "session_id": null
+      }
+    ]
+  },
+  "status": 200
+}

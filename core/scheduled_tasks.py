@@ -732,6 +732,8 @@ class ScheduledTaskService:
         self._notice_drain_task: Optional["asyncio.Task[Any]"] = None
         self._mobile_subscription: int | None = None
         self._mobile_probe: asyncio.Task | None = None
+        self._membership_probe: asyncio.Task | None = None
+        self._membership_after = 0.0
         self._mobile_dirty = False
         self._mobile_deliver = False
         self._mobile_probe_after = 0.0
@@ -1519,6 +1521,7 @@ class ScheduledTaskService:
 
             # Subscribe before reading: a concurrent commit cannot fall between the two.
             self._mobile_subscription = bus.subscribe_callback(pairing_changed)
+            self._membership_after = time.monotonic() + 60  # not a part of starting
             # Startup also delivers what a previous process committed but never sent.
             self._request_mobile_probe(deliver=True)
             self.scheduler.start()
@@ -1546,6 +1549,8 @@ class ScheduledTaskService:
     def _request_mobile_probe(self, *, periodic: bool = False, deliver: bool = False) -> None:
         # Definitions hints are best effort. Reuse the scheduler's existing reconciliation
         # tick to recover lost IPC, without installing an idle Health timer.
+        if periodic:
+            self._request_membership_probe()
         now = time.monotonic()
         if self._mobile_subscription is None or (periodic and now < self._mobile_probe_after):
             return
@@ -1679,6 +1684,37 @@ class ScheduledTaskService:
             # Durable debt stays pending. An unreadable preference or store
             # must not disable callback recovery or block the next service tick.
             logger.warning('device update notice reconciliation unavailable')
+
+    def _request_membership_probe(self) -> None:
+        """Who is still in this Avibe, from the scheduler's own tick alone, and beside alarms and callbacks."""
+        from core import device_channel_release
+
+        if (self._mobile_subscription is None or not device_channel_release.SHIPS_V1
+                or not isinstance(getattr(self.controller, 'device_staged_generation', None), str)
+                or time.monotonic() < self._membership_after
+                or self._membership_probe is not None and not self._membership_probe.done()):
+            return
+        self._membership_probe = asyncio.create_task(self._ask_who_is_still_here())
+
+    async def _ask_who_is_still_here(self) -> None:
+        """Health of somebody who is no longer in this Avibe is closed, and later deleted, on avibe.bot's answer."""
+        from core.handlers import device_health_membership as membership
+
+        rest = 600  # No answer says nothing about anybody. An older server or an outage is not asked every minute.
+        try:
+            for _ in range(membership.GROUPS_PER_PASS):
+                question = await self._run_runtime_sync(membership.due)
+                if question is None:
+                    break
+                # Only the wait for the network is outside the store's door: a stop does not wait for it.
+                answer = await asyncio.to_thread(membership.ask, question)
+                if not await self._run_runtime_sync(membership.settle, question, answer):
+                    break
+            rest = 60
+        except Exception:
+            logger.warning('Health membership check unavailable')
+        finally:
+            self._membership_after = time.monotonic() + rest
 
     async def _device_channel_wake(self) -> None:
         if await self._device_dispatch_ready():
@@ -2174,6 +2210,9 @@ class ScheduledTaskService:
         if self._mobile_probe is not None:
             self._mobile_probe.cancel()
             self._mobile_probe = None
+        if self._membership_probe is not None:
+            self._membership_probe.cancel()
+            self._membership_probe = None
         if self._recovery_task is not None:
             self._recovery_task.cancel()
         request_recovery_stop = self._begin_runtime_work_unregistration()

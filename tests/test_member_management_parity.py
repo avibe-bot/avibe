@@ -371,10 +371,11 @@ def test_complete_registered_api_management_inventory():
     # + 1 question anybody may ask the public name: is this endpoint key still published (GET /api/direct/confirm).
     # + 1 the face of a partner on another Avibe, for whoever may read his Contacts (GET /api/mail/face), under the check of the friends.
     # + 4 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
-    # + 1 Owner-only self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
+    # + 1 self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
+    # + 1 clearing one's own Health at an address that older versions, which clear everybody's, refuse (POST /api/devices/self/health-clear).
     # + 3 Owner-only source lifecycle methods and 2 Member Vault metadata methods.
     # + 1 signed key statement for admitted peers on the direct ingress.
-    assert len(endpoints) == 563
+    assert len(endpoints) == 564
     assert ('GET', '/api/direct/home-statement') in endpoints
     for operation in ("sync", "item"):
         path = f"/api/vault/sources/{operation}"
@@ -566,6 +567,7 @@ def test_complete_registered_api_management_inventory():
         # account authority, exact request, display and lease (device_health_consent).
         "POST /api/devices/self/link": "viewer",
         "POST /api/devices/self/health-approval": "viewer",
+        "POST /api/devices/self/health-connect": "viewer",
         "GET /api/devices/activity": "viewer",
         "GET /api/devices/requests/pending": "viewer",
         # A viewer reads and answers for new devices of his own account only (tests/test_device_guard.py).
@@ -573,6 +575,7 @@ def test_complete_registered_api_management_inventory():
         "POST /api/devices/waiting/example": "viewer",
         "POST /api/devices/storage/clear": "editor",
         "POST /api/devices/health/clear": "viewer",
+        "POST /api/devices/self/health-clear": "viewer",
         "POST /api/devices/example/health/revoke": "viewer",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",

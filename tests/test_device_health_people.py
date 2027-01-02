@@ -113,11 +113,14 @@ def test_upgrade_preserves_published_member_and_does_not_reinstate_an_ended_owne
     assert count(invocation()) == 111 and count(_asks(member)) == 333
 
 
-def test_viewer_http_stop_then_clear_can_touch_only_the_callers_phone(phones, install, monkeypatch):
+@pytest.mark.parametrize('address', ['/api/devices/health/clear', '/api/devices/self/health-clear'])
+def test_viewer_http_stop_then_clear_can_touch_only_the_callers_phone(phones, install, monkeypatch, address):
     # A direct URL must enforce the same account as the command, including
     # after demotion. The legacy HTTP fixtures have no second enrollment.
     from tests.fixtures.device_serving_origin import serving_paired_origin
+    from tests import test_device_health_clear as cleared
     from tests.test_device_health_clear import clear, client, login, mock_device_access, sign_out
+    monkeypatch.setattr(cleared, 'CLEAR', address)
     store, add = phones
     owner, member = add('owner', 'a').enroll(), add('member', 'b').enroll()
     send_count(owner, owner.setup(['steps'])[2], 111)
