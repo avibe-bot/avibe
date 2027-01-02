@@ -73,8 +73,12 @@ _ENVELOPE_INDEXES = {
     'ix_session_envelopes_asks': (['session_id', 'created_at', 'message_id'],
                                  "closed_at IS NULL AND answered_at IS NULL AND expects='reply'"),
 }
-# Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
-REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
+# Frozen 0127/0167 redundant message indexes. ix_messages_scope_created still serves history and FK cascades;
+# ix_messages_session_created is a strict left-prefix duplicate of ix_messages_session_created_id.
+REDUNDANT_MESSAGE_INDEXES = frozenset({
+    ("messages", "ix_messages_scope_unread"),
+    ("messages", "ix_messages_session_created"),
+})
 _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
 # Unbounded history with wide text/JSON or FTS payloads. Even a small
 # partial index can read overflow pages for every row before readiness.

@@ -99,7 +99,6 @@ def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
         'op.execute("UPDATE items SET value = NULL")',
         'op.drop_table("items")',
         'op.drop_index("ix_unknown", table_name="agent_runs", if_exists=True)',
-        'op.drop_index("ix_messages_session_created", table_name="messages", if_exists=True)',
         'op.drop_index("ix_messages_scope_created", table_name="messages", if_exists=True)',
         'op.drop_index("ix_messages_platform_session_created_id", table_name="messages", if_exists=True)',
         'op.drop_index("ix_messages_unread_scope", table_name="messages", if_exists=True)',
