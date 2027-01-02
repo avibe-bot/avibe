@@ -304,9 +304,11 @@ async def test_angle_signs_are_readable_safely_and_old_and_displayed_names_still
     assert not set('[]<>') & set(''.join(lines))
     with h.engine.begin() as conn:  # A literal chevron already stored under its own key before this change.
         conn.exec_driver_sql("UPDATE session_matters SET key='x ›', name='x ›', ended=NULL WHERE session_id=? AND key='old -)'", (LEAD,))
-    assert not slip(h, DESIGN, 'literal', NOW, next={'literal': {'after': 'sesA/x ›', 'message': 'go'}})
-    slip(h, LEAD, 'end_literal', NOW, doing={'x ›': None})
-    assert [sid for sid, _, _ in await told(h)] == [DESIGN]
+    hold(h, LEAD, {'x )': 'a different matter'})
+    assert not slip(h, DESIGN, 'literal', NOW, next={'literal': {'after': 'sesA/x ›', 'message': 'go'},
+                                                   'other': {'after': 'sesA/x >', 'message': 'go'}})
+    slip(h, LEAD, 'end_literal', NOW, doing={'x ›': None, 'x )': None})
+    assert [sid for sid, _, _ in await told(h)] == [DESIGN, DESIGN]
 
 
 @pytest.mark.asyncio

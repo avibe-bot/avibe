@@ -72,8 +72,9 @@ class End:
 
 #: What our own lines are built with. A name and a line stand in them, and close or open none.
 _OURS = str.maketrans({"[": "(", "]": ")", "<": "‹", ">": "›", '"': "'"})
-# Older slips stored a parenthesis for either angle sign. Keep their keys, including for a name copied from the block.
-_KEY = str.maketrans({"‹": "(", "›": ")"})
+# Preserve the original key space, where literal chevrons and parentheses are distinct.
+_KEY = str.maketrans({"<": "(", ">": ")"})
+_COPIED = str.maketrans({"‹": "(", "›": ")"})
 
 
 def plain(words: Any) -> str:
@@ -82,29 +83,29 @@ def plain(words: Any) -> str:
 
 def named(name: Any) -> tuple[str, str]:
     """The key a name is found by, and the name as it is shown. Spaces and capitals do not matter."""
-    shown = " ".join(unicodedata.normalize("NFC", str(name)).translate(_OURS).split())
-    if not shown or not shown.isprintable():
+    raw = " ".join(unicodedata.normalize("NFC", str(name)).split())
+    if not raw or not raw.isprintable():
         raise NotKept("it has no name")
-    if len(shown) > LONGEST_NAME:
+    if len(raw) > LONGEST_NAME:
         raise NotKept(f"its name is longer than {LONGEST_NAME} characters")
-    return shown.translate(_KEY).casefold(), shown
+    return raw.translate(_KEY).translate(_OURS).casefold(), raw.translate(_OURS)
 
 
 def _stored_name(conn: Connection, table: str, session_id: str, name: Any) -> tuple[str, str]:
     key, shown = named(name)
     # A literal chevron was legal before we used it for display. Its original key still owns that spelling.
-    if ('‹' in str(name) or '›' in str(name)) and conn.execute(sql(
-            f"SELECT 1 FROM {table} WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": shown.casefold()}).first():
-        key = shown.casefold()
+    if key != (copied := key.translate(_COPIED)) and not conn.execute(sql(
+            f"SELECT 1 FROM {table} WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": key}).first():
+        key = copied
     return key, shown
 
 
-def by_name(entries: Mapping[str, Any]) -> dict[str, tuple[str, Any]]:
-    """Last spelling wins, including when an end and a beginning for the same name appear in one slip."""
+def by_name(entries: Mapping[str, Any], *, stored: tuple[Connection, str, str] | None = None) -> dict[str, tuple[str, Any]]:
+    """Last spelling wins. At parse time retain distinct old keys; only storage can recognize a copied display name."""
     latest = {}
     for name, value in entries.items():
         try:
-            key = named(name)[0]
+            key, _ = _stored_name(*stored, name) if stored else named(name)
         except NotKept:
             key = name  # Keep it for the refusal.
         latest[key] = (name, value)
@@ -170,7 +171,8 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
     told, stamp, whose_words = {}, now.isoformat(timespec="milliseconds"), _json(authority)
     held = {row["key"]: row for row in in_hand(conn, session_id)}
     # Free places before admitting new names, but keep both admissions and refusals in slip order.
-    for name, value in sorted(by_name(doing).values(), key=lambda item: isinstance(item[1], str)):
+    changes = by_name(doing, stored=(conn, "session_matters", session_id))
+    for name, value in sorted(changes.values(), key=lambda item: isinstance(item[1], str)):
         try:
             key, shown = _stored_name(conn, "session_matters", session_id, name)
             old = held.get(key)

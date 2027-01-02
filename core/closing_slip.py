@@ -561,7 +561,8 @@ def _wait(conn: Connection, session_id: str, turn_id: str, plans: Mapping[str, A
     from storage import matters
 
     wrong, stranger = {}, bool(plans) and matters.by_a_stranger(conn, turn_id)
-    for name, plan in sorted(plans.items(), key=lambda item: item[1] is not None):
+    changes = matters.by_name(plans, stored=(conn, "session_waits", session_id))
+    for name, plan in sorted(changes.values(), key=lambda item: item[1] is not None):
         try:
             matters.wait(conn, session_id, name, plan, now, authority=authority, stranger=stranger)
         except matters.NotKept as why:
