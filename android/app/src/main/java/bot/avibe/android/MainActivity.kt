@@ -230,6 +230,7 @@ open class MainActivity : Activity() {
             if (runtime?.directNavigationEligible == true) directRuntime?.foreground()
             runtime?.foreground()
         }
+        if (pendingTapId != null && selected != null) openPushTap()
         maybeRequestNotificationPermission()
     }
 
@@ -253,7 +254,7 @@ open class MainActivity : Activity() {
             push.delivery.take(tap) ?: return
             pendingTapId = tap
             if (!isolatedProcess && webFeatures.storage == AccountStorage.PROCESS) launchCompatibility()
-            else openPushTap()
+            else if (isForeground) openPushTap()
             return
         }
         val route = unreadNotifications.consumeRoute(intent) ?: return
@@ -281,7 +282,7 @@ open class MainActivity : Activity() {
         val session = account ?: return
         val id = pendingTapId ?: return
         val tap = push.delivery.take(id) ?: run { pendingTapId = null; return }
-        if (!session.confirmsAccount(tap.scope.account)) return
+        if (!isForeground || !session.confirmsAccount(tap.scope.account)) return
         val browser = runtime
         if (browser != null && selected?.scope() == tap.scope && onboarding == null) {
             pendingTapId = null
@@ -291,7 +292,7 @@ open class MainActivity : Activity() {
         }
         session.openPush(tap) { target ->
             if (pendingTapId != id || target == null || isDestroyed || isFinishing || !session.confirmsAccount(target.accountId) ||
-                !push.coordinator.ownsDisplay(tap.scope)) return@openPush
+                push.delivery.take(id)?.scope != tap.scope) return@openPush
             pendingTapId = null
             pendingTap = tap
             selected = target
@@ -1006,7 +1007,18 @@ open class MainActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
-    private companion object {
+    internal companion object {
+        /** Keep a live compatibility Workbench on top instead of clearing it back to its launcher. */
+        fun pushLaunchIntent(context: Context): Intent {
+            val compat = context.getSystemService(android.app.ActivityManager::class.java).appTasks.any {
+                it.taskInfo.topActivity?.className == CompatibilityActivity::class.java.name
+            }
+            val scope = if (compat) context.getSharedPreferences("account_launcher", MODE_PRIVATE)
+                .getString(COMPATIBILITY_SCOPE, null) else null
+            return if (scope == null) Intent(context, MainActivity::class.java)
+                else Intent(context, CompatibilityActivity::class.java).putExtra(COMPATIBILITY_SCOPE, scope)
+        }
+
         const val CHOSEN_THEME = "chosen_theme"
         const val FORCE_COMPATIBILITY = "fixture_compatibility"
         const val COMPATIBILITY_ACTIVITY = 46

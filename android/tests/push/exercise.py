@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import subprocess
 import time
 from xml.etree import ElementTree
@@ -79,6 +80,17 @@ def main():
         assert pid.isdecimal()
         adb("forward", "tcp:19547", f"localabstract:webview_devtools_remote_{pid}")
 
+    def background():
+        pid = adb("shell", "pidof", f"{PACKAGE}:account_webview")
+        assert pid.isdecimal()
+
+        def lifecycle():
+            return adb("logcat", "--pid", pid, "-b", "events", "-d", "-s", "wm_on_paused_called", "wm_on_resume_called")
+
+        before = lifecycle().count("wm_on_paused_called")
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        wait(lambda: lifecycle().count("wm_on_paused_called") > before, "CompatibilityActivity finished onPause")
+
     def inject(data):
         args = ["shell", "am", "broadcast", "--include-stopped-packages", "-n", f"{PACKAGE}/bot.avibe.android.push.ProbeReceiver"]
         for key, value in data.items():
@@ -114,6 +126,12 @@ def main():
         for port in (48651, 48652):
             adb("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}")
         adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+        previous = os.environ.get("PUSH_PROBE_PERMISSION") == "previous"
+        if previous:
+            # Seed only the disposable probe's pre-upgrade app preferences, without a push state.
+            xml = '<map><boolean name="notification_permission_asked" value="true"/><boolean name="local_notifications_enabled" value="true"/></map>'
+            command = f"mkdir -p shared_prefs && printf %s {shlex.quote(xml)} > shared_prefs/instances.xml"
+            adb("shell", "run-as", PACKAGE, "sh", "-c", shlex.quote(command))
         launch()
         account = wait(lambda: target("https://appassets.androidplatform.net/mobile/mobile.html"), "account")
         press(account, "Continue with email")
@@ -124,16 +142,23 @@ def main():
         press(account, "Personal workstation", prefix=True)
         page = wait(lambda: target(ORIGIN), "Workbench")
         wait(lambda: evaluate(page, "!!window.avibeAndroidVoice"), "compatibility bridge")
-        assert evaluate(page, "window.avibeAndroidVoice.call('push.subscribe',{vapidPublicKey:'test'}).then(()=>false,()=>true)")
-        assert relay()["requests"] == []
-        assert not evaluate(page, "window.avibeAndroidVoice.call('push.status').then(s=>s.permission==='granted')")
-        assert "push-state" not in adb("shell", "run-as", PACKAGE, "ls", "no_backup")
-        assert "fixture_token" not in adb("shell", "run-as", PACKAGE, "ls", "shared_prefs")
-        print("Granted OS permission alone: no consent, no token, no relay traffic")
-        settings(page)
-        press(page, "Enable notifications")
+        if previous:
+            wait(lambda: relay()["active"] == 1, "pre-existing explicit permission enrolled without another press")
+            assert evaluate(page, "window.avibeAndroidVoice.call('localNotifications.status').then(s=>!s.pushOptInRequired && s.state==='on')")
+            print("Prior explicit grant and enabled switch: enrolled without another prompt")
+            settings(page)
+        else:
+            assert evaluate(page, "window.avibeAndroidVoice.call('push.subscribe',{vapidPublicKey:'test'}).then(()=>false,()=>true)")
+            assert relay()["requests"] == []
+            assert not evaluate(page, "window.avibeAndroidVoice.call('push.status').then(s=>s.permission==='granted')")
+            assert "push-state" not in adb("shell", "run-as", PACKAGE, "ls", "no_backup")
+            assert "fixture_token" not in adb("shell", "run-as", PACKAGE, "ls", "shared_prefs")
+            print("Granted OS permission alone: no consent, no token, no relay traffic")
+            settings(page)
+            press(page, "Enable notifications")
         data = wait(lambda: (result if "message" in (result := relay()) else None), "instance subscription")
-        assert data["requests"] == ["PUT binding", "PATCH provider", "PUT registration"]
+        assert data["requests"][:3] == ["PUT binding", "PATCH provider", "PUT registration"]
+        assert data["requests"].count("PATCH provider") == 1
         wait(lambda: evaluate(page, "[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Disable' && !b.disabled)"),
              "Web finished confirming the instance subscription")
         inject(data["message"])
@@ -145,7 +170,10 @@ def main():
         time.sleep(1)
         forward()
         wait(lambda: target(ORIGIN + "inbox"), "foreground test opened the Inbox")
-        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        wait(lambda: "tag=push:" not in tray(), "the trusted page acknowledged the foreground test tap")
+        wait(lambda: client.post("http://127.0.0.1:48652/__fixture/unread", json={"count": 0}).raise_for_status().json()["listeners"],
+             "restored Workbench subscribed before backgrounding")
+        background()
         unread = client.post("http://127.0.0.1:48652/__fixture/unread", json={"count": 1}).raise_for_status().json()
         assert unread["listeners"] > 0
         inject({**data["message"], "gcm.n.e": "1", "gcm.n.title": "Plaintext"})
@@ -167,6 +195,7 @@ def main():
         time.sleep(1)
         forward()
         page = wait(lambda: target(ORIGIN + "chat/ses_main"), "notification tap opens the conversation")
+        wait(lambda: "tag=push:" not in tray(), "the page acknowledged the conversation tap")
         inject(data["quiet"])
         assert not any(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines())
         print("Tap opened ses_main; a late quiet update did not resurrect the notification")
@@ -176,6 +205,7 @@ def main():
         inject(data["message"])
         assert not any(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines())
         assert "fixture_token" not in adb("shell", "run-as", PACKAGE, "ls", "shared_prefs")
+        assert not evaluate(page, "window.avibeAndroidVoice.call('push.subscribe',{vapidPublicKey:'test'}).then(()=>true,()=>false)")
         press(page, "Enable notifications")
         wait(lambda: relay()["active"] == 1 and relay()["requests"].count("PATCH provider") == 2, "fresh provider")
         print("Disable revoked the provider and registration; re-enable sent a fresh token")
@@ -189,13 +219,16 @@ def main():
         time.sleep(1)
         forward()
         wait(lambda: target(ORIGIN + "chat/ses_main"), "cold tap opens the conversation")
+        wait(lambda: "tag=push:" not in tray(), "the page acknowledged the cold tap")
         print("Process restart restored encrypted keys and opened the correct conversation")
-        adb("shell", "input", "keyevent", "KEYCODE_HOME")
-        wait(lambda: PACKAGE not in adb("shell", "dumpsys", "activity", "activities").split("topResumedActivity=")[-1].splitlines()[0], "Workbench left foreground")
+        background()
         inject(fresh["device"])
         wait(lambda: "A new device signed in" in tray(), "new-device notification")
         tap("A new device signed in")
+        time.sleep(1)
+        forward()
         wait(lambda: target(ORIGIN + "settings/remote-access"), "new-device tap opens the devices page")
+        wait(lambda: "tag=push:" not in tray(), "the page acknowledged the new-device tap")
         print("New-device notification opened remote access settings")
     finally:
         adb("uninstall", PACKAGE)

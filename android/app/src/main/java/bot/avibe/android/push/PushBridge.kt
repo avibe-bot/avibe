@@ -58,7 +58,7 @@ internal class PushBridge(
             })
             "push.openedReady" -> reply(runCatching {
                 require(params.length() == 0)
-                val tap = opened()?.takeIf { it.scope == scope && coordinator.ownsDisplay(scope) }
+                val tap = opened()?.takeIf { it.scope == scope && runtime.delivery.take(it.id)?.scope == scope }
                 JSONObject().apply { if (tap != null) put("id", tap.id).put("url", tap.route) }
             })
             "push.openedAck" -> reply(runCatching {

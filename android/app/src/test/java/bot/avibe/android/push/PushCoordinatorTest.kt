@@ -21,6 +21,7 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
     var revoked = false
     var provider: JSONObject? = null
     var unavailable = false
+    var tokenUnavailable = false
     var nextError: RelayResponse? = null
     val revokeRequests = mutableListOf<Long>()
     var lastReplacements: List<String> = emptyList()
@@ -30,7 +31,10 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
     var afterSend: (String) -> Unit = {}
     private lateinit var id: String
     private lateinit var credential: String
-    override fun current() = token.also { calls.add("token") }
+    override fun current() = token.also {
+        calls.add("token")
+        if (tokenUnavailable) error("Google unavailable")
+    }
     override fun delete() { calls.add("deleteToken"); token = UUID.randomUUID().toString() }
 
     override fun bind(id: String, authorization: String, generation: Long): RelayResponse {
@@ -180,6 +184,27 @@ class PushCoordinatorTest {
         assertEquals(2L, relay.generation)
         assertEquals(listOf("bind", "token", "PATCH", "PUT"), relay.calls)
         assertEquals(2L, relay.provider!!.getLong("provider_generation"))
+    }
+
+    @Test fun aLostRegistrationReplyIsReplayedBeforeLogoutCanRevokeTheGeneration() {
+        coordinator.consent(scope.account)
+        relay.afterSend = { if (it == "PUT") error("lost reply") }
+        assertTrue(runCatching { subscribe() }.isFailure)
+        val original = relay.active.single()
+        coordinator.retire()
+        assertFalse(coordinator.enabled(scope.account))
+        relay.calls.clear()
+        val restarted = PushCoordinator(store, relay, relay)
+        assertTrue(runCatching { restarted.cleanup() }.isFailure)
+        assertEquals(listOf("deleteToken", "PUT"), relay.calls)
+        assertTrue(relay.revokeRequests.isEmpty())
+        assertEquals(setOf(original), relay.active)
+        relay.afterSend = {}
+        restarted.cleanup()
+        assertEquals(listOf("deleteToken", "PUT", "PUT", "POST"), relay.calls)
+        assertTrue(relay.active.isEmpty())
+        assertNull(relay.provider)
+        assertFalse(store.change { it.has("revoke") })
     }
 
     @Test fun staleResponsesCannotRestoreAnOptedOutAccount() {
@@ -393,6 +418,20 @@ class PushCoordinatorTest {
         clock += 1_000
         next.subscribe(scope, vapid, false, relay)
         assertEquals(2, relay.calls.count { it == "PATCH" })
+    }
+
+    @Test fun aGoogleFailureRestoresLocalAlertsAndTheNextReconcileRecoversTheSameEndpoint() {
+        coordinator.consent(scope.account)
+        val endpoint = subscribe()
+        coordinator.confirm(scope, endpoint)
+        relay.tokenUnavailable = true
+        assertTrue(runCatching { coordinator.recheck(scope.account, relay) }.isFailure)
+        assertFalse(coordinator.ownsDisplay(scope))
+        assertEquals("off", coordinator.status(scope, vapid).getString("state"))
+        relay.tokenUnavailable = false
+        assertEquals(endpoint, subscribe())
+        assertTrue(coordinator.ownsDisplay(scope))
+        assertEquals("on", coordinator.status(scope, vapid).getString("state"))
     }
 
     @Test fun unavailableRelayFallsBackAndRetriesTheSameGenerationOnNextStart() {

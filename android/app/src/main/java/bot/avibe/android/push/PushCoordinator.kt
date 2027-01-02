@@ -62,8 +62,13 @@ internal class PushCoordinator(
             val records = state.records()
             for (instance in records.keys()) {
                 val record = records.getJSONObject(instance)
-                pending.put(record.getString("kid"), JSONObject().put("account", state.getString("account"))
-                    .put("instance", instance).put("origin", record.getString("origin")))
+                val retired = JSONObject().put("account", state.getString("account"))
+                    .put("instance", instance).put("origin", record.getString("origin"))
+                // Keep only the exact request, never the retired key, until its outcome is known.
+                if (record.optBoolean("sent") && !record.optBoolean("ready")) {
+                    retired.put("create", registrationBody(record, state.generation()))
+                }
+                pending.put(record.getString("kid"), retired)
             }
             if (state.optBoolean("tokenRequested")) state.put("deleteToken", true)
             for (key in listOf("account", "records", "token", "tokenRequested", "bindSent", "providerReady", "unavailable", "seen", "taps")) {
@@ -113,6 +118,7 @@ internal class PushCoordinator(
         } else null
         if (state.has("revoke")) {
             val generation = state.getLong("revoke")
+            reconcileCreates(state)
             val revoked = revoke(state, generation)
             if (revoked) {
                 store.change {
@@ -136,6 +142,37 @@ internal class PushCoordinator(
             store.change { it.optJSONObject("deletions")?.remove(kid) }
         }
         return true
+    }
+
+    private fun registrationBody(record: JSONObject, generation: Long) = JSONObject()
+        .put("bind_generation", generation).put("vapid_key_sha256", record.getString("hash"))
+        .put("replaces_registration_ids", record.getJSONArray("replaces"))
+
+    /** A lost PUT can still commit. Resolve the captured ID before sending its generation's revoke. */
+    private fun reconcileCreates(state: JSONObject) {
+        val pending = state.optJSONObject("deletions") ?: return
+        for (kid in pending.keys()) {
+            val body = pending.getJSONObject(kid).optJSONObject("create") ?: continue
+            val response = send("PUT", "/registrations/$kid", state.authorization(), body)
+            val terminal = response.json.opt("ok") == false && when (response.status) {
+                409 -> response.error in setOf("stale_generation", "replacement_set_changed", "registration_id_reuse")
+                410 -> response.error == "registration_revoked"
+                else -> false
+            }
+            if (!terminal) validateRegistration(response, kid, body)
+            store.change { current ->
+                if (current.optString("id") == state.getString("id")) {
+                    current.optJSONObject("deletions")?.optJSONObject(kid)?.remove("create")
+                }
+            }
+        }
+    }
+
+    private fun validateRegistration(response: RelayResponse, kid: String, body: JSONObject) {
+        val reply = response.success(200, 201)
+        check(reply.getString("registration_id") == kid && reply.getString("endpoint") == "$RELAY/$kid" &&
+            reply.getLong("bind_generation") == body.getLong("bind_generation") &&
+            reply.getString("vapid_key_sha256") == body.getString("vapid_key_sha256"))
     }
 
     private fun RelayResponse.relayNotFound(code: String) = status == 404 && error == code && json.opt("ok") == false
@@ -240,7 +277,7 @@ internal class PushCoordinator(
             if (invalid || provider == null) it.put("providerReady", false)
         }
         if (invalid) token.delete()
-        val current = token.current()
+        val current = currentToken(activation)
         val matches = provider != null && !invalid && provider.getString("device_token_sha256") == current.toByteArray().digest() &&
             provider.getString("topic") == TOPIC && provider.getString("environment") == "production" &&
             provider.getLong("provider_generation") == state.optLong("providerGeneration") && state.optString("token") == current
@@ -253,10 +290,20 @@ internal class PushCoordinator(
         val activation = store.change {
             if (it.has("account") && it.optBoolean("tokenRequested") && !it.optBoolean("unavailable")) it.activation() else null
         } ?: return@serialized
-        val current = token.current()
+        val current = currentToken(activation)
         if (store.change { it.requireCurrent(activation); it.optString("token") != current || !it.optBoolean("providerReady") }) {
             patch(activation, current, false)
         }
+    }
+
+    private fun currentToken(activation: PushActivation): String = try {
+        token.current()
+    } catch (failure: Exception) {
+        // A failed recheck must not keep remote display ownership or hide the next retry.
+        store.change { state ->
+            if (state.has("account") && state.activation() == activation) state.put("providerReady", false)
+        }
+        throw failure
     }
 
     private fun patch(activation: PushActivation, current: String, invalid: Boolean) {
@@ -303,8 +350,13 @@ internal class PushCoordinator(
         val record = checkNotNull(state.record(scope))
         val kid = record.getString("kid")
         if (!record.optBoolean("ready")) {
-            val body = JSONObject().put("bind_generation", generation).put("vapid_key_sha256", hash)
-                .put("replaces_registration_ids", record.getJSONArray("replaces"))
+            val body = store.change { current ->
+                current.requireCurrent(activation)
+                val saved = checkNotNull(current.record(scope))
+                check(saved.getString("kid") == kid)
+                saved.put("sent", true)
+                registrationBody(saved, generation)
+            }
             val response = send("PUT", "/registrations/$kid", state.authorization(), body)
             if (response.status == 409 && response.error == "replacement_set_changed") {
                 val activeIds = response.json.getJSONArray("active_registration_ids")
@@ -312,20 +364,19 @@ internal class PushCoordinator(
                 val known = record.getJSONArray("replaces")
                 // The relay can report other instances. Never authorize cross-instance deletion.
                 val scoped = (0 until known.length()).map(known::getString).filter { it in observed }
-                store.change { it.requireCurrent(activation); it.record(scope)?.put("replaces", JSONArray(scoped)) }
+                store.change { it.requireCurrent(activation); it.record(scope)?.put("replaces", JSONArray(scoped))?.remove("sent") }
                 error("registration_changed")
             }
             if (response.status == 410 && response.error == "registration_revoked") {
-                store.change { it.requireCurrent(activation); it.record(scope)?.put("revoked", true) }
+                store.change { it.requireCurrent(activation); it.record(scope)?.put("revoked", true)?.remove("sent") }
             }
-            val reply = response.success(200, 201)
-            check(reply.getString("registration_id") == kid && reply.getString("endpoint") == "$RELAY/$kid" &&
-                reply.getLong("bind_generation") == generation && reply.getString("vapid_key_sha256") == hash)
+            validateRegistration(response, kid, body)
         }
         return store.change {
             it.requireCurrent(activation)
             val saved = checkNotNull(it.record(scope))
             check(saved.getString("kid") == kid)
+            saved.remove("sent")
             saved.put("ready", true).subscription()
         }
     }

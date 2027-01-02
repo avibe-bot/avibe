@@ -33,7 +33,7 @@ internal class AndroidTray(private val context: Context) : PushTray {
                 NotificationManager.IMPORTANCE_DEFAULT))
         }
         if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
-        val intent = Intent(context, MainActivity::class.java).setAction(OPEN_PUSH)
+        val intent = MainActivity.pushLaunchIntent(context).setAction(OPEN_PUSH)
             .setData(Uri.fromParts("avibe-push", tap, null)).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         // The isolated fixture forces compatibility even on an API 35 WebView with profiles.
         if (BuildConfig.LOCAL_FIXTURE) intent.putExtra("fixture_compatibility", true)
