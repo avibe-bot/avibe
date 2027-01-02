@@ -1,19 +1,21 @@
 // A device this Avibe had not seen before, wherever it is spoken of: the row in 设置 › 设备, and the page the
 // link in the mail opens. What is said is what this Avibe itself wrote down when the device came.
 // Views only: what is recorded and answered is handed in. design: device/new
-import { useEffect, useRef, type ReactNode } from 'react';
-import { Globe, Laptop, LoaderCircle, Monitor, MonitorSmartphone, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Globe, KeyRound, Laptop, LoaderCircle, Monitor, MonitorSmartphone, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { Trans, useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
+import { InfoHint } from '../ui/info-hint';
 import { KeptTail } from '../ui/kept-tail';
-import { deviceTime, recordFrom, recordSeen, regionName, timeParts } from './format';
+import { deviceTime, joinParts, longDay, recordFrom, recordSeen, regionName, timeParts } from './format';
+import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
 import { IconTile } from './parts';
 import { knockTitle, untilText } from './rules';
-import type { DeviceKind, DeviceRecord, GuardState } from './types';
+import type { DeviceKind, DeviceRecord, GuardState, PasskeyWay } from './types';
 
 /** A device as it is spoken of everywhere. */
 export type NewDevice = {
@@ -80,7 +82,6 @@ export function GuardRow({ guard, desktopFirst = false, onChange, onDismiss }: {
         <div className="min-w-0 flex-1">
           <div className="text-[13px] font-medium text-foreground">{title}</div>
           <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.lead')} /></div>
-          <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.lastWay')} /></div>
           {desktopFirst && <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.desktopFirst')} /></div>}
         </div>
         <ToggleSwitch enabled={guard.on} disabled={guard.busy} onClick={() => onChange?.(!guard.on)} label={title} />
@@ -205,13 +206,22 @@ export function KnockPlace({ children }: { children: ReactNode }) {
   );
 }
 
+/** A button that is not to be pressed just now, and keeps the focus. */
+const RESTING = 'aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:shadow-none';
+
 /** `in`: confirmed, while the way through the sign-in opens this Avibe. */
 export type WaitState = 'waiting' | 'in' | 'refused' | 'expired' | 'left' | 'full';
 
+/** Where the third way stands on the waiting page. `offered`: it can be pressed. `busy`: the browser asks for the key, or this
+ *  Avibe is judging it. `failed`: the answer was not taken, it can be pressed again. `missed`: nothing was judged, he broke it
+ *  off or came too late. `ended`: five answers were not taken, so this request has no third way any more. */
+export type WaitPasskey = 'offered' | 'busy' | keyof typeof NOT_TAKEN | 'ended';
+const NOT_TAKEN = { failed: 'devices.guard.wait.passkeyFailed', missed: 'devices.guard.failed' } as const;
+
 /** What the new device itself shows after the sign-in, before anything of this Avibe: that it is new, by
- *  which name it is asked about, and the ways in, one beside the other. Both are answered elsewhere and need
- *  nothing here. */
-export function WaitingPage({ device, state = 'waiting', until, known = true, invited = false, offline = false, failed = false, onSignOut, onAgain }: {
+ *  which name it is asked about, and the ways in, one beside the other. Two are answered elsewhere and need
+ *  nothing here; the third, his passkey, is begun here and is there only where one was made. */
+export function WaitingPage({ device, state = 'waiting', until, known = true, invited = false, offline = false, failed = false, passkey, onPasskey, onSignOut, onAgain }: {
   /** Null where nothing was written down, because too many wait already. */
   device: NewDevice | null;
   state?: WaitState;
@@ -224,6 +234,10 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
   /** Signing out did not go through. */
   failed?: boolean;
   offline?: boolean;
+  /** The third way. Absent where there is none: no key was made, the account is not the owner's, or this place
+   *  cannot ask for one. Then nothing is said of it. */
+  passkey?: WaitPasskey;
+  onPasskey?: () => void;
   onSignOut?: () => void;
   onAgain?: () => void;
 }) {
@@ -241,6 +255,13 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
     if (over && waited.current) said.current?.focus();
     waited.current = !over;
   }, [over]);
+  // The fifth wrong answer takes the button away, with the focus on it: then the sentence has it.
+  const ended = useRef<HTMLSpanElement>(null);
+  const before = useRef(passkey);
+  useEffect(() => {
+    if (passkey === 'ended' && before.current && before.current !== 'ended') ended.current?.focus();
+    before.current = passkey;
+  }, [passkey]);
   if (state !== 'waiting' || !device) {
     return (
       <main data-wait-page={state} className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
@@ -258,12 +279,27 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
       </main>
     );
   }
-  const ways: Array<{ id: string; icon: typeof Globe; name: string; how: string; off?: boolean }> = [
+  const ways: Array<{ id: string; icon: typeof Globe; name: string; how: string; off?: boolean; action?: ReactNode }> = [
     ...(known || !invited ? [{ id: 'known', icon: Smartphone, name: t('devices.guard.wait.known'), how: t(known ? 'devices.guard.wait.knownHow' : 'devices.guard.wait.knownNone'), off: !known }] : []),
     invited
       ? { id: 'owner', icon: ShieldCheck, name: t('devices.guard.wait.owner'), how: t('devices.guard.wait.ownerHow') }
       : { id: 'host', icon: Laptop, name: t('devices.guard.wait.host'), how: t('devices.guard.wait.hostHow') },
   ];
+  if (passkey && !invited) {
+    const spent = passkey === 'ended';
+    ways.push({
+      id: 'passkey', icon: KeyRound, name: t('devices.guard.wait.passkey'), off: spent,
+      how: t(spent ? 'devices.guard.wait.passkeyEnded' : 'devices.guard.wait.passkeyHow'),
+      // The answer to the press stands where the button stood: busy while this Avibe checks what came back.
+      action: spent ? undefined : (
+        // Not `disabled`: the focus stays on it while it is busy.
+        <Button variant="brand" size="sm" aria-disabled={passkey === 'busy' || offline} data-wait-passkey="" onClick={() => { if (passkey !== 'busy' && !offline) onPasskey?.(); }} className={cn('max-md:shrink-0 md:w-full', RESTING)}>
+          {passkey === 'busy' && <LoaderCircle className="motion-safe:animate-spin" />}
+          {t(passkey === 'busy' ? 'devices.guard.wait.passkeyChecking' : 'devices.guard.wait.passkeyAction')}
+        </Button>
+      ),
+    });
+  }
   const either = ways.filter((way) => !way.off).length > 1;
   // With a device of his own that may answer, he needs nobody.
   const byOwner = invited && !known;
@@ -289,17 +325,22 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
           </span>}
         </div>
         {/* One beside the other where there is room, one under the other on a phone; one surface, hairlines between. */}
-        <ul className={cn('mt-2 overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0', ways.length > 1 && 'md:grid md:grid-cols-2')}>
+        <ul className={cn('mt-2 overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0', ways.length === 2 && 'md:grid md:grid-cols-2', ways.length > 2 && 'md:grid md:grid-cols-3')}>
           {ways.map((way) => (
             <li key={way.id} data-wait-way={way.id} className="flex items-center gap-3 border-b border-border px-4 py-3 last:border-b-0 md:flex-col md:items-start md:gap-2.5 md:border-b-0 md:border-r md:px-4 md:py-4 md:last:border-r-0">
               <span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${way.off ? 'bg-field text-muted/60' : 'bg-field text-muted'}`}><way.icon size={18} /></span>
               <span className="min-w-0 flex-1">
                 <span className={`block text-[13px] font-medium ${way.off ? 'text-muted' : 'text-foreground'}`}>{way.name}</span>
-                <span className="block text-[11px] leading-relaxed text-muted">{way.how}</span>
+                {way.id === 'passkey' && way.off
+                  ? <span key="ended" ref={ended} tabIndex={-1} role="alert" className="block text-[11px] leading-relaxed text-muted outline-none">{way.how}</span>
+                  : <span className="block text-[11px] leading-relaxed text-muted">{way.how}</span>}
               </span>
+              {way.action}
             </li>
           ))}
         </ul>
+        {/* An answer that was not taken: directly under the ways. */}
+        {passkey && passkey in NOT_TAKEN && <p role="alert" data-wait-passkey-failed="" className="mt-2 text-[12px] leading-relaxed text-gold-ink">{t(NOT_TAKEN[passkey as keyof typeof NOT_TAKEN])}</p>}
         {!invited && <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
           <Trans i18nKey="devices.guard.wait.noScreen" components={{ command: <code className="whitespace-nowrap rounded bg-field px-1 py-0.5 font-mono text-[11px] text-foreground" /> }} />
         </p>}
@@ -377,5 +418,107 @@ export function StrikePage({ device, other = false, host, waiting = false, state
         )}
       </div>
     </main>
+  );
+}
+
+// ----- The passkey as third way -----
+
+/** A question that has just come under the pointer takes no answer yet. */
+const NO_ANSWER_MS = 500;
+
+/** `late`: what this Avibe asked is used up or too old, and the page he came from asks anew. `lost`: its answer did not arrive. */
+export type PasskeyPageState = 'ready' | 'busy' | 'failed' | 'done' | 'late' | 'lost';
+const PASSKEY_PAGE_OVER = {
+  done: ['devices.guard.passkey.page.done', 'devices.guard.passkey.page.doneLead'], late: ['devices.guard.passkey.page.late', 'devices.guard.passkey.page.lateLead'],
+  lost: ['devices.guard.passkey.page.lost', 'devices.guard.passkey.page.lostLead'],
+} as const;
+
+/** The browser beside the computer itself, at this Avibe's own address: the one place where his passkey is made. */
+export function PasskeyPage({ host, state, again = false, onMake }: { host: string; state: PasskeyPageState; again?: boolean; onMake?: () => void }) {
+  const { t } = useTranslation();
+  const over = state === 'done' || state === 'late' || state === 'lost' ? PASSKEY_PAGE_OVER[state] : null;
+  const ends = over !== null;
+  const said = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { if (ends) said.current?.focus(); }, [ends]);
+  const Icon = state === 'done' ? ShieldCheck : KeyRound;
+  return (
+    <main data-passkey-page={state} className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
+      <div className="w-full max-w-md">
+        <div className="mb-5 font-mono text-[12px] text-muted">{host}</div>
+        <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
+        <h1 ref={said} tabIndex={-1} className="text-xl font-semibold text-foreground outline-none">
+          {t(state === 'done' && again ? 'devices.guard.passkey.page.doneAgain' : over ? over[0] : again ? 'devices.guard.passkey.page.enable' : 'devices.guard.passkey.page.create')}
+        </h1>
+        {over && <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(state === 'lost' && again ? 'devices.guard.passkey.page.lostLeadAgain' : over[1])}</p>}
+        {state === 'failed' && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>}
+        {!over && (
+          <Button variant="brand" aria-disabled={state === 'busy'} data-passkey-make="" className={cn('mt-6 w-full', RESTING)} onClick={() => { if (state !== 'busy') onMake?.(); }}>
+            {state === 'busy' && <LoaderCircle className="motion-safe:animate-spin" />}
+            {t(again ? 'devices.guard.passkey.enableIt' : 'devices.guard.passkey.createIt')}
+          </Button>
+        )}
+      </div>
+    </main>
+  );
+}
+
+/** 「通行密钥」 under the switch for new devices, in the form of 「连接方式」: none yet, the one that counts, one that a
+ *  sign-out stopped, or one made for an address this Avibe no longer has. Without `onMake` this place cannot ask for it: the button's place says where it can be done. */
+export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay; onMake?: () => void; onRemove?: () => void }) {
+  const { t, i18n } = useTranslation();
+  const [removing, setRemoving] = useState(0);
+  const { state, busy } = passkey;
+  const held = state === 'counts' || state === 'stopped';
+  if (removing > 0 && !held) setRemoving(0);  // Deleted on another page meanwhile.
+  const asks = removing > 0 && held;
+  // A button that was pressed is gone with the change it made: the focus stays on the row, and does not fall to the page.
+  const row = useRef<HTMLDivElement>(null);
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (busy || !pressed.current && !passkey.fresh) return;
+    pressed.current = false;
+    if (document.activeElement === document.body) row.current?.focus({ preventScroll: true });
+  }, [asks, busy, passkey.fresh, state]);
+  const keeper = held ? vaultPasskeyPlaceName(passkey.keeper, t) : null;
+  const made = held && passkey.madeAt ? t('devices.guard.passkey.madeOn', { date: longDay(passkey.madeAt, i18n.language) }) : null;
+  // `quiet`: a rare act that stands on the row all the time takes the row's own grey until it is pressed.
+  const button = (label: string, press: (at: number) => void, variant: 'secondary' | 'ghost' | 'destructive' = 'secondary', mark?: object, quiet = false) => (
+    <Button variant={variant} size="xs" aria-disabled={busy} className={cn('shrink-0', quiet && 'text-muted', RESTING)} onClick={(event) => { pressed.current = true; if (!busy) press(event.timeStamp); }} {...mark}>
+      {busy && variant !== 'ghost' && <LoaderCircle className="motion-safe:animate-spin" />}
+      {label}
+    </Button>
+  );
+  const line = asks ? t('devices.guard.passkey.removeAsk')
+    : state === 'stopped' ? t('devices.guard.passkey.stopped', { device: passkey.stopped || t('devices.kindName.other') })
+      : state === 'moved' ? t('devices.guard.passkey.moved') : null;
+  // Where the button would stand, in a place that cannot ask for the touch.
+  const elsewhere = onMake || state === 'counts' ? null : t(state === 'stopped' ? 'devices.guard.passkey.enableElsewhere' : 'devices.guard.passkey.createElsewhere');
+  return (
+    // A sentence keeps its width, and the name is never broken: where the row is too narrow, what stands at its right goes under.
+    <div ref={row} tabIndex={-1} data-passkey-row={state} className="flex flex-wrap items-center justify-end gap-x-3 border-t border-border px-5 py-1.5 text-[12px] text-muted outline-none">
+      <div className={cn('flex-1 py-1 leading-relaxed', line || passkey.failed ? 'min-w-52' : 'min-w-max')}>
+        <span className="inline-flex items-center gap-1 whitespace-nowrap">
+          {t('devices.guard.passkey.title')}
+          <InfoHint hover collisionPadding={16} label={t('devices.guard.passkey.whyLabel')} content={t('devices.guard.passkey.why')} />
+        </span>
+        {line && <span className="block text-foreground">{line}</span>}
+        {passkey.failed && !asks && <span role="alert" className="block text-gold-ink">{t('devices.guard.failed')}</span>}
+      </div>
+      <span className="flex min-w-0 items-center justify-end gap-2.5">
+        {/* Always there: a change in it is read out. */}
+        <span role="status" className={cn('text-right leading-relaxed', passkey.fresh ? 'text-mint-ink' : held && 'text-foreground')}>
+          {asks ? null : held ? joinParts(t, [keeper, made]) : state === 'none' && joinParts(t, [t('devices.guard.passkey.none'), elsewhere])}
+        </span>
+        {asks ? <>
+          {button(t('common.cancel'), () => setRemoving(0), 'ghost')}
+          {/* It comes up where 「删除」 stood: the second half of a double click is no answer. */}
+          {button(t('common.delete'), (at) => { if (at - removing < NO_ANSWER_MS) return; setRemoving(0); onRemove?.(); }, 'destructive', { 'data-passkey-remove': '' })}
+        </> : <>
+          {held && onRemove && button(t('common.delete'), (at) => setRemoving(at), 'ghost', { 'data-passkey-delete': '' }, true)}
+          {state !== 'counts' && onMake && button(t(state === 'stopped' ? 'devices.guard.passkey.enable' : 'devices.guard.passkey.create'), () => onMake(), 'secondary', { 'data-passkey-make': '' })}
+          {state !== 'none' && elsewhere && <span data-passkey-elsewhere="">{elsewhere}</span>}
+        </>}
+      </span>
+    </div>
   );
 }

@@ -213,7 +213,9 @@
     "signedIn": "A new device signed in",
     "line": "{device}, {country}, {time}",
     "linePlain": "{device}, {time}",
-    "unknown": "Unknown device"
+    "unknown": "Unknown device",
+    "passkeyMade": "A passkey for confirming new devices was created",
+    "host": "the computer that runs Avibe"
   },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",

@@ -5,10 +5,11 @@ import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
-  signedOutFromWire, signInAttemptFromWire, waitingFromWire, type DevicesSnapshot,
+  signedOutFromWire, signInAttemptFromWire, passkeyFromWire, waitingFromWire, type DevicesSnapshot,
 } from './wire';
+import type { Question } from './passkeyWay';
 import type {
-  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
+  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, PasskeyWay, RebindState, RenameDevice,
   SignedOutDevice, SignInAttempt,
 } from './types';
 
@@ -227,6 +228,17 @@ export const devicesApi = {
   setGuard: async (on: boolean): Promise<number> => {
     const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
     return typeof body.known === 'number' ? body.known : 0;
+  },
+  /** The owner's passkey for letting in a new device. `askPasskey`: what the browser signs, or at the computer itself where the
+   *  browser beside this page is to go for it. `answerPasskey`: whether it counts now. */
+  passkey: async (): Promise<PasskeyWay | null> => passkeyFromWire(
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { signal }))).body),
+  askPasskey: async (what: Question['do']): Promise<{ question?: Question; go?: string }> =>
+    await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', { do: what }, signal)) as { question?: Question; go?: string },
+  answerPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>
+    ['made', 'counts'].includes(String((await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal))).state)),
+  removePasskey: async (): Promise<void> => {
+    await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { method: 'DELETE', body: {}, signal }));
   },
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),
   signOutOthers: async () => signOutAnswer(await post('/api/devices/sign-out-others')),

@@ -10809,11 +10809,10 @@
     },
     "guard": {
       "title": "新设备需要我确认",
-      "lead": "没见过的设备登录后，需要你点「是我」才能进入。",
-      "lastWay": "其他设备都用不了时，只能在运行 Avibe 的电脑上确认新设备。",
+      "lead": "没见过的设备登录后，要你点「是我」才能进入。",
       "desktopFirst": "其他电脑上的 Avibe 桌面应用要先更新，才能再打开这台。",
-      "justOn_one": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
-      "justOn_other": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
+      "justOn_one": "下面这 {{count}} 台算已确认。有不认识的，点开让它退出。",
+      "justOn_other": "下面这 {{count}} 台算已确认。有不认识的，点开让它退出。",
       "justOnDismiss": "知道了",
       "failed": "没有完成，请再试一次。",
       "waiting": "等你确认",
@@ -10849,6 +10848,7 @@
       "yesBy": {
         "device": "在 {{device}} 上",
         "host": "在运行 Avibe 的电脑上",
+        "passkey": "用通行密钥",
         "guardOn": "打开开关时已登录"
       },
       "wait": {
@@ -10865,6 +10865,12 @@
         "knownNone": "还没有",
         "host": "运行 Avibe 的电脑",
         "hostHow": "打开 Avibe，点「是我」",
+        "passkey": "通行密钥",
+        "passkeyHow": "在这台设备上验证",
+        "passkeyAction": "使用通行密钥",
+        "passkeyChecking": "正在确认…",
+        "passkeyFailed": "验证没有通过，请再试一次。",
+        "passkeyEnded": "这次不能再用通行密钥。",
         "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
         "listening": "在等你确认",
         "listeningOwner": "在等所有者允许",
@@ -10903,6 +10909,9 @@
         "asked": "{{device}} 等待确认",
         "letIn": "{{device}} 已确认",
         "letInBy": "{{device}} 已确认 · 由 {{actor}} 操作",
+        "letInPasskey": "{{device}} 已由通行密钥确认",
+        "passkeyCounts": "{{name}} 里的通行密钥可以确认新设备了",
+        "passkeyCountsPlain": "通行密钥可以确认新设备了",
         "keptOut": "{{device}} 已被拒绝",
         "keptOutBy": "{{device}} 已被拒绝 · 由 {{actor}} 操作",
         "keptOutLink": "{{device}} 已被拒绝 · 由邮件里的链接操作",
@@ -10916,6 +10925,35 @@
         "signOutPlain": "这台设备会退出，不能再打开这个 Avibe；它再登录时，需要重新确认。",
         "signOutPerson": "只结束这台设备的访问。{{person}} 仍在访问名单里；这台设备再登录时，需要重新确认。",
         "signOutPersonPlain": "只结束这台设备的访问。对方仍在访问名单里；这台设备再登录时，需要重新确认。"
+      },
+      "passkey": {
+        "title": "新设备通行密钥",
+        "none": "未创建",
+        "create": "创建",
+        "createElsewhere": "在浏览器里创建",
+        "createIt": "创建通行密钥",
+        "enable": "启用",
+        "enableElsewhere": "在浏览器里启用",
+        "enableIt": "启用通行密钥",
+        "why": "其他设备都用不了时，用它确认新设备。它和登录用的、保险库用的分开，只由你自己的 Avibe 保管和核对。",
+        "whyLabel": "为什么单独一把",
+        "madeOn": "{{date}}",
+        "stopped": "退出「{{device}}」后已停用。设备丢失时，请删除并重新创建。",
+        "moved": "Avibe 的地址变了，需要重新创建。",
+        "removeAsk": "删除后，不能再用它确认新设备。",
+        "keptAs": "确认新设备 · {{host}}",
+        "page": {
+          "create": "创建新设备通行密钥",
+          "enable": "启用新设备通行密钥",
+          "done": "通行密钥已创建",
+          "doneAgain": "通行密钥已启用",
+          "doneLead": "可以关掉这一页，回到 Avibe。",
+          "late": "这个请求已过期",
+          "lateLead": "回到 Avibe 的「设置 › 设备」，重新开始。",
+          "lost": "没有收到回应",
+          "lostLead": "回到 Avibe 的「设置 › 设备」，查看通行密钥是否已创建。",
+          "lostLeadAgain": "回到 Avibe 的「设置 › 设备」，查看通行密钥是否已启用。"
+        }
       }
     }
   },

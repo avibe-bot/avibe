@@ -90,22 +90,32 @@ export type DeviceRecord = {
   seen?: 'direct' | 'tunnel';
   /** False for a device taken over from before such things were written down: `at` is its sign-in, not its first coming. */
   recorded?: false;
-  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, or nobody,
+  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, his passkey, or nobody,
    *  because it was signed in when the switch was turned on. */
-  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' };
+  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' } | { by: 'passkey' };
 };
 
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
+/** The owner's passkey as a way to let a new device in, as the row under the switch shows it. `none` yet; it `counts`; `stopped`
+ *  by the sign-out of the device named there, until he touches it again; `moved`: made for an address this Avibe no longer has.
+ *  `keeper`: where it is kept, as the Vault's keys say it. `fresh`: it counts since a moment ago, by this page. `failed`: the last try came to nothing. */
+export type PasskeyWay = {
+  state: 'none' | 'counts' | 'stopped' | 'moved'; keeper?: string; madeAt?: string; stopped?: string;
+  fresh?: boolean; failed?: boolean; busy?: boolean;
+};
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 
 export type ActivityEvent =
   | { kind: 'signedIn' }
   | { kind: 'firstSignedIn' | 'asked'; country?: string; ip?: string }
-  /** New devices that need a yes: let in or refused, by whom or by the mail's link; and the switch itself. */
-  | { kind: 'letIn' | 'guardOn' | 'guardOff'; actor?: string | null }
+  /** New devices that need a yes: let in or refused, by whom, by his passkey or by the mail's link; the switch itself; and the keys. */
+  | { kind: 'letIn'; actor?: string | null; passkey?: boolean }
+  | { kind: 'guardOn' | 'guardOff'; actor?: string | null }
+  /** His passkey lets in a new device from then on. `name`: where it is kept. */
+  | { kind: 'passkeyCounts'; name: string | null }
   | { kind: 'keptOut'; actor?: string | null; link?: boolean }
   /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */
   | { kind: 'signedOut'; actor?: string | null; link?: boolean }
