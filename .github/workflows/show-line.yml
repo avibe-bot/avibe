@@ -35,7 +35,10 @@ jobs:
           W="$(find /tmp/early -name 'avibe_os-3.3.1rc10-py3-none-any.whl' | head -1)"; sha256sum "$W" | grep 2f35fbdea1ccde57
           uv venv --python 3.12 /tmp/venv; uv pip install --python /tmp/venv/bin/python "$W"
       - if: matrix.source == 'pr'
-        run: cd "$(/tmp/venv/bin/python -c 'import vibe,os;print(os.path.dirname(os.path.dirname(vibe.__file__)))')" && patch -p1 < "$GITHUB_WORKSPACE/scripts/show-line.patch"
+        run: |
+          set -euo pipefail
+          P="$(cd /tmp && /tmp/venv/bin/python -c 'import vibe,os;print(os.path.dirname(os.path.dirname(vibe.__file__)))')"; echo "$P"; case "$P" in /tmp/venv/*) ;; *) exit 1;; esac
+          cd "$P" && patch -p1 < "$GITHUB_WORKSPACE/scripts/show-line.patch"
       - run: cd ui && npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.engine }}
       - run: |
           mkdir -p "$AVIBE_HOME"; "$VIBE" start --no-open-browser; "$VIBE" runtime prepare --strict --json | tail -c 600

@@ -48,6 +48,7 @@ await page.locator("#his").fill("what he typed", { timeout: 60_000 })
 await page.evaluate(() => scrollTo(0, 900))
 await wait(3_000)
 loads = 1
+console.log(`the repaired script is ${(await page.content()).includes("function renewToken(run)") ? "IN" : "not in"} the page; stamp ${await page.evaluate(() => window.__AVIBE_SHOW__?.contentStamp)}`)
 const kept = { loads: 1, text: "what he typed", y: 900, open: 1 }
 await hold("before", { ...kept, title: "one" })
 await cut(100); await wait(6_000)
