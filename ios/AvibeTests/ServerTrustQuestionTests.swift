@@ -428,6 +428,8 @@ final class ServerTrustQuestionTests: XCTestCase {
         var window: UIWindow? = makeHostWindow(for: try XCTUnwrap(webView))
 
         try await delegate.load(URL(string: "https://\(Self.homeHost)/seed")!, in: try XCTUnwrap(webView))
+        let container = try await XCTUnwrap(webView).evaluateJavaScript("String(window.isSecureContext) + '/' + typeof navigator.serviceWorker") as? String
+        print("[trust-trial] case=02_context first_visit_challenges=\(delegate.serverTrustChallenges) secure_context/service_worker_container=\(container ?? "nil")")
         delegate.resetCounts()
         try await fx.setRoute(host: Self.homeHost, target: "other", dropTunnels: true)
         try await fx.reset(dropTunnels: true)
