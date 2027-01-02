@@ -82,7 +82,7 @@ function Sheet({ everybody = false }: { everybody?: boolean }) {
   const told = en
     ? `The owner and ${everybody ? '' : 'the other '}members of this Avibe can read this through its partners, and it may go to the AI services it uses.`
     // Each phrase stays whole when the sentence breaks.
-    : [`这台 Avibe 的主人和${everybody ? '' : '其他'}成员，`, '都能通过伙伴', '读到这些数据，', '也可能交给', '它用的 AI 服务。'].map((phrase) => (
+    : [`这台 Avibe 的所有者和${everybody ? '' : '其他'}成员，`, '都能通过伙伴', '读到这些数据，', '也可能交给', '它用的 AI 服务。'].map((phrase) => (
       <span key={phrase} className="inline-block">{phrase}</span>
     ));
   return <AppleHealthSheet instance={family.name} origin={family.url} told={told} underneath={accountPage({ syncedTo: null, onOpen: noop })} />;
