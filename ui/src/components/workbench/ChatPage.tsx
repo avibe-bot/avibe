@@ -4519,7 +4519,7 @@ export const ChatPage: React.FC = () => {
       return sendMessage(choice, undefined, {
         quick_reply_for: messageId,
         ...(held ? { held_revision: held } : {}),
-      });
+      }).then((outcome) => outcome !== 'kept' && outcome); // Only a message typed in the box is ever `kept`.
     },
     [reviseLatestEnabled, sendMessage],
   );
