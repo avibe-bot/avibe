@@ -763,6 +763,8 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.LETTERS_OF), {'ids': '["d"]', 'sid': DESIGN}).all())
     assert 'uq_agent_runs_delivery (delivery_id=?)' in plan and '(run_id=?)' in plan and 'SCAN' not in plan.replace('SCAN i', ''), plan
+    _, plan = _plan(h, lambda conn: conn.execute(text(matters.ON_ITS_WAY), {'sid': LEAD, 'to': DESIGN}).all())
+    assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan and 'ix_agent_messages_in (receiver_session_id=? AND held_state=?)' in plan, plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room=LEAD, at='a', last='z', heard='topic:')).all())
     assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in plan and 'SCAN' not in plan.replace('SCALAR', '').replace('SCAN h', ''), plan
 
@@ -977,7 +979,28 @@ async def test_the_end_of_the_matter_a_letter_began_is_the_answer_to_it(h, after
 
 
 @pytest.mark.asyncio
-async def test_who_waits_for_the_matter_and_for_the_letter_is_told_once(h):
+@pytest.mark.parametrize('way,answers,stays', [('on its way', 332, True), ('on its way', None, True), ('on its way', 331, False), ('unread', 332, True), ('taken in', 331, False)])
+async def test_the_note_stays_with_a_letter_that_is_on_its_way(h, way, answers, stays):
+    """The result goes out as a letter and the matter ends in the same Turn: one input, and none for what lies in the inbox."""
+    with h.engine.begin() as conn:
+        _letter(conn, 331, DESIGN, LEAD)
+        turn(conn, LEAD, 't_work', began=DESIGN)
+        conn.exec_driver_sql("UPDATE session_turns SET state = 'active', terminal_at = NULL, terminal_outcome = NULL WHERE id = 't_work'")
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work')
+        matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'push it'}, NOW)
+        later = (NOW + timedelta(minutes=1)).isoformat()
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, created_at, updated_at, metadata_json) "
+                             "VALUES ('r_out', 'agent_run', ?, 'agent', ?, ?, 'n', 'n', '{}')", ('succeeded' if way == 'taken in' else 'queued', LEAD, DESIGN))
+        _letter(conn, 333, LEAD, DESIGN, answers=answers, run=None if way == 'unread' else 'r_out', held='waiting' if way == 'unread' else None, at=later)
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    hold(h, LEAD, {'rc36': {'done': 'signed'}}, tid='t_work')
+    assert [(sid, above) for sid, above, _ in await told(h)] == ([] if stays else [(DESIGN, '"rc36" of sesA is done: "signed"')])
+    with h.engine.connect() as conn:
+        assert len(matters.waits(conn, DESIGN)) == stays
+
+
+@pytest.mark.asyncio
+async def test_who_waits_for_the_matter_and_for_the_letter_has_both_his_notes(h):
     with h.engine.begin() as conn:
         turn(conn, LEAD, 't_work', began=DESIGN)
         _letter(conn, 332, DESIGN, LEAD, run='r_t_work')
@@ -986,7 +1009,9 @@ async def test_who_waits_for_the_matter_and_for_the_letter_is_told_once(h):
     wait(h, WRITER, 'text', 'sesA/rc36')
     wait(h, DESIGN, 'the same', 'sesA/332')
     hold(h, LEAD, {'rc36': {'done': 'signed'}}, tid='t_work')
-    assert sorted(sid for sid, _, _ in await told(h)) == [DESIGN, WRITER]
+    assert sorted(sid for sid, _, _ in await told(h)) == [DESIGN, DESIGN, WRITER]
+    with h.engine.connect() as conn:
+        assert not matters.waits(conn, DESIGN)  # None is left to stand above some later letter.
 
 
 @pytest.mark.parametrize('at_work', [True, False])

@@ -72,7 +72,8 @@ time in it is the half hour a maker rests before he is asked.
   Session answers it, asked for or not; or a Session, until its next letter comes. Where a name stands
   behind it that is not among those it has in hand, the wait comes back with that list, for 9 of 16 such writers then found
   the one they had meant; where it has nothing in hand, it is its next letter too, or the end of a matter of that name, if it
-  is taken in hand meanwhile. A letter wakes its receiver anyway, so nobody is woken for these: the Session's own words stand
+  is taken in hand meanwhile. The end of the matter that a letter began is the answer to it as well. A letter wakes its
+  receiver anyway, so nobody is woken for it: the Session's own words stand
   before the letter, in `vibe inbox read` too, and the line above them says what they were written for. A letter that names no
   number counts as the answer, one that answers another letter does not. "Got it, I start" uses them up: the same wait
   written again in that Turn stands for the next word.

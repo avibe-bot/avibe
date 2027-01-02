@@ -235,17 +235,32 @@ def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] 
     for wait in waiting:
         _it_ended(conn, wait, over, stamp, letter=began["letter"] if wait["session_id"] == asked_by else None)
     # For whoever waits for the answer to the letter it began with, this is that answer: no other one need come.
-    by_letter = [] if any(wait["session_id"] == began["begun_by"] for wait in waiting) else _waits_on(conn, began, session_id)
+    by_letter = _waits_on(conn, began, session_id)
     for wait in by_letter:
         _it_ended(conn, wait, over, stamp, letter=began["letter"])
     if not waiting and not by_letter and end.how == "done" and asked_by and not _has_heard(conn, session_id, asked_by, old["begun_at"] if old else None, stamp):
         _tell(conn, asked_by, {"kind": "nobody_waits", "of": session_id, "matter": end.name, "words": end.words, "authority_json": whose_words, "letter": began["letter"]}, stamp)
 
 
+#: Letters of a Session that whoever they are for has not read: those of the Turn it is in, and those in the inbox. ``+``: by what lies
+#: unread there, or SQLite reads every letter the two ever exchanged.
+ON_ITS_WAY = (
+    "SELECT m.answers FROM agent_messages m LEFT JOIN agent_runs r ON r.id = m.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
+    "WHERE m.sender_session_id = :sid AND m.receiver_session_id = :to AND m.held_state IS NULL AND r.status IN ('pending', 'queued', 'running', 'processing') "
+    "AND coalesce(d.state, '') <> 'accepted' AND m.created_at >= (SELECT substr(max(started_at), 1, 19) FROM session_turns WHERE session_id = :sid AND state = 'active') "
+    "UNION ALL SELECT answers FROM agent_messages WHERE receiver_session_id = :to AND held_state = 'waiting' AND +sender_session_id = :sid")
+
+
 def _waits_on(conn: Connection, began: Mapping[str, Any], session_id: str) -> list[dict[str, Any]]:
-    """The waits that the answer to the letter with which a matter of this Session began would bring back."""
+    """The waits that the answer to the letter with which a matter of this Session began would bring back. Not those for which a letter
+    of it is on its way or lies in the inbox: the note stands above that one, and nobody is woken for what was to wake nobody."""
     number = conn.execute(sql("SELECT number FROM agent_messages WHERE run_id = :letter"), {"letter": began["letter"]}).scalar() if began["letter"] else None
-    return _written_for(conn, waits(conn, began["begun_by"]), [(session_id, number)]) if number else []
+    if not number:
+        return []
+    found = _written_for(conn, waits(conn, began["begun_by"]), [(session_id, number)])
+    coming = [(session_id, answers) for answers in conn.execute(sql(ON_ITS_WAY), {"sid": session_id, "to": began["begun_by"]}).scalars()] if found else []
+    brought = {row["key"] for row in _written_for(conn, found, coming)}
+    return [row for row in found if row["key"] not in brought]
 
 
 def _it_ended(conn: Connection, wait: Mapping[str, Any], over: Mapping[str, Any], stamp: str, *, letter: str | None = None) -> None:
