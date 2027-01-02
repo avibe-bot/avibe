@@ -69,7 +69,7 @@ def test_a_copy_made_under_writes_and_checkpoints_is_one_committed_moment(home, 
     try:
         for minute in range(12):
             copy = daily_backup.make_copy(before="7301-0123456789ab", now=NOW + timedelta(minutes=minute), source=home)
-            assert not list(copy.parent.glob(".*")) and not list(copy.parent.glob("*-shm"))
+            assert not list(copy.parent.glob(".*.partial*")) and not list(copy.parent.glob("*-shm"))
             # Open in a separate directory with its sibling -wal so verification never touches the backup dir.
             check_dir = tmp_path / f"check_{minute}"
             check_dir.mkdir()
@@ -83,10 +83,19 @@ def test_a_copy_made_under_writes_and_checkpoints_is_one_committed_moment(home, 
         stop.set()
         writer.join()
     assert failures == []
+    daily_backup.keep_room()
     assert not list(copy.parent.glob(".*")) and not list(copy.parent.glob("*-shm"))
 
 
-def test_copy_keeps_wal_beside_main_without_replay_and_missing_wal_shows_gap(home, tmp_path):
+def test_copy_keeps_wal_beside_main_without_replay_and_missing_wal_shows_gap(home, tmp_path, monkeypatch):
+    fsynced: list[str] = []
+    real_fsync = daily_backup._fsync_file
+
+    def tracked_fsync(path):
+        fsynced.append(path.name)
+        return real_fsync(path)
+
+    monkeypatch.setattr(daily_backup, "_fsync_file", tracked_fsync)
     with closing(sqlite3.connect(home)) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.execute("PRAGMA wal_autocheckpoint = 0")
@@ -101,6 +110,9 @@ def test_copy_keeps_wal_beside_main_without_replay_and_missing_wal_shows_gap(hom
         copy_wal = copy.with_name(f"{copy.name}-wal")
         assert copy_wal.is_file() and copy_wal.stat().st_size > 0
         assert not copy.with_name(f"{copy.name}-shm").exists()
+        # Only the cloned WAL is fsynced before publishing — never the multi-GB main file.
+        assert any(name.endswith("-wal") for name in fsynced)
+        assert not any(name.endswith(".partial") or name.endswith(".sqlite") for name in fsynced)
 
         # Copying BOTH main + -wal into another directory recovers every committed row cleanly.
         both_dir = tmp_path / "recover_both"
@@ -135,6 +147,7 @@ def _backup_dbs(directory):
 def test_one_copy_a_day_and_the_last_two_are_kept(home):
     for day in range(10):
         daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
+    daily_backup.keep_room()
     directory = daily_backup.daily_backup_dir()
     assert _backup_dbs(directory) == [f"{(date(2026, 12, 31) + timedelta(days=day)).isoformat()}.sqlite" for day in range(8, 10)]
     # Retired days also had their -wal sidecars removed cleanly (no orphan WALs or .deleting.* leftovers).
@@ -227,9 +240,61 @@ def test_what_a_copy_that_was_cut_off_left_is_removed_by_the_next(home):
     ):
         (directory / name).write_bytes(b"half")
     made = daily_backup.make_copy(now=NOW, source=home)
+    # make_copy only retires leftovers fast under the lock; keep_room finishes sweeping outside the lock.
     assert _backup_dbs(directory) == [made.name]
-    assert not list(directory.glob(".*"))
     assert not (directory / "2026-12-28.sqlite-wal").exists()
+    daily_backup.keep_room()
+    assert not list(directory.glob(".*"))
+
+
+def test_make_copy_before_defers_truncation_to_keep_room_outside_daily_lock(home, monkeypatch):
+    from storage import gentle_unlink as gu
+    from storage.lock import MigrationFileLock
+
+    directory = daily_backup.daily_backup_dir()
+    # Two existing pre-change copies; the oldest will be retired when the third is made.
+    c1 = daily_backup.make_copy(before="7301-a", now=NOW, source=home)
+    c2 = daily_backup.make_copy(before="7301-b", now=NOW + timedelta(minutes=1), source=home)
+    # Make c1 large enough to trigger chunked truncation under lowered threshold.
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_THRESHOLD_BYTES", 2048)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_CHUNK_BYTES", 1024)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_PAUSE_SECONDS", 0.0)
+    c1.write_bytes(b"X" * 4096)
+
+    truncates: list[int] = []
+    real_ftruncate = gu.os.ftruncate
+    in_truncate = threading.Event()
+    proceed = threading.Event()
+
+    def tracked_ftruncate(fd, size):
+        truncates.append(size)
+        in_truncate.set()
+        assert proceed.wait(5)
+        return real_ftruncate(fd, size)
+
+    monkeypatch.setattr(gu.os, "ftruncate", tracked_ftruncate)
+
+    # 1. make_copy(before=...) returns immediately with c1 renamed to .deleting.* and NOT yet truncated!
+    c3 = daily_backup.make_copy(before="7301-c", now=NOW + timedelta(minutes=2), source=home)
+    assert not c1.exists() and c2.exists() and c3.exists()
+    deleting = [p for p in directory.iterdir() if p.name.startswith(gu.DELETING_PREFIX) and "7301-a" in p.name]
+    assert len(deleting) == 1
+    assert deleting[0].stat().st_size == 4096
+    assert truncates == []
+
+    # 2. While keep_room() is truncating outside .daily.lock, another caller can immediately take .daily.lock!
+    sweeper = threading.Thread(target=daily_backup.keep_room)
+    sweeper.start()
+    try:
+        assert in_truncate.wait(5)
+        with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=0):
+            pass
+    finally:
+        proceed.set()
+        sweeper.join(5)
+    assert not sweeper.is_alive()
+    assert truncates  # Actually chunk-truncated during keep_room()
+    assert not list(directory.glob(f"{gu.DELETING_PREFIX}*"))
 
 
 def test_two_that_want_the_same_copy_at_once_get_one_whole_copy(home, monkeypatch):

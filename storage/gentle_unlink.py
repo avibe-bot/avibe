@@ -26,6 +26,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 DELETING_PREFIX = ".deleting."
@@ -91,6 +96,42 @@ def _fsync_dir_best_effort(directory: Path) -> None:
         os.close(fd)
 
 
+def retire_for_deletion(path: Path, *, threshold_bytes: int | None = None) -> Path | None:
+    """Unlink small/non-exclusive files immediately; rename large regular files to ``.deleting.*``.
+
+    Safe to call under a short directory lock or during service stop: small files
+    disappear at once, while multi-hundred-MiB backups vanish from listings in
+    one rename and wait for :func:`sweep_deleting_files` outside the lock.
+    """
+    limit = GENTLE_UNLINK_THRESHOLD_BYTES if threshold_bytes is None else threshold_bytes
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_nlink != 1 or info.st_size < limit:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return None
+    if path.name.startswith(DELETING_PREFIX):
+        return path
+    discard = path.with_name(f"{DELETING_PREFIX}{path.name}.{os.getpid()}.{os.urandom(4).hex()}")
+    try:
+        os.replace(path, discard)
+    except FileNotFoundError:
+        return None
+    return discard
+
+
 def _truncate_fd_in_chunks(fd: int, *, chunk_bytes: int, pause_seconds: float) -> None:
     info = os.fstat(fd)
     # Never truncate a multiply-linked inode: doing so would destroy another hard link's data.
@@ -110,12 +151,16 @@ def _truncate_fd_in_chunks(fd: int, *, chunk_bytes: int, pause_seconds: float) -
 def gentle_unlink(
     path: Path,
     *,
-    threshold_bytes: int = GENTLE_UNLINK_THRESHOLD_BYTES,
-    chunk_bytes: int = GENTLE_UNLINK_CHUNK_BYTES,
-    pause_seconds: float = GENTLE_UNLINK_PAUSE_SECONDS,
+    threshold_bytes: int | None = None,
+    chunk_bytes: int | None = None,
+    pause_seconds: float | None = None,
     rename_first: bool = True,
+    nonblocking: bool = False,
 ) -> bool:
     """Remove ``path`` gently if it is a large regular file. Returns True if removed."""
+    limit = GENTLE_UNLINK_THRESHOLD_BYTES if threshold_bytes is None else threshold_bytes
+    chunk = GENTLE_UNLINK_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    pause = GENTLE_UNLINK_PAUSE_SECONDS if pause_seconds is None else pause_seconds
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -131,7 +176,7 @@ def gentle_unlink(
     if not stat.S_ISREG(info.st_mode):
         return False
 
-    if info.st_nlink != 1 or info.st_size < threshold_bytes or chunk_bytes <= 0:
+    if info.st_nlink != 1 or info.st_size < limit or chunk <= 0:
         try:
             path.unlink()
         except FileNotFoundError:
@@ -155,7 +200,6 @@ def gentle_unlink(
         return False
     except OSError as exc:
         if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
-            # Make read-only backup files writable before truncating, or fall back to unlink.
             try:
                 os.chmod(target, info.st_mode | stat.S_IWUSR)
                 fd = os.open(target, flags)
@@ -169,14 +213,18 @@ def gentle_unlink(
             raise
 
     try:
-        _truncate_fd_in_chunks(fd, chunk_bytes=chunk_bytes, pause_seconds=pause_seconds)
+        if nonblocking and fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        _truncate_fd_in_chunks(fd, chunk_bytes=chunk, pause_seconds=pause)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return False
     finally:
         os.close(fd)
-
-    try:
-        target.unlink()
-    except FileNotFoundError:
-        return False
     return True
 
 
@@ -184,11 +232,14 @@ def gentle_unlink_at(
     dir_fd: int,
     name: str,
     *,
-    threshold_bytes: int = GENTLE_UNLINK_THRESHOLD_BYTES,
-    chunk_bytes: int = GENTLE_UNLINK_CHUNK_BYTES,
-    pause_seconds: float = GENTLE_UNLINK_PAUSE_SECONDS,
+    threshold_bytes: int | None = None,
+    chunk_bytes: int | None = None,
+    pause_seconds: float | None = None,
 ) -> bool:
     """TOCTOU-safe ``dir_fd`` variant for already-retired backup directories."""
+    limit = GENTLE_UNLINK_THRESHOLD_BYTES if threshold_bytes is None else threshold_bytes
+    chunk = GENTLE_UNLINK_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    pause = GENTLE_UNLINK_PAUSE_SECONDS if pause_seconds is None else pause_seconds
     try:
         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -197,7 +248,7 @@ def gentle_unlink_at(
     if not stat.S_ISREG(info.st_mode):
         return False
 
-    if info.st_nlink == 1 and info.st_size >= threshold_bytes and chunk_bytes > 0:
+    if info.st_nlink == 1 and info.st_size >= limit and chunk > 0:
         flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(name, flags, dir_fd=dir_fd)
@@ -207,7 +258,7 @@ def gentle_unlink_at(
             fd = None
         if fd is not None:
             try:
-                _truncate_fd_in_chunks(fd, chunk_bytes=chunk_bytes, pause_seconds=pause_seconds)
+                _truncate_fd_in_chunks(fd, chunk_bytes=chunk, pause_seconds=pause)
             finally:
                 os.close(fd)
 
@@ -221,9 +272,9 @@ def gentle_unlink_at(
 def sweep_deleting_files(
     directory: Path,
     *,
-    threshold_bytes: int = GENTLE_UNLINK_THRESHOLD_BYTES,
-    chunk_bytes: int = GENTLE_UNLINK_CHUNK_BYTES,
-    pause_seconds: float = GENTLE_UNLINK_PAUSE_SECONDS,
+    threshold_bytes: int | None = None,
+    chunk_bytes: int | None = None,
+    pause_seconds: float | None = None,
 ) -> int:
     """Finish deleting any ``.deleting.*`` files left behind by an interrupted removal."""
     if not directory.is_dir():
@@ -249,6 +300,7 @@ def sweep_deleting_files(
                 chunk_bytes=chunk_bytes,
                 pause_seconds=pause_seconds,
                 rename_first=False,
+                nonblocking=True,
             ):
                 removed += 1
         except OSError:

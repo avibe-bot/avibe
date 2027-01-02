@@ -1172,6 +1172,7 @@ def _create_sqlite_migration_backup_locked(
             backup_wal = Path(f"{backup_db}-wal")
             if temp_wal.exists():
                 os.chmod(temp_wal, 0o600)
+                _fsync_file(temp_wal)
                 temp_wal.replace(backup_wal)
             else:
                 backup_wal.unlink(missing_ok=True)
