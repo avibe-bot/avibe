@@ -1,6 +1,5 @@
 package bot.avibe.android.push
 
-import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
@@ -44,45 +43,35 @@ internal class PushDelivery(
                 val route = route(payload) ?: return@change
                 // An older instance can prove it saved this subscription without push.confirm.
                 record.put("confirmed", true)
+                val at = now()
+                val receipt = "envelope:$kid:$ciphertext".toByteArray().digest()
+                val seen = state.optJSONObject("seen") ?: JSONObject().also { state.put("seen", it) }
+                for (key in seen.keys().asSequence().toList()) {
+                    if (seen.optLong(key, Long.MIN_VALUE) <= at - RECEIPT_TTL_MS) seen.remove(key)
+                }
+                if (seen.has(receipt)) return@change
+                // A replay must not turn an intentionally suppressed delivery into a later alert.
+                seen.put(receipt, at)
                 if (payloadTag != "web-push-test" && isForeground(state)) return@change
 
                 val scope = PushScope(state.getString("account"), instance, record.getString("origin"))
                 val session = (payload.opt("session_id") as? String)?.takeIf { payloadTag == "session:$it" }
                 val quiet = payload.opt("quiet") == true
                 val identityHash = identity.toByteArray().digest()
-                val receipt = "envelope:$kid:$ciphertext".toByteArray().digest()
-                val messageKey = message?.let {
-                    JSONArray(listOf(scope.account, scope.instance, scope.origin, it, quiet)).toString().toByteArray().digest()
-                }
-                val preview = JSONArray(listOf(title, body)).toString().toByteArray().digest()
-                val seen = state.optJSONObject("seen") ?: JSONObject().also { state.put("seen", it) }
                 val taps = state.optJSONObject("taps") ?: JSONObject().also { state.put("taps", it) }
-                val at = now()
                 val active = tray.activeTags()
                 pruneTaps(taps, active, at)
-                expireReceipts(seen, at)
-                if (seen.has(receipt)) return@change
-
-                // A message can return to a previous preview. Compare only with the last preview
-                // shown in this mode, while exact envelope replays remain suppressed across edits.
-                if (messageKey != null && seen.optJSONObject(messageKey)?.optString("preview") == preview) {
-                    seen.put(receipt, at)
-                    return@change
-                }
                 val tag = liveTag(state, taps, active, scope, identityHash) ?: "push:$kid:$identityHash"
                 if (quiet && tag !in active) return@change
 
                 val id = UUID.randomUUID().toString()
                 if (tray.show(tag, title, body, id, quiet)) {
-                    val postedAt = now()
-                    seen.put(receipt, postedAt)
-                    if (messageKey != null) seen.put(messageKey, JSONObject().put("preview", preview).put("at", postedAt))
                     for (entry in taps.keys().asSequence().toList()) {
                         if (taps.getJSONObject(entry).optString("tag") == tag) removeFromTray(taps, entry)
                     }
                     taps.put(id, JSONObject().put("tag", tag).put("account", scope.account).put("instance", instance)
                         .put("origin", scope.origin).put("kid", kid).put("route", route).put("sessionId", session)
-                        .put("postedAt", postedAt))
+                        .put("postedAt", now()))
                 }
             }
         }
@@ -167,13 +156,6 @@ internal class PushDelivery(
                 state.scopeForTap(tap) == scope) return tag
         }
         return null
-    }
-
-    private fun expireReceipts(seen: JSONObject, at: Long) {
-        for (key in seen.keys().asSequence().toList()) {
-            val receivedAt = seen.optJSONObject(key)?.optLong("at") ?: seen.optLong(key)
-            if (receivedAt < at - RECEIPT_TTL_MS) seen.remove(key)
-        }
     }
 
     private fun pruneTaps(taps: JSONObject, active: Set<String>, at: Long) {

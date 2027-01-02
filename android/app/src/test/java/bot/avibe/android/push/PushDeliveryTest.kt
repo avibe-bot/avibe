@@ -61,38 +61,51 @@ class PushDeliveryTest {
         assertEquals("first words", tray.history.single().body)
     }
 
-    @Test fun changedWordsRingAgainWhileLoudContentReplaysAreDeduplicated() {
-        confirm()
-        delivery.receive(envelope(message("first words")))
-        delivery.receive(envelope(message("first words")))
-        delivery.receive(envelope(message("other words", quiet = true)))
-        delivery.receive(envelope(message("other words")))
-        delivery.receive(envelope(message("other words")))
-        delivery.receive(envelope(message("other words").put("title", "New title")))
-        assertEquals(listOf("first words", "other words", "other words", "other words"), tray.history.map { it.body })
-        assertEquals(listOf(false, true, false, false), tray.history.map { it.quiet })
-        assertEquals("New title", tray.history.last().title)
-        assertEquals(1, tray.active.size)
-    }
-
-    @Test fun aPreviewCanReturnButReplaysAndConsecutiveIdenticalPreviewsStayQuiet() {
-        val first = envelope(message("A"))
-        val independentDuplicate = envelope(message("A"))
+    @Test fun aNewCiphertextRingsAndReplacesTheExistingCardEvenWithTheSamePreview() {
+        val payload = message("Same preview")
+        val first = envelope(payload)
         delivery.receive(first)
-        delivery.receive(independentDuplicate)
-        delivery.receive(envelope(message("B")))
-        val restarted = PushDelivery(store, tray, now = { clock })
-        restarted.receive(first)
-        restarted.receive(independentDuplicate)
-        restarted.receive(envelope(message("A")))
-        restarted.receive(envelope(message("A")))
+        val original = tray.history.single()
+        delivery.receive(envelope(payload))
+
         val next = ReceiverKey.generate()
         val nextKid = "B".repeat(43)
         register(scope, nextKid, next)
-        restarted.receive(envelope(message("A"), next, nextKid))
-        assertEquals(listOf("A", "B", "A"), tray.history.map { it.body })
+        delivery.receive(envelope(payload, next, nextKid))
+
+        assertEquals(listOf("Same preview", "Same preview", "Same preview"), tray.history.map { it.body })
         assertTrue(tray.history.none { it.quiet })
-        assertEquals(1, tray.active.size)
+        assertTrue(tray.history.all { it.tag == original.tag })
+        assertEquals(3, tray.history.map { it.id }.toSet().size)
+        assertEquals(tray.history.last(), tray.active.values.single())
+    }
+
+    @Test fun anIdenticalCiphertextIsSuppressedAcrossRestartUntilItsReceiptExpires() {
+        val first = envelope(message("First delivery"))
+        delivery.receive(first)
+        delivery.receive(envelope(message("Different preview")))
+        val restarted = PushDelivery(store, tray, now = { clock })
+        clock += 86_399_999L
+        restarted.receive(first)
+        assertEquals(listOf("First delivery", "Different preview"), tray.history.map { it.body })
+        clock++
+        restarted.receive(first)
+        assertEquals(listOf("First delivery", "Different preview", "First delivery"), tray.history.map { it.body })
+    }
+
+    @Test fun quietCiphertextOnlyUpdatesAnExistingCardAndNeverRings() {
+        val early = envelope(message("Early quiet edit", quiet = true))
+        delivery.receive(early)
+        assertTrue(tray.history.isEmpty())
+        delivery.receive(envelope(message("Original alert")))
+        delivery.receive(early)
+        assertEquals(listOf("Original alert"), tray.history.map { it.body })
+        val edit = envelope(message("Quiet edit", quiet = true))
+        delivery.receive(edit)
+        delivery.receive(edit)
+        assertEquals(listOf("Original alert", "Quiet edit"), tray.history.map { it.body })
+        assertEquals(listOf(false, true), tray.history.map { it.quiet })
+        assertEquals(tray.history.last(), tray.active.values.single())
     }
 
     @Test fun anOldTrayTapSurvivesASameScopeRekeyAndRemainsEligibleForUnreadReconciliation() {
