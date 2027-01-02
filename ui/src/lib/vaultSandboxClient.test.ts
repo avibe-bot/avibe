@@ -465,23 +465,57 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     expect(page.handoff()).toBe('fallback');
   });
 
-  // Where the app serves the sandbox itself and a passkey has worked in it, the browser is no way out.
-  it('stays in an app where the passkey has worked, and stops calling a repeated refusal a cancel', async () => {
-    vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PAGES__', [VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
-    window.localStorage.clear();
-    const page = await freshPage('in-app');
-    await page.step('unlock', null);
-    const codes: unknown[] = [];
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      await page.step('unlock', failure('passkey_cancelled'), {}, undefined, () => {
-        const result = page.instance.request('unlock', {}, {});
-        result.catch((error: { code?: unknown }) => codes.push(error.code));
-        return result;
-      });
+  // Where the app serves the sandbox itself and a passkey has worked in it, the browser is no way out:
+  // every failure stays here and says what helps here, never nothing.
+  describe('in an app that serves the sandbox, where the passkey has worked', () => {
+    async function workedPage() {
+      vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PAGES__', [VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
+      window.localStorage.clear();
+      const page = await freshPage('in-app');
+      const { setActiveProtectedVaultRoot } = await import('./vaultPasskeys');
+      setActiveProtectedVaultRoot(JSON.stringify({ v: 1, copies: [{ kind: 'passkey', credential_id: 'mac-key' }] }), 1);
+      await page.step('unlock', null);
+      const fail = async (op: string, code: string, options: { authorizationWindow?: string } = {}) => {
+        let seen: unknown;
+        await page.step(op, failure(code), options, undefined, () => {
+          const result = page.instance.request(op, {}, options);
+          result.catch((error: { code?: unknown }) => { seen = error.code; });
+          return result;
+        });
+        expect(page.handoff()).toBeNull();
+        return seen;
+      };
+      return { ...page, fail };
     }
-    expect(codes).toEqual(['passkey_cancelled', 'passkey_refused_in_app', 'passkey_refused_in_app']);
-    expect(page.handoff()).toBeNull();
-    window.localStorage.clear();
+    afterEach(() => { window.localStorage.clear(); });
+
+    it.each([
+      ['unlock', 'passkey_cancelled'],
+      // The seed-phrase window reports a refusal as its own cancel.
+      ['sealHdWallet', 'authorization_cancelled'],
+    ])('calls a repeated refusal of %s what it is', async (op, code) => {
+      const page = await workedPage();
+      expect(await page.fail(op, code)).toBe(code);
+      expect(await page.fail(op, code)).toBe('passkey_refused_in_app');
+      expect(await page.fail(op, code)).toBe('passkey_refused_in_app');
+    });
+
+    it.each(['authorization_popup_blocked', 'setup_popup_blocked'])('says that the app did not open the window on %s', async (code) => {
+      const page = await workedPage();
+      expect(await page.fail('authorizeStandardReveal', code)).toBe('sandbox_app_unavailable');
+    });
+
+    it('says so for a window that never paired, and closes it', async () => {
+      const page = await workedPage();
+      const { id, popup } = page.reserveWindow();
+      expect(await page.fail('approveRelease', 'authorization_window_closed', { authorizationWindow: id })).toBe('sandbox_app_unavailable');
+      expect(popup.close).toHaveBeenCalled();
+    });
+
+    it('leaves a window the user closed a cancel', async () => {
+      const page = await workedPage();
+      expect(await page.fail('approveRelease', 'authorization_window_closed')).toBe('authorization_window_closed');
+    });
   });
 
   it('reports one allowlisted event when a protected static seal switches to the browser', async () => {

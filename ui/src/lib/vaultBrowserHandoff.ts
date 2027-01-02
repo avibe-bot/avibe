@@ -3,6 +3,7 @@ import { useSyncExternalStore } from 'react';
 import { canRunDesktopVaultPasskey, desktopVaultPages, isDesktopShell } from './desktopShell';
 import { openLinkInNewContext } from './pwaNavigation';
 import { noteVaultHandoff } from './vaultHandoffReturn';
+import { getProtectedVaultCopies } from './vaultPasskeys';
 
 /**
  * Why this document hands protected-vault passkey steps to the user's browser, or null when it
@@ -34,21 +35,28 @@ let fallbackReason: 'prf' | 'other' | null = null;
 // user cancel and switches to the browser on the first occurrence (see `immediateFallback`).
 let cancelsInARow = 0;
 const CANCELS_BEFORE_BROWSER = 2;
-// An app that serves the sandbox itself remembers, on this Mac, that a passkey step has worked in it.
-// That settles where the passkey is: a later refusal is no reason to go to the browser, which would load
-// the sandbox from the network. Someone whose passkey only the browser has never gets here and keeps
-// the offer, and so does a passkey without PRF.
+// An app that serves the sandbox itself remembers, on this Mac, with which of the vault's passkeys a
+// step has worked in it. While the vault has these, a later refusal is no reason to go to the browser,
+// which would load the sandbox from the network. Any change of them (a new one may live only in a
+// browser) brings the offer back, as does a passkey without PRF; someone whose passkey only the browser
+// has never gets here.
 const WORKED_IN_APP_KEY = 'avibe.vault.passkeyWorkedInApp';
+function vaultPasskeyIds(): string | null {
+  const ids = getProtectedVaultCopies().map((copy) => copy.credentialId);
+  return ids.length && ids.every(Boolean) ? [...ids].sort().join(' ') : null;
+}
 function workedInApp(): boolean {
   try {
-    return desktopVaultPages() !== null && window.localStorage.getItem(WORKED_IN_APP_KEY) === '1';
+    const ids = desktopVaultPages() && vaultPasskeyIds();
+    return !!ids && window.localStorage.getItem(WORKED_IN_APP_KEY) === ids;
   } catch {
     return false;
   }
 }
 function rememberWorkedInApp(): void {
   try {
-    if (desktopVaultPages() !== null) window.localStorage.setItem(WORKED_IN_APP_KEY, '1');
+    const ids = desktopVaultPages() && vaultPasskeyIds();
+    if (ids) window.localStorage.setItem(WORKED_IN_APP_KEY, ids);
   } catch {
     // Without storage the browser stays on offer, as before.
   }
@@ -154,6 +162,14 @@ export function recordVaultPasskeyOutcome(
  */
 export function passkeyKeepsBeingRefused(): boolean {
   return cancelsInARow >= CANCELS_BEFORE_BROWSER && workedInApp();
+}
+
+/**
+ * Why there is no secure window when the click opened none. A browser may have blocked it, which the
+ * user can change there; an app that serves the sandbox itself and keeps the step has no such setting.
+ */
+export function refusedWindowReason(): 'popup_blocked' | 'app_unavailable' {
+  return desktopVaultPages() && !vaultPasskeyHandoff() ? 'app_unavailable' : 'popup_blocked';
 }
 
 /**

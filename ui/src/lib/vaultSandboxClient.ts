@@ -1347,8 +1347,15 @@ export class VaultSandboxClient {
         if (op !== 'seal' || staticSeal) {
           reportVaultPasskeyHandoff(operation, stage, code);
         }
-      } else if (code === 'passkey_cancelled' && passkeyKeepsBeingRefused()) {
-        throw new VaultSandboxError('passkey_refused_in_app', 'The system keeps ending the passkey step');
+      } else if (desktopVaultPages()) {
+        // The step stays in the app: say what helps there, not what a browser would need, and never
+        // nothing.
+        if (openPairingFailed || code === 'authorization_popup_blocked' || code === 'setup_popup_blocked') {
+          throw new VaultSandboxError('sandbox_app_unavailable', 'The app did not show the sandbox window');
+        }
+        if ((code === 'passkey_cancelled' || cancelMayBeFailure(op, error)) && passkeyKeepsBeingRefused()) {
+          throw new VaultSandboxError('passkey_refused_in_app', 'The system keeps ending the passkey step');
+        }
       }
       throw error;
     }
