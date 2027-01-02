@@ -21,6 +21,19 @@ export const MANAGED_IDLE_POLL_MS = 15_000;
 /** A read on return or popover open is skipped when the last one is this fresh. */
 export const REFRESH_MIN_INTERVAL_MS = 5000;
 
+const RELOADED_FOR = 'avibe:reloaded-for-version';
+/** The version this tab's page was reloaded for, read once per page. The Avibe that answers may be yet another one
+ *  by the time the new page reads it, and then these are the pages of the one before. */
+const reloadedFor = ((): string | null => {
+  try {
+    const version = sessionStorage.getItem(RELOADED_FOR);
+    sessionStorage.removeItem(RELOADED_FOR);
+    return version;
+  } catch {
+    return null;
+  }
+})();
+
 type InFlightRead = { promise: Promise<VersionInfo>; listeners: number };
 const inFlightReads = new WeakMap<object, InFlightRead>();
 
@@ -110,7 +123,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   }, [reported]);
   // What the callbacks below read, without being rebuilt on every read.
   const latest = useRef({ info, onRead });
-  // The version this page was loaded with: the first one it read, kept fixed until reload.
+  // The version this page was loaded with, unless `reloadedFor` knows: the first one it read, kept fixed until reload.
   const loaded = useRef<string | null>(null);
   useEffect(() => {
     latest.current = { info, onRead };
@@ -130,11 +143,16 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   }, []);
   const receive = useCallback((fresh: VersionInfo) => {
     // Also when no install was seen on the way: it may have started and ended between two reads.
-    const from = started.current ?? loaded.current;
+    const from = reloadedFor ?? started.current ?? loaded.current;
     if (from && normalizeVersion(fresh.current) !== normalizeVersion(from)) {
       if (!reloadReported.current) {
         reloadReported.current = true;
         reportNativePageReloadReason('upgrade_reload');
+      }
+      try {
+        sessionStorage.setItem(RELOADED_FOR, fresh.current);
+      } catch {
+        // Without it the new page takes the first version it reads as its own.
       }
       window.location.reload();
       return;
@@ -145,6 +163,10 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     resetOutage();
     latest.current.onRead(fresh);
   }, [resetOutage]);
+  useEffect(() => {
+    // Yet another version answered the first read: these pages are already the old ones.
+    if (reloadedFor !== null && info && normalizeVersion(info.current) !== normalizeVersion(reloadedFor)) receive(info);
+  }, [info, receive]);
   useEffect(() => {
     migratingRef.current = migrating;
     if (migrating) reconnectControllerRef.current?.pause();
