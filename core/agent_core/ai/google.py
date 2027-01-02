@@ -251,11 +251,12 @@ class GoogleAdapter(ProviderAdapter):
                 stream_requests=request.stream_requests,
                 on_upload=request.on_upload,
             )
-            del wire, prepared, transformed_messages, loaded_images
+            endpoint = request.endpoint
+            del request, wire, prepared, transformed_messages, loaded_images
             try:
                 async for event in driver:
                     if isinstance(event, PinUnavailable):
-                        terminal = assembler.terminal(pin_refusal(assembler, request.endpoint, event))
+                        terminal = assembler.terminal(pin_refusal(assembler, endpoint, event))
                         if terminal is not None:
                             yield terminal
                         return

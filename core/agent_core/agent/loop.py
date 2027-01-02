@@ -448,6 +448,7 @@ class _PreparedConversation:
     tools: dict[str, Tool]
     view: ContextView
     rows: tuple[ContextEntry, ...]
+    accounting_messages: tuple[Message, ...]
     budget: Budget | None
     measured_tokens: int | None
     image_sizes: Mapping[str, int] = field(default_factory=dict)
@@ -1289,7 +1290,9 @@ class Agent:
                     request, tools, measured_tokens = prepared.request, prepared.tools, prepared.measured_tokens
                     # Only a failed provisional publication needs the view immediately. For a terminal
                     # overflow keep the exact row references, not a second graph of units for the whole stream.
-                    sent_plan, sent_rows, sent_request = prepared.budget, prepared.rows, request
+                    sent_plan, sent_rows = prepared.budget, prepared.rows
+                    sent_request = (request if prepared.accounting_messages is request.messages else
+                                    replace(request, messages=prepared.accounting_messages))
                     sent_through = prepared.view.context_seq
                     if ladder.drop is not None or ladder.edits:
                         provisional = prepared.view
@@ -1389,6 +1392,10 @@ class Agent:
                 if pending_inputs:
                     request = replace(request, on_upload=uploaded)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
+                # Only the provider needs the detached copy. Keep the same attempt's observations
+                # and the exact projected messages for token facts, refusal comparison and relief.
+                if compose is None and request.messages is not sent_request.messages:
+                    request = replace(request, messages=sent_request.messages)
                 streamed = False
                 streamed_text = False
                 terminal = None
@@ -2434,6 +2441,7 @@ class Agent:
             conversation_history, rows, self.context is not None,
         ))
         reset = view.reset
+        injected_reset = False
         if (history and isinstance(history[0], UserMessage) and reset is not None
                 and reset.session_id == self.session_id and not view.reset_answered):
             instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc)
@@ -2455,19 +2463,25 @@ class Agent:
             else:
                 rendered = replace(first, content=(text(line), *first.content))
             history = (rendered, *history[1:])
+            injected_reset = True
         request, tools = await self._request(
             system, selected, owned_messages=(*clone_messages(self._rehydrated()), *history),
         )
         image_sizes = await self._image_sizes(request) if self.context is not None else {}
+        # C-9 has no user hooks. Unless we also inserted a reset notice or rehydrated state,
+        # its budget transcript is already the read-only history of this request, including edits.
+        transcript = view.messages if self.context is not None else None
+        accounting = (transcript if transcript is not None and self.rehydrate is None and not injected_reset
+                      else request.messages)
         plan, measured_tokens = (
             budget_with_tokens(
                 request,
                 selected.capabilities,
-                transcript=view.messages,
+                transcript=transcript,
                 anchor=anchor,
                 image_sizes=image_sizes,
             )
-            if self.context is not None else (None, None)
+            if transcript is not None else (None, None)
         )
         saved = self._checkpoint_lengths
         if saved is not None and plan is not None:
@@ -2477,7 +2491,7 @@ class Agent:
                     or not now - CHECKPOINT_LENGTH_COOLDOWN_S < saved["at"] <= now
                     or saved.get("key") != self._length_key(request, selected, view, plan)):
                 self._checkpoint_lengths = None
-        return _PreparedConversation(request, tools, view, rows, plan, measured_tokens, image_sizes)
+        return _PreparedConversation(request, tools, view, rows, accounting, plan, measured_tokens, image_sizes)
 
     def _normal_cut(
         self,

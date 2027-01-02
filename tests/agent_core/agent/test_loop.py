@@ -366,6 +366,33 @@ async def test_stream_does_not_keep_startup_or_budget_units_alive(monkeypatch):
     assert (await collect(agent))[-1].reason == 'completed'
 
 
+async def test_provider_can_let_go_of_detached_tool_history_before_reply():
+    from weakref import ref
+    from core.agent_core.harness.context import sent_tokens
+
+    store = InMemoryTranscriptStore()
+    await store.consume_input('session', 'previous', user('read'))
+    call = ToolCallBlock('old', 'read', {'items': ['stored']})
+    await store.append_response('session', assistant(calls=[call]), final=False)
+    await store.append_tool_result('session', ToolResultMessage('old', 'read', (text('ok'),)), details={})
+    counts = []
+
+    class Provider:
+        async def stream(self, request, cancel):
+            counts.append(sent_tokens(request))
+            private = request.messages[1].tool_calls[0]
+            held = ref(private)
+            private.arguments['items'].append('render only' * 100)
+            del private, request
+            assert held() is None
+            yield Done(assistant('done'))
+
+    events = await collect(make_agent(Provider(), store=store, context=ContextConfig()))
+    assert events[-1].reason == 'completed'
+    assert store.rows['session'][1].message.tool_calls[0].arguments == {'items': ['stored']}
+    assert store.rows['session'][-1].payload['request']['tokens'] == counts[0]
+
+
 async def test_settled_attempt_does_not_keep_its_request_history_alive():
     from weakref import ref
 

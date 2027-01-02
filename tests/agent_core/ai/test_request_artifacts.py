@@ -192,6 +192,25 @@ async def test_wire_tree_released_before_stream_failure_keeps_exact_artifact(sto
     _assert_request(store, meta, sent[0])
 
 
+@pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "google"])
+async def test_one_shot_render_drops_input_before_waiting_for_headers(protocol):
+    alive = []
+
+    def handle(packet):
+        alive.append(held() is not None)
+        raise httpx.ConnectError("fixture disconnect")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = create_adapter(protocol, client=client, gateway=False)
+        request = _direct_request(protocol)
+        held = weakref.ref(request.messages[0])
+        stream = adapter.stream(request, CancelToken())
+        del request
+        events = [event async for event in stream]
+    assert alive == [False]
+    assert isinstance(events[-1], ProviderError)
+
+
 async def test_a_request_that_never_got_a_response_is_kept_as_a_network_error(store):
     def answer(_: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
