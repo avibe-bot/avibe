@@ -44,6 +44,7 @@ const mixed: RenameDevice[] = devices.filter((each) => each.kind !== 'host').map
 const withGuest: RenameDevice[] = [...mixed, { id: 'sara', name: 'Chrome · macOS', kind: 'browser', account: 'sara@example.test', person: 'sara@example.test', cleanup: 'cleared' }];
 const retiredMax: RetiredName = { hostname: host, releaseAt: RELEASE, devices: mixed };
 const studio: RetiredName = { hostname: 'studio-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z', devices: [] };
+const pastDue: RetiredName = { hostname: 'past-app.avibe.bot', releaseAt: '2026-10-25T12:00:00.000Z', devices: [] };
 const heldShort: RetiredName = { hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z', devices: [] };
 
 const base: ConnectionPageViewProps = {
@@ -83,7 +84,8 @@ const rebind = (
 
 const designFrames = frames([
   // 更改域名: the form.
-  frame('form', '更改域名 · 表单：后果、清不到的那一处、每台设备怎么先退出', WIDE, { rename: { step: 'form', name: 'maxwell' } }, { themes: ['light', 'dark'] }),
+  frame('form', '更改域名 · 表单：后果、清不到的那一处、每台设备怎么先退出（远程/其他设备）', WIDE, { rename: { step: 'form', name: 'maxwell' } }, { themes: ['light', 'dark'] }),
+  frame('form-local', '更改域名 · 表单（在运行 Avibe 的电脑上打开：这台电脑不受影响）', WIDE, { onHostComputer: true, rename: { step: 'form', name: 'maxwell' } }),
   frame('form-phone', '更改域名 · 表单 · 375 宽', { width: 375, height: 1500 }, { rename: { step: 'form', name: 'maxwell' } }),
   frame('form-empty', '更改域名 · 还没填名字', WIDE, { rename: { step: 'form', name: '' } }),
   // Why a name cannot be had, one reason at a time, the same sentences as claiming (product,
@@ -109,9 +111,9 @@ const designFrames = frames([
   frame('form-taken', '更改域名 · 名字拿不到：只说不可用，下面收起', MID, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
   frame('form-taken-390', '更改域名 · 名字拿不到 · 390 宽', { width: 390, height: 900 }, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
   frame('form-limit', '更改域名 · 账号持有的名字到上限：数字和日期来自 avibe.bot，下面收起', MID,
-    { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),
+    { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', limit: 10, held: 10, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),
   frame('form-limit-phone', '到上限的拒绝 · 375 宽', PHONE,
-    { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),
+    { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', limit: 10, held: 10, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),
   frame('form-mismatch', '更改域名 · 这台电脑的远程访问配置和 avibe.bot 的记录对不上：先重新绑定', MID,
     { rename: { step: 'form', name: 'maxwell', refusal: { code: 'remote_access_configuration_mismatch' } } }),
   frame('form-unreachable', '更改域名 · 连不上 avibe.bot：什么都没有改，可以再试', WIDE,
@@ -122,13 +124,16 @@ const designFrames = frames([
     { rename: { step: 'form', name: 'maxwell', refusal: { code: 'unknown', raw: 'rename_frozen' } } }),
 
   // The second question, the wait, the list afterwards.
-  frame('confirm', '更改域名 · 第二次确认：按钮先等几秒', MID,
+  frame('confirm', '更改域名 · 第二次确认：按钮先等几秒（远程/其他设备）', MID,
     { rename: { step: 'confirm', name: 'maxwell', hostname: newHost, countdown: 3, isReturn: false, releaseAt: RELEASE, holdDays: 30, healthConnected: true, devices } }),
+  frame('confirm-local', '更改域名 · 第二次确认（在运行 Avibe 的电脑上打开：这台电脑不受影响）', MID,
+    { onHostComputer: true, rename: { step: 'confirm', name: 'maxwell', hostname: newHost, countdown: 0, isReturn: false, releaseAt: RELEASE, holdDays: 30, healthConnected: true, devices } }),
   frame('confirm-ready', '更改域名 · 第二次确认：可以按了', MID,
     { rename: { step: 'confirm', name: 'maxwell', hostname: newHost, countdown: 0, isReturn: false, releaseAt: RELEASE, holdDays: 30, healthConnected: true, devices } }),
   frame('confirm-phone', '第二次确认 · 375 宽', PHONE,
     { rename: { step: 'confirm', name: 'maxwell', hostname: newHost, countdown: 0, isReturn: false, releaseAt: RELEASE, holdDays: 30, healthConnected: true, devices } }),
-  frame('pending', '更改域名 · avibe.bot 还没有答复：更改还在进行，这一页自己更新', MID, { rename: { step: 'pending', hostname: newHost } }),
+  frame('pending', '更改域名 · avibe.bot 还没有答复：换新名字', MID, { rename: { step: 'pending', hostname: newHost } }),
+  frame('pending-return', '更改域名 · 正在拿回旧名字：写上「一般一两分钟」', MID, { rename: { step: 'pending', hostname: 'studio-app.avibe.bot', isReturn: true } }),
   frame('done', '改名之后 · 清单：已清理 / 未确认 · 上次活跃；从不说全部清干净', { width: 1440, height: 1200 },
     { host: newHost, address: address({ hostname: newHost, retired: [retiredMax] }), rename: { step: 'done', hostname: newHost, previous: host, retired: retiredMax } }),
   frame('done-phone', '改名之后 · 375 宽', { width: 375, height: 1300 },
@@ -139,6 +144,8 @@ const designFrames = frames([
     { host: newHost, address: address({ hostname: newHost }), rename: { step: 'done', hostname: newHost, previous: host, retired: null } }),
   frame('waiting-names', '连接方式 · 域名下面：等待中的旧名字各带真实日期，随时能再看清理情况', WIDE,
     { host: newHost, address: address({ hostname: newHost, retired: [retiredMax, studio] }) }, { route: CONNECTION }),
+  frame('waiting-names-past-due', '连接方式 · 域名下面：已有过了 30 天还没放出的旧名字', WIDE,
+    { host: newHost, address: address({ hostname: newHost, retired: [retiredMax, pastDue] }) }, { route: CONNECTION }),
   frame('cleanup', '之后再看某个旧名字的清理情况', { width: 1440, height: 1200 },
     { host: newHost, address: address({ hostname: newHost, retired: [retiredMax] }), rename: { step: 'cleanup', retired: retiredMax } }, { route: CONNECTION }),
   frame('reopen-pending', '重新打开时更改还在进行：域名那一行如实说', WIDE,

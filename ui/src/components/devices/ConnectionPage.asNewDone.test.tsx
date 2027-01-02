@@ -99,14 +99,14 @@ describe('binding as a new computer, deleting first, done on the Devices page', 
     expect(screen.getByText(said(`${host} 为原来的账号保留 30 天；之后这个名字不再为原来的账号保留。`))).toBeTruthy();
   });
 
-  it('of this account\'s own Avibe, says 「在你的账号下」 as unbinding does', async () => {
+  it('of this account\'s own Avibe, says 「给你留到」 as unbinding does', async () => {
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });
     mount();
     await bindAsNewAndFinish('2026-12-25T00:00:00.000Z');
-    expect(screen.getByText(said(`${host} 在你的账号下保留到 12月25日，这期间可以在这台或别的电脑上领回。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 给你留到 12月25日。这期间只有你能拿回来，之后别人也能用。`))).toBeTruthy();
   });
 
-  it('another account\'s first, then this account\'s own in the same document, says 「在你的账号下」 the second time', async () => {
+  it('another account\'s first, then this account\'s own in the same document, says 「给你留到」 the second time', async () => {
     const rebind = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'other_account', hint: 'm***@gmail.com' });
     mount();
     await bindAsNewAndFinish('2026-12-25T00:00:00.000Z');
@@ -120,7 +120,7 @@ describe('binding as a new computer, deleting first, done on the Devices page', 
     writeClaimMarker({ kind: 'rebind', id: 'rebind-2', at: Date.now() });
     fireEvent.click(screen.getByRole('button', { name: 'back-to-connection' }));
     await bindAsNewAndFinish('2026-12-25T00:00:00.000Z');
-    expect(screen.getByText(said(`${host} 在你的账号下保留到 12月25日，这期间可以在这台或别的电脑上领回。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 给你留到 12月25日。这期间只有你能拿回来，之后别人也能用。`))).toBeTruthy();
     expect(document.body.textContent).not.toContain('为原来的账号');
   });
 });

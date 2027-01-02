@@ -1247,7 +1247,7 @@ describe('DevicesPage · 解除绑定 done', () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue({ ...snapshot([macbook]), unbind: { state: 'unbound', host, releaseAt: '2026-12-25T00:00:00.000Z' } });
     const { unmount } = mount();
     expect(await screen.findByText('这台电脑已解除绑定')).toBeTruthy();
-    expect(screen.getByText(said(`${host} 在你的账号下保留到 12月25日，这期间可以在这台或别的电脑上领回。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 给你留到 12月25日。这期间只有你能拿回来，之后别人也能用。`))).toBeTruthy();
     expect(screen.getByRole('button', { name: '开启远程访问' })).toBeTruthy();
     unmount();
 

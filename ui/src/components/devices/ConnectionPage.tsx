@@ -95,7 +95,9 @@ export function ConnectionPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { remote, instanceKind, capabilities, letters } = useInstanceAuthorization();
+  const { remote, readerPrincipal, instanceKind, capabilities, letters } = useInstanceAuthorization();
+  // True only when opened directly on loopback on the computer running Avibe (excludes LAN and remote).
+  const onHostComputer = readerPrincipal === 'local';
   // Connection and direct switches are Member-managed; address, unbinding, rebinding and host LAN stay the owner's.
   const canManage = capabilities.can_manage_instance;
   const owner = capabilities.is_instance_owner;
@@ -273,7 +275,7 @@ export function ConnectionPage() {
    *  since the request was sent. */
   const renameRun = useRef(0);
   /** The address a change this page sent is heading for, until the page has seen how it ended. */
-  const [tracking, setTracking] = useState<string | null>(null);
+  const [tracking, setTracking] = useState<{ hostname: string; isReturn?: boolean } | null>(null);
   const [rebind, setRebind] = useState<RebindState | undefined>();
   const rebindRef = useRef<RebindState | undefined>(undefined);
   // A bind-again whose return from avibe.bot was refused lands here with the callback's one
@@ -551,7 +553,9 @@ export function ConnectionPage() {
     // only where the person asked for it (the rename's own address, or the change they just
     // confirmed), so closing it gives the page back.
     if (operation && operation.state !== 'failed') {
-      return addressOpen || step?.step === 'pending' ? { step: 'pending', hostname: operation.hostname } : undefined;
+      return addressOpen || step?.step === 'pending'
+        ? { step: 'pending', hostname: operation.hostname, ...(operation.isReturn ? { isReturn: true } : {}) }
+        : undefined;
     }
     if (step) return step;
     // Where this Avibe's name cannot be changed here there is no dialog, whatever the address says.
@@ -619,8 +623,8 @@ export function ConnectionPage() {
     // only the dialog does not come back to someone who closed it, except to say the address
     // has changed.
     const follow = () => {
-      setTracking(pending.hostname);
-      if (renameRun.current === run) setStep({ step: 'pending', hostname: pending.hostname });
+      setTracking({ hostname: pending.hostname, ...(pending.isReturn ? { isReturn: true } : {}) });
+      if (renameRun.current === run) setStep({ step: 'pending', hostname: pending.hostname, ...(pending.isReturn ? { isReturn: true } : {}) });
       else renameDismissed.current = true;
     };
     setStep({ ...currentStep, busy: true });
@@ -1003,7 +1007,7 @@ export function ConnectionPage() {
     [diagnosing, diagnostics, diagnosticsError, diagnosticsOpen, measureAvailable, measurement, now, status],
   );
   const addressProp = useMemo(
-    () => (owner ? (address && tracking && !address.operation ? { ...address, operation: { state: 'pending' as const, hostname: tracking } } : address) : undefined),
+    () => (owner ? (address && tracking && !address.operation ? { ...address, operation: { state: 'pending' as const, hostname: tracking.hostname, ...(tracking.isReturn ? { isReturn: true } : {}) } } : address) : undefined),
     [address, owner, tracking],
   );
 
@@ -1046,6 +1050,8 @@ export function ConnectionPage() {
       connection={shown}
       tunnel={tunnel}
       remote={remote}
+      onHostComputer={onHostComputer}
+      now={now}
       via={pageVia === 'direct' ? 'direct' : pageVia === 'other' && remote ? 'tunnel' : null}
       // The shell's own path: the Avibe App, and a Desktop window of another computer's instance.
       // A browser has none, and the page says so.

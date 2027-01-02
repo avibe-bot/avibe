@@ -274,7 +274,7 @@ function BindDialogBody({ signIn, onElsewhere, onUpgrade, restartable = true, on
     const typed = step.kind === 'name' || step.kind === 'limit' ? step.name : '';
     const held = (step.kind === 'name' ? step.held ?? [] : step.kind === 'limit' ? step.eligible : []).filter((each) => each.prefix !== typed);
     const at = step.kind === 'limit' && step.earliest ? Date.parse(step.earliest) : NaN;
-    const date = Number.isFinite(at) ? new Intl.DateTimeFormat(language, { month: 'short', day: 'numeric' }).format(at) : null;
+    const date = Number.isFinite(at) && at > Date.now() ? new Intl.DateTimeFormat(language, { month: 'short', day: 'numeric' }).format(at) : null;
     return <>
       {title(step.kind === 'existing' ? t('desktopAccount.bind.existingTitle') : t('desktopAccount.bind.title'))}
       {changed ? <p role="status" className="mb-4 flex items-start gap-2 text-sm"><Check className="mt-0.5 size-4 shrink-0 text-mint-ink" />{changed.length

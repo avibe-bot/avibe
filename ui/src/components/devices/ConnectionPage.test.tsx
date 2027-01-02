@@ -30,10 +30,16 @@ function Where() {
   return <div data-testid="where">{location.pathname}</div>;
 }
 
-function mount(path = '/settings/remote-access/connection', remote = false, letters?: boolean, instanceKind: 'personal' | 'organization' = 'personal') {
+function mount(
+  path = '/settings/remote-access/connection',
+  remote = false,
+  letters?: boolean,
+  instanceKind: 'personal' | 'organization' = 'personal',
+  readerPrincipal?: string | null,
+) {
   const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
   return render(
-    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind, instanceRole: 'owner', capabilities, letters }}>
+    <InstanceAuthorizationContext.Provider value={{ remote, readerPrincipal, instanceKind, instanceRole: 'owner', capabilities, letters }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/settings/remote-access/connection" element={<><ConnectionPage /><Where /></>} />
@@ -399,7 +405,7 @@ describe('ConnectionPage · the domain', () => {
     const input = await screen.findByRole('textbox', { name: '新名称' });
     // What renaming does is said before anything is asked: the old address stops at once, and
     // the day it is kept until is the real one.
-    expect(screen.getByText(said(`只有你的账号能拿回 ${host}；之后这个名字不再为你保留。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 给你留到 12月23日。这期间只有你能拿回来，之后别人也能用。`))).toBeTruthy();
     expect(document.body.textContent).not.toContain('48');
     expect(document.body.textContent).not.toContain('不会还给你');
     fireEvent.change(input, { target: { value: 'Maxwell' } });
@@ -476,21 +482,21 @@ describe('ConnectionPage · the domain', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByText(`正在把域名改为 ${newHost}…`)).toBeTruthy();
     // It had gone through after all.
-    const retired = { hostname: host, releaseAt: '2026-12-23T00:00:00.000Z', devices: [] };
+    const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
     read.mockResolvedValue(address({ hostname: newHost, retired: [retired] }));
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(await screen.findByText(`域名已改为 ${newHost}`)).toBeTruthy();
     expect(screen.getAllByText(newHost).length).toBeGreaterThan(0);
     // The name given up is kept for this account, until the day the instance reports.
-    expect(screen.getByRole('dialog').textContent).toContain(`12月23日之前只有你的账号能拿回 ${host}；之后这个名字不再为你保留。`);
+    expect(screen.getByRole('dialog').textContent).toContain(`${host} 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。`);
   });
 
   it('says first, under the title, that the old name is kept, with its day or without one', () => {
     const newHost = 'maxwell-app.avibe.bot';
-    const retired = { hostname: host, releaseAt: '2026-12-23T00:00:00.000Z', devices: [] };
-    const { unmount } = view({ host: newHost, address: address({ hostname: newHost, retired: [retired] }), rename: { step: 'done', hostname: newHost, previous: host, retired } });
+    const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
+    const { unmount } = view({ host: newHost, address: address({ hostname: newHost, retired: [retired] }), rename: { step: 'done', hostname: newHost, previous: host, retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
     const dated = screen.getByRole('dialog').textContent ?? '';
-    const kept = dated.indexOf(`12月23日之前只有你的账号能拿回 ${host}；之后这个名字不再为你保留。`);
+    const kept = dated.indexOf(`${host} 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。`);
     expect(kept).toBeGreaterThan(dated.indexOf(`域名已改为 ${newHost}`));
     expect(kept).toBeLessThan(dated.indexOf('设备再打开旧地址时会自己清理'));
     unmount();
@@ -1255,12 +1261,106 @@ describe('ConnectionPageView', () => {
   });
 
   it('shows names still kept for the account with their real days, and never calls the list clean', () => {
-    const retired = { hostname: 'studio-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z', devices: [{ id: 'd1', name: 'Chrome', kind: 'browser' as const, cleanup: 'cleared' as const }] };
-    view({ address: address({ retired: [retired] }), rename: { step: 'cleanup', retired } });
-    expect(screen.getByText(said('12月21日之前只有你的账号能拿回'))).toBeTruthy();
+    const retired = { hostname: 'studio-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z', devices: [{ id: 'd1', name: 'Chrome', kind: 'browser' as const, cleanup: 'cleared' as const }] };
+    view({ address: address({ retired: [retired] }), rename: { step: 'cleanup', retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
+    expect(screen.getByText(said('studio-app.avibe.bot 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
     const dialog = screen.getByRole('dialog');
     expect(dialog.textContent).toContain('前提是运行 Avibe 的这台电脑开着');
     expect(dialog.textContent).toContain('清单全部打勾也不代表没有残留');
     expect(dialog.textContent).not.toContain('都已清理');
+  });
+
+  it('splits sign-out copy by readerPrincipal === local, drops cannot-be-undone, and renders new browser residue lines (EN and ZH)', async () => {
+    const futureIso = '2028-02-01T12:00:00.000Z';
+    const addr = address({ releaseAtIfChangedNow: futureIso });
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(addr);
+    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
+      confirmationId: 'conf-local', hostname: 'maxwell-app.avibe.bot', isReturn: false, holdDays: 30,
+      releaseAt: futureIso, healthConnected: false, devices: [],
+    });
+
+    const localRun = mount('/settings/remote-access/connection/address', false, undefined, 'personal', 'local');
+    const input = await screen.findByRole('textbox', { name: '新名称' });
+    let text = screen.getByRole('dialog').textContent ?? '';
+    expect(text).toContain('其他设备都会退出，要用新地址重新登录。这台电脑不受影响。');
+    expect(text).toContain(`${host} 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。`);
+    expect(text).toContain(`2月1日以前没再打开过 ${host} 的浏览器，里面的对话清不掉。名字给了别人以后，他可能读得到。担心的话，改名前先在那台设备上退出登录。`);
+    fireEvent.change(input, { target: { value: 'maxwell' } });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    await screen.findByText('改成 maxwell-app.avibe.bot？');
+    text = screen.getByRole('dialog').textContent ?? '';
+    expect(text).not.toContain('这不能撤销');
+    expect(text).toContain(`${host} 立即停用。其他设备都会退出，要用新地址重新登录。这台电脑不受影响。`);
+    localRun.unmount();
+
+    // LAN browser (`remote: false`, `readerPrincipal: null`) in EN must NOT say "This computer is not affected."
+    await i18n.changeLanguage('en');
+    const lanRun = mount('/settings/remote-access/connection/address', false, undefined, 'personal', null);
+    const enInput = await screen.findByRole('textbox', { name: 'New name' });
+    text = screen.getByRole('dialog').textContent ?? '';
+    expect(text).toContain('Every device is signed out and signs in again at the new address.');
+    expect(text).not.toContain('This computer is not affected.');
+    expect(text).toContain(`${host} is kept for you until February 1. Until then only you can take it back; after that anybody can use it.`);
+    expect(text).toContain(`A browser that hasn't opened ${host} again by February 1 keeps its old conversations. Once someone else has the name, they may be able to read them. If that worries you, sign out on that device before you rename.`);
+    fireEvent.change(enInput, { target: { value: 'maxwell' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByText('Change to maxwell-app.avibe.bot?');
+    text = screen.getByRole('dialog').textContent ?? '';
+    expect(text).not.toContain('This cannot be undone');
+    expect(text).toContain(`${host} stops working at once and every device is signed out, this one included.`);
+    lanRun.unmount();
+  });
+
+  it('shows "Usually a minute or two." on pending rename ONLY when taking an old name back', async () => {
+    const { unmount } = view({ rename: { step: 'pending', hostname: 'studio-app.avibe.bot', isReturn: true } });
+    expect(screen.getByRole('dialog').textContent).toContain('一般一两分钟。');
+    unmount();
+
+    const ordinary = view({ rename: { step: 'pending', hostname: 'fresh-app.avibe.bot', isReturn: false } });
+    expect(screen.getByRole('dialog').textContent).not.toContain('一般一两分钟');
+    ordinary.unmount();
+
+    await i18n.changeLanguage('en');
+    const enReturn = view({ rename: { step: 'pending', hostname: 'studio-app.avibe.bot', isReturn: true } });
+    expect(screen.getByRole('dialog').textContent).toContain('Usually a minute or two.');
+    enReturn.unmount();
+
+    view({ rename: { step: 'pending', hostname: 'fresh-app.avibe.bot' } });
+    expect(screen.getByRole('dialog').textContent).not.toContain('Usually a minute or two.');
+  });
+
+  it('shows the past-due sentence when releaseAt <= now, omits past chip dates, and uses limit on limit refusals', async () => {
+    const nowMs = Date.parse('2028-02-10T12:00:00.000Z');
+    const past = { hostname: 'old-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
+    const future = { hostname: 'later-app.avibe.bot', releaseAt: '2028-03-01T12:00:00.000Z', devices: [] };
+    const undated = { hostname: 'nodate-app.avibe.bot', devices: [] };
+
+    const settingsRun = view({ address: address({ retired: [past, future, undated] }), now: nowMs });
+    expect(screen.getByText(said('old-app.avibe.bot 的 30 天已经过了，随时可能给别人用。现在还能拿回来。'))).toBeTruthy();
+    expect(screen.getByText(said('later-app.avibe.bot 给你留到 3月1日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
+    expect(screen.getByText(said('为你的账号保留着'))).toBeTruthy();
+    settingsRun.unmount();
+
+    // Limit refusal uses `limit` (10), not `held` (11), and omits earliest date when already past.
+    await i18n.changeLanguage('en');
+    const limitFuture = view({
+      address: address({ retired: [past, future] }),
+      rename: { step: 'form', name: 'fresh', refusal: { code: 'name_holding_limit_reached', limit: 10, held: 11, earliestReleaseAt: '2028-03-01T12:00:00.000Z' } },
+      now: nowMs,
+    });
+    const futureText = screen.getByRole('dialog').textContent ?? '';
+    expect(futureText).toContain('This account has reached its limit of 10 names, including names you gave up in the last 30 days. The next one becomes free on March 1.');
+    // Past-due take-back chip omits `until` date; future chip keeps it.
+    expect(futureText).not.toContain('until February 1');
+    expect(futureText).toContain('until March 1');
+    limitFuture.unmount();
+
+    view({
+      rename: { step: 'form', name: 'fresh', refusal: { code: 'name_holding_limit_reached', limit: 10, held: 10, earliestReleaseAt: '2028-02-01T12:00:00.000Z' } },
+      now: nowMs,
+    });
+    const pastLimitText = screen.getByRole('dialog').textContent ?? '';
+    expect(pastLimitText).toContain('This account has reached its limit of 10 names, including names you gave up in the last 30 days.');
+    expect(pastLimitText).not.toContain('becomes free on');
   });
 });

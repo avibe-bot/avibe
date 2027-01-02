@@ -550,7 +550,12 @@ export function renameRefusal(body: unknown): RenameRefusal {
   const error = record(body);
   const code = text(error.error) ?? 'unknown';
   if (code === 'name_holding_limit_reached') {
-    return { code, held: typeof error.held_count === 'number' ? error.held_count : undefined, earliestReleaseAt: instant(error.earliest_release_at) };
+    return {
+      code,
+      ...(typeof error.limit === 'number' ? { limit: error.limit } : {}),
+      held: typeof error.held_count === 'number' ? error.held_count : undefined,
+      earliestReleaseAt: instant(error.earliest_release_at),
+    };
   }
   return RENAME_CODES.has(code) ? { code } as RenameRefusal : { code: 'unknown', raw: code };
 }
@@ -600,6 +605,7 @@ export function addressFromWire(raw: unknown): AddressState | null {
     operation: operationState && text(operation.hostname) ? {
       state: operationState,
       hostname: text(operation.hostname)!,
+      ...(operation.is_return === true ? { isReturn: true } : {}),
       // A refused change carries its extra fields (the holding limit's numbers) beside its code.
       error: operation.error ? renameRefusal(operation) : undefined,
     } : undefined,
