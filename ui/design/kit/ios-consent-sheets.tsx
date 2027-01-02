@@ -1,0 +1,190 @@
+// Proposed: two native iOS sheets the web cannot render, drawn as stand-ins in the form of the shipped
+// `HealthConsentView` (ios/Avibe/HealthConsentView.swift): a sheet with its title in the bar, a grouped
+// form, and the buttons in the bar below. One asks before what he sends goes to AI services; the other
+// is the Apple Health sheet as shipped, and as a member of an Avibe meets it. Static: no handlers, no
+// effects, tokens from ui/src/index.css only.
+import type { ReactNode } from 'react';
+import { Heart, Info } from 'lucide-react';
+import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
+import { cn } from '@/lib/utils';
+import { useDraft } from './draft';
+import { DimmedUnderlying } from './ios-schedule-confirmation';
+
+/** The page the sheet covers, pushed back and dimmed as iOS presents a sheet, and the sheet over it. */
+function FormSheet({
+  underneath,
+  title,
+  details = false,
+  bar,
+  children,
+}: {
+  underneath: ReactNode;
+  title: string;
+  /** The button at the bar's end that opens the sheet's details. */
+  details?: boolean;
+  bar: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="relative h-full">
+      <DimmedUnderlying scaled>{underneath}</DimmedUnderlying>
+      <section
+        aria-modal="true"
+        data-form-sheet=""
+        className="absolute inset-x-0 bottom-0 top-[calc(env(safe-area-inset-top)+0.75rem)] z-20 flex flex-col overflow-hidden rounded-t-3xl bg-background text-foreground shadow-elevation-3-up"
+      >
+        <header className="relative flex h-14 shrink-0 items-center justify-center px-12">
+          <h1 className="truncate text-[17px] font-semibold leading-6">{title}</h1>
+          {details && <Info aria-hidden className="absolute right-4 size-[22px] text-primary-ink" />}
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">{children}</div>
+        <footer className="flex shrink-0 flex-col gap-2 border-t border-edge bg-background px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.25rem)]">{bar}</footer>
+      </section>
+    </div>
+  );
+}
+
+const group = 'divide-y divide-border overflow-hidden rounded-xl bg-surface';
+const row = 'flex min-h-11 items-center gap-3 px-4 py-2.5 text-[17px] leading-[22px]';
+const yes = 'flex min-h-12 items-center justify-center rounded-xl bg-primary text-[17px] font-semibold text-primary-foreground';
+const later = 'flex min-h-11 items-center justify-center text-[17px] text-muted';
+
+export type AiService = { name: string; vendor?: string };
+
+/** What an Avibe names when it cannot say which services it uses. */
+export const ANY_SERVICE: AiService[] = [
+  { name: 'Anthropic', vendor: 'anthropic' },
+  { name: 'OpenAI', vendor: 'openai' },
+  { name: 'Google', vendor: 'gemini' },
+];
+
+/** The question before an Avibe is opened: what he sends, who passes it on, and to which AI services
+ *  by name, each on its own line with its mark where the product has one. `others` ends the list of an
+ *  Avibe that cannot say which. */
+export function AiServicesQuestion({
+  instance,
+  services,
+  others = false,
+  underneath,
+}: {
+  instance: string;
+  services: AiService[];
+  others?: boolean;
+  underneath: ReactNode;
+}) {
+  const t = useDraft();
+  return (
+    <FormSheet
+      underneath={underneath}
+      title={t('你发的内容会交给 AI 服务', 'What you send goes to AI services')}
+      bar={(
+        <>
+          <span className={yes}>{t('同意并继续', 'Agree and Continue')}</span>
+          <span className={later}>{t('暂不', 'Not Now')}</span>
+        </>
+      )}
+    >
+      <p className="px-4 pt-2 text-[17px] leading-[24px]">
+        {t(
+          `你在这里发的消息、图片、文件和语音，会由「${instance}」交给它用的 AI 服务：`,
+          `${instance} passes the messages, photos, files, and voice you send here to the AI services it uses:`,
+        )}
+      </p>
+      <ul data-ai-services="" className={cn(group, 'mt-3')}>
+        {services.map((service) => (
+          <li key={service.name} className={row}>
+            {/* The product's own mark, a third larger than the model list draws it. */}
+            <span className="grid w-6 shrink-0 scale-[1.3] place-items-center">
+              {service.vendor && <VendorGlyph vendor={service.vendor} />}
+            </span>
+            {service.name}
+          </li>
+        ))}
+        {others && (
+          <li className={row}>
+            <span className="w-6 shrink-0" />
+            {t('或这台 Avibe 上接好的其他服务', 'or another service set up on this Avibe')}
+          </li>
+        )}
+      </ul>
+      <p className="px-4 pt-4 text-[15px] leading-5 text-primary-ink">{t('隐私政策', 'Privacy Policy')}</p>
+    </FormSheet>
+  );
+}
+
+/** The Apple Health sheet (`HealthConsentView`), with the App's own words. `member`: somebody who uses
+ *  an Avibe that is not his meets the same sheet, with one sentence where the button stands. */
+export function AppleHealthSheet({
+  instance,
+  origin,
+  member = false,
+  plain = false,
+  underneath,
+}: {
+  instance: string;
+  origin: string;
+  member?: boolean;
+  /** The three sentences in words that are true for a member too: they say "this Avibe", not "your instance". */
+  plain?: boolean;
+  underneath: ReactNode;
+}) {
+  const t = useDraft();
+  const sentences = plain ? [
+    t(`连接后，这些数据会同步到 ${instance}。`, `Once connected, this data syncs to ${instance}.`),
+    t(
+      '这台 Avibe 上的 Agent 可以读取这些数据，使用它的其他人也可能通过 Agent 读到。',
+      'The Agents on this Avibe can read this data, and other people who use it may reach it through those Agents.',
+    ),
+    t(
+      'Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。',
+      'Agents may send this data to the AI model services they use, and it stays in the conversations that used it.',
+    ),
+  ] : [
+    t(`将这些数据同步到 ${instance}。`, `Sync this data to ${instance}.`),
+    t(
+      '你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。可随时断开并清空。',
+      'The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. You can disconnect and clear it at any time.',
+    ),
+    t(
+      '你的 Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。',
+      'Your Agents may send this data to the AI model services they use, and it stays in the conversations that used it.',
+    ),
+  ];
+  return (
+    <FormSheet
+      underneath={underneath}
+      title={t('连接 Apple 健康', 'Connect Apple Health')}
+      details
+      bar={member ? (
+        <>
+          <p data-health-member="" className="flex min-h-12 items-center justify-center text-center text-[17px] leading-[22px]">
+            {t('只有这台 Avibe 的主人能连接。', 'Only the owner of this Avibe can connect.')}
+          </p>
+          <span className={later}>{t('好', 'OK')}</span>
+        </>
+      ) : (
+        <>
+          <span className={yes}>{t('允许并继续', 'Allow and Continue')}</span>
+          <span className={later}>{t('暂不连接', 'Not Now')}</span>
+        </>
+      )}
+    >
+      <div className={cn(group, 'mt-2')}>
+        <div className={cn(row, 'justify-between')}>
+          <span>{t('同步到', 'Sync to')}</span>
+          <span className="min-w-0 truncate text-muted">{instance}</span>
+        </div>
+        <div className={cn(row, 'text-[13px] leading-[18px] text-muted')}>{origin}</div>
+        <div className={row}>
+          <Heart aria-hidden className="size-5 shrink-0 text-primary-ink" />
+          {t('步数、活动、锻炼、睡眠和心率', 'Steps, activity, workouts, sleep, and heart rate')}
+        </div>
+      </div>
+      {sentences.map((sentence) => (
+        <div key={sentence} className={cn(group, 'mt-5')}>
+          <p className="px-4 py-2.5 text-[17px] leading-[22px]">{sentence}</p>
+        </div>
+      ))}
+    </FormSheet>
+  );
+}

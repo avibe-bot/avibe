@@ -1,0 +1,127 @@
+// Proposed: two things the App says. Before an Avibe is opened: one native sheet says what he sends, who
+// passes it on and to which AI services by name, and asks for his yes (it comes only when a name stands
+// there to which he has not said yes on this phone). On the account page: one row 「Apple 健康」 with its
+// state at the row's end; it opens the Apple Health sheet that ships, and a member of an Avibe meets the
+// same sheet with one sentence where the button stands. The sheets are native: kit/ios-consent-sheets.tsx
+// draws stand-ins; the pages under them and the account page are the shipped ones.
+// Both languages: `npm run design:shot -- mobile-app/disclosures --lang en`.
+import type { ReactNode } from 'react';
+
+import { AccountPage, AccountSheetPage, InstancesPage } from '@/mobile/MobileOnboarding';
+import type { MobileInstance } from '@/mobile/bridge';
+
+import { frames } from '../../frame';
+import { AiServicesQuestion, ANY_SERVICE, AppleHealthSheet } from '../../kit/ios-consent-sheets';
+import { NativeSheet } from '../../kit/mobile-instance-sheet';
+import { IOS_APP_CAPABILITIES, IPHONE_17_PRO } from '../../shell/fixtures';
+import { agentsApi, mainRunningFixtures } from '../../shell/teamFixtures';
+import { settingsConfig } from '../settings/fixtures';
+import { homeFactsApi, workbenchFixtures } from '../workbench/fixtures';
+import { account, noop, personal, signedInSession } from './fixtures';
+
+const other = (id: string, name: string, host: string, extra: Partial<MobileInstance> = {}): MobileInstance => ({
+  ...personal, id, name, host, url: `https://${host}`, ...extra,
+});
+const team = other('team', 'Product team', 'team-app.avibe.bot', { relationship: 'shared', owner_email: 'Zhou Min' });
+const instances = [personal, other('lab', 'Lab', 'lab-app.avibe.bot'), team];
+
+// The App's own pages read nothing but the session.
+const pageFixtures = { bots: [], api: { '/api/session': { remote: true, authenticated: true, email: account.email } } };
+// The Home under the account sheet; the frame's --lang stays active.
+const homeFixtures = workbenchFixtures({
+  ...agentsApi,
+  ...homeFactsApi({ model: true, push: false, computerUse: true, chatApps: true, paired: true }),
+  '/api/session': { remote: true, authenticated: true, email: account.email },
+  '/api/config': { ...settingsConfig, language: undefined },
+}, { ...mainRunningFixtures, nativeShell: { ...IOS_APP_CAPABILITIES, instancePresentation: 1 }, nativeInstanceName: personal.name });
+
+/** The list he is on when the question comes: nothing is open yet. */
+const list = (
+  <InstancesPage
+    session={signedInSession(instances, null)}
+    busy={null}
+    locked={false}
+    errorKey={null}
+    rows={{ openingId: null, failure: null, expandedId: null, onOpen: noop }}
+    onRefresh={noop}
+    onAccount={noop}
+    onAdd={noop}
+    onReopen={noop}
+  />
+);
+
+type Health = Parameters<typeof AccountPage>[0]['health'];
+const accountPage = (health: Health) => (
+  <AccountPage
+    session={signedInSession(instances)}
+    busy={false}
+    locked={false}
+    errorKey={null}
+    licenses={false}
+    showCurrent
+    onBack={noop}
+    onSwitch={noop}
+    onLogout={noop}
+    onLicenses={noop}
+    onAccountData={noop}
+    health={health}
+  />
+);
+/** The account page as the App opens it over an instance: the sheet's root. */
+const accountSheet = (health: Health) => () => (
+  <NativeSheet>
+    <AccountSheetPage
+      session={signedInSession(instances)}
+      busy={false}
+      locked={false}
+      errorKey={null}
+      licenses
+      onClose={noop}
+      onBack={noop}
+      onSwitch={noop}
+      onLogout={noop}
+      onLicenses={noop}
+      onAccountData={noop}
+      onSwitchInstance={noop}
+      health={health}
+    />
+  </NativeSheet>
+);
+
+const off: Health = { syncedTo: null, onOpen: noop };
+const on: Health = { syncedTo: personal.name, onOpen: noop };
+
+const frame = (name: string, title: string, render: () => ReactNode, home = false) => ({
+  name,
+  title,
+  ...IPHONE_17_PRO,
+  status: 'proposed' as const,
+  ...(home ? { route: '/', fixtures: homeFixtures } : { fixtures: pageFixtures }),
+  render,
+});
+
+const designFrames = frames([
+  frame('ai-named', 'App · 打开一台 Avibe 之前：发什么、交给哪几家 AI 服务（每家一行），同意并继续', () => (
+    <AiServicesQuestion
+      instance={personal.name}
+      services={[{ name: 'OpenAI', vendor: 'openai' }, { name: 'Anthropic', vendor: 'anthropic' }]}
+      underneath={list}
+    />
+  )),
+  frame('ai-unnamed', 'App · 这台 Avibe 说不出用了哪几家：三家的名字，和「或这台 Avibe 上接好的其他服务」', () => (
+    <AiServicesQuestion instance={personal.name} services={ANY_SERVICE} others underneath={list} />
+  )),
+  frame('health-row-off', 'App · 账号页 ·「Apple 健康」一行，行尾是状态：未连接', accountSheet(off), true),
+  frame('health-row-on', 'App · 账号页 ·「Apple 健康」一行，行尾是状态：已同步到哪一台', accountSheet(on), true),
+  frame('health-owner', 'App · 点那一行：现有的 Apple 健康页（主人，未连接）', () => (
+    <AppleHealthSheet instance={personal.name} origin={personal.url} underneath={accountPage(off)} />
+  )),
+  frame('health-member', 'App · 点那一行 · 成员：同一页，按钮的位置是一句话', () => (
+    <AppleHealthSheet instance={team.name} origin={team.url} member underneath={accountPage(off)} />
+  )),
+  frame('health-member-plain', 'App · 点那一行 · 成员：三句话换成对成员也成立的说法', () => (
+    <AppleHealthSheet instance={team.name} origin={team.url} member plain underneath={accountPage(off)} />
+  )),
+]);
+
+export default designFrames;

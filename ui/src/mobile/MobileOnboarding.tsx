@@ -12,6 +12,7 @@ import {
   Loader2,
   Database,
   ArrowLeftRight,
+  Heart,
 } from 'lucide-react';
 import {
   createContext,
@@ -911,6 +912,7 @@ function Account({
   onLicenses,
   onAccountData,
   onSwitchInstance,
+  health,
   inSheet = false,
   showCurrent = !inSheet,
   onClose,
@@ -943,6 +945,11 @@ function Account({
    * the instance name in the header opens it (owner, 2026-11-18).
    */
   onSwitchInstance?: () => void;
+  /**
+   * Apple Health on this iPhone: the Avibe it syncs to (null: not connected), and what opens its sheet
+   * (ui/design: mobile-app/disclosures/health-row-*).
+   */
+  health?: { syncedTo: string | null; onOpen: () => void };
 }) {
   const { t } = useTranslation();
   const current = session.instances.find((instance) => instance.id === session.selected_instance_id);
@@ -1026,6 +1033,17 @@ function Account({
       {onAccountData ? (
         <div className={onSwitchInstance ? 'mt-4' : 'mt-8'}>
           <AccountLinkRow icon={Database} label={t('mobileApp.accountData.title')} disabled={locked} onClick={onAccountData} />
+        </div>
+      ) : null}
+      {health ? (
+        <div className={onSwitchInstance || onAccountData ? 'mt-4' : 'mt-8'}>
+          <AccountLinkRow
+            icon={Heart}
+            label={t('mobileApp.account.health')}
+            value={health.syncedTo === null ? t('mobileApp.account.healthOff') : t('mobileApp.account.healthOn', { name: health.syncedTo })}
+            disabled={locked}
+            onClick={health.onOpen}
+          />
         </div>
       ) : null}
       <AboutSection disabled={locked} licenses={licenses} onLicenses={onLicenses} />
