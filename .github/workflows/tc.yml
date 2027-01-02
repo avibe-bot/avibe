@@ -1,0 +1,22 @@
+name: probe-typecheck-realgate
+on:
+  push:
+    branches: [probe/typecheck-realgate-ses3eqbd6mtfe]
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          xcodebuild -version
+          P="$(xcrun --sdk iphonesimulator --show-sdk-platform-path)/Developer"
+          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 5 -D DEBUG \
+            -target arm64-apple-ios18.0-simulator -F "$P/Library/Frameworks" -I "$P/usr/lib" \
+            ios/AvibeRealGateUITests/*.swift
+          echo "typecheck ok"
