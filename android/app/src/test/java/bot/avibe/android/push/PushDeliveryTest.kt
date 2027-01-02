@@ -35,13 +35,14 @@ class PushDeliveryTest {
     private val delivery = PushDelivery(store, tray, now = { clock })
 
     init {
-        store.change { state ->
-            val registration = JSONObject().put("kid", kid).put("origin", scope.origin).put("ready", true)
-                .put("private", key.privateKey.encoded.base64Url()).put("public", key.publicKey.base64Url())
-                .put("auth", key.auth.base64Url())
-            state.put("account", scope.account).put("providerReady", true)
-                .put("records", JSONObject().put(scope.instance, registration))
-        }
+        store.change { it.put("account", scope.account).put("providerReady", true).put("records", JSONObject()) }
+        register(scope, kid, key)
+    }
+
+    private fun register(target: PushScope, id: String, receiver: ReceiverKey, ready: Boolean = true) = store.change {
+        it.records().put(target.instance, JSONObject().put("kid", id).put("origin", target.origin).put("ready", ready)
+            .put("private", receiver.privateKey.encoded.base64Url()).put("public", receiver.publicKey.base64Url())
+            .put("auth", receiver.auth.base64Url()))
     }
 
     private fun registration() = store.change { it.records().getJSONObject(scope.instance) }
@@ -72,6 +73,96 @@ class PushDeliveryTest {
         assertEquals(listOf(false, true, false, false), tray.history.map { it.quiet })
         assertEquals("New title", tray.history.last().title)
         assertEquals(1, tray.active.size)
+    }
+
+    @Test fun aPreviewCanReturnButReplaysAndConsecutiveIdenticalPreviewsStayQuiet() {
+        val first = envelope(message("A"))
+        val independentDuplicate = envelope(message("A"))
+        delivery.receive(first)
+        delivery.receive(independentDuplicate)
+        delivery.receive(envelope(message("B")))
+        val restarted = PushDelivery(store, tray, now = { clock })
+        restarted.receive(first)
+        restarted.receive(independentDuplicate)
+        restarted.receive(envelope(message("A")))
+        restarted.receive(envelope(message("A")))
+        val next = ReceiverKey.generate()
+        val nextKid = "B".repeat(43)
+        register(scope, nextKid, next)
+        restarted.receive(envelope(message("A"), next, nextKid))
+        assertEquals(listOf("A", "B", "A"), tray.history.map { it.body })
+        assertTrue(tray.history.none { it.quiet })
+        assertEquals(1, tray.active.size)
+    }
+
+    @Test fun anOldTrayTapSurvivesASameScopeRekeyAndRemainsEligibleForUnreadReconciliation() {
+        val other = scope.copy(instance = "two", origin = "https://two.example")
+        val otherKey = ReceiverKey.generate()
+        val otherKid = "B".repeat(43)
+        register(other, otherKid, otherKey)
+        delivery.receive(envelope(message("An old alert")))
+        val old = tray.history.last()
+        delivery.receive(envelope(message("A different instance"), otherKey, otherKid))
+        val unrelated = tray.history.last()
+        register(scope, "C".repeat(43), ReceiverKey.generate(), ready = false)
+
+        delivery.clearRetired()
+        assertEquals(setOf(old.tag, unrelated.tag), tray.activeTags())
+        assertEquals(scope, delivery.take(old.id)?.scope)
+        assertEquals("session1", delivery.take(old.id)?.sessionId)
+        delivery.reconcileUnread(scope, emptySet(), ++clock)
+        assertEquals(setOf(unrelated.tag), tray.activeTags())
+        assertEquals("/chat/session1?msg=message1&from=notification", delivery.take(old.id)?.route)
+        delivery.acknowledge(old.id)
+        assertEquals(other, delivery.take(unrelated.id)?.scope)
+    }
+
+    @Test fun aQuietEditReplacesTheSameTrayCardAfterRekeyWithoutRemovingAClaimedTap() {
+        delivery.receive(envelope(message("Before rekey")))
+        val original = tray.history.last()
+        assertNotNull(delivery.take(original.id))
+        val next = ReceiverKey.generate()
+        val nextKid = "B".repeat(43)
+        register(scope, nextKid, next)
+
+        delivery.receive(envelope(message("After rekey", quiet = true), next, nextKid))
+        val update = tray.history.last()
+        assertEquals("After rekey", update.body)
+        assertTrue(update.quiet)
+        assertEquals(original.tag, update.tag)
+        assertNotEquals(original.id, update.id)
+        assertEquals(scope, delivery.take(original.id)?.scope)
+        delivery.acknowledge(original.id)
+        assertEquals(update.id, tray.active.getValue(update.tag).id)
+    }
+
+    @Test fun tapsCannotCrossAnOriginChangeEvenWithTheSameInstanceId() {
+        delivery.receive(envelope(message("Old origin")))
+        val old = tray.history.last()
+        register(scope.copy(origin = "https://replacement.example"), "B".repeat(43), ReceiverKey.generate())
+        assertNull(delivery.take(old.id))
+        delivery.clearRetired()
+        assertFalse(old.tag in tray.activeTags())
+    }
+
+    @Test fun legacyTapsNeedTheirOriginalRegistrationToEstablishScope() {
+        delivery.receive(envelope(message("Verified before rotating")))
+        val verified = tray.history.last()
+        delivery.receive(envelope(message("Unknown after rotating", id = "other")))
+        val unknown = tray.history.last()
+        store.change { state ->
+            val taps = state.getJSONObject("taps")
+            for (id in listOf(verified.id, unknown.id)) {
+                taps.getJSONObject(id).apply { remove("account"); remove("origin") }
+            }
+        }
+        assertEquals(scope, delivery.take(verified.id)?.scope)
+        register(scope, "B".repeat(43), ReceiverKey.generate())
+
+        delivery.clearRetired()
+        assertEquals(setOf(verified.tag), tray.activeTags())
+        assertEquals(scope, delivery.take(verified.id)?.scope)
+        assertNull(delivery.take(unknown.id))
     }
 
     @Test fun aNotificationStillInTheTrayKeepsItsTapAfterReceiptsExpire() {
@@ -142,7 +233,7 @@ class PushDeliveryTest {
     }
 
     // A synthetic sender encrypts variable payloads so the delivery tests exercise real decryption.
-    private fun envelope(payload: JSONObject, receiver: ReceiverKey = key): Map<String, String> {
+    private fun envelope(payload: JSONObject, receiver: ReceiverKey = key, registration: String = kid): Map<String, String> {
         val sender = ReceiverKey.generate()
         val salt = ByteArray(16).also(SecureRandom()::nextBytes)
         val ecdh = KeyAgreement.getInstance("ECDH").run {
@@ -164,6 +255,6 @@ class PushDeliveryTest {
             doFinal(payload.toString().toByteArray() + 2.toByte())
         }
         val header = ByteBuffer.allocate(86).put(salt).putInt(4096).put(65.toByte()).put(sender.publicKey).array()
-        return mapOf("v" to "1", "kid" to kid, "ct" to (header + record).base64Url())
+        return mapOf("v" to "1", "kid" to registration, "ct" to (header + record).base64Url())
     }
 }

@@ -46,41 +46,59 @@ internal class PushDelivery(
                 record.put("confirmed", true)
                 if (payloadTag != "web-push-test" && isForeground(state)) return@change
 
+                val scope = PushScope(state.getString("account"), instance, record.getString("origin"))
                 val session = (payload.opt("session_id") as? String)?.takeIf { payloadTag == "session:$it" }
                 val quiet = payload.opt("quiet") == true
-                val tag = "push:$kid:${identity.toByteArray().digest()}"
-                val receipt = if (message == null) ciphertext.toByteArray().digest()
-                    else JSONArray(listOf(instance, message, title, body, quiet)).toString().toByteArray().digest()
+                val identityHash = identity.toByteArray().digest()
+                val receipt = "envelope:$kid:$ciphertext".toByteArray().digest()
+                val messageKey = message?.let {
+                    JSONArray(listOf(scope.account, scope.instance, scope.origin, it, quiet)).toString().toByteArray().digest()
+                }
+                val preview = JSONArray(listOf(title, body)).toString().toByteArray().digest()
                 val seen = state.optJSONObject("seen") ?: JSONObject().also { state.put("seen", it) }
                 val taps = state.optJSONObject("taps") ?: JSONObject().also { state.put("taps", it) }
                 val at = now()
                 val active = tray.activeTags()
                 pruneTaps(taps, active, at)
-                for (key in seen.keys().asSequence().toList()) if (seen.getLong(key) < at - RECEIPT_TTL_MS) seen.remove(key)
-                if ((quiet && tag !in active) || seen.has(receipt)) return@change
+                expireReceipts(seen, at)
+                if (seen.has(receipt)) return@change
+
+                // A message can return to a previous preview. Compare only with the last preview
+                // shown in this mode, while exact envelope replays remain suppressed across edits.
+                if (messageKey != null && seen.optJSONObject(messageKey)?.optString("preview") == preview) {
+                    seen.put(receipt, at)
+                    return@change
+                }
+                val tag = liveTag(state, taps, active, scope, identityHash) ?: "push:$kid:$identityHash"
+                if (quiet && tag !in active) return@change
 
                 val id = UUID.randomUUID().toString()
                 if (tray.show(tag, title, body, id, quiet)) {
                     val postedAt = now()
                     seen.put(receipt, postedAt)
+                    if (messageKey != null) seen.put(messageKey, JSONObject().put("preview", preview).put("at", postedAt))
                     for (entry in taps.keys().asSequence().toList()) {
                         if (taps.getJSONObject(entry).optString("tag") == tag) removeFromTray(taps, entry)
                     }
-                    taps.put(id, JSONObject().put("tag", tag).put("instance", instance).put("kid", kid)
-                        .put("route", route).put("sessionId", session).put("postedAt", postedAt))
+                    taps.put(id, JSONObject().put("tag", tag).put("account", scope.account).put("instance", instance)
+                        .put("origin", scope.origin).put("kid", kid).put("route", route).put("sessionId", session)
+                        .put("postedAt", postedAt))
                 }
             }
         }
     }
 
     fun take(id: String): PushTap? = store.change { state ->
-        val tap = state.optJSONObject("taps")?.optJSONObject(id) ?: return@change null
-        val instance = tap.getString("instance")
-        val record = state.optJSONObject("records")?.optJSONObject(instance) ?: return@change null
-        if (!record.active() || record.getString("kid") != tap.getString("kid")) return@change null
-        tap.put("claimed", true)
-        PushTap(id, PushScope(state.getString("account"), instance, record.getString("origin")), tap.getString("route"),
-            tap.opt("sessionId") as? String)
+        val taps = state.optJSONObject("taps") ?: return@change null
+        val tap = taps.optJSONObject(id) ?: return@change null
+        val scope = state.scopeForTap(tap)
+        if (scope == null) {
+            if (!tap.optBoolean("removedFromTray")) tray.cancel(tap.getString("tag"))
+            taps.remove(id)
+            return@change null
+        }
+        tap.put("claimed", true).put("account", scope.account).put("origin", scope.origin)
+        PushTap(id, scope, tap.getString("route"), tap.opt("sessionId") as? String)
     }
 
     fun acknowledge(id: String): Unit = store.change { state ->
@@ -101,12 +119,11 @@ internal class PushDelivery(
         if (state.optString("account") != scope.account) return@change
         val record = state.optJSONObject("records")?.optJSONObject(scope.instance) ?: return@change
         if (record.optString("origin") != scope.origin) return@change
-        val kid = record.getString("kid")
         val taps = state.optJSONObject("taps") ?: return@change
         for (id in taps.keys().asSequence().toList()) {
             val tap = taps.getJSONObject(id)
             val session = tap.opt("sessionId") as? String ?: continue
-            if (tap.optString("kid") == kid && !tap.optBoolean("removedFromTray") && session !in unreadSessions &&
+            if (state.scopeForTap(tap) == scope && !tap.optBoolean("removedFromTray") && session !in unreadSessions &&
                 tap.optLong("postedAt", Long.MAX_VALUE) < asOf) {
                 tray.cancel(tap.getString("tag"))
                 removeFromTray(taps, id)
@@ -116,15 +133,47 @@ internal class PushDelivery(
     }
 
     fun clearRetired() = store.change { state ->
-        val records = state.optJSONObject("records")
-        val live = records?.keys()?.asSequence()?.map { records.getJSONObject(it).getString("kid") }?.toSet().orEmpty()
-        val active = tray.activeTags()
-        for (tag in active) if (tag.substringAfter(':').substringBefore(':') !in live) tray.cancel(tag)
-        val taps = state.optJSONObject("taps") ?: return@change
+        val taps = state.optJSONObject("taps") ?: JSONObject()
+        val live = mutableSetOf<String>()
         for (id in taps.keys().asSequence().toList()) {
-            if (taps.getJSONObject(id).getString("kid") !in live) taps.remove(id)
+            val tap = taps.getJSONObject(id)
+            if (state.scopeForTap(tap) == null) taps.remove(id)
+            else if (!tap.optBoolean("removedFromTray")) live.add(tap.getString("tag"))
         }
+        val active = tray.activeTags()
+        for (tag in active - live) tray.cancel(tag)
         pruneTaps(taps, active, now())
+    }
+
+    private fun JSONObject.scopeForTap(tap: JSONObject): PushScope? {
+        val account = opt("account") as? String ?: return null
+        val instance = tap.getString("instance")
+        val record = optJSONObject("records")?.optJSONObject(instance) ?: return null
+        val origin = record.getString("origin")
+        if (tap.has("account") || tap.has("origin")) {
+            if (tap.opt("account") != account || tap.opt("origin") != origin) return null
+        } else if (tap.optString("kid") != record.getString("kid")) {
+            // Legacy taps only prove their origin while their original registration is still current.
+            return null
+        }
+        return PushScope(account, instance, origin)
+    }
+
+    private fun liveTag(state: JSONObject, taps: JSONObject, active: Set<String>, scope: PushScope, identityHash: String): String? {
+        for (id in taps.keys()) {
+            val tap = taps.getJSONObject(id)
+            val tag = tap.getString("tag")
+            if (tag in active && tag.substringAfterLast(':') == identityHash && !tap.optBoolean("removedFromTray") &&
+                state.scopeForTap(tap) == scope) return tag
+        }
+        return null
+    }
+
+    private fun expireReceipts(seen: JSONObject, at: Long) {
+        for (key in seen.keys().asSequence().toList()) {
+            val receivedAt = seen.optJSONObject(key)?.optLong("at") ?: seen.optLong(key)
+            if (receivedAt < at - RECEIPT_TTL_MS) seen.remove(key)
+        }
     }
 
     private fun pruneTaps(taps: JSONObject, active: Set<String>, at: Long) {
