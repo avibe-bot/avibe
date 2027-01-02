@@ -36,7 +36,12 @@ const REPLY_CONTEXT_CAPABILITY = 'realtime_reply_context';
 const USER_PREVIOUS_CONTEXT_CAPABILITY = 'realtime_user_previous_context';
 
 export type VoiceRealtimePreview = { text: string; stash: string };
-export type VoiceRealtimeFinal = { text: string; cleanup: 'success' | 'fallback' };
+export type VoiceRealtimeFinal = {
+  text: string;
+  cleanup: 'success' | 'fallback';
+  asrFinishMs?: number;
+  cleanupMs?: number;
+};
 
 export type VoiceRealtimeOptions = {
   before: string;
@@ -78,11 +83,17 @@ export const encodeVoiceRealtimePcm = (samples: Int16Array<ArrayBuffer>): string
   return btoa(binary);
 };
 
+const parseOptionalTimingMs = (value: unknown): number | undefined => (
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : undefined
+);
+
 export const parseVoiceRealtimeMessage = (value: unknown):
   | { type: 'ack' }
   | { type: 'ready'; protocol: string }
   | { type: 'preview'; text: string; stash: string }
-  | { type: 'final'; text: string; cleanup: 'success' | 'fallback' }
+  | { type: 'final'; text: string; cleanup: 'success' | 'fallback'; asrFinishMs?: number; cleanupMs?: number }
   | { type: 'error'; code: string }
   | { type: 'finished' }
   | null => {
@@ -111,7 +122,15 @@ export const parseVoiceRealtimeMessage = (value: unknown):
     && typeof message.text === 'string'
     && (message.cleanup === 'success' || message.cleanup === 'fallback')
   ) {
-    return { type: 'final', text: message.text, cleanup: message.cleanup };
+    const asrFinishMs = parseOptionalTimingMs(message.asrFinishMs);
+    const cleanupMs = parseOptionalTimingMs(message.cleanupMs);
+    return {
+      type: 'final',
+      text: message.text,
+      cleanup: message.cleanup,
+      ...(asrFinishMs !== undefined ? { asrFinishMs } : {}),
+      ...(cleanupMs !== undefined ? { cleanupMs } : {}),
+    };
   }
   if (message.type === 'error' && typeof message.code === 'string') {
     return { type: 'error', code: message.code };
@@ -141,6 +160,8 @@ export type VoiceRealtimeTimings = {
   tokenMs?: number;
   wsOpenMs?: number;
   readyMs?: number;
+  asrFinishMs?: number;
+  cleanupMs?: number;
 };
 
 export class VoiceRealtimeSession {
@@ -167,6 +188,8 @@ export class VoiceRealtimeSession {
   private tokenMs?: number;
   private wsOpenMs?: number;
   private readyMs?: number;
+  private asrFinishMs?: number;
+  private cleanupMs?: number;
 
   constructor(options: VoiceRealtimeOptions) {
     this.options = options;
@@ -191,6 +214,8 @@ export class VoiceRealtimeSession {
       ...(this.tokenMs !== undefined ? { tokenMs: this.tokenMs } : {}),
       ...(this.wsOpenMs !== undefined ? { wsOpenMs: this.wsOpenMs } : {}),
       ...(this.readyMs !== undefined ? { readyMs: this.readyMs } : {}),
+      ...(this.asrFinishMs !== undefined ? { asrFinishMs: this.asrFinishMs } : {}),
+      ...(this.cleanupMs !== undefined ? { cleanupMs: this.cleanupMs } : {}),
     };
   }
 
@@ -487,9 +512,17 @@ export class VoiceRealtimeSession {
       this.options.onWireEcho?.('preview');
       this.options.onPreview?.(message);
     } else if (message.type === 'final') {
+      if (this.aborted || this.finished) return;
       this.finished = true;
+      if (message.asrFinishMs !== undefined) this.asrFinishMs = message.asrFinishMs;
+      if (message.cleanupMs !== undefined) this.cleanupMs = message.cleanupMs;
       this.releaseStandbySession();
-      this.finalResolve?.({ text: message.text, cleanup: message.cleanup });
+      this.finalResolve?.({
+        text: message.text,
+        cleanup: message.cleanup,
+        ...(message.asrFinishMs !== undefined ? { asrFinishMs: message.asrFinishMs } : {}),
+        ...(message.cleanupMs !== undefined ? { cleanupMs: message.cleanupMs } : {}),
+      });
       this.finalResolve = null;
       this.finalReject = null;
     } else if (message.type === 'error') {

@@ -480,6 +480,8 @@ const reportHold = (
           event.realtime = metrics.realtime;
           event.stopToFinalMs = metrics.stopToFinalMs;
         }
+        if (metrics.asrFinishMs !== undefined) event.asrFinishMs = metrics.asrFinishMs;
+        if (metrics.cleanupMs !== undefined) event.cleanupMs = metrics.cleanupMs;
         if (metrics.firstPreviewMs !== undefined) {
           event.firstPreviewMs = metrics.firstPreviewMs;
         }

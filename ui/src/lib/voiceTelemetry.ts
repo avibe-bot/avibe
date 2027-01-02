@@ -70,6 +70,8 @@ export type VoiceTelemetryEvent = {
   /** Press-down to first sustained human speech (`VOICE_SPEECH_RMS`, >= 2 readings). */
   firstSpeechMs?: number;
   stopToFinalMs?: number;
+  asrFinishMs?: number;
+  cleanupMs?: number;
   tokenMs?: number;
   wsOpenMs?: number;
   readyMs?: number;
