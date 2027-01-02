@@ -25,12 +25,17 @@ page cannot supply notification content. These methods are also available on
 the compatibility bridge.
 
 On phones with Google Play services the release app also supports encrypted
-background notifications. Turning on notifications in Settings is the opt-in.
-An inherited local setting or an existing Android permission does not start
-Firebase. The app binds through the current account profile and uses the same
-Web Push relay endpoint as iOS. Only a confirmed instance subscription replaces
-local unread alerts. Without Google services or a working relay, notifications
-remain local and stop when the system closes the app. The local test stays local.
+background notifications. On Android 13 or later, a prior grant in response to
+this app's permission request counts as consent while the app switch is on.
+An inherited permission alone does not. On Android 12 or earlier the user can
+opt in from Settings or a dismissible, one-time Home card. No extra dialog is
+shown. Turning off notifications or retiring the account stops push and queues
+remote cleanup. The app binds through the current account profile and uses the
+same Web Push relay endpoint as iOS. A confirmed instance subscription replaces
+local unread alerts. An authenticated first delivery also confirms enrollment on
+older instances. Only the test notification can appear in the foreground.
+Without Google services or a working relay, notifications remain local and stop
+when the system closes the app. The local test stays local.
 
 Only the release variant includes the public `google-services.json` for
 `bot.avibe.android`. The app reads it explicitly after consent. Firebase's
@@ -55,6 +60,9 @@ node android/tests/mobile-account-fixture.mjs --workbench --compat-chat --local-
 With the fixture running, use the project's Python environment to run
 `python android/tests/push/exercise.py`. It installs only the probe, then
 uninstalls it and removes its port mappings. Restart the server for each run.
+To exercise migration, set `PUSH_PROBE_PERMISSION=previous` for the Python
+command. This seeds the disposable probe with a prior permission answer and
+enabled local switch. The default exercise grants only the system permission.
 The probe uses a synthetic token, a loopback relay and a real WebView, Android
 Keystore, notification tray and tap. It injects data at the receiver boundary;
 it does not contact Firebase or simulate Google cloud delivery. On AOSP, the

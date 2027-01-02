@@ -112,6 +112,7 @@ def main():
         adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
     def settings(page):
+        wait(lambda: evaluate(page, "!!document.querySelector('a[href=\"/inbox\"]')"), "inbox navigation mounted")
         evaluate(page, "document.querySelector('a[href=\"/inbox\"]').click()")
         press(page, "Notification settings")
 
@@ -191,14 +192,21 @@ def main():
         time.sleep(0.3)
         assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1
         print("No plaintext or local duplicate; encrypted data, duplicate and quiet replacement: one notification")
-        tap("Updated words")
-        time.sleep(1)
-        forward()
-        page = wait(lambda: target(ORIGIN + "chat/ses_main"), "notification tap opens the conversation")
-        wait(lambda: "tag=push:" not in tray(), "the page acknowledged the conversation tap")
+        # Keep the already-open instance reachable while account discovery is offline.
+        adb("reverse", "--remove", "tcp:48652")
+        try:
+            tap("Updated words")
+            page = wait(lambda: target(ORIGIN + "chat/ses_main"), "current instance opens without account discovery")
+            wait(lambda: "tag=push:" not in tray(), "the page acknowledged the conversation tap")
+        finally:
+            adb("reverse", "--no-rebind", "tcp:48652", "tcp:48652")
         inject(data["quiet"])
         assert not any(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines())
-        print("Tap opened ses_main; a late quiet update did not resurrect the notification")
+        print("Tap opened ses_main without account discovery; a late quiet update did not resurrect the notification")
+        # A chat can hide the tab bar. The fixture serves its Workbench document at /.
+        evaluate(page, "location.assign('/')")
+        page = wait(lambda: target(ORIGIN), "Workbench after the offline tap")
+        wait(lambda: evaluate(page, "!!window.avibeAndroidVoice"), "bridge on the new document")
         settings(page)
         press(page, "Disable")
         wait(lambda: not relay()["provider"] and not relay()["active"], "whole-device revoke")
