@@ -8,11 +8,11 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { devicesApi } from './api';
+import { said } from './testText';
 import type { AddressState, ConnectionState, Device } from './types';
 
 const counters = vi.hoisted(() => ({
   viewRenders: 0,
-  renameDevicesCalls: 0,
   settingChangeRefs: new Set<unknown>(),
   tunnelRefs: new Set<unknown>(),
 }));
@@ -26,17 +26,6 @@ vi.mock('./ConnectionPageView', async (importOriginal) => {
       counters.settingChangeRefs.add(props.onSettingChange);
       counters.tunnelRefs.add(props.tunnel);
       return actual.ConnectionPageView(props);
-    },
-  };
-});
-
-vi.mock('./rules', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./rules')>();
-  return {
-    ...actual,
-    renameDevices: (devices: Device[]) => {
-      counters.renameDevicesCalls += 1;
-      return actual.renameDevices(devices);
     },
   };
 });
@@ -82,7 +71,6 @@ describe('ConnectionPage scale & render isolation', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'], now: Date.UTC(2026, 11, 11, 12, 0, 0) });
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     counters.viewRenders = 0;
-    counters.renameDevicesCalls = 0;
     counters.settingChangeRefs.clear();
     counters.tunnelRefs.clear();
 
@@ -104,7 +92,7 @@ describe('ConnectionPage scale & render isolation', () => {
     vi.restoreAllMocks();
   });
 
-  it('skips ConnectionPageView renders and renameDevices recomputations across 20 useNow ticks and 10 unchanged 30s polls', async () => {
+  it('skips ConnectionPageView renders across 20 useNow ticks and 10 unchanged 30s polls', async () => {
     const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
     render(
       <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}>
@@ -124,11 +112,10 @@ describe('ConnectionPage scale & render isolation', () => {
     expect(screen.getByText(host)).toBeTruthy();
 
     counters.viewRenders = 0;
-    counters.renameDevicesCalls = 0;
     counters.settingChangeRefs.clear();
     counters.tunnelRefs.clear();
 
-    // Advance 10 × 30s = 5 minutes (20 useNow clock ticks + 10 five-endpoint polls = 50 state writes before optimization).
+    // Advance 10 × 30s = 5 minutes (20 useNow clock ticks + 10 five-endpoint polls).
     for (let i = 0; i < 10; i += 1) {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
@@ -136,31 +123,19 @@ describe('ConnectionPage scale & render isolation', () => {
     }
 
     expect(counters.viewRenders).toBe(0);
-    expect(counters.renameDevicesCalls).toBe(0);
 
-    // Opening and closing diagnostics must not recompute renameDevices or destabilize tunnel / onSettingChange.
+    // Opening diagnostics must not destabilize tunnel / onSettingChange.
     fireEvent.click(screen.getByRole('button', { name: '连接诊断与网络路径' }));
-    expect(counters.renameDevicesCalls).toBe(0);
     expect(counters.settingChangeRefs.size).toBe(1);
     expect(counters.tunnelRefs.size).toBe(1);
   });
 
-  it('updates open Rename cleanup device dates across local midnight even when server payloads are unchanged', async () => {
-    const startLocal = new Date(2026, 11, 11, 23, 58, 0).getTime();
-    vi.setSystemTime(startLocal);
-    const activeAt = new Date(startLocal - 120_000).toISOString(); // today 23:56
-    const addressWithRetired = (): AddressState => ({
+  it('switches a retired row to past-due copy once the clock crosses releaseAt even when server payloads are unchanged', async () => {
+    const releaseAt = new Date(Date.UTC(2026, 11, 11, 12, 1, 0)).toISOString();
+    vi.spyOn(devicesApi, 'address').mockImplementation(() => Promise.resolve({
       ...makeAddress(),
-      retired: [
-        {
-          hostname: 'old-app.avibe.bot',
-          devices: [
-            { id: 'dev_old', name: 'Old Phone', kind: 'iphone', lastActiveAt: activeAt, cleanup: 'unconfirmed' },
-          ],
-        },
-      ],
-    });
-    vi.spyOn(devicesApi, 'address').mockImplementation(() => Promise.resolve(addressWithRetired()));
+      retired: [{ hostname: 'old-app.avibe.bot', releaseAt }],
+    }));
 
     const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
     render(
@@ -178,14 +153,11 @@ describe('ConnectionPage scale & render isolation', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    // Open the retired-name cleanup dialog (no preference.reverted or returnedToAutomatic present).
-    fireEvent.click(screen.getByRole('button', { name: i18n.t('devices.rename.showCleanup') }));
-    expect(screen.getByText(/今天 23:56/)).toBeTruthy();
+    expect(screen.getByText(said(/给你留到/))).toBeTruthy();
 
-    // Advance past local midnight (23:58 → 00:01): cleanup device date rolls over to Yesterday.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      await vi.advanceTimersByTimeAsync(90_000);
     });
-    expect(screen.getByText(/昨天 23:56/)).toBeTruthy();
+    expect(screen.getByText(said(/30 天已经过了，随时可能通到别人那里/))).toBeTruthy();
   });
 });

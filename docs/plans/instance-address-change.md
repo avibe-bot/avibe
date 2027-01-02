@@ -174,7 +174,7 @@ named below.
 | 409 | `operation_in_progress` | A change is already running. |
 | 409 | `rename_ineligible` | Organization instance, not paired, avibe.bot has not yet answered for this address (`reason: "address_state_unknown"`), or refused by avibe.bot. |
 | 409 | `taken` | The name is not available. No reason is given, by design. |
-| 409 | `name_holding_limit_reached` + `limit`, `held_count`, `earliest_release_at` (UTC string or null) | Approved sentence ("This account already has {{count}} names, which is the limit, including ones recently changed. The earliest opens on {{date}}.") with the real limit and date, passed through from avibe.bot unchanged. The page does not hold the number. |
+| 409 | `name_holding_limit_reached` + `limit`, `held_count`, `earliest_release_at` (UTC string or null) | Approved sentence ("This account has reached its limit of {{count}} names, including names you gave up in the last 30 days. The next one becomes free on {{date}}." / 「这个账号已经有 {{count}} 个名字，到上限了，刚换下来的也算在内。最早的一个在 {{date}} 空出来。」) with the real limit and date, passed through from avibe.bot unchanged. The page does not hold the number. |
 | 409 | `address_changed` | The address changed meanwhile; reload. |
 | 409 | `pairing_invalid` | avibe.bot no longer accepts this binding: bind remote access again. |
 | 409 | `remote_access_configuration_mismatch` | This computer's tunnel configuration does not match avibe.bot's record of it, so avibe.bot will not change it. Nothing changed: the address, the sessions and the device stay as they were. Bind remote access again, then try again. |

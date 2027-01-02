@@ -398,7 +398,7 @@ describe('ConnectionPage · the domain', () => {
 
   it('goes back to the form with the one sentence when the name cannot be taken', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({ confirmationId: 'conf-1', hostname: 'maxwell-app.avibe.bot', isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [] });
+    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({ confirmationId: 'conf-1', hostname: 'maxwell-app.avibe.bot', isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false });
     const change = vi.spyOn(devicesApi, 'changeAddress').mockRejectedValue(new DevicesApiError(409, 'taken', { ok: false, error: 'taken' }));
     mount('/settings/remote-access/connection/address');
 
@@ -411,7 +411,7 @@ describe('ConnectionPage · the domain', () => {
     fireEvent.change(input, { target: { value: 'Maxwell' } });
     fireEvent.click(screen.getByRole('button', { name: '继续' }));
     expect(await screen.findByText('改成 maxwell-app.avibe.bot？')).toBeTruthy();
-    expect(devicesApi.previewRename).toHaveBeenCalledWith('maxwell', undefined);
+    expect(devicesApi.previewRename).toHaveBeenCalledWith('maxwell');
     expect(screen.getByText(said(`${host} 立即停用`))).toBeTruthy();
 
     const confirm = screen.getByRole('button', { name: /更改域名/ });
@@ -430,12 +430,12 @@ describe('ConnectionPage · the domain', () => {
   it('allows taking back a held short retired name (ab, a-b) while still rejecting other short names', async () => {
     vi.spyOn(devicesApi, 'address').mockResolvedValue(address({
       retired: [
-        { hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] },
-        { hostname: 'a-b-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] },
+        { hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z' },
+        { hostname: 'a-b-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z' },
       ],
     }));
     const preview = vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
-      confirmationId: 'conf-ab', hostname: 'ab-app.avibe.bot', isReturn: true, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [],
+      confirmationId: 'conf-ab', hostname: 'ab-app.avibe.bot', isReturn: true, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false,
     });
     mount('/settings/remote-access/connection/address');
 
@@ -457,13 +457,13 @@ describe('ConnectionPage · the domain', () => {
     const takeBack = screen.getByRole('button', { name: '拿回这个名字' });
     expect(takeBack.hasAttribute('disabled')).toBe(false);
     fireEvent.click(takeBack);
-    await waitFor(() => expect(preview).toHaveBeenCalledWith('ab', undefined));
+    await waitFor(() => expect(preview).toHaveBeenCalledWith('ab'));
   });
 
   it('keeps following a change whose answer was lost after its dialog is closed, and shows where it ended', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const newHost = 'maxwell-app.avibe.bot';
-    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({ confirmationId: 'conf-1', hostname: newHost, isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [] });
+    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({ confirmationId: 'conf-1', hostname: newHost, isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false });
     vi.spyOn(devicesApi, 'changeAddress').mockRejectedValue(new LostAnswer());
     const read = vi.spyOn(devicesApi, 'address').mockResolvedValue(address());
     mount('/settings/remote-access/connection/address');
@@ -482,52 +482,41 @@ describe('ConnectionPage · the domain', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByText(`正在把域名改为 ${newHost}…`)).toBeTruthy();
     // It had gone through after all.
-    const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
+    const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z' };
     read.mockResolvedValue(address({ hostname: newHost, retired: [retired] }));
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(await screen.findByText(`域名已改为 ${newHost}`)).toBeTruthy();
     expect(screen.getAllByText(newHost).length).toBeGreaterThan(0);
-    // The name given up is kept for this account, until the day the instance reports.
-    expect(screen.getByRole('dialog').textContent).toContain(`${host} 给你留到 2月1日，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
+    // The done dialog shows only the short kept-until line for the old name.
+    expect(screen.getByRole('dialog').textContent).toContain(`${host} 给你留到 2月1日。`);
   });
 
-  it('says first, under the title, that the old name is kept, with its day or without one', () => {
+  it('shows only the short kept line after renaming (dated, undated, or hidden once past due)', async () => {
     const newHost = 'maxwell-app.avibe.bot';
-    const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
+    const retired = { hostname: host, releaseAt: '2028-02-01T12:00:00.000Z' };
     const { unmount } = view({ host: newHost, address: address({ hostname: newHost, retired: [retired] }), rename: { step: 'done', hostname: newHost, previous: host, retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
     const dated = screen.getByRole('dialog').textContent ?? '';
-    const kept = dated.indexOf(`${host} 给你留到 2月1日，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
-    expect(kept).toBeGreaterThan(dated.indexOf(`域名已改为 ${newHost}`));
-    expect(kept).toBeLessThan(dated.indexOf('设备再打开旧地址时会自己清理'));
+    expect(dated).toContain(`域名已改为 ${newHost}`);
+    expect(dated).toContain(`${host} 给你留到 2月1日。`);
+    expect(dated).not.toContain('设备再打开旧地址时会自己清理');
+    expect(dated).not.toContain('你的设备');
     unmount();
 
-    // The instance reports no day (the list could not be read): kept, without a day, in the same place.
-    view({ host: newHost, address: address({ hostname: newHost }), rename: { step: 'done', hostname: newHost, previous: host, retired: null } });
+    // Without a day: short undated line.
+    const undated = view({ host: newHost, address: address({ hostname: newHost }), rename: { step: 'done', hostname: newHost, previous: host, retired: null } });
     const plain = screen.getByRole('dialog').textContent ?? '';
-    const keptPlain = plain.indexOf(`${host} 先给你留一段时间，这期间只有你能拿回来。之后，它可能会通到别人那里。`);
-    expect(keptPlain).toBeGreaterThan(-1);
-    expect(keptPlain).toBeLessThan(plain.indexOf('设备再打开旧地址时会自己清理'));
-  });
+    expect(plain).toContain(`${host} 给你留着。`);
+    undated.unmount();
 
-  it('shows a device clearing its old-address data while the clean-up dialog is open', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const old = 'studio-app.avibe.bot';
-    const kept = (cleanup: 'cleared' | 'unconfirmed') => ({
-      hostname: old, releaseAt: '2026-12-21T00:00:00.000Z', devices: [{ id: 'd1', name: 'Chrome', kind: 'browser' as const, cleanup }],
-    });
-    const read = vi.spyOn(devicesApi, 'address').mockResolvedValue(address({ retired: [kept('unconfirmed')] }));
-    mount();
+    // English dated & undated.
+    await i18n.changeLanguage('en');
+    const enDated = view({ host: newHost, address: address({ hostname: newHost, retired: [retired] }), rename: { step: 'done', hostname: newHost, previous: host, retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
+    expect(screen.getByRole('dialog').textContent).toContain(`${host} is kept for you until February 1.`);
+    enDated.unmount();
 
-    fireEvent.click(await screen.findByRole('button', { name: '清理情况' }));
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('未确认')).toBeTruthy();
-    // The device reports in; the page's regular read brings it, and the open dialog shows it.
-    read.mockResolvedValue(address({ retired: [kept('cleared')] }));
-    for (let second = 0; second < 31; second += 1) {
-      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    }
-    expect(await within(dialog).findByText('已清理')).toBeTruthy();
-    expect(within(dialog).queryByText('未确认')).toBeNull();
+    const enUndated = view({ host: newHost, address: address({ hostname: newHost }), rename: { step: 'done', hostname: newHost, previous: host, retired: null } });
+    expect(screen.getByRole('dialog').textContent).toContain(`${host} is kept for you.`);
+    enUndated.unmount();
   });
 
   it('drops the answer to a 「继续」 that was closed or retyped before it arrived', async () => {
@@ -535,7 +524,7 @@ describe('ConnectionPage · the domain', () => {
     const asked = vi.spyOn(devicesApi, 'previewRename').mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
     const previewOf = (name: string): RenamePreview => ({
       confirmationId: `conf-${name}`, hostname: `${name}-app.avibe.bot`, isReturn: false, holdDays: 30,
-      releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [],
+      releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false,
     });
     mount('/settings/remote-access/connection/address');
 
@@ -566,7 +555,7 @@ describe('ConnectionPage · the domain', () => {
   it('does not bring back the dialog of a change that was confirmed and then closed, and still follows it', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const newHost = 'maxwell-app.avibe.bot';
-    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({ confirmationId: 'conf-1', hostname: newHost, isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [] });
+    vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({ confirmationId: 'conf-1', hostname: newHost, isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false });
     let answer!: (value: { state: 'pending' }) => void;
     vi.spyOn(devicesApi, 'changeAddress').mockReturnValue(new Promise((resolve) => { answer = resolve; }) as never);
     const read = vi.spyOn(devicesApi, 'address').mockResolvedValue(address());
@@ -587,7 +576,7 @@ describe('ConnectionPage · the domain', () => {
     expect(await screen.findByText(`正在把域名改为 ${newHost}…`)).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
     // It went through: that is said, because the address is a different one now.
-    read.mockResolvedValue(address({ hostname: newHost, retired: [{ hostname: host, releaseAt: '2026-12-23T00:00:00.000Z', devices: [] }] }));
+    read.mockResolvedValue(address({ hostname: newHost, retired: [{ hostname: host, releaseAt: '2026-12-23T00:00:00.000Z' }] }));
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(await screen.findByText(`域名已改为 ${newHost}`)).toBeTruthy();
   });
@@ -604,6 +593,40 @@ describe('ConnectionPage · the domain', () => {
     expect(screen.getByTestId('where').textContent).toBe('/settings/remote-access/connection');
     expect(screen.getByText('正在把域名改为 maxwell-app.avibe.bot…')).toBeTruthy();
     expect(screen.getByRole('button', { name: '连接诊断与网络路径' })).toBeTruthy();
+  });
+
+  it('closes cleanly on Escape in both rename steps without renaming, restores focus to 更改域名, and ignores Enter while the confirm button counts down', async () => {
+    const preview = vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
+      confirmationId: 'conf-kb', hostname: 'maxwell-app.avibe.bot', isReturn: false, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: true,
+    });
+    const change = vi.spyOn(devicesApi, 'changeAddress').mockResolvedValue({ state: 'pending' });
+    mount();
+
+    const trigger = await screen.findByRole('button', { name: '更改域名' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const input = await screen.findByRole('textbox', { name: '新名称' });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+    expect(change).not.toHaveBeenCalled();
+
+    // Open again, go to confirm step, try Enter during countdown, then Escape.
+    fireEvent.click(trigger);
+    const input2 = await screen.findByRole('textbox', { name: '新名称' });
+    fireEvent.change(input2, { target: { value: 'maxwell' } });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    await screen.findByText('改成 maxwell-app.avibe.bot？');
+    expect(preview).toHaveBeenCalledWith('maxwell');
+    const confirmDialog = screen.getByRole('dialog');
+    const confirmBtn = within(confirmDialog).getByRole('button', { name: /更改域名/ });
+    expect(confirmBtn.hasAttribute('disabled')).toBe(true);
+    fireEvent.keyDown(confirmDialog, { key: 'Enter' });
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.keyDown(confirmDialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+    expect(change).not.toHaveBeenCalled();
   });
 });
 
@@ -1260,14 +1283,60 @@ describe('ConnectionPageView', () => {
     expect(document.body.textContent).toContain('选「仅直连和中继」后连不上，Avibe Desktop 会自己改回「自动」。');
   });
 
-  it('shows names still kept for the account with their real days, and never calls the list clean', () => {
-    const retired = { hostname: 'studio-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z', devices: [{ id: 'd1', name: 'Chrome', kind: 'browser' as const, cleanup: 'cleared' as const }] };
-    view({ address: address({ retired: [retired] }), rename: { step: 'cleanup', retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
-    expect(screen.getByText(said('给你留到 2月1日'))).toBeTruthy();
+  it('renders the short rename sheet (4 bullets with Health, 3 without, no notifications/device list, keyboard order field → 改名后 → 继续 → 取消) and retired rows without Clean-up', async () => {
+    const retired = { hostname: 'studio-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z' };
+    const withHealth = view({
+      address: address({ releaseAtIfChangedNow: '2028-02-01T12:00:00.000Z', healthConnected: true, retired: [retired] }),
+      rename: { step: 'form', name: 'maxwell' },
+      onRenameNameChange: vi.fn(),
+      now: Date.parse('2028-01-02T12:00:00.000Z'),
+    });
+    expect(screen.getByText(said(/^给你留到 2月1日$/))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '清理情况' })).toBeNull();
     const dialog = screen.getByRole('dialog');
-    expect(dialog.textContent).toContain('前提是运行 Avibe 的这台电脑开着');
-    expect(dialog.textContent).toContain('清单全部打勾也不代表没有残留');
-    expect(dialog.textContent).not.toContain('都已清理');
+    const bullets = Array.from(dialog.querySelectorAll('ul li')).map((li) => li.textContent?.trim());
+    expect(bullets).toEqual([
+      '所有设备都会退出，要用新地址重新登录。',
+      '已经发出去的展示页和文件链接会失效。',
+      'iPhone 上的健康要重新连接一次。',
+      `${host} 给你留到 2月1日，这期间只有你能拿回来。之后，它可能会通到别人那里。`,
+    ]);
+    expect(dialog.textContent).not.toContain('通知会自己恢复');
+    expect(dialog.textContent).not.toContain('你的设备');
+    // DOM / keyboard order: input -> list 「改名后」 -> 继续 -> 取消, with nothing focusable inside the 「改名后」 block.
+    const input = within(dialog).getByRole('textbox', { name: '新名称' });
+    const list = dialog.querySelector('ul')!;
+    const cont = within(dialog).getByRole('button', { name: '继续' });
+    const cancel = within(dialog).getByRole('button', { name: '取消' });
+    expect(input.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(list.compareDocumentPosition(cont) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(cont.compareDocumentPosition(cancel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(list.closest('div')?.querySelectorAll('button, a, input, [tabindex]').length).toBe(0);
+    withHealth.unmount();
+
+    // Without Health connected: 3 bullets (EN).
+    await i18n.changeLanguage('en');
+    const noHealth = view({
+      address: address({ releaseAtIfChangedNow: '2028-02-01T12:00:00.000Z', healthConnected: false }),
+      rename: { step: 'form', name: 'maxwell' },
+      now: Date.parse('2028-01-02T12:00:00.000Z'),
+    });
+    const enBullets = Array.from(screen.getByRole('dialog').querySelectorAll('ul li')).map((li) => li.textContent?.trim());
+    expect(enBullets).toEqual([
+      'Every device is signed out and signs in again at the new address.',
+      'Show Page and file links already sent stop working.',
+      `${host} is kept for you until February 1, and only you can take it back. After that, it may lead to someone else.`,
+    ]);
+    noHealth.unmount();
+
+    // With Health connected in EN: proposed Health line appears 3rd.
+    const enHealth = view({
+      address: address({ releaseAtIfChangedNow: '2028-02-01T12:00:00.000Z', healthConnected: true }),
+      rename: { step: 'form', name: 'maxwell' },
+      now: Date.parse('2028-01-02T12:00:00.000Z'),
+    });
+    expect(Array.from(screen.getByRole('dialog').querySelectorAll('ul li'))[2]?.textContent?.trim()).toBe('Reconnect Health on the iPhone once.');
+    enHealth.unmount();
   });
 
   it('splits sign-out copy by readerPrincipal === local, drops cannot-be-undone, and omits rename browser residue notes (EN and ZH)', async () => {
@@ -1276,7 +1345,7 @@ describe('ConnectionPageView', () => {
     vi.spyOn(devicesApi, 'address').mockResolvedValue(addr);
     vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
       confirmationId: 'conf-local', hostname: 'maxwell-app.avibe.bot', isReturn: false, holdDays: 30,
-      releaseAt: futureIso, healthConnected: false, devices: [],
+      releaseAt: futureIso, healthConnected: false,
     });
 
     const localRun = mount('/settings/remote-access/connection/address', false, undefined, 'personal', 'local');
@@ -1329,11 +1398,11 @@ describe('ConnectionPageView', () => {
     expect(screen.getByRole('dialog').textContent).not.toContain('Usually a minute or two.');
   });
 
-  it('shows the past-due sentence when releaseAt <= now, omits past chip dates, and uses limit on limit refusals', async () => {
+  it('shows the past-due sentence on Settings rows when releaseAt <= now, hides the name line in the done dialog when past due, omits past chip dates, and uses limit on limit refusals', async () => {
     const nowMs = Date.parse('2028-02-10T12:00:00.000Z');
-    const past = { hostname: 'old-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z', devices: [] };
-    const future = { hostname: 'later-app.avibe.bot', releaseAt: '2028-03-01T12:00:00.000Z', devices: [] };
-    const undated = { hostname: 'nodate-app.avibe.bot', devices: [] };
+    const past = { hostname: 'old-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z' };
+    const future = { hostname: 'later-app.avibe.bot', releaseAt: '2028-03-01T12:00:00.000Z' };
+    const undated = { hostname: 'nodate-app.avibe.bot' };
 
     const settingsRun = view({ address: address({ retired: [past, future, undated] }), now: nowMs });
     expect(screen.getByText(said(/^30 天已经过了，随时可能通到别人那里。现在还能拿回来。$/))).toBeTruthy();
@@ -1341,15 +1410,18 @@ describe('ConnectionPageView', () => {
     expect(screen.getByText(said(/^给你留着$/))).toBeTruthy();
     settingsRun.unmount();
 
-    // Box (`done` dialog) still includes the hostname when past due.
+    // Box (`done` dialog) hides the old-name line once releaseAt <= now.
     const pastDone = view({
       host: 'maxwell-app.avibe.bot',
       address: address({ hostname: 'maxwell-app.avibe.bot', retired: [past] }),
       rename: { step: 'done', hostname: 'maxwell-app.avibe.bot', previous: past.hostname, retired: past },
       now: nowMs,
     });
-    expect(screen.getByRole('dialog').textContent).toContain('old-app.avibe.bot 的 30 天已经过了，随时可能通到别人那里。现在还能拿回来。');
-    expect(screen.queryByRole('note')).toBeNull();
+    const pastDoneText = screen.getByRole('dialog').textContent ?? '';
+    expect(pastDoneText).toContain('域名已改为 maxwell-app.avibe.bot');
+    expect(pastDoneText).not.toContain('old-app.avibe.bot');
+    expect(pastDoneText).not.toContain('给你留');
+    expect(pastDoneText).not.toContain('30 天');
     pastDone.unmount();
 
     // Limit refusal uses `limit` (10), not `held` (11), and omits earliest date when already past.

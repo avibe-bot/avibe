@@ -6,8 +6,8 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  PasskeyWay,  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
-  DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
+  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
+  DeviceStorageState, DirectState, HealthData, PasskeyWay, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameRefusal, RetiredName,
   SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
 
@@ -578,23 +578,6 @@ export function renameRefusal(body: unknown): RenameRefusal {
   return RENAME_CODES.has(code) ? { code } as RenameRefusal : { code: 'unknown', raw: code };
 }
 
-export function renameDeviceFromWire(raw: unknown, selfId?: string): RenameDevice | null {
-  const row = record(raw);
-  const id = text(row.id);
-  if (!id) return null;
-  const kind = KINDS[String(row.kind)];
-  return {
-    id,
-    name: text(row.display_name) ?? null,
-    kind: row.kind === 'home_screen_app' ? 'homeScreen' : kind?.kind ?? 'other',
-    self: id === selfId || undefined,
-    pushOnly: row.push_only === true || undefined,
-    account: text(record(row.account).email),
-    cleanup: row.state === 'cleared' ? 'cleared' : row.state === 'unconfirmed' ? 'unconfirmed' : undefined,
-    lastActiveAt: instant(row.last_active_at),
-  };
-}
-
 function retiredFromWire(raw: unknown): RetiredName | null {
   const row = record(raw);
   const hostname = text(row.hostname);
@@ -602,7 +585,6 @@ function retiredFromWire(raw: unknown): RetiredName | null {
   return {
     hostname,
     releaseAt: instant(row.release_at),
-    devices: list(row.devices).map((each) => renameDeviceFromWire(each)).filter((each): each is RenameDevice => each !== null),
   };
 }
 

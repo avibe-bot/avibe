@@ -223,7 +223,7 @@ export const openMobileExternal = (url: string): Promise<{ opened: boolean }> =>
   call('app.openExternal', { url });
 
 /** The avibe.bot pages the App shows over this page. Each has one fixed address, set natively. */
-export type MobilePage = 'accountDeletion' | 'privacyPolicy';
+export type MobilePage = 'accountDeletion' | 'privacyPolicy' | 'termsOfUse';
 
 /**
  * Shows one of the App's avibe.bot pages and resolves once it closes. The account deletion page
