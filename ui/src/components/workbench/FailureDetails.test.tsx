@@ -56,7 +56,7 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); resetFailureDetailsCache(); });
 
-function mount(message: WorkbenchMessage | WorkbenchMessage[] = notice, canManage = true) {
+function mount(message: WorkbenchMessage | WorkbenchMessage[] = notice, canManage = true, said?: string) {
   const authorization = {
     remote: true, instanceKind: null, instanceRole: null,
     capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage },
@@ -65,7 +65,7 @@ function mount(message: WorkbenchMessage | WorkbenchMessage[] = notice, canManag
   render(
     <I18nextProvider i18n={i18n}><ToastProvider>
       <InstanceAuthorizationContext.Provider value={authorization}>
-        {messages.map((item) => <FailureDetails key={item.id} message={item} />)}
+        {messages.map((item) => <FailureDetails key={item.id} message={item} said={said ?? item.text ?? ''} />)}
       </InstanceAuthorizationContext.Provider>
     </ToastProvider></I18nextProvider>,
   );
@@ -163,25 +163,40 @@ describe('failed-turn upstream details', () => {
     expect(isRetryableFailureNotice(message)).toBe(false);
   });
 
-  it('copies why the Turn failed first, also when the model had answered', async () => {
+  const copiedFrom = async (open: () => void) => {
     const writeText = vi.fn(async (_text: string) => undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
     document.execCommand = vi.fn(() => true);
     vi.stubGlobal('isSecureContext', true);
-    const answered = { ...record, outcome: 'served', failed_attempts: [], terminal_error: null, blockers: [] } as TurnProvenance;
-    vi.spyOn(modelsApi, 'getTurnProvenance').mockResolvedValue(answered);
-    mount({ ...notice, text: '这一轮没能保存，请重试。', metadata: { ...notice.metadata, local_error_detail: 'database is locked' } } as WorkbenchMessage);
+    open();
     fireEvent.click(await screen.findByRole('button', { name: '查看详情' }));
     fireEvent.click(await screen.findByRole('button', { name: '复制记录' }));
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
-    const text = String(writeText.mock.calls[0]?.[0]);
-    expect(Object.entries(JSON.parse(text))).toEqual([
+    vi.unstubAllGlobals();
+    return Object.entries(JSON.parse(String(writeText.mock.calls[0]?.[0])));
+  };
+  const broken = {
+    ...notice, text: '❌ 这一轮没能保存，请重试。', metadata: { ...notice.metadata, local_error_detail: 'database is locked' },
+  } as WorkbenchMessage;
+
+  it('copies why the Turn failed first, in the words of the page, also when the model had answered', async () => {
+    const answered = { ...record, outcome: 'served', failed_attempts: [], terminal_error: null, blockers: [] } as TurnProvenance;
+    vi.spyOn(modelsApi, 'getTurnProvenance').mockResolvedValue(answered);
+    expect(await copiedFrom(() => mount(broken, true, '这一轮没能保存，请重试。'))).toEqual([
       ['error', '这一轮没能保存，请重试。'],
       ['error_detail', 'database is locked'],
       ['turn_id', 'turn-1'],
       ['model_calls', JSON.parse(JSON.stringify(answered))],
     ]);
-    vi.unstubAllGlobals();
+  });
+
+  it('copies what is known when the record itself cannot be read', async () => {
+    vi.spyOn(modelsApi, 'getTurnProvenance').mockRejectedValue(new ApiCallError('provenance_unavailable', 'not found'));
+    expect(await copiedFrom(() => mount(broken, true, '这一轮没能保存，请重试。'))).toEqual([
+      ['error', '这一轮没能保存，请重试。'],
+      ['error_detail', 'database is locked'],
+      ['turn_id', 'turn-1'],
+    ]);
   });
 
   it('shares one Sources read across the notices of a transcript', async () => {

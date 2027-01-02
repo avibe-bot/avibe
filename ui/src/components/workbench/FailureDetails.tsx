@@ -51,7 +51,7 @@ type Detail = { record: TurnProvenance; names: Record<string, string> };
 
 // Drawn as the notice bubble's second line. The record is read up front, and
 // a turn with neither a readable record nor a local diagnostic offers no toggle.
-export function FailureDetails({ message }: { message: WorkbenchMessage }) {
+export function FailureDetails({ message, said }: { message: WorkbenchMessage; /** The notice's sentence as the page draws it. */ said: string }) {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const [detail, setDetail] = React.useState<Detail | null>(null);
@@ -136,12 +136,13 @@ export function FailureDetails({ message }: { message: WorkbenchMessage }) {
 
   // What he hands on says first why the Turn failed, in the words that stand on the page. The record knows only the
   // calls to the model: one that was answered says `served`, also where the Turn died of something else afterwards.
-  const copied = (record: TurnProvenance): string => JSON.stringify({
-    error: (message.text ?? '').trim(),
+  const copied = (record?: TurnProvenance): string => JSON.stringify({
+    error: said.trim(),
     ...(localErrorDetail ? { error_detail: localErrorDetail } : {}),
-    turn_id: record.turn_id,
-    model_calls: record,
+    ...(turnId ? { turn_id: turnId } : {}),
+    ...(record ? { model_calls: record } : {}),
   }, null, 2);
+  const copyButton = (record?: TurnProvenance) => <CopyButton value={copied(record)} label={t('chat.failureDetails.copyRecord') as string} />;
 
   const body = (() => {
     if (!detail) return null;
@@ -197,7 +198,7 @@ export function FailureDetails({ message }: { message: WorkbenchMessage }) {
         {upstreamFacts && <p className="text-gold-ink/70">{t('chat.failureDetails.upstreamNote')}</p>}
         <span className="flex min-w-0 flex-col items-start gap-2 text-gold-ink/70">
           <span className="max-w-full break-all font-mono">{record.turn_id}</span>
-          <CopyButton value={copied(record)} label={t('chat.failureDetails.copyRecord') as string} />
+          {copyButton(record)}
         </span>
       </div>
     );
@@ -222,7 +223,8 @@ export function FailureDetails({ message }: { message: WorkbenchMessage }) {
               <pre className="whitespace-pre-wrap break-words font-mono text-gold-ink">{localErrorDetail}</pre>
             </div>
           )}
-          {body}
+          {/* A fault of the store can take the record with it: what is known here is still his to hand on. */}
+          {body ?? <span className="self-start">{copyButton()}</span>}
         </div>
       )}
     </>
