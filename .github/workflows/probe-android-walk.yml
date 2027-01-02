@@ -14,8 +14,8 @@ env:
   ANDROID_BUILD_TOOLS: '35.0.0'
   NEW_VERSION: '0.1.3'
   NEW_CODE: '4'
-  # Commit the new App and the served Workbench are built from. Head of the version PR #7702.
-  NEW_SHA: 'd8a97acf1151be857491ef5d9f08d39ce29b00d3'
+  # Commit the new App and the served Workbench are built from. Master after #7714, #7722 and #7724.
+  NEW_SHA: '3488421b81cae75df508fb81bddd16be32132d6a'
   # Empty: rehearsal, both Apps built from source with one throwaway key. Else the signed file of that run over the public ones.
   RELEASE_RUN_ID: ''
   SIGNED_NEW_SHA256: ''
