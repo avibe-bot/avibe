@@ -183,15 +183,21 @@ def main():
         assert "Plaintext" not in tray()
         assert "tag=push:" not in tray()
         assert not any(PACKAGE in line and "id=1 " in line for line in tray().splitlines())
+        # The foreground delivery is already receipted. A replay must stay silent even after Home.
         inject(data["message"])
+        time.sleep(0.3)
+        assert "tag=push:" not in tray()
+        fresh_message = relay()["message"]
+        assert fresh_message["ct"] != data["message"]["ct"]
+        inject(fresh_message)
         wait(lambda: "Hello from the fixture" in tray(), "decrypted message")
-        inject(data["message"])
+        inject(fresh_message)
         assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1
         inject(data["quiet"])
         wait(lambda: "Updated words" in tray(), "quiet replacement")
         time.sleep(0.3)
         assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1
-        print("No plaintext or local duplicate; encrypted data, duplicate and quiet replacement: one notification")
+        print("No plaintext, local duplicate or foreground replay; fresh ciphertext, duplicate and quiet replacement: one notification")
         # Keep the already-open instance reachable while account discovery is offline.
         adb("reverse", "--remove", "tcp:48652")
         try:
