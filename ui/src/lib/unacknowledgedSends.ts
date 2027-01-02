@@ -55,6 +55,9 @@ export type UnacknowledgedSend = {
   quote?: MessageQuote;
   passages?: QuotedPassage[];
   sentAt: number;
+  /** True when explicitly persisted during a reader-switched send refusal so
+   *  ordinary reader publication does not delete the originating reader's record. */
+  preservedRefusal?: boolean;
 };
 
 type SendStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
@@ -127,6 +130,7 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       ...(value.quote && typeof value.quote.message_id === 'string' ? { quote: value.quote } : {}),
       ...(Array.isArray(value.passages) ? { passages: value.passages } : {}),
       sentAt: value.sentAt,
+      ...(value.preservedRefusal === true ? { preservedRefusal: true } : {}),
     };
   } catch {
     return null;
@@ -206,6 +210,7 @@ export function rememberSendForScope(
       ...(send.quote ? { quote: send.quote } : {}),
       ...(send.passages?.length ? { passages: send.passages } : {}),
       sentAt: Date.now(),
+      preservedRefusal: true,
     };
     storage.setItem(keyOf(send.sessionId, send.clientId, scope), JSON.stringify(record));
     return true;
@@ -394,7 +399,11 @@ const keepOnly = (rawOwner: string | null) => {
   if (parsed) {
     forgetWhere(
       UNACKNOWLEDGED_SEND_MARKED_PREFIX,
-      (record) => record.homeMark !== parsed.homeMark || record.principal === parsed.principal,
+      (record) => (
+        record.preservedRefusal === true
+        || record.homeMark !== parsed.homeMark
+        || record.principal === parsed.principal
+      ),
     );
     return;
   }

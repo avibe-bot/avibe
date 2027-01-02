@@ -2584,19 +2584,23 @@ describe('home + person identity contract', () => {
     });
   });
 
-  it('persists refused bare-v2 send explicitly under originating reader scope via rememberSendForScope', async () => {
+  it('persists refused bare-v2 send explicitly under originating reader scope via rememberSendForScope across Bob reader publication', async () => {
     const docA = await freshDocument(HOME_A);
     const { rememberSendForScope, unacknowledgedSends } = await import('./unacknowledgedSends');
-    // Bob is now confirmed on Home A, while Alice's bare-v2 message was refused.
+    // Live session confirms Bob while storage owner is still transitioning from Alice:
+    // ChatPage persists Alice's refused message BEFORE setLocalSnapshotPrincipal(Bob) runs.
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
     docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
-    docA.localSnapshots.setLocalSnapshotPrincipal(
-      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
-    );
     const stored = rememberSendForScope(
       { sessionId: 'ses_refused', clientId: 'cid-alice-1', text: 'alice refused text', attachments: [] },
       { homeMark: HOME_A, principal: 'remote:alice' },
     );
     expect(stored).toBe(true);
+
+    // Authorization provider now publishes Bob's composite owner: MUST NOT delete Alice's preserved refusal!
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
     // Bob does NOT see Alice's preserved record.
     expect(await unacknowledgedSends('ses_refused')).toEqual([]);
     // When Alice returns on Home A, her preserved record is recovered.
