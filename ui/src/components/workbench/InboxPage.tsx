@@ -21,6 +21,7 @@ import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
 import { selectNothingWhileHeld } from '../../lib/fingerHold';
+import { ArchiveUnavailableNotice } from './ArchiveUnavailableNotice';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxFirstLetter, InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
@@ -510,6 +511,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     loading,
     loadingMore,
     feedStatus,
+    archiveUnavailable,
     refresh,
     loadMore,
     markRead,
@@ -793,6 +795,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
               }
             }}
           >
+            <ArchiveUnavailableNotice summary={archiveUnavailable} className="mb-2" />
             <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead leading-5 text-muted">
               {t('todo.unreadWaiting')}
             </p>
@@ -816,11 +819,15 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             </Button>
           </div>
         ) : showEmpty ? (
-          <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
-            {activeFilter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
-          </p>
+          <div className="flex flex-col gap-3">
+            <ArchiveUnavailableNotice summary={archiveUnavailable} />
+            <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
+              {activeFilter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
+            </p>
+          </div>
         ) : (
           <div className="flex flex-col gap-3">
+            <ArchiveUnavailableNotice summary={archiveUnavailable} />
             {visibleItems.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12.5px] text-muted">
                 {t('workbench.inbox.moreUnreadBeyond')}

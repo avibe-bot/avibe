@@ -232,18 +232,20 @@ export function TodosProvider({ children }: { children: ReactNode }) {
   }, [store]);
 
   const unkeepWithUndo = useCallback((keep: KeepItem) => {
+    const sessionId = keep.session_id;
+    if (!sessionId) return;
     const words = keep.words ? { text: keep.words.text, nth: keep.words.nth } : null;
     const optimistic = {
       id: keep.id,
-      partner: keep.partner,
-      topic: keep.topic,
-      title: keep.title,
-      agent_backend: keep.agent_backend,
-      line: keep.line,
+      partner: keep.partner ?? null,
+      topic: keep.topic ?? null,
+      title: keep.title ?? null,
+      agent_backend: keep.agent_backend ?? null,
+      line: keep.line ?? '',
       at: keep.at,
     };
     store.setKeep({
-      sessionId: keep.session_id,
+      sessionId,
       messageId: keep.message_id,
       words,
       kept: false,
@@ -257,7 +259,7 @@ export function TodosProvider({ children }: { children: ReactNode }) {
         onClick: () => {
           // Put the row back at its original saved timestamp and position right away.
           store.setKeep({
-            sessionId: keep.session_id,
+            sessionId,
             messageId: keep.message_id,
             words,
             kept: true,

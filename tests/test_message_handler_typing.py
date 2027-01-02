@@ -446,7 +446,10 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         controller.session_turns = types.SimpleNamespace(deliver=AsyncMock())
         handler = MessageHandler(controller)
         handler.set_session_handler(_StubSessionHandler())
-        handler._is_duplicate_human_delivery = Mock(return_value=True)
+        import threading
+
+        threads = []
+        handler._is_duplicate_human_delivery = Mock(side_effect=lambda _: threads.append(threading.get_ident()) or True)
         handler._materialize_file_attachments = AsyncMock()
         context = MessageContext(
             user_id="U1",
@@ -464,6 +467,8 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
 
         await handler.handle_user_message(context, "review this")
 
+        self.assertTrue(threads)
+        self.assertNotIn(threading.get_ident(), threads)
         handler._materialize_file_attachments.assert_not_awaited()
         controller.session_turns.deliver.assert_not_awaited()
         self.assertEqual(controller.agent_service.requests, [])

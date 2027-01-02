@@ -102,6 +102,7 @@ const designFrames = frames([
     fixtures: {
       ...fixtures,
       deviceChannelRestartHint: {
+        key: 'device.storageWaiting',
         en: 'Restart Avibe once to use phone features.',
         zh: '重启一次 Avibe，手机功能就能用了。',
       },
@@ -140,6 +141,7 @@ const designFrames = frames([
           ...(fixtures.api?.['/api/version'] as Record<string, unknown> | undefined),
           device_channel: 0,
           hint: {
+            key: 'device.storageWaiting',
             en: 'Restart Avibe once to use phone features.',
             zh: '重启一次 Avibe，手机功能就能用了。',
           },

@@ -14,6 +14,8 @@ from urllib.parse import unquote
 from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
+from storage import archive_reads
+from storage.archive_writes import rehydrate
 from storage import media_service
 from storage.agent_session_rows import bot_handle_for_session, may_be_bot_session
 from storage.agent_transcript import RESPONSE_TYPES
@@ -133,6 +135,7 @@ def _retained_messages(conn, session_id: str, ids: tuple[str, ...]):
     ))
 
 
+@archive_reads.session
 def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> list[dict]:
     """Project exactly the caller's retained message window (one response live)."""
     ids = tuple(response_ids)
@@ -192,6 +195,7 @@ OWN_WORDS = "own_words"
 _DONE = re.compile(r"(?:Sent as|Changed) \S+/[0-9]+\b|\S+ is on \S+/[0-9]+\b|\S+/[0-9]+ says that already")
 
 
+@archive_reads.session
 def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[str]:
     """The steps that did nothing but say something in a room of this Session, and did.
 
@@ -257,6 +261,7 @@ def record_display_facts(conn, *, session_id: str, response_id: str, call_id: st
     is read/updated, not the immutable canonical response. Unsupported rows retain
     the compatibility trace path.
     """
+    rehydrate(conn, session_id)
     raw = conn.execute(select(messages.c.metadata_json).where(
         messages.c.id == response_id, messages.c.session_id == session_id, messages.c.context_seq.is_not(None),
     )).scalar()

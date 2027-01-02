@@ -1,6 +1,7 @@
 """Factory for creating IM platform clients"""
 
 import logging
+import time
 
 from .base import BaseIMClient
 from .multi import MultiIMClient
@@ -44,7 +45,10 @@ class IMFactory:
                 continue
             descriptor = get_platform_descriptor(platform)
             logger.info("Creating %s client", platform)
+            started = time.monotonic()
             clients[platform] = descriptor.create_client(config)
+            logger.info("IM client created platform=%s duration_ms=%d", platform,
+                        round((time.monotonic() - started) * 1000))
         return clients
 
     @staticmethod

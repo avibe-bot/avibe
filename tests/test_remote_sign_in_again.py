@@ -123,6 +123,8 @@ def test_the_same_avibe_comes_back_and_only_the_sign_ins_are_new(damaged, monkey
     cloud = _cloud()
     assert (cloud.instance_id, cloud.public_url, cloud.enabled) == ("inst_A", "https://fixture.avibe.bot", enabled)
     assert _state() == "ok" and cloud.has_sealed_credentials() is sealing and cloud.optimization_profile == "low_latency"
+    prior, successor, publication = cloud._health_handover.split(':')
+    assert prior == '' and successor == pairing_epoch(V2Config.load()) and publication
     assert system.require_remote_access(V2Config.load()).instance_secret == "fixture-secret-inst_A"
     assert local._installation_id() == damaged.installation and not remote_access._pending_pairing_path().exists()
     assert [call["pairing_key"] for call in damaged.answer.sent] == ["vrp_again"]

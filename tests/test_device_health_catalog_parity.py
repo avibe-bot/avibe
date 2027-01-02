@@ -665,6 +665,7 @@ def test_device_list_reports_live_storage_state_without_opening_unstaged_health(
                     assert response['device_storage'] == {
                         'state': 'waiting',
                         'next': 'Restart Avibe once to use phone features.',
+                        'key': 'device.storageWaiting',
                     }
                     assert response['device_clear_action'] is None
                     assert response['health_history'] is None and response['unlinked_health'] == []

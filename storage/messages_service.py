@@ -25,6 +25,9 @@ from sqlalchemy.exc import DatabaseError
 
 from config.json_time import utc_now_iso_z
 from core.read_attribution import outside_read_family
+from storage import archive_reads
+from storage.archive_writes import rehydrate
+from storage.session_archive import ArchiveUnavailable
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
     INBOX_SESSION_VISIBILITIES,
@@ -984,6 +987,9 @@ def search_messages(
             # High-frequency FTS queries, short (< 3 char) queries, or unindexed
             # databases stream newest-first per eligible session before falling back.
             index_attempt = False
+            if 'archive_projection' in conn.info:
+                having = message_search_words.messages_with(conn, like_pattern) if '\x00' not in like_pattern else None
+                return run_sql_query(having) if having is not None else exhaustive_search('')
             kway_rows = _search_messages_kway(
                 conn,
                 eligible=eligible,
@@ -1010,8 +1016,16 @@ def search_messages(
     # non-searchable types (e.g. assistant/notify) bypass FTS5 for exactness.
     allow_fts_index = set(type_list).issubset(types_with("searchable"))
 
+    failed = set()
     try:
-        rows = load_rows(allow_fts_index)
+        with archive_reads.eligible(conn, select(eligible.c.id), pattern=None if _mask else like_pattern,
+                                    kinds={'messages', 'agent_events'}, failed=failed) as projected:
+            if projected:
+                with context_visibility.scope(conn) as projected_mask:
+                    _mask = projected_mask
+                    rows = load_rows(False)
+            else:
+                rows = load_rows(allow_fts_index)
     except DatabaseError as exc:
         if not index_attempt:
             raise
@@ -1081,8 +1095,29 @@ def search_messages(
         total += 1
 
     sessions = list(grouped.values())
-    message_quotes.saved(conn, ((sid, hit) for sid, b in grouped.items() for hit in b['matches']), authorization_context)
-    return {"sessions": sessions, "total": total, "session_count": len(sessions)}
+    # Quote expansion can need a different frame (or an older revision).
+    # A failure there must not invalidate the other sessions' search hits.
+    pending = set(grouped) - failed
+    while pending:
+        try:
+            message_quotes.saved(conn, ((sid, hit) for sid, b in grouped.items() if sid in pending for hit in b['matches']),
+                                 authorization_context)
+            break
+        except ArchiveUnavailable as exc:
+            affected = pending.intersection(exc.affected_session_ids)
+            if not affected:
+                raise
+            failed.update(affected)
+            pending -= affected
+    if failed:
+        for sid, title, status in conn.execute(select(agent_sessions.c.id, agent_sessions.c.title, agent_sessions.c.status)
+                                              .where(agent_sessions.c.id.in_(failed)).order_by(agent_sessions.c.id)):
+            if sid in grouped:
+                grouped[sid]['archive_unavailable'] = True
+            else:
+                sessions.append(dict(session_id=sid, title=title, archived=status == 'archived', project_id=None,
+                                     project_name=None, matches=[], archive_unavailable=True))
+    return archive_reads.report({'sessions': sessions, 'total': total, 'session_count': len(grouped)}, failed)
 
 
 _FIND_BATCH_SIZE = 256
@@ -1260,6 +1295,7 @@ def _is_searchable_transcript_row(
     return metadata.get("event") not in TOPIC_LIFECYCLE_EVENTS
 
 
+@archive_reads.session
 @context_visibility.masked
 def find_in_session(
     conn: Connection,
@@ -1445,6 +1481,7 @@ def append(
     uses the creation timestamp when no explicit read time was supplied.
     """
 
+    rehydrate(conn, session_id)
     plain = text if text is not None else (content or {}).get("text") or None
     body = stored_content(content, plain)
 
@@ -1520,6 +1557,7 @@ def append(
     return message_quotes.project(conn, [row], authorization_context)[0]
 
 
+@archive_reads.by_id
 @outside_read_family("message_get")
 def get_message(
     conn: Connection,
@@ -1557,15 +1595,24 @@ def native_message_exists(
     native_message_id: str,
 ) -> bool:
     """True when a conversation-scoped native message has been recorded."""
-    return (
-        get_native_message(
-            conn,
-            platform=platform,
-            scope_id=scope_id,
-            native_message_id=native_message_id,
-        )
-        is not None
-    )
+    with archive_reads.snapshot(conn) as db:
+        return _native_row(conn, db, platform, scope_id, native_message_id) is not None
+
+
+def _native_row(conn, db, platform, scope_id, native_message_id):
+    from storage.session_archive import native_key
+
+    platform = str(platform or '').strip()
+    native_message_id = str(native_message_id or '').strip()
+    if not platform or not native_message_id:
+        return None
+    row = conn.execute(select(messages).where(
+        messages.c.platform == platform, messages.c.scope_id == scope_id,
+        messages.c.native_message_id == native_message_id,
+    ).limit(1)).mappings().first()
+    if row is None:
+        row = archive_reads.native_row(db, 'msg_native', native_key(platform, scope_id, native_message_id))
+    return row if row and row['type'] != 'topic_removed' else None
 
 
 def get_native_message(
@@ -1579,28 +1626,14 @@ def get_native_message(
 ) -> Optional[dict[str, Any]]:
     """Load one accepted Message by its conversation-scoped native identity."""
 
-    platform = str(platform or "").strip()
-    native_message_id = str(native_message_id or "").strip()
-    if not platform or not native_message_id:
-        return None
-    scope_predicate = (
-        messages.c.scope_id == scope_id
-        if scope_id is not None
-        else messages.c.scope_id.is_(None)
-    )
-    row = conn.execute(
-        select(messages)
-        .where(messages.c.platform == platform)
-        .where(scope_predicate)
-        .where(messages.c.native_message_id == native_message_id, messages.c.type != 'topic_removed')
-        .limit(1)
-    ).mappings().first()
-    if row is None:
-        return None
-    payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
-    room_numbers.attach(conn, [payload])
-    message_quotes.project(conn, [payload], authorization_context)
-    return assistant_history.present_message_authors(conn, [payload])[0]
+    with archive_reads.snapshot(conn) as db:
+        row = _native_row(conn, db, platform, scope_id, native_message_id)
+        if row is None:
+            return None
+        payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
+        room_numbers.attach(conn, [payload])
+        message_quotes.project(conn, [payload], authorization_context)
+        return assistant_history.present_message_authors(conn, [payload])[0]
 
 
 def reset_read_on_promotion(previous_type: str, message_type: str, session_id: str | None) -> bool:
@@ -1638,6 +1671,7 @@ def promote_suppressed_native_message(
     accepted body, and returns the now-valid receipt.
     """
 
+    rehydrate(conn, session_id)
     platform = str(platform or "").strip()
     native_message_id = str(native_message_id or "").strip()
     if not platform or not native_message_id:
@@ -1696,6 +1730,7 @@ def promote_suppressed_native_message(
     )
 
 
+@archive_reads.session
 def get_quick_reply_chosen(conn: Connection, session_id: str, message_id: str) -> Optional[str]:
     """The label already chosen for *message_id*'s quick-reply group, or None.
 
@@ -1728,6 +1763,7 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     is immune to how the user reply is queued / merged / removed. Scoped to
     *session_id* so a request for one session can't mutate another's message.
     """
+    rehydrate(conn, session_id)
     row = conn.execute(
         select(messages.c.content_json).where(
             messages.c.id == message_id, messages.c.session_id == session_id
@@ -1929,6 +1965,7 @@ def _history_membership(mask, *, context=False):
     return (_in_chat(messages), *context_visibility.visible(mask, messages, context=context))
 
 
+@archive_reads.session
 @context_visibility.masked
 def message_versions(conn: Connection, session_id: str, message_id: str, *, authorization_context, _mask=None) -> dict | None:
     """Read only the history behind a visible rewrite, never the partner's edit authority."""
@@ -1975,6 +2012,7 @@ def message_versions(conn: Connection, session_id: str, message_id: str, *, auth
     return dict(message_id=message_id, versions=versions, total=total)
 
 
+@archive_reads.session
 @context_visibility.masked
 @outside_read_family("message_list")
 def list_session_messages(
@@ -2182,6 +2220,7 @@ def list_session_messages(
     return {"messages": rows, "next_after_id": next_after, "next_before_id": None}
 
 
+@archive_reads.session
 def first_user_text(conn: Connection, session_id: str) -> str:
     """Return the first visible user text for a session, if any."""
 
@@ -2685,6 +2724,7 @@ def unread_summary(
     return by_scope, by_session
 
 
+@archive_reads.session
 @context_visibility.masked
 def session_unread_summary(
     conn: Connection,
@@ -3358,6 +3398,43 @@ def list_inbox_sessions(
     )
 
     query = with_last_message(query, page.session_id, page.last_activity_at, platform=platform)
+    # Reuse Stage 1 itself: scope, visibility, category, hidden and explicit
+    # targets must all be enforced before opening a generation or naming it.
+    owners = candidates_stmt.with_only_columns(agent_sessions.c.id)
+    failed = set()
+    with archive_reads.inbox_page(conn, owners, ranked_stmt, effective_limit + 1, only_session, failed):
+        result = _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence)
+        if failed:
+            _inbox_unavailable(conn, result, failed, effective_limit, (cursor_at, cursor_session) if has_cursor else None,
+                               unread_by_session, unread_only, include_sentence)
+        return result
+
+
+def _inbox_unavailable(conn, result, failed, limit, before, unread, unread_only, include_sentence):
+    """A missing preview never removes the authorized room from pagination."""
+    s = agent_sessions.c
+    missing = select(s.id, s.title, s.scope_id, s.agent_backend, s.last_active_at, s.marked_unread_at,
+                     category_expression(s.id), scopes.c.native_id, scopes.c.display_name).select_from(
+                         agent_sessions.outerjoin(scopes, scopes.c.id == s.scope_id)).where(s.id.in_(failed))
+    cards = [card for card in result['sessions'] if card['session_id'] not in failed]
+    for sid, title, scope, backend, stamp, marked, category, project, name in conn.execute(missing):
+        count = unread.get(sid, 0) if unread is not None else int(bool(marked))
+        if (before and (stamp, sid) >= before) or (unread_only and not count):
+            continue
+        cards.append(dict(session_id=sid, title=title, scope_id=scope, project_id=project, project_name=name,
+                          agent_backend=backend, category=category, last_activity_at=stamp, last_message_author=None,
+                          partner=None, preview_message_id=None, preview_text=None, preview_at=None,
+                          unread_count=count, unread=bool(count), archive_unavailable=True,
+                          **({'sentence': None} if include_sentence else {})))
+    cards.sort(key=lambda card: (card['last_activity_at'], card['session_id']), reverse=True)
+    result['sessions'] = cards[:limit]
+    if len(cards) > limit or (result['next_cursor'] and cards):
+        tail = result['sessions'][-1]
+        result['next_cursor'] = f"{tail['last_activity_at']}|{tail['session_id']}"
+    archive_reads.report(result, {r['session_id'] for r in result['sessions'] if r.get('archive_unavailable')})
+
+
+def _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence):
     rows = conn.execute(query).mappings().all()
     has_more = len(rows) > effective_limit
     sessions: list[dict[str, Any]] = []
@@ -3495,6 +3572,7 @@ def _mark_session_read_filters(
     return tuple(filters)
 
 
+@archive_reads.session
 def has_unread_for_mark_read(
     conn: Connection,
     session_id: str,
@@ -3536,6 +3614,7 @@ def mark_session_read(
     to a different Session or transcript position).
     """
 
+    rehydrate(conn, session_id)
     now = _utc_now_iso()
     filters = _mark_session_read_filters(
         conn,
@@ -3566,6 +3645,7 @@ def mark_session_read(
     return total
 
 
+@archive_reads.by_scope
 def list_messages_for_inbox_scope(
     conn: Connection,
     scope_id: str,

@@ -97,14 +97,24 @@ describe('devicesFromWire · what the instance says about its own network', () =
     expect(waitingEn.deviceStorage).toEqual({
       state: 'waiting',
       next: 'Restart Avibe once to use phone features.',
+      key: 'device.storageWaiting',
     });
     expect(waitingEn.deviceClearAction).toBeNull();
     const waitingZh = devicesFromWire(deviceStorageAnswers.waiting.devices_page.zh);
     expect(waitingZh.deviceStorage).toEqual({
       state: 'waiting',
       next: '重启一次 Avibe，手机功能就能用了。',
+      key: 'device.storageWaiting',
     });
     expect(waitingZh.deviceClearAction).toBeNull();
+    // An older service sends no `key`; omit it so the UI falls back to plain text.
+    expect(devicesFromWire({
+      mine: [],
+      device_storage: { state: 'waiting', next: 'Restart Avibe once to use phone features.' },
+    }).deviceStorage).toEqual({
+      state: 'waiting',
+      next: 'Restart Avibe once to use phone features.',
+    });
 
     const unusableEn = devicesFromWire(deviceStorageAnswers.unusable.devices_page.en);
     expect(unusableEn.deviceStorage).toEqual({

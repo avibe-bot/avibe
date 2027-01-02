@@ -42,6 +42,8 @@ def _session_row(payload: dict, *, brief: bool) -> dict:
         # exposes the digest/reply projection, when there is one.
         row = {key: payload.get(key) for key in _SESSION_LIST_FIELDS}
         row["status"] = payload.get("status_line")
+        if payload.get("archive_unavailable"):
+            row["archive_unavailable"] = True
         return cli._present_fields(row)
     return {key: value for key, value in payload.items() if key not in _SESSION_GET_OMIT}
 
@@ -120,19 +122,52 @@ def _session_list_payload(
         command.append("--mine")
     cli._add_optional_arg(command, "--project", project_name)
     cli._add_optional_arg(command, "--q", title_query)
+    extra: dict[str, Any] = {}
+    if getattr(result, "archive_unavailable", None):
+        from vibe.archive_copy import archive_unavailable_cli_message
+
+        summary = dict(result.archive_unavailable)
+        summary["message"] = archive_unavailable_cli_message(
+            affected_session_ids=summary.get("affected_session_ids"),
+        )
+        extra["archive_unavailable"] = summary
     return cli._cli_payload(
         "agent_sessions",
         sessions=[cli._session_row(row, brief=True) for row in result.items],
+        **extra,
         **cli._paginated_fields(result, command=command),
     )
 
 
+def _archive_unavailable_task_error(exc: Exception, *, help_command: str):
+    from vibe import cli
+    from vibe.archive_copy import archive_unavailable_cli_details, archive_unavailable_cli_message
+
+    return cli.TaskCliError(
+        archive_unavailable_cli_message(
+            affected_session_ids=getattr(exc, "affected_session_ids", ()),
+            session_id=getattr(exc, "session_id", None),
+        ),
+        code="archive_unavailable",
+        details=archive_unavailable_cli_details(
+            affected_session_ids=getattr(exc, "affected_session_ids", ()),
+            session_id=getattr(exc, "session_id", None),
+            recovery_action=getattr(exc, "recovery_action", None),
+        ),
+        help_command=help_command,
+    )
+
+
 def cmd_session_list(args):
+    from storage.session_archive import ArchiveUnavailable
     from vibe import cli
 
     try:
         print(cli._json_text(cli._session_list_payload(args), stream=cli.sys.stdout))
         return 0
+    except ArchiveUnavailable as exc:
+        cli._print_task_error(_archive_unavailable_task_error(exc, help_command="vibe session list --help"))
+        return 1
     except Exception as exc:
         cli._print_task_error(exc, help_command="vibe session list --help")
         return 1
@@ -140,6 +175,7 @@ def cmd_session_list(args):
 
 def cmd_session_get(args):
     from core.services import sessions as sessions_service
+    from storage.session_archive import ArchiveUnavailable
     from vibe import cli
 
     try:
@@ -150,6 +186,9 @@ def cmd_session_get(args):
         engine = cli._open_session_engine(read_only=True)
         with engine.connect() as conn:
             payload = sessions_service.get_active_session(conn, session_id)
+    except ArchiveUnavailable as exc:
+        cli._print_task_error(_archive_unavailable_task_error(exc, help_command="vibe session get --help"))
+        return 1
     except LookupError:
         cli._print_task_error(
             cli.TaskCliError(

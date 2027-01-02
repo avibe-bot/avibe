@@ -417,7 +417,7 @@ def test_auto_migration_release_gate_atomic_and_fenced(paired, monkeypatch):
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
     pending = remote._pending_pairing_path()
     pending.touch()
-    assert system.maintain_config_credentials()
+    assert not system.maintain_config_credentials()
     assert not V2Config.load().remote_access.vibe_cloud.has_sealed_credentials()
     pending.unlink()
     assert system.maintain_config_credentials()

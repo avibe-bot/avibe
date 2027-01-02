@@ -86,6 +86,7 @@ from core.runtime_work import (
     land_step,
     rearm_caught_cancellation,
     step_failed,
+    store_step,
 )
 from storage.background import (
     SQLiteBackgroundTaskStore,
@@ -532,6 +533,7 @@ class ConsolidatedMessageDispatcher:
         # coalesces repeated ids while a SQLite writer is busy; controller
         # shutdown drains that exact task before stopping the shared executor.
         self._pending_agent_run_activity_ids: set[str] = set()
+        self._pending_activity_turns: set[str] = set()
         self._agent_run_activity_flush_task: asyncio.Task[None] | None = None
         # Injectable monotonic-ish clock (wall time) so tests get deterministic
         # elapsed/stale values without sleeping.
@@ -643,7 +645,21 @@ class ConsolidatedMessageDispatcher:
                 try:
                     await self._finish_processing_indicator_turn(context)
                 finally:
-                    held = self._commit_terminal_turn(context, commit)
+                    # A resultless close must wait for steered Runs too. Finish
+                    # the read before the indivisible signal/release/write, even
+                    # when cancellation interrupted the indicator or the read.
+                    payload = context.platform_specific or {}
+                    try:
+                        if (payload.get("close_after") and payload.get("turn_token")
+                                and self._turn_release_settlement(commit.output_semantics) in SETTLEMENTS_WITHOUT_RESULT
+                                and not self._explicit_agent_run_ids(commit.output_semantics)):
+                            turn_id = payload["turn_token"]
+                            durable = await self._store_step(lambda: self._durable_accepted_agent_run_ids(turn_id))
+                            payload["_close_after_wait_for_run_ids"] = (
+                                *payload.get("_close_after_wait_for_run_ids", ()), *durable,
+                            )
+                    finally:
+                        held = self._commit_terminal_turn(context, commit)
                 if held is not None:
                     if not failed:
                         raise held
@@ -712,11 +728,8 @@ class ConsolidatedMessageDispatcher:
         if run_terminal and payload.get("close_after"):
             # The Turn writer can fail after the resultless output is delivered.
             # Do not reserve or dispose the runtime until its Runs are terminal.
-            wait_for_run_ids = tuple(
-                dict.fromkeys(
-                    (*wait_for_run_ids, *self._terminal_agent_run_ids(context, output_semantics))
-                )
-            )
+            local = self._explicit_agent_run_ids(output_semantics) or _owned_agent_run_ids(payload)
+            wait_for_run_ids = tuple(dict.fromkeys((*wait_for_run_ids, *local)))
         should_close = bool(payload.pop("_close_after_runtime_pending", False)) or bool(
             payload.get("close_after") and run_terminal
         )
@@ -1570,7 +1583,7 @@ class ConsolidatedMessageDispatcher:
         from storage.db import get_cached_sqlite_engine
 
         if runs is None:
-            runs = self._durable_accepted_agent_run_ids(context)
+            runs = self._durable_accepted_agent_run_ids((context.platform_specific or {}).get("turn_token"))
         if not runs:
             return False, False
         with get_cached_sqlite_engine().connect() as conn:
@@ -1586,7 +1599,7 @@ class ConsolidatedMessageDispatcher:
     ) -> None:
         payload = context.platform_specific or {}
         run_ids = _owned_agent_run_ids(payload)
-        for run_id in self._durable_accepted_agent_run_ids(context):
+        for run_id in self._durable_accepted_agent_run_ids(payload.get("turn_token")):
             if run_id not in run_ids:
                 run_ids.append(run_id)
         if not run_ids:
@@ -1763,11 +1776,8 @@ class ConsolidatedMessageDispatcher:
                 )
         return deferred_run_ids
 
-    def _terminal_agent_run_ids(
-        self,
-        context: MessageContext,
-        output_semantics: MessageOutput,
-    ) -> list[str]:
+    @staticmethod
+    def _explicit_agent_run_ids(output_semantics: MessageOutput) -> list[str]:
         run_ids: list[str] = []
         for value in output_semantics.run_ids:
             run_id = str(value or "").strip()
@@ -1782,9 +1792,14 @@ class ConsolidatedMessageDispatcher:
                 run_id = str(value or "").strip()
                 if run_id and run_id not in run_ids:
                     run_ids.append(run_id)
+        return run_ids
+
+    def _terminal_agent_run_ids(self, context: MessageContext, output_semantics: MessageOutput) -> list[str]:
+        run_ids = self._explicit_agent_run_ids(output_semantics)
         if not run_ids:
-            run_ids = _owned_agent_run_ids(context.platform_specific or {})
-            for durable_run_id in self._durable_accepted_agent_run_ids(context):
+            payload = context.platform_specific or {}
+            run_ids = _owned_agent_run_ids(payload)
+            for durable_run_id in self._durable_accepted_agent_run_ids(payload.get("turn_token")):
                 if durable_run_id not in run_ids:
                     run_ids.append(durable_run_id)
         return run_ids
@@ -2086,7 +2101,7 @@ class ConsolidatedMessageDispatcher:
         if not semantics.records_run_output:
             return
         require_confirmation = semantics.requires_delivery_for_run_settlement
-        run_ids = self._terminal_agent_run_ids(context, semantics)
+        run_ids = await self._store_step(lambda: self._terminal_agent_run_ids(context, semantics))
         if not run_ids:
             return
         terminal_status = None
@@ -2155,6 +2170,10 @@ class ConsolidatedMessageDispatcher:
                 self._schedule_close_after_runtime(context)
         if cancelled:
             rearm_caught_cancellation()
+
+    async def _store_step(self, operation: Callable[[], Any]) -> Any:
+        """Like ScheduledTaskService._store_step, preserve the next cancellation point."""
+        return await store_step(self._run_off_loop(operation))
 
     async def _run_off_loop(self, operation: Callable[[], Any]) -> Any:
         supervisor = getattr(self.controller, "runtime_work_supervisor", None)
@@ -2395,14 +2414,22 @@ class ConsolidatedMessageDispatcher:
 
         if not output_semantics.records_run_output or output_semantics.settles_run:
             return
-        run_ids = self._terminal_agent_run_ids(context, output_semantics)
-        if not run_ids:
-            return
         scheduled_tasks = getattr(self.controller, "scheduled_task_service", None)
         runtime_store = getattr(scheduled_tasks, "request_store", None)
         record_activity = getattr(runtime_store, "record_run_activity", None)
         if not callable(record_activity):
             return
+        # Admission stays synchronous. Never send a mutable receiver context
+        # to the flush, or infer participants for an explicitly attributed output.
+        run_ids = self._explicit_agent_run_ids(output_semantics)
+        if not run_ids:
+            payload = context.platform_specific or {}
+            run_ids = _owned_agent_run_ids(payload)
+            turn_id = str(payload.get("turn_token") or "").strip()
+            if turn_id:
+                self._pending_activity_turns.add(turn_id)
+            elif not run_ids:
+                return
         self._pending_agent_run_activity_ids.update(run_ids)
         task = self._agent_run_activity_flush_task
         if task is None or task.done():
@@ -2415,9 +2442,9 @@ class ConsolidatedMessageDispatcher:
         """Flush coalesced activity without delaying streamed delivery."""
 
         try:
-            while self._pending_agent_run_activity_ids:
-                run_ids = tuple(sorted(self._pending_agent_run_activity_ids))
-                self._pending_agent_run_activity_ids.difference_update(run_ids)
+            while self._pending_agent_run_activity_ids or self._pending_activity_turns:
+                run_ids, self._pending_agent_run_activity_ids = self._pending_agent_run_activity_ids, set()
+                turns, self._pending_activity_turns = self._pending_activity_turns, set()
                 scheduled_tasks = getattr(
                     self.controller, "scheduled_task_service", None
                 )
@@ -2425,15 +2452,17 @@ class ConsolidatedMessageDispatcher:
                 record_activity = getattr(runtime_store, "record_run_activity", None)
                 if not callable(record_activity):
                     continue
+
+                def flush() -> None:
+                    # A steer can change the answer between batches. Stop and final
+                    # can also win: record_run_activity only touches running rows.
+                    for turn_id in turns:
+                        run_ids.update(self._durable_accepted_agent_run_ids(turn_id))
+                    if run_ids:
+                        record_activity(tuple(sorted(run_ids)))
+
                 try:
-                    supervisor = getattr(
-                        self.controller, "runtime_work_supervisor", None
-                    )
-                    run_sync = getattr(supervisor, "run_sync", None)
-                    if callable(run_sync):
-                        await run_sync(lambda: record_activity(run_ids))
-                    else:
-                        await asyncio.to_thread(record_activity, run_ids)
+                    await self._run_off_loop(flush)
                 except Exception:
                     logger.warning(
                         "Failed to record Run activity for %s",
@@ -2442,7 +2471,7 @@ class ConsolidatedMessageDispatcher:
                     )
         finally:
             self._agent_run_activity_flush_task = None
-            if self._pending_agent_run_activity_ids:
+            if self._pending_agent_run_activity_ids or self._pending_activity_turns:
                 self._agent_run_activity_flush_task = asyncio.create_task(
                     self._flush_agent_run_activity(),
                     name="agent-run-activity-flush",
@@ -2457,8 +2486,8 @@ class ConsolidatedMessageDispatcher:
                 return
             await asyncio.shield(task)
 
-    def _durable_accepted_agent_run_ids(self, context: MessageContext) -> list[str]:
-        turn_id = str((context.platform_specific or {}).get("turn_token") or "").strip()
+    def _durable_accepted_agent_run_ids(self, turn_id: str | None) -> list[str]:
+        turn_id = str(turn_id or "").strip()
         if not turn_id:
             return []
         manager = getattr(self.controller, "session_turns", None)
@@ -3481,7 +3510,12 @@ class ConsolidatedMessageDispatcher:
                 mutates_turn_lifecycle=mutates_turn_lifecycle,
             )
             if 'quota_cut' not in quota_evidence:
-                output_semantics = self._output_with_turn_fallback_owner(context, output_semantics)
+                if isinstance(output_semantics.metadata.get("turn_failure_notification"), dict):
+                    output_semantics = await self._store_step(
+                        lambda: self._output_with_turn_fallback_owner(context, output_semantics)
+                    )
+                    if mutates_turn_lifecycle and not self._is_current_runtime_turn(context):
+                        return None
             else:
                 # The terminal writer alone decides whether these inputs transfer.
                 # The pre-delivery output writer may not fail or elect them first.
@@ -3692,7 +3726,7 @@ class ConsolidatedMessageDispatcher:
             )
         )
         for candidate in native_output_candidates:
-            candidate_message = agent_message_exists(target_context, candidate)
+            candidate_message = await asyncio.to_thread(agent_message_exists, target_context, candidate)
             if not candidate_message:
                 continue
             candidate_metadata = (
@@ -3716,8 +3750,8 @@ class ConsolidatedMessageDispatcher:
         if accepted_message is None and existing_row_id and canonical_type == "result":
             # A committed row's own display write is its receipt (a Turn rerun after a
             # restart ends with the final its dead process may have delivered).
-            accepted_message = delivered_committed_row(
-                target_context, existing_row_id, outward=not suppresses_outward_delivery
+            accepted_message = await asyncio.to_thread(
+                delivered_committed_row, target_context, existing_row_id, outward=not suppresses_outward_delivery
             )
         if accepted_message:
             logger.info("Skipping duplicate agent output %s", native_output_id or existing_row_id)
@@ -3943,11 +3977,10 @@ class ConsolidatedMessageDispatcher:
                         output_semantics=output_semantics,
                     )
                 elif not marked and (canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS):
-                    self._record_suppressed_run_message(
-                        context,
-                        written_recorded_text,
-                        None,
-                        terminal_status=terminal_status,
+                    await self._store_step(
+                        lambda: self._record_suppressed_run_message(
+                            context, written_recorded_text, None, terminal_status=terminal_status,
+                        )
                     )
 
                 def settle_suppressed_output() -> None:
@@ -4424,7 +4457,7 @@ class ConsolidatedMessageDispatcher:
 
                 if settlement_waits_for_persistence:
                     accepted_message = persisted_output or (
-                        agent_message_exists(target_context, native_output_id)
+                        await asyncio.to_thread(agent_message_exists, target_context, native_output_id)
                         if native_output_id
                         else None
                     )

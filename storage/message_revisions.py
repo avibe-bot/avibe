@@ -9,6 +9,8 @@ from typing import Iterator
 
 from sqlalchemy.engine import Connection
 
+from storage import archive_reads
+from storage.archive_writes import rehydrate
 from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.context_boundary import latest
 
@@ -463,6 +465,7 @@ def _first_version(conn: Connection, sid: str, mid: str, agent: str | None, at: 
 
 def begin_versions(conn: Connection, sid: str, mid: str) -> None:
     """A message that ``stays`` let go gets its first version, only to lose it."""
+    rehydrate(conn, sid)
     text, content, agent, at = conn.exec_driver_sql('''SELECT content_text, content_json, json_extract(metadata_json,'$.author_agent_id'),
         updated_at FROM messages WHERE id=? AND session_id=?''', (mid, sid)).one()
     _first_version(conn, sid, mid, agent, at, {**json.loads(content or '{}'), 'text': text or ''})
@@ -470,6 +473,7 @@ def begin_versions(conn: Connection, sid: str, mid: str) -> None:
         WHERE session_id=? AND message_id=?''', (sid, mid))
 
 
+@archive_reads.session
 def display_target(conn: Connection, sid: str, mid: str):
     """The same author, branch and visible-row facts for admission and commands."""
     return conn.exec_driver_sql('''
@@ -526,6 +530,7 @@ def change_receipt(mid: str, revision: int, withdrawn: bool, unread: bool = Fals
 def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze: str | None = None,
                    base: int | None = None, op_key: str | None = None) -> int | None:
     """One locked display replacement. Only the owning Delivery may restore a frozen row."""
+    rehydrate(conn, sid)
     from core import revision_events
     from storage import media_service
     from storage.message_deliveries import turn_now_iso
@@ -579,6 +584,7 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
 
 def move_down(conn: Connection, sid: str, mid: str) -> bool:
     """A changed message nobody has read again goes to the end, as a new one stands there. Never over a person's word."""
+    rehydrate(conn, sid)
     from storage.message_deliveries import turn_now_iso
     from storage.message_reactions import of_a_person
 

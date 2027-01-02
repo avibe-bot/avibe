@@ -92,7 +92,7 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     }));
     await phone.goto(`${origin}/settings/remote-access`);
     await phone.getByRole('switch', { name: guard.title }).click();
-    await expect(phone.locator('[data-guard-just-on]')).toContainText('1 device below is signed in now');
+    await expect(phone.locator('[data-guard-just-on]')).toContainText(guard.justOn_one);
     await phone.getByRole('button', { name: guard.justOnDismiss, exact: true }).click();
 
     // He is anywhere in his Avibe; the card comes by itself.
