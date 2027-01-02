@@ -232,6 +232,8 @@ export async function untilAnswered(
   }
   if (signal?.aborted) throw abortReasonOf(signal);
   onUnanswered?.();
+  // The caller may have left just then.
+  if (signal?.aborted) throw abortReasonOf(signal);
   return new Promise<Response>((resolve, reject) => {
     let read = waiting.get(key);
     const fresh = !read;

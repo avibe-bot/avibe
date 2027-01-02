@@ -233,6 +233,17 @@ describe('a read nobody answers', () => {
     expect(asked.length).toBe(before);
   });
 
+  it('ends when its caller leaves at hearing that nobody answered', async () => {
+    line.away = true;
+    const controller = new AbortController();
+    const read = follow(apiFetch('/api/todos', { signal: controller.signal, onUnanswered: () => controller.abort() }));
+    await wait(0);
+    expect((read.error as DOMException).name).toBe('AbortError');
+    const before = asked.length;
+    await wait(60_000);
+    expect(asked.length).toBe(before);
+  });
+
   it('ends while its answer is being read, too', async () => {
     const controller = new AbortController();
     const reason = new DOMException('gone', 'AbortError');
