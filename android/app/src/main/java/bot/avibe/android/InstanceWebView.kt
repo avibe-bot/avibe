@@ -184,8 +184,6 @@ internal class InstanceWebView(
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
-                // The chosen theme only bridges the time before the first page. Pages without a background expect white.
-                view.setBackgroundColor(Color.WHITE)
                 if (policy.isEmbedded(url)) {
                     committedOrigin = WebOrigin.fromUrl(url)
                     statusBar.pageVisible()
@@ -215,6 +213,9 @@ internal class InstanceWebView(
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                // The chosen theme bridges the time until the first page has its own colours, which come with its
+                // stylesheet, later than its first frame. Pages without a background expect white.
+                view.setBackgroundColor(Color.WHITE)
                 finishInitialLoadIfReady()
             }
 

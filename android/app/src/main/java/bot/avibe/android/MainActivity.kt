@@ -70,7 +70,7 @@ open class MainActivity : Activity() {
         webViewNoticeKey(webViewUserAgent())
     }
     @Suppress("DEPRECATION") // The compatibility Workbench writes the choice in its own process; the launcher has to read it anew.
-    private val appearance by lazy { getSharedPreferences("appearance", MODE_PRIVATE or MODE_MULTI_PROCESS) }
+    private val appearance get() = getSharedPreferences("appearance", MODE_PRIVATE or MODE_MULTI_PROCESS)
     private var chosenTheme = ChosenTheme.SYSTEM
     /** For every view and colour of the App's own: this Activity in the chosen theme. */
     private var themed: Context = this
@@ -79,8 +79,7 @@ open class MainActivity : Activity() {
     @Suppress("DEPRECATION") // Android 14 and earlier need explicit status bar transparency.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        chosenTheme = ChosenTheme.of(appearance.getString(CHOSEN_THEME, null))
-        themed = chosenTheme.wrap(this)
+        readChosenTheme()
         root = FrameLayout(this)
         if (isolatedProcess && savedInstanceState == null && intent.action == UnreadNotifications.OPEN_REPLY) {
             // The notification refers to a live Workbench in this process. If
@@ -151,6 +150,11 @@ open class MainActivity : Activity() {
             returnAccount = savedInstanceState?.getString(STATE_ACCOUNT)
             showOnboarding(restore = true)
         }
+    }
+
+    private fun readChosenTheme() {
+        chosenTheme = ChosenTheme.of(appearance.getString(CHOSEN_THEME, null))
+        themed = chosenTheme.wrap(this)
     }
 
     private fun showThemeOnWindow() {
@@ -356,6 +360,10 @@ open class MainActivity : Activity() {
         if (requestCode == COMPATIBILITY_ACTIVITY) {
             waitingForCompatibility = false
             if (resultCode == RESULT_FIRST_USER) {
+                // The choice may have changed in the other process while this Activity stood behind it.
+                readChosenTheme()
+                showThemeOnWindow()
+                setStatusBarBackdrop(initialPageColor)
                 CompatibilityWebView.afterProcessExit(this) { ready ->
                     if (!isDestroyed && !isFinishing) {
                         if (ready) launchCompatibility() else showAccountUnavailable()
