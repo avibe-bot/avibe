@@ -282,7 +282,12 @@ def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | No
         return "expired"
     values = dict(standing=KNOWN, yes_by=by, yes_device=device, yes_at=now, waits_until=now + YES_SECONDS) if yes else dict(standing=REFUSED)
     conn.execute(known.update().where(known.c.key == key).values(**values))
-    conn.execute(mails.delete().where(mails.c.device_key == key))
+    owed = mails.c.device_key == key
+    if yes and by == "passkey":
+        # None of his devices said this yes: what has not gone out by now says that the device is in, and is not put off.
+        conn.execute(mails.update().where(owed).values(kind="signed_in", next_at=now, rung=0))
+    else:
+        conn.execute(mails.delete().where(owed))
     if not yes:
         known_devices.end_link(conn, row, now)
     device_activity.record(conn, kind="letIn" if yes else "keptOut", binding=binding, subject=row["subject"], device=row["device_id"], now=now,

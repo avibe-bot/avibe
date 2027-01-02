@@ -132,7 +132,8 @@ avibe.bot has no part in it.
   once. The page has it before the press, for Safari asks only straight from one.
 - **Home judges** (`storage/device_passkeys.py`): its own question; its own public address as the page, not framed, and as the key's name; the
   person there and verified; the signature by the public half written down when it was made; the counter as seen here. A yes is the same as any
-  other: the device signs in once more through the ordinary door.
+  other: the device signs in once more through the ordinary door. But none of his devices said it, so a mail and a notice that have not
+  gone out by then still do, at once and as those of a sign-in.
 - **What stops it**: the end from elsewhere of one of his own devices that was let in, by a sign-out, the mail's link, or a late no
   (`device_passkeys.stop`, wherever a device leaves). Passkeys are synced: this one may lie on the phone he lost. It counts again once he touches
   it where he is in, and a question asked before is too late. The row names the device. An entry that is gone already, his own sign-out on the

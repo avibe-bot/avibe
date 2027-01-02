@@ -7,16 +7,16 @@ import time
 
 import pytest
 
-from storage import device_guard, device_passkeys as passkeys
+from storage import device_guard, device_passkeys as passkeys, known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_passkey_asks as asks, remote_device_passkeys, remote_known_devices as known, remote_new_device_mails as mails
 from storage.vault_webauthn import WebAuthnRpContext
 from tests.helpers.passkey import Passkey, raw, text
 from tests.test_device_guard import HERE, answer, his as his, is_in, knock, put_guard, sign_in, sign_out, stands, turn
 from tests.test_instance_device_registry import ORIGIN, install as install, listing
-from tests.test_known_devices import ask as open_link, fresh as fresh, kinds, new_browser, rows
+from tests.test_known_devices import ask as open_link, fresh as fresh, kinds, new_browser, rows, run_notices
 from tests.ui_server_test_helpers import csrf_headers
-from vibe import remote_access
+from vibe import new_device_notices, remote_access
 
 NAME = ORIGIN.removeprefix("https://")
 AT = WebAuthnRpContext(ORIGIN, NAME)
@@ -370,6 +370,32 @@ def test_from_the_settings_to_the_waiting_page_to_the_inbox(install, monkeypatch
     me = next(each["id"] for each in listing(his)["mine"] if each["current"])
     (_, line, but), = told()
     assert but == me and line.startswith("Safari · iOS"), "his other devices hear of it, and from which one"
+
+
+@pytest.mark.parametrize("when", ["at once", "another one waits", "the mail is out"])
+def test_he_hears_of_whom_his_passkey_let_in(install, monkeypatch, his, told, when):  # noqa: F811
+    """None of his devices said this yes. What was owed about the device goes out all the same, now as a sign-in, and not put off."""
+    calls, _ = run_notices(monkeypatch, *[(204, None)] * 9)
+
+    def goes_out():
+        for _ in range(4):
+            new_device_notices.run_once(lambda: install)
+        return [(body["kind"], known_devices.link_hash(body["token"])) for _suffix, body in calls]
+
+    key = new_key()
+    makes(his, key)
+    if when == "another one waits":
+        knock(install, monkeypatch)
+    goes_out()
+    laptop = knock(install, monkeypatch)
+    its = rows(known)[-1]["link_hash"]
+    if when != "at once":
+        assert ((("asks", its) in goes_out()) is (when == "the mail is out")), "one notice in ten minutes about the same account"
+    assert proves(laptop, key).get_json() == {"state": "yes"}
+    sign_in(monkeypatch, install, laptop)
+    assert is_in(laptop) and [kind for kind, link in goes_out() if link == its] == ["asks" if when == "the mail is out" else "signed_in"]
+    token = next(body["token"] for _suffix, body in calls if known_devices.link_hash(body["token"]) == its)
+    assert open_link(new_browser(), "/auth/new-device/end", token)["state"] == "done" and not is_in(laptop) and read(his)["state"] == "stopped"
 
 
 def test_at_the_computer_the_browser_beside_it_makes_it(install, monkeypatch, his, here, told):  # noqa: F811
