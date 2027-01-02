@@ -2145,6 +2145,16 @@ pub async fn desktop_client_request(
         let queue = client.presentations.lock().expect("presentation intent");
         (queue.window, queue.document) != document
     } {
+        // The account ended at avibe.bot, and the page that asked went with it
+        // (`signed_out`): whoever pressed something there is told by the sign-in.
+        // A first factor that was refused ends nothing and keeps its page.
+        let state = coordinator.state();
+        if account_ended(reply.error.as_ref())
+            && state.account.status == AccountStatus::SignedOut
+            && state.connection.committed.is_local()
+        {
+            present(&app, "account");
+        }
         return Err("untrusted_desktop_caller".into());
     }
     if get_state && reply.ok && trusted_page(&client, &window) && window.url().ok().as_ref() == Some(&receiver) {
@@ -2154,6 +2164,11 @@ pub async fn desktop_client_request(
         }
     }
     Ok(reply)
+}
+
+/// Only avibe.bot answers so (`said_by_instance`).
+fn account_ended(error: Option<&ClientError>) -> bool {
+    error.is_some_and(|error| matches!(error.code.as_str(), "signed_out" | "account_changed"))
 }
 
 /// Only the current main document can request enumerated presentation. This is
@@ -3284,14 +3299,14 @@ async fn follow_ended_sign_in(
     }
     client.view.list_missing.store(false, Ordering::SeqCst);
     let result = client.coordinator.open_again(view).await;
-    let failed = result.as_ref().err().map(|error| error.code.as_str());
+    let failed = result.as_ref().err();
     let missing = client.view.list_missing.swap(false, Ordering::SeqCst);
     // Only what this recovery itself left without its page is given one.
     // Whoever chose something else meanwhile is where they want to be.
-    if matches!(failed, Some("signed_out" | "account_changed")) {
+    if account_ended(failed) {
         present(app, "account");
     } else if missing
-        && failed != Some("stale_generation")
+        && failed.is_none_or(|error| error.code != "stale_generation")
         && client.coordinator.state().connection.committed.is_local()
     {
         present(app, "instances");

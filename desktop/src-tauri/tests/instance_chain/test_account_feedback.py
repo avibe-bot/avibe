@@ -2269,6 +2269,46 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
     assert f["state"]()["instance_stores"] == 1
 
 
+@pytest.mark.parametrize("pressed", ["retry", "another", "refused_factor"])
+def test_a_press_that_finds_the_account_signed_out_ends_at_the_sign_in(account_native, pressed):
+    """AUTH-SETUP-176: avibe.bot says so only when something is asked of it. Whoever
+    pressed Retry, or chose an instance, is not left on this computer without a word."""
+    f = account_native
+    signs_in = "[...document.querySelectorAll('button')].some(each=>each.textContent.trim()==='Continue with email')"
+    if pressed == "refused_factor":
+        # Nothing ended: the page stays, with what was typed in it.
+        f["js"]("window.stayed=true;return true;")
+        f["policy"]["account_ended"] = True
+        assert password(f)["error"]["code"] == "signed_out"
+        time.sleep(2)
+        assert f["js"]("return window.stayed===true;", reads=True)
+        return
+    if pressed == "retry":
+        remote, _ = committed_remote(f)
+        f["policy"].update(sign_in_ended=True, new_device_waits=True)
+        f["send"](action="eval", label=remote, script="location='/auth/login?next=%2F';")
+        eventually(f, lambda state: (state["state"].get("instance_switch") or {}).get("error_code") == "new_device_waits")
+        assert w1_dom(f, "document.querySelector('[data-instance-switch-progress] button')")
+    else:
+        f["identity"]["instances"] = [catalog_entry()]
+        assert password(f)["ok"]
+        f["present"]("instances")
+    f["policy"]["account_ended"] = True
+    if pressed == "retry":
+        f["send"](action="eval", script="document.querySelector('[data-instance-switch-progress] button').click();")
+    else:
+        dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+    eventually(f, lambda state: state["state"]["account"]["status"] == "signed_out")
+    eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
+    assert w1_dom(f, signs_in)
+    settled = f["state"]()
+    assert settled["state"]["connection"]["committed"]["kind"] == "local"
+    assert settled["credential_count"] == 0 and settled["instance_stores"] == 0
+    # It was offered, not forced: going back leads to this computer.
+    dispatch(f, {"type": "cancel"})
+    eventually(f, lambda _: (active(f)["url"] or "").startswith(f["local_origin"]))
+
+
 @pytest.mark.parametrize("account_native", [{"shell": True, "lifecycle": True}], indirect=True)
 @pytest.mark.parametrize("moved", [False, True])
 @pytest.mark.parametrize("escape", ["cancel", "return_local", None])
