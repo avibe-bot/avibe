@@ -67,4 +67,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 if Path('default.rtt').is_file():
     with Path('connector-starts').open('a') as starts:
         print(os.getpid(), file=starts)
-http.server.HTTPServer((host, int(port)), Handler).serve_forever()
+with http.server.HTTPServer((host, int(port)), Handler) as server:
+    if '--two-origins' in sys.argv:
+        # One request from each service. Bound the lifetime even if the second never starts.
+        ready = Path(sys.argv[sys.argv.index('--two-origins') + 1])
+        staged = ready.with_suffix('.next')
+        staged.write_text(str(server.server_port))
+        staged.replace(ready)
+        server.timeout = 20
+        for _ in range(2):
+            server.handle_request()
+    else:
+        server.serve_forever()
