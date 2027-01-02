@@ -131,6 +131,31 @@ describe('scheduleUpgradeReload', () => {
       expect((await run([old, undefined, old, undefined, undefined, old], 25)).reloadedAt).toBe(5);
     });
 
+    it('does not count the time of a phone asleep, or of a migration, as looking', async () => {
+      vi.useFakeTimers();
+      const reload = vi.fn();
+      const answering = vi.fn<() => Promise<string>>().mockRejectedValue(new TypeError('no answer'));
+      let migrating = false;
+      try {
+        scheduleUpgradeReload(reload, undefined, { answering, from: old, isMigrating: () => migrating });
+        await vi.advanceTimersByTimeAsync(5_000);
+        vi.setSystemTime(Date.now() + 200_000);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(reload).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(100_000);
+        migrating = true;
+        await vi.advanceTimersByTimeAsync(300_000);
+        migrating = false;
+        await vi.advanceTimersByTimeAsync(100_000);
+        expect(reload).not.toHaveBeenCalled();
+        answering.mockResolvedValue('3.3.1');
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(reload).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('takes a refusal after that moment for an answer', async () => {
       expect((await run([old, undefined, undefined, null], 20)).reloadedAt).toBe(3);
     });

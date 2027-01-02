@@ -3,7 +3,8 @@ export const UPGRADE_RELOAD_MIGRATING_RECHECK_MS = 2_000;
 export const UPGRADE_RELOAD_LOOK_MS = 1_000;
 /** A read that hangs longer than this, as through a tunnel whose other end is gone, is no answer. */
 export const UPGRADE_RELOAD_ANSWER_MS = 5_000;
-/** After this long without any answer the page reloads all the same: what the panel says would no longer be true. */
+/** After this much looking without any answer the page reloads all the same: what the panel says would no longer be
+ *  true. Only time spent looking counts, not that of a phone asleep or of a database being migrated. */
 export const UPGRADE_RELOAD_GIVE_UP_MS = 120_000;
 
 type ReloadScheduler = (callback: () => void, delayMs: number) => unknown;
@@ -50,7 +51,12 @@ export function scheduleUpgradeReload(
 
   const due = Date.now() + UPGRADE_RELOAD_DELAY_MS;
   let away = false;
-  let silentSince: number | null = null;
+  let silent = 0;
+  let lastFailed: number | null = null;
+  const heard = () => {
+    silent = 0;
+    lastFailed = null;
+  };
   const back = async (): Promise<boolean> => {
     if (!options?.answering) return true;
     const asked = Date.now();
@@ -62,11 +68,12 @@ export function scheduleUpgradeReload(
           limit = globalThis.setTimeout(() => reject(new Error('no answer')), UPGRADE_RELOAD_ANSWER_MS);
         }),
       ]);
-      silentSince = null;
+      heard();
       return away || Date.now() >= due || (version !== null && version !== options.from);
     } catch {
-      silentSince ??= asked;
-      const silent = Date.now() - silentSince;
+      const now = Date.now();
+      silent += Math.min(now - (lastFailed ?? asked), UPGRADE_RELOAD_LOOK_MS + UPGRADE_RELOAD_ANSWER_MS);
+      lastFailed = now;
       away ||= silent >= UPGRADE_RELOAD_LOOK_MS;
       return silent >= UPGRADE_RELOAD_GIVE_UP_MS;
     } finally {
@@ -78,6 +85,7 @@ export function scheduleUpgradeReload(
     if (cancelled) return;
     if (isMigrating?.()) {
       away = true;
+      heard();
       handle = schedule(look, UPGRADE_RELOAD_MIGRATING_RECHECK_MS);
       return;
     }
