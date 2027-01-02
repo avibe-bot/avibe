@@ -206,6 +206,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         if let reach {
             line += " " + reach.text
         }
+        // Keep `tap_at` as the real row-tap timestamp so cookie_file() diagnostics align with probe_tap.
         line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(firstRow.tappedAt) landed_at=\(landedAt)"
         print(line)
         printedLanding = true
@@ -478,13 +479,23 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     private func waitForLanding(in app: XCUIApplication, host: String) -> Landed {
         landingSeenAt = 0
         let webView = app.webViews.firstMatch
-        let end = Date().addingTimeInterval(Self.outcomeSeconds)
+        var end = Date().addingTimeInterval(Self.outcomeSeconds)
         var workbenchSince: Date?
         var workbenchObservations = 0
         var signInSince: Date?
         var consentTapped = false
         while Date() < end {
             _ = dismissSystemAlertsIfPresent()
+            // The native "Before you start" AI-consent sheet is not a failed or slow open;
+            // accept it and exclude the time it stood from `outcomeSeconds`.
+            let sheetStart = Date()
+            if acceptAIConsentIfPresent(in: app, captureScreenshot: false) {
+                end = end.addingTimeInterval(Date().timeIntervalSince(sheetStart))
+                workbenchSince = nil
+                workbenchObservations = 0
+                signInSince = nil
+                continue
+            }
             if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists
                 || app.descendants(matching: .any)["runtime-open-timeout-notice"].firstMatch.exists {
                 return .other

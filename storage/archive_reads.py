@@ -31,17 +31,20 @@ def _locations(db, ids):
 
 def _owners(cold, ids, live):
     owners = set()
+    checked = False
     for mid in ids:
         row = cold.execute('SELECT session_id FROM archived_message_loc WHERE message_id=?', (mid,)).fetchone()
         if not row or row[0] not in live:
             # A missing locator is a clean miss only if every authorized
             # manifest accounts for exactly the number of indexed messages.
             # A deficit is damage, never evidence that the message vanished.
-            for sid, pointer in live.items():
-                if sid not in owners:
-                    with affected([sid]):
-                        archive.manifest_for(cold, sid, pointer)
-            break
+            if not checked:
+                for sid, pointer in live.items():
+                    if sid not in owners:
+                        with affected([sid]):
+                            archive.manifest_for(cold, sid, pointer)
+                checked = True
+            continue
         owners.add(row[0])
     return owners
 
@@ -95,6 +98,10 @@ def native_row(db, namespace, key, *, target=None):
                     row = matches[0]
                     if not db.execute(f'SELECT 1 FROM main.{kind} WHERE id=?', (row['id'],)).fetchone():
                         return row
+            # A valid schema alone is not proof we searched the right generation.
+            for sid, pointer in required.items():
+                with affected([sid]):
+                    archive.manifest_for(cold, sid, pointer)
     except archive.ArchiveUnavailable as exc:
         if exc.session_id:
             raise

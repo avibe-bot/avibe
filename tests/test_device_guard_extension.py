@@ -10,18 +10,19 @@ from uuid import uuid4
 import pytest
 
 from core import device_channel_release
-from core.handlers import browser_account_channel as channel, devices
+from core.handlers import browser_account_channel as channel, device_discovery, device_schedule, devices
 from core.handlers.browser_channel import AccountGrant
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_guard, known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import device_activity_events, remote_known_devices as known, remote_new_device_mails as mails
-from tests.test_browser_channel_identity import _connect_http, _encoded, _link, _NoiseClient
+from tests.test_browser_channel_identity import _activate_snapshot_hold, _connect_http, _encoded, _link, _NoiseClient
 from tests.test_browser_channel_identity import account_socket as account_socket, link_assertion as link_assertion, paired_config as paired_config
 from tests.test_browser_channel_identity import synthetic_custody as synthetic_custody
 from tests.test_known_devices import rows
 from vibe import browser_channel_identity as identity, remote_access
+from vibe.authorization import AuthorizationContext, instance_owner_context
 
 DAY = 86400
 
@@ -323,3 +324,66 @@ def test_over_the_wire_it_reads_that_it_waits_and_the_open_pages_hear_of_it(acco
     with get_cached_sqlite_engine().begin() as conn:
         assert device_guard.answer(conn, binding=binding, key=rows(known)[0]["key"], yes=True, by="host", device=None, now=int(time.time()), actor="host", actor_subject=None) == "yes"
     assert comes() == {"type": "ready"} and told == ["pages", "notice"]
+
+
+def _browsers_shown(monkeypatch, authority):
+    """What `vibe device list` names beside this computer."""
+    monkeypatch.setattr(device_discovery, "_host", lambda: {"id": "host"})
+    return [each for each in devices.list_devices(device_schedule.Invocation(None, authority))["devices"] if each["id"] != "host"]
+
+
+def test_an_agent_finds_the_browser_its_caller_may_ask(world, monkeypatch):
+    """Without its ID nobody can ask for a tab, and only this list says it."""
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
+    instance, binding, pairing = devices._scope(devices.V2Config.load())
+    mine = AuthorizationContext(instance_role="member", subject="linked-account", instance_id=instance, is_remote=True)
+    world.turn()
+    chrome = world.link()
+    assert world.comes(chrome) == "new_device_waits" and not _browsers_shown(monkeypatch, mine), "one that waits cannot be asked"
+    world.answer(True)
+    device = world.comes(chrome).admission.link.device_id
+    row = {"id": device, "kind": "browser", "name": "Browser extension", "linked": True, "reach": "live", "capabilities": {"tab": "ready"}}
+    assert _browsers_shown(monkeypatch, mine) == [row]
+    # A member's browser is nobody else's to ask, the owner's included: the request would be refused.
+    assert not _browsers_shown(monkeypatch, replace(mine, subject="somebody-else")) and not _browsers_shown(monkeypatch, instance_owner_context())
+    with get_cached_sqlite_engine().begin() as conn:
+        assert device_schedule._local_links(conn, instance, binding, pairing, int(time.time())) == [], "it is no phone"
+        conn.execute(registry.links.update().values(last_seen=int(time.time()) - 130))
+    assert _browsers_shown(monkeypatch, mine) == [{**row, "reach": "none"}], "Chrome is closed"
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: False)
+    assert not _browsers_shown(monkeypatch, mine)
+
+
+def test_a_browser_that_stays_connected_stays_live_in_the_list(account_socket, monkeypatch):  # noqa: F811
+    """The list runs in a process of its own. Without the account check leaving a trace, a connected Chrome was gone from it after two minutes."""
+    state = account_socket
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
+    mine = AuthorizationContext(instance_role="member", subject="linked-account", instance_id=devices._scope(devices.V2Config.load())[0], is_remote=True)
+
+    def reach_after_the_next_check():
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(registry.links.update().values(last_seen=int(time.time()) - 130))
+        assert [each["reach"] for each in _browsers_shown(monkeypatch, mine)] == ["none"]
+        state.client.portal.call(state.service._run_account_refresh, connection, connection.admission.account)
+        return [each["reach"] for each in _browsers_shown(monkeypatch, mine)]
+
+    with _connect_http(state) as stream:
+        _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+        connection, = state.service._by_device.values()
+        assert reach_after_the_next_check() == ["live"]
+        # avibe.bot gives no answer: a request would be refused now, so the list does not promise one.
+        state.outcome = (503, "authorization_unavailable")
+        assert reach_after_the_next_check() == ["none"] and connection.authority_paused
+        state.outcome = None
+        assert reach_after_the_next_check() == ["live"]
+
+
+@pytest.mark.parametrize("paired_config", ["personal", "organization"], indirect=True)
+def test_an_agent_on_this_computer_finds_the_owners_browser(world, monkeypatch):
+    """On an organization's Avibe a request from the computer itself is refused, so nothing is offered there."""
+    instance = devices._scope(devices.V2Config.load())[0]
+    monkeypatch.setattr(devices, "live_owner", lambda _: {"id": instance, "owner_subject": "linked-account"})
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
+    device = world.comes(world.link()).admission.link.device_id
+    personal = devices.V2Config.load().remote_access.vibe_cloud.instance_kind == "personal"
+    assert [each["id"] for each in _browsers_shown(monkeypatch, instance_owner_context())] == [device] * personal

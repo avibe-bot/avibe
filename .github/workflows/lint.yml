@@ -746,7 +746,7 @@ jobs:
           repository: avibe-bot/vibe-show-runtime
           # Producer of the checked-in generated router. Release builds export
           # it again from the same Runtime source as their platform archives.
-          ref: 8bffff211bef62d7fd0f0afa5bf383b8da95c1b8
+          ref: c6e59d5105fcd21abb789d4f4835e88d9a1184cf
           path: .show-runtime-test
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
@@ -1321,7 +1321,7 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/tmp-lifecycle"
           uv run --no-sync python -c 'import os; from vibe.model_hub_runtime.installer import EngineRuntimeManager; assert EngineRuntimeManager(offline=True).host_platform() == os.environ["AVIBE_EXPECT_ENGINE_PLATFORM"]'
           uv run --no-sync python -m pytest -q -ra \
-            tests/test_macos_desktop_wake.py \
+            tests/test_macos_desktop_wake.py tests/test_agent_at_a_terminal.py tests/test_terminal_caller.py \
             tests/test_model_hub_engine_lifecycle.py tests/test_model_hub_engine_admission.py \
             tests/test_model_hub_engine_consumers.py tests/test_model_hub_engine_processes.py \
             tests/test_model_hub_engine_owner_crashes.py tests/test_model_hub_engine_released_callers.py
@@ -2178,6 +2178,9 @@ jobs:
 
       - name: Verify the native UI listener lifecycle on Windows
         run: python -m pytest -q tests/test_ui_listener_lifecycle.py
+
+      - name: Verify terminal callers on Windows
+        run: python -m pytest -q -ra tests/test_agent_at_a_terminal.py tests/test_terminal_caller.py
 
       - name: Run the connector-origin tests on Windows
         run: python -m pytest -q -ra tests/test_ui_connector_origin.py

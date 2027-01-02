@@ -61,7 +61,7 @@ export default defineConfig({
   outDir: encryptedFixture ? '.output/encrypted-fixture' : fixtureOrigin ? '.output/fixture' : '.output',
   manifest: {
     name: 'Avibe',
-    description: 'Hand over Chrome tabs to your Avibe Agents.',
+    description: 'Let your AI agent read a Chrome tab you choose, and take it back any time.',
     icons,
     action: { default_icon: icons },
     minimum_chrome_version: '120',

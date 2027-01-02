@@ -116,7 +116,8 @@ def phones(install, monkeypatch, prepare_moved_device):
         sid = remote_access.parse_session_identity(install,cookie)['browser_session_id']
         with get_cached_sqlite_engine().connect() as db:
             row = db.execute(select(registry.sessions).where(registry.sessions.c.session_id == sid)).mappings().one()
-        ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal')
+        ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal',
+                                   instance_access_source='owner' if role == 'owner' else 'email')
         return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx,paired=True)
     return store, add
 
@@ -299,7 +300,7 @@ def test_member_approval_replay_rotation_expansion_and_recent_evidence(phones):
 
 def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
     store, add = phones
-    a, b = add('owner','alpha').enroll(), add('member','beta').enroll()
+    a, b = add('member','alpha').enroll(), add('member','beta').enroll()
     ca, cb = a.claim(a.enqueue()), b.claim(b.enqueue())
     pa, pb = a.approve(ca,['sleep']), b.approve(cb,['steps'])
     ga = a.consume(ca,['sleep'],pa)
@@ -332,7 +333,7 @@ def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
 @pytest.mark.parametrize('by_id', [True, False], ids=['exact-id', 'next-pending'])
 def test_displaced_expansion_reclaims_as_new_offer_without_inheriting_approval(phones, by_id):
     store, add = phones
-    a, b = add('member','expanding').enroll(), add('owner','replacement').enroll()
+    a, b = add('member','expanding').enroll(), add('member','replacement').enroll()
     first, _, ga = a.setup(['steps'])
     a.upload(ga,21,['steps'])
     refresh = a.claim(a.enqueue('health.refresh',['steps']))

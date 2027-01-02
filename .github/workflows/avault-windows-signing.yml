@@ -1,0 +1,116 @@
+name: Sign avault Windows batch
+run-name: avault ${{ inputs.batch }} for release run ${{ inputs.release_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: avault Release run ID
+        required: true
+        type: string
+      release_tag:
+        description: Exact avault version tag
+        required: true
+        type: string
+      release_sha:
+        description: Full avault commit on master
+        required: true
+        type: string
+      batch:
+        description: Both helpers first, then both pinned CLIs
+        required: true
+        type: choice
+        options: [helper, cli]
+      artifact_id:
+        description: Immutable input artifact ID
+        required: true
+        type: string
+      archive_sha256:
+        description: Raw input archive SHA-256
+        required: true
+        type: string
+      x64_sha256:
+        description: Unsigned x64 file SHA-256
+        required: true
+        type: string
+      arm64_sha256:
+        description: Unsigned ARM64 file SHA-256
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RELEASE_ID: ${{ inputs.release_id }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  RELEASE_SHA: ${{ inputs.release_sha }}
+  BATCH: ${{ inputs.batch }}
+  ARTIFACT_ID: ${{ inputs.artifact_id }}
+  ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+  X64_SHA256: ${{ inputs.x64_sha256 }}
+  ARM64_SHA256: ${{ inputs.arm64_sha256 }}
+
+jobs:
+  admit:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master' && github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify the exact producer and both PE images before approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/avault_windows_signing.py admit
+
+  sign:
+    name: Sign Windows ${{ inputs.batch }}
+    needs: admit
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master' && github.run_attempt == '1'
+    environment: windows-signing
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Download and verify the pinned signer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -I scripts/certum_signing.py download --directory "$env:RUNNER_TEMP/signer"
+      - name: Recheck producer and archive on this runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/avault_windows_signing.py admit
+      - name: Sign both checked private copies in one invocation
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP: ${{ secrets.CERTUM_TOTP_SEED }}
+        run: python -I scripts/avault_windows_signing.py sign
+      - name: Verify publisher, timestamp, unchanged payloads and PE content digests
+        shell: pwsh
+        run: |
+          foreach ($arch in 'x64', 'arm64') {
+            $file = Join-Path $env:RUNNER_TEMP "signed/${env:BATCH}-${arch}.exe"
+            ./scripts/verify-certum.ps1 -Path $file
+          }
+          python -I scripts/avault_windows_signing.py receipt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: signed-windows-${{ inputs.batch }}-${{ inputs.release_id }}
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 3

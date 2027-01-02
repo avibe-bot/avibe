@@ -473,7 +473,7 @@ def signed_phones(install):
         with get_cached_sqlite_engine().connect() as reg:
             row = reg.execute(select(links.sessions).where(links.sessions.c.session_id == sid)).mappings().one()
         authority = AuthorizationContext(is_remote=True, subject='owner', instance_id=install.remote_access.vibe_cloud.instance_id,
-                                         instance_role='owner', instance_kind='personal')
+                                         instance_role='owner', instance_kind='personal', instance_access_source='owner')
         p = Phone((row['binding'], 'owner', True, sid), row['device_id'], authority, paired=True)
         import base64, hashlib, secrets
         p.token = secrets.token_urlsafe(32)
@@ -559,7 +559,9 @@ def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(start
         assert endorse() and proof._slot()['health'] is None
         diagnostic = {'code':'health_approved_waiting_for_phone'}
         asked, grants = issuer_calls(monkeypatch), grant_rows()
-        assert devices.health_status(ctx) == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
+        waiting = devices.health_status(ctx)
+        assert waiting.pop('person')['self']
+        assert waiting == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
         feature = listed()
         assert feature['diagnostic'] == diagnostic and 'data' not in feature and 'syncedAt' not in feature
         assert private_state() == before and not asked and grant_rows() == grants
@@ -858,6 +860,13 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, c
     phone = add('owner','owner-observation').enroll()
     connect(phone,invocation(),['steps'])
     devices.health_read(invocation(), ['steps'])  # real former-owner read audit
+    if case == 'confirmed-transfer':
+        from storage import device_health_partition as partition
+        import json
+        member = add('member', 'other-observation').enroll()
+        member.upload(member.setup(['steps'])[2], 1, ['steps'])
+        with devices._preflight_read() as reg:
+            old, = [json.loads(raw) for key, raw in sources.publications(reg) if key.startswith(sources.MEMBER_PREFIX)]
     before = values(store)
     baseline = {p.name: p.read_bytes() for p in store.source.baseline.iterdir() if p.is_file()}
     assert before and baseline
@@ -913,6 +922,18 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, c
         if case in ('confirmed-transfer', 'fresh-at-commit'):
             assert values(store) == [] and not store.active_device()
             assert audits() == [('health.revoke', 'owner-transfer')]
+            if case == 'confirmed-transfer':
+                # A predecessor could leave its registry publication after
+                # this same purge removed every proposal. It cannot veto the
+                # new owner's first partition or revive the former phone.
+                with retire.writer() as reg:
+                    assert not list(sources.publications(reg))
+                    reg.exec_driver_sql('DELETE FROM state_meta WHERE key=?', (partition.PARTITION,))
+                    sources._set(reg, sources.grant_owner(sources.published_grant(old)), old, 1)
+                partition.recover(invocation().open_source)
+                with devices._preflight_read() as reg:
+                    assert not partition.needed(reg, retire._queue_id(reg))
+                    assert not any(k.startswith(sources.MEMBER_PREFIX) for k, _ in sources.publications(reg))
         else:
             assert values(store) == before and audits() == old_audits
             assert store.active_device()
@@ -998,11 +1019,15 @@ def test_disposition_belongs_to_the_queue_collector(phones,action):
         callback = queue.lookup(w.private,p.epoch,independent)['callback_run']
     (devices.erase_health if action == 'erase' else devices.disconnect_health)(ctx)
     with store.transaction() as private:
-        disposed = queue.lookup(private,p.epoch,no_callback)
         owed = queue.lookup(private,p.epoch,independent)
-        assert (disposed['state'],disposed['reason'],disposed['continuation']) == ('canceled','withdrawn','none')
-        assert disposed['collect_at'] is not None
-        assert (owed['state'],owed['continuation'],owed['callback_run'],owed['collect_at']) == ('canceled','pending',callback,None)
+        assert (owed['state'],owed['reason'],owed['continuation'],owed['callback_run'],owed['collect_at']) == (
+            'canceled','withdrawn','pending',callback,None)
+        if action == 'erase':
+            assert queue.find_request(private,no_callback) is None
+        else:
+            disposed = queue.lookup(private,p.epoch,no_callback)
+            assert (disposed['state'],disposed['reason'],disposed['continuation']) == ('canceled','withdrawn','none')
+            assert disposed['collect_at'] is not None
         queue.collect(private,time.time()+8*86400)
         assert queue.find_request(private,no_callback) is None
         assert queue.lookup(private,p.epoch,independent)['callback_run'] == callback
@@ -1056,6 +1081,58 @@ def test_recovery_retries_one_erase_and_preserves_audits(phones, monkeypatch, cu
             assert retire.pending(reg) is None
     finally:
         runtime.release_service_instance_lock()
+
+
+def _asks(person, role='member'):
+    """A partner's command for somebody who came in from afar, as the host records him."""
+    from dataclasses import replace
+    return schedule.Invocation(None, replace(person.ctx, instance_role=role, instance_access_source='email'),
+                               open_source=invocation().open_source)
+
+
+@pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
+def test_only_the_owner_connects_and_nobody_else_stops_or_clears_his_health(phones, role):
+    """A person's self-service commands never mean the owner's phone."""
+    store, add = phones
+    his = add('owner','his-phone').enroll()
+    grant = connect(his,invocation(),['steps'])
+    other = add('member','other-phone').enroll()
+    asked = _asks(other, role)  # 'owner': an administrator put there is not the person the Avibe belongs to
+    open_before = other.claim(other.enqueue())  # a request from before this rule
+    before = values(store)
+    for refused_code, command in [
+            ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{},device=other.device)),
+            ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{})),
+            ('health_connect_owner_only', lambda: devices.issue_health_approval(
+                asked.authority, other.viewer, {'id':open_before['id'],'metrics':['steps'],'display_id':open_before['display_id']},
+                open_source=asked.open_source))]:
+        with pytest.raises(MobileError) as refused:
+            command()
+        assert (refused.value.code,refused.value.status,refused.value.details) == (refused_code,403,None)
+    assert not devices.disconnect_health(asked, device=his.device)['disconnected']
+    assert not devices.disconnect_health(asked)['disconnected']
+    assert devices.erase_health(asked)['purged']
+    assert values(store) == before and before
+    assert his.upload(grant,2,['steps'])['accepted_seq'] == 2  # still the connected phone
+    signed_owner = schedule.Invocation(None, his.ctx, open_source=asked.open_source)
+    assert devices.disconnect_health(signed_owner) == {'disconnected':True}
+    assert devices.erase_health(signed_owner) == {'purged':True} and not values(store)
+
+
+def test_whose_phone_is_connected_may_stop_his_own(phones):
+    """Somebody connected before the rule can still take his phone back; the days stay until the owner clears them."""
+    store, add = phones
+    his, third = add('member','his-phone').enroll(), add('owner','not-connected').enroll()
+    _, _, grant = his.setup(['steps'])
+    his.upload(grant,1,['steps'])
+    before = values(store)
+    from dataclasses import replace
+    bystander = _asks(replace(third, ctx=replace(third.ctx, subject='somebody-else')))
+    assert not devices.disconnect_health(bystander)['disconnected']
+    assert devices.disconnect_health(_asks(his)) == {'disconnected':True}
+    with pytest.raises(MobileError):
+        his.upload(grant,2,['steps'])
+    assert values(store) == before and before
 
 
 def test_erase_old_worker_cannot_clear_reconnected_history(phones):

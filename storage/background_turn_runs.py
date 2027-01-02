@@ -337,7 +337,10 @@ def _cancel_aware_terminal_status(
     guards = [
         agent_runs.c.status.in_(
             bg._status_query_values("queued") + bg._status_query_values("running")
-        )
+        ),
+        # Failure policy and worker ownership can change without a status
+        # change. Never settle from, or write back, the superseded document.
+        agent_runs.c.metadata_json.is_(row["metadata_json"]),
     ]
     if not cancel_requested:
         guards.append(bg.cancel_not_requested())
@@ -397,6 +400,7 @@ def _turn_participant_terminal_write(
         extra_metadata={"delivery_failure": delivery_failure} if delivery_failure and values["status"] == "failed" else None,
         now=now,
     )
+    predicates.append(agent_runs.c.metadata_json.is_(row["metadata_json"]))
     return values, predicates
 
 

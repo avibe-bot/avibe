@@ -112,6 +112,8 @@ def producing_link(reg, scope, subject, mid):
     if not execute(f'SELECT 1 FROM {table} WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? AND applied>0',
                    (owner.binding, owner.instance, owner.subject, owner.pairing_epoch)).fetchone():
         return None
+    if sources.fenced(reg, owner, subject):
+        return None
     slot = sources.slot(reg, owner)
     if not slot or slot['kind'] != 'grant' or slot['grant']['mobile'] != mid:
         return None

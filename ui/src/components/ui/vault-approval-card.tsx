@@ -24,6 +24,8 @@ import { VaultEntryNotice } from './vault-entry-notice';
 import { setCachedProtectedPasskeyKeys } from '@/lib/vaultPasskeys';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 import { vaultHasNamedFieldShape, vaultFieldNames, vaultRecordName } from '@/lib/vaultFields';
+import { onePasswordMemberOrigin } from '@/lib/vaultOnePassword';
+import { OnePasswordOriginLabel } from './vault-onepassword-origin-label';
 import { usePreparedRequest } from '@/lib/usePreparedRequest';
 import { openVaultAuthorizationWindow, type VaultSandboxSignScheme } from '@/lib/vaultSandboxClient';
 import { SigningAddressList } from './signing-address-list';
@@ -71,7 +73,12 @@ type GrantOption = {
   one_shot?: boolean;
   member_count?: number;
   member_snapshot?: string[];
-  member_fields?: Array<{ name: string; default_field: string; fields: string[] }>;
+  member_fields?: Array<{
+    name: string;
+    default_field: string | null;
+    fields: string[];
+    onepassword?: { title?: string; vault_title?: string } | null;
+  }>;
   source_selector?: VaultSourceSelector;
   /** Hydrated for UI audience: the protected members of this set to DEK-release. */
   unlock_material?: ProtectedUnlockMaterial[];
@@ -840,7 +847,9 @@ export const VaultApprovalCard: React.FC<{
       .filter((material) => material.name === name || material.name.startsWith(`${name}.`))
       .map((material) => material.field ?? material.name.split('.')[1] ?? 'value');
     const shape = metadata ?? { kind: 'static', default_field: labels[0] ?? 'value', fields: labels };
-    return vaultHasNamedFieldShape(shape) ? [{ name, labels, defaultField: metadata?.default_field }] : [];
+    return labels.length > 0 && vaultHasNamedFieldShape(shape)
+      ? [{ name, labels, defaultField: metadata?.default_field ?? undefined }]
+      : [];
   });
 
   const fieldChips = ({ labels, defaultField }: { labels: string[]; defaultField?: string }) => labels.map((field) => (
@@ -933,13 +942,32 @@ export const VaultApprovalCard: React.FC<{
         ) : null}
         <DetailRow label={isSign ? t('vaults.approval.key') : t('vaults.approval.secret')}>
           {memberNames.length > 1 ? (
-            memberNames.map((name) => (
-              <Badge key={name} variant="outline" className={WRITTEN_CHIP}>
-                {name}
-              </Badge>
-            ))
+            memberNames.map((name) => {
+              const origin = onePasswordMemberOrigin(option ? [option] : card?.grant_options, name);
+              return origin ? (
+                <span key={name} className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                  <Badge variant="outline" className={WRITTEN_CHIP}>
+                    {name}
+                  </Badge>
+                  <OnePasswordOriginLabel origin={origin} />
+                </span>
+              ) : (
+                <Badge key={name} variant="outline" className={WRITTEN_CHIP}>
+                  {name}
+                </Badge>
+              );
+            })
           ) : (
-            <span className={WRITTEN_NAME}>{memberNames[0] ?? card?.secret_name ?? ''}</span>
+            <>
+              <span className={WRITTEN_NAME}>{memberNames[0] ?? card?.secret_name ?? ''}</span>
+              {(() => {
+                const origin = onePasswordMemberOrigin(
+                  option ? [option] : card?.grant_options,
+                  memberNames[0] ?? card?.secret_name,
+                );
+                return origin ? <OnePasswordOriginLabel origin={origin} /> : null;
+              })()}
+            </>
           )}
           {isTotp ? (
             <Badge variant="info" className="gap-1">

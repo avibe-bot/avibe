@@ -79,7 +79,7 @@ export type PythonRequirement = {
   installer: PythonRequirementInstaller | null;
 };
 
-export type ProgramLayerTouch = 'vault' | 'sign-in';
+export type ProgramLayerTouch = 'vault' | 'sign-in' | 'database';
 
 export type ProgramLayerReady = {
   name: string;

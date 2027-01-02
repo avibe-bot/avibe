@@ -823,6 +823,7 @@ def _owed_failure_notice_for_transition(
         **({"dispatcher_owned_start_failure": True} if turn_notification.get("dispatcher_owned_start_failure") is True else {}),
         **({"harness_failure_origin_run_id": origin} if (origin := turn_notification.get("harness_failure_origin_run_id")) else {}),
         "turn_notification_ack_evidence": turn_notification.get("ack_evidence"),
+        **({'error_kind': turn_notification['error_kind']} if 'error_kind' in turn_notification else {}),
         **(
             {"local_error_detail": turn_notification["local_error_detail"]}
             if isinstance(turn_notification.get("local_error_detail"), str)
@@ -1691,12 +1692,14 @@ class _BackgroundFailureNoticeMixin:
             merged = dict(notice)
             merged.update(fields)
             merged["updated_at"] = now
-            metadata[OWED_FAILURE_NOTICE_KEY] = merged
             stmt = update(agent_runs).where(agent_runs.c.id == run_id)
             if expect is not None:
                 stmt = stmt.where(*owed_notice_state_unchanged(expect))
             result = conn.execute(
-                stmt.values(metadata_json=bg._json_dumps(metadata), updated_at=now)
+                stmt.values(
+                    metadata_json=bg._set_run_metadata(agent_runs.c.metadata_json, {OWED_FAILURE_NOTICE_KEY: merged}),
+                    updated_at=now,
+                )
             )
             if expect is not None and not result.rowcount:
                 # LOST, and nothing was written. Reporting ``None`` rather than the

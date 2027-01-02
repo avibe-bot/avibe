@@ -180,7 +180,7 @@ def test_unreadable_parent_and_a_short_chain_are_different(monkeypatch):
     monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
     monkeypatch.setattr(local_caller, '_session', lambda _: None)
     for parents in (lambda: [], unreadable):
-        monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=parents))
+        monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=parents, ppid=lambda: 0))
         assert not local_caller.an_agent_runs_this()
         if parents is unreadable:
             with pytest.raises(local_caller.CallerGone):
@@ -226,9 +226,9 @@ def test_persistent_terminal_without_the_original_parent(monkeypatch, ours, sour
                              uids=lambda: SimpleNamespace(real=os.getuid()),
                              cmdline=lambda: ['tmux', '-L', socket] if source == 'server' else ['tmux: server'],
                              net_connections=connections if source in ('socket', 'leader') else lambda **_: [])
-    shell = SimpleNamespace(pid=129, name=lambda: 'sh', parents=lambda: [server],
+    shell = SimpleNamespace(pid=129, name=lambda: 'sh', parents=lambda: [server], status=lambda: psutil.STATUS_SLEEPING,
                             environ=lambda: {'TMUX': value} if source == 'shell' else {})
-    current = SimpleNamespace(pid=os.getpid(), parents=lambda: [] if source in ('command', 'leader') else [shell, server])
+    current = SimpleNamespace(pid=os.getpid(), ppid=lambda: 0, parents=lambda: [] if source in ('command', 'leader') else [shell, server])
     monkeypatch.setattr(local_caller, '_session', lambda _: None)
     monkeypatch.setattr(local_caller.os, 'getsid', lambda _: shell.pid if source == 'leader' else os.getpid(), raising=False)
     monkeypatch.setattr(local_caller.psutil, 'Process', lambda pid=None: shell if pid == shell.pid else current)
@@ -247,7 +247,7 @@ def test_terminal_distinguishes_a_missing_pid_from_an_unreadable_one(monkeypatch
     monkeypatch.delenv('TMUX', raising=False)
     monkeypatch.setattr(local_caller, '_session', lambda _: None)
     monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
-    monkeypatch.setattr(local_caller.psutil, 'Process', lambda: SimpleNamespace(pid=os.getpid(), parents=lambda: []))
+    monkeypatch.setattr(local_caller.psutil, 'Process', lambda: SimpleNamespace(pid=os.getpid(), ppid=lambda: 0, parents=lambda: []))
     assert not local_caller.an_agent_runs_this()
     if error == 'absent':
         assert not local_caller.agent_at_terminal()

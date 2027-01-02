@@ -10,10 +10,12 @@ from vibe.account_session_revoke import pairing_epoch
 from vibe.connection_settings import suspend_elapsed
 
 
-def _candidate(reg, instance):
+def _candidate(reg, instance, account=None):
     c = links.links.c
-    rows = reg.execute(select(links.links).where(c.instance_id != instance, c.revoked_at.is_(None),
-                                                 c.grant_id.is_not(None)).limit(2)).mappings().all()
+    active = (c.instance_id != instance, c.revoked_at.is_(None), c.grant_id.is_not(None))
+    if account is None:
+        account = reg.scalar(select(c.subject).where(*active).order_by(c.subject).limit(1))
+    rows = reg.execute(select(links.links).where(*active, c.subject == account).limit(2)).mappings().all()
     if len(rows) != 1 or sources.health_serving_pending(reg):
         return None
     row, = rows
@@ -22,15 +24,16 @@ def _candidate(reg, instance):
     # can be inferred from a matching subject or from the private enrollment.
     if former is None or pairing_epoch(V2Config.load(), instance_id=former.instance) != former.pairing_epoch:
         return None
-    grant = sources.current(reg, former, time.time()).grant
+    # Retirement needs the exact former grant, never permission to read its days.
+    grant = sources.current(reg, former, time.time(), account, allow_closed=True).grant
     if grant is None or (grant.id, grant.mobile) != (row['grant_id'], row['health_device_id']):
         return None
     return former, grant
 
 
-def retire_observed(reg, owner, started, source, *, private=None):
+def retire_observed(reg, owner, started, source, *, private=None, account=None):
     """Called inside the current ordered observation's config lock and main writer."""
-    candidate = _candidate(reg, owner.instance)
+    candidate = _candidate(reg, owner.instance, account)
     if candidate is None or candidate[0].subject != owner.subject:
         return False
     former, grant = candidate
@@ -47,7 +50,7 @@ def retire_observed(reg, owner, started, source, *, private=None):
         # the applied receipt binds that grant to this exact private row.
         if proposal['applied'] != 1 or not db.execute(
                 'SELECT 1 FROM devices WHERE id=? AND instance_id=? AND credential_hash=? '
-                'AND revoked_at IS NULL', (grant.mobile, grant.instance, 'channel:' + grant.id)).fetchone():
+                'AND revoked_at IS NULL', (grant.mobile, sources.data.private_key(grant), 'channel:' + grant.id)).fetchone():
             return False
         if not 0 <= suspend_elapsed() - started < 180:
             return False

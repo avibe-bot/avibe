@@ -746,14 +746,17 @@ def sent_by_person(conn: Connection, row: dict[str, Any], *, payload: Mapping[st
     return page or person_input(conn, row, snapshot=payload)
 
 
+def person_words(conn: Connection, row: dict[str, Any]) -> bool:
+    """A person's words, even on a retry or a carry. A reaction needs no answer."""
+    payload = execution_delivery_payload(conn, row)
+    return sent_by_person(conn, row, payload=payload) and not (payload.get("metadata") or {}).get("reaction")
+
+
 def person_began_turn(conn: Connection, turn_id: str) -> bool:
     """Whether a person's own new message is among those that opened this Turn: no retry, carry, trial or emoji."""
-    for row in initial_deliveries_for_turn(conn, turn_id):
-        payload = execution_delivery_payload(conn, row)
-        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None and turn_carry(row) is None
-                and not is_outage_trial(row, turn_id) and not (payload.get("metadata") or {}).get("reaction")):
-            return True
-    return False
+    return any(not is_outage_trial(row, turn_id) and failure_retry_binding(row) is None
+               and turn_carry(row) is None and person_words(conn, row)
+               for row in initial_deliveries_for_turn(conn, turn_id))
 
 
 def _partner_admission(row: Mapping[str, Any], conn: Connection | None = None) -> Mapping[str, Any] | None:
@@ -3271,8 +3274,8 @@ def _carry_envelope(delivery: dict[str, Any], *, steered: Mapping[str, Any] | No
 
     Acceptance merges an input into one Message and drops its own snapshot. A person's
     own words keep theirs only when they joined a Turn (``steered``) that can say what it
-    had read: a Stop that came before puts them back in the queue. Otherwise they stay
-    in the context and are answered with the next thing they send.
+    had read: a Stop or failure before that point puts them back in the queue.
+    A Turn's own opening words are never replayed by this path.
     """
     snapshot = _json_object(delivery.get("snapshot_json"))
     # A transcript resume carries no input of its own.
@@ -3962,7 +3965,10 @@ def _continuation_group(conn, head, prefix):
     from storage.session_delegations import turn_took_person_input
 
     source = origin['source_turn_id']
-    if turn_took_person_input(conn, source) or turn_has_unresolved_steer(conn, source):
+    # An unresolved steer warrants privacy, but is not proof of a person's words for pacing.
+    if turn_took_person_input(conn, source):
+        group[0]['continues_person_words'] = True
+    if group[0].get('continues_person_words') or turn_has_unresolved_steer(conn, source):
         group[0]['continued_person_input'] = True
     return group
 
@@ -4121,7 +4127,8 @@ def carry_accepted_inputs(
         )
         snapshot = _json_object(envelope[0]) if envelope is not None else {}
         own_words = _own_words(snapshot)
-        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not stopped):
+        personal_steer = own_words and ordinary and turn['backend'] == 'vibey' and row['turn_role'] == 'steer'
+        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not (stopped or personal_steer)):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.
             conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
@@ -4140,9 +4147,22 @@ def carry_accepted_inputs(
         if stopped and envelope is not None:
             eligible = (row["id"] != turn["initial_delivery_id"] and not continues_context(row)
                         and _unread(conn, turn, row, provenance))
-            if eligible and own_words:  # An archive stops the Turn too, and nothing said before it starts again.
-                eligible = conn.scalar(select(agent_sessions.c.status).where(
-                    agent_sessions.c.id == turn["session_id"])) != "archived"
+        unread = stopped and eligible
+        if (envelope is not None and turn['backend'] == 'vibey' and ordinary and not continues_context(row)
+                and (personal_steer or eligible or prior.get('unread') and row['turn_role'] == 'steer')):
+            if last_response is None:
+                last_response = _last_carry_response(conn, turn)
+            seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row['message_id']))
+            # Older failures did not record the live read boundary. A materialized
+            # but unconsumed row is decisive even without that evidence.
+            unread = seq is None or ((READ_THROUGH_KEY in provenance or last_response)
+                                     and seq > max(last_response, provenance.get(READ_THROUGH_KEY) or 0))
+            eligible = eligible or unread
+        if own_words and envelope is not None:
+            # A read letter can continue as a group; a person's read words
+            # belong to the original work, including on a manual Retry.
+            eligible = unread and conn.scalar(select(agent_sessions.c.status).where(
+                agent_sessions.c.id == turn['session_id'])) != 'archived'
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
@@ -4151,7 +4171,7 @@ def carry_accepted_inputs(
                 for run_id in agent_run_ids_for_delivery(conn, row)
             })
         elif (
-            envelope is not None and prior and not eligible
+            envelope is not None and prior and not eligible and not own_words
             and reason in {"failed", "failed_user"}
         ):
             # Its one carry is spent and the next Turn failed too.
@@ -4177,7 +4197,7 @@ def carry_accepted_inputs(
             continuing = continues_context(row)
             retained = prior.get('context_input') if continuing else (
                 _carry_context(conn, turn, row, snapshot, metadata)
-                if ordinary and run_ids and depth <= 3 and (provider_failed or row['turn_role'] == 'steer') else None)
+                if ordinary and not unread and run_ids and depth <= 3 and (provider_failed or row['turn_role'] == 'steer') else None)
             # Keep the request with the response it preceded, even on a real
             # replay. A shared continuation fact is never the original request.
             keep_request = False
@@ -4191,7 +4211,7 @@ def carry_accepted_inputs(
                     ))
                     keep_request = seq is not None and seq < last_response
             # A refusal may be about the last letter itself. Only continue earlier work.
-            if not provider_failed and not keep_request:
+            if not provider_failed and not keep_request and not (retained and provenance.get(READ_THROUGH_KEY)):
                 retained = None
             # Carry this distinction through passing errors, not through a real replay after a checkpoint.
             answered_steer = retained and (not provider_failed or (continuing and prior.get('answered_steer')))
@@ -4211,7 +4231,9 @@ def carry_accepted_inputs(
             carried_id = str(row["id"]) + "~carry"
             # The original's time keeps its place in the queue, ahead of later inputs.
             insert_delivery(
-                conn, delivery_id=carried_id, session_id=str(row["session_id"]), priority="p3", state="queued",
+                conn, delivery_id=carried_id, session_id=str(row["session_id"]),
+                # P0 has spent its interrupt; only P1 and P3 are claimable in the queue.
+                priority='p1' if unread and row['priority'] in ('p0', 'p1') else 'p3', state='queued',
                 snapshot=snapshot, dispatch_text=str(envelope[1] or ""), now=row["submitted_at"],
                 history_event=next(
                     (event for event in history["events"] if event.get("kind") == "admission"), None
@@ -4232,7 +4254,7 @@ def carry_accepted_inputs(
                     **({'context_input': retained} if retained else {}),
                     **({'answered_steer': True} if answered_steer else {}),
                     **({'keep_request': True} if keep_request else {}),
-                    **({'unread': True} if stopped else {}),
+                    **({'unread': True} if unread else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },

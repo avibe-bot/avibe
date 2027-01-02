@@ -245,6 +245,10 @@ def test_a_letter_and_his_words_keep_their_order_and_a_read_letter_does_not_retu
     _accept(h, read, into_turn=turn, finish=False)
     _consume(h, "msg_" + read.id, 2)
     _accept(h, unread, into_turn=turn, finish=False)
+    # Simulate a live steer, not the fixture's default next-Turn priority.
+    with h.engine.begin() as conn:
+        table = store.message_deliveries
+        conn.execute(table.update().where(table.c.id == 'msg_' + unread.id).values(priority='p1'))
     _steer_words(h, turn, "Mine", now="2099-01-01T00:00:01Z")
     _steer_words(h, turn, "Pressed", now="2099-01-01T00:00:02Z", author="harness", source="harness", message_type="harness", author_name="show_intent")
     assert _settle(h.engine, turn, {"output_provenance": {"read_through": 2}})
@@ -257,23 +261,29 @@ def test_a_letter_and_his_words_keep_their_order_and_a_read_letter_does_not_retu
     ]
 
 
-@pytest.mark.parametrize("case", ["archived", "failed", "native"])
-def test_what_stays_as_it_was(harness, case):  # noqa: F811
-    """MESSAGE-DELIVERY-346: No Stop, no chat to go on in, or a backend that cannot say what it had read."""
+@pytest.mark.parametrize('case', ['failed', 'late', 'read', 'failed_archived', 'archived', 'native'])
+def test_only_unread_words_return_after_a_failure_or_stop(harness, case):  # noqa: F811
+    """MESSAGE-DELIVERY-346: T3 alone leaves the words in history with no Turn to answer them."""
     h = harness
     turn = _accept(h, _send(h), finish=False)
     with h.engine.begin() as conn:
-        if case == "archived":
+        if case in {'archived', 'failed_archived'}:
             conn.execute(agent_sessions.update().where(agent_sessions.c.id == "sesB").values(status="archived"))
         if case == "native":
             conn.execute(session_turns.update().where(session_turns.c.id == turn).values(backend="codex"))
-    _steer_words(h, turn, "Mine")
-    if case == "failed":
+    if case != 'late':
+        _steer_words(h, turn, 'Mine')
+    if case in {'read', 'failed'}:
+        _consume(h, 'dlv_Mine', 2)
+    if case in {'failed', 'late', 'read', 'failed_archived'}:
         with h.engine.begin() as conn:
-            store.terminalize_turn(conn, turn, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result")
+            store.terminalize_turn(conn, turn, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
+                                   evidence={'output_provenance': {'read_through': 2 if case == 'read' else 1}})
+        if case == 'late':
+            _steer_words(h, turn, 'Mine')
     else:
         assert _settle(h.engine, turn, {})
-    assert _waiting(h.engine, "sesB") == []
+    assert _waiting(h.engine, 'sesB') == (['Mine'] if case in {'failed', 'late'} else [])
     with h.engine.connect() as conn:
         assert "carry_envelope" not in store.get_delivery(conn, "dlv_Mine")["delivery_history_json"]
         assert conn.scalar(select(messages.c.content_text).where(messages.c.id == "dlv_Mine")) == "Mine"

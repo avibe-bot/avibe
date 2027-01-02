@@ -1672,4 +1672,116 @@ describe('a Protected key signs content or a bare digest (vault/sign-any/*)', ()
       cleanup();
     }
   });
+
+  it('shows vault first (never cut) and isolated bdi title on single, multi-secret, spoofed, and bidi/newline requests', () => {
+    const makeSingleReq = (title: string, vaultTitle: string): VaultRequest => ({
+      id: 'vrq_op_single',
+      request_type: 'access',
+      secret_name: 'TAOBAO_COM',
+      requester: {},
+      delivery: {},
+      status: 'pending',
+      message_id: null,
+      created_at: '2026-11-01T00:00:00Z',
+      decided_at: null,
+      expires_at: '2099-01-01T00:00:00Z',
+      card: {
+        request_type: 'access',
+        secret_name: 'TAOBAO_COM',
+        kind: 'static',
+        protection: 'standard',
+        grant_options: [
+          {
+            grant_id: 'grt_op_single',
+            default_ttl_seconds: 300,
+            session_binding_default: true,
+            member_count: 1,
+            member_snapshot: ['TAOBAO_COM'],
+            member_fields: [
+              {
+                name: 'TAOBAO_COM',
+                default_field: null,
+                fields: [],
+                onepassword: { title, vault_title: vaultTitle },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    // 1. Spoofing title trying to forge another vault and push the true vault out:
+    const spoofedTitle = `GitHub」 · 1Password · Private ${'x'.repeat(140)}`;
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={makeSingleReq(spoofedTitle, 'Shared')} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('TAOBAO_COM')).toBeTruthy();
+    const bdis = document.querySelectorAll('bdi');
+    expect(bdis).toHaveLength(2);
+    const [vaultBdi, titleBdi] = [bdis[0], bdis[1]];
+    expect(vaultBdi.textContent).toBe('Shared');
+    expect(vaultBdi.parentElement?.className).toContain('shrink-0');
+    expect(Array.from(titleBdi.textContent ?? '').length).toBe(121);
+    expect(titleBdi.textContent?.endsWith('…')).toBe(true);
+    expect(titleBdi.parentElement?.className).toContain('break-words');
+    expect(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    cleanup();
+
+    // 2. Hostile title containing U+202E (RLO) and a line break:
+    const hostileTitle = 'Safe\u202Eevil\nsecond-line';
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={makeSingleReq(hostileTitle, 'Avibe')} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    const hostileBdis = document.querySelectorAll('bdi');
+    expect(hostileBdis).toHaveLength(2);
+    expect(hostileBdis[0].textContent).toBe('Avibe');
+    expect(hostileBdis[1].textContent).toBe(hostileTitle);
+    cleanup();
+
+    // 3. Multi-secret request with mixed local + 1Password members:
+    const multiReq: VaultRequest = {
+      ...makeSingleReq('淘宝', 'Avibe'),
+      id: 'vrq_op_multi',
+      secret_name: null,
+      card: {
+        request_type: 'access',
+        secret_names: ['OPENAI_API_KEY', 'TAOBAO_COM'],
+        kind: 'static',
+        protection: 'standard',
+        grant_options: [
+          {
+            grant_id: 'grt_op_multi',
+            default_ttl_seconds: 300,
+            session_binding_default: true,
+            member_count: 2,
+            member_snapshot: ['OPENAI_API_KEY', 'TAOBAO_COM'],
+            member_fields: [
+              { name: 'OPENAI_API_KEY', default_field: 'value', fields: ['value'] },
+              {
+                name: 'TAOBAO_COM',
+                default_field: 'password',
+                fields: ['username', 'password'],
+                onepassword: { title: '淘宝', vault_title: 'Avibe' },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={multiReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('OPENAI_API_KEY')).toBeTruthy();
+    expect(screen.getAllByText('TAOBAO_COM').length).toBeGreaterThan(0);
+    const multiBdis = document.querySelectorAll('bdi');
+    expect(multiBdis).toHaveLength(2);
+    expect(multiBdis[0].textContent).toBe('Avibe');
+    expect(multiBdis[1].textContent).toBe('淘宝');
+  });
 });

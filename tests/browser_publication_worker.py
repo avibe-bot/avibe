@@ -17,7 +17,6 @@ from vibe import browser_channel_identity, remote_access, runtime
 def run(home, account_port, kill_point, endpoint):
     assert Path(os.environ["AVIBE_HOME"]).resolve() == Path(home).resolve() != Path.home().resolve()
     assert V2Config.load(recover=False).remote_access.vibe_cloud.backend_url == "https://backend.test"
-    assert not device_channel_release.SHIPS_BROWSER_EXTENSION_READY
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
 
     def normalize(value):

@@ -28,7 +28,7 @@ from core import show_runtime
 from tests.test_show_api import create_ingress
 from vibe import ui_server
 
-RUNTIME_SHA = "8bffff211bef62d7fd0f0afa5bf383b8da95c1b8"
+RUNTIME_SHA = "c6e59d5105fcd21abb789d4f4835e88d9a1184cf"
 
 
 async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):

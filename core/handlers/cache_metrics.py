@@ -264,14 +264,25 @@ def summarize(rows: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, A
     }
 
 
+CACHE_REPORT_TIMEOUT_SECONDS = 30.0
+
+
 def report(*, since: datetime, until: datetime, session_id: str | None, model: str | None, user_context,
-           db_path: Path, creation_window: bool = False, lookback_hours: int = DEFAULT_LOOKBACK_HOURS) -> dict[str, Any]:
+           db_path: Path, creation_window: bool = False, lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
+           timeout_seconds: float | None = CACHE_REPORT_TIMEOUT_SECONDS) -> dict[str, Any]:
     from storage.read_only_query import _query
 
     # Returning a conversation cannot erase billable work. Only this fixed
     # aggregate report, never user SQL or a role, uses physical observations.
     def query(sql: str):
-        return _query(sql, conversation=False, page_request=None, db_path=db_path, user_context=user_context).rows
+        return _query(
+            sql,
+            conversation=False,
+            page_request=None,
+            db_path=db_path,
+            user_context=user_context,
+            timeout_seconds=timeout_seconds,
+        ).rows
 
     if creation_window:
         rows = query(cache_window_sql(since, until, session_id=session_id, model=model, lookback_hours=lookback_hours))

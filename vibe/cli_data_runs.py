@@ -1105,6 +1105,20 @@ def cmd_data_cache(args):
                 )
             )
             return 1
+        if exc.code in {"query_timeout", "query_interrupted"}:
+            cli._print_task_error(
+                cli.TaskCliError(
+                    str(exc),
+                    code=exc.code,
+                    hint=(
+                        "Use --session-id <id> for one Session, or --creation-window with a shorter --since "
+                        "(for example 24h) for all of them. Without one of these the report reads the whole history, "
+                        "whatever --since or --model says."
+                    ),
+                    help_command=help_command,
+                )
+            )
+            return 1
         cli._print_task_error(cli.TaskCliError(str(exc), code=exc.code, hint=exc.hint, help_command=help_command))
         return 1
     except Exception as exc:

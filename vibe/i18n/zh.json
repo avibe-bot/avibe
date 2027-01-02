@@ -627,6 +627,29 @@
     }
   },
   "vault": {
+    "onepassword": {
+      "unreachable": "1Password 现在连不上，这个条目暂时用不了。",
+      "limit_time": "1Password 今天的次数用完了，{time} 恢复。",
+      "limit": "1Password 今天的次数用完了，过一阵再试。",
+      "revoked": "1Password 不再接受这个授权了，需要所有者换令牌。",
+      "token_refused": "1Password 不认这串令牌，看看有没有贴全，或者重新开一个。",
+      "vault_gone": "1Password 那边不再给这个保险库了。",
+      "cannot_open": "原来的令牌在这台电脑上用不了了，需要所有者换令牌。",
+      "not_found": "这个条目在 1Password 里找不到了。",
+      "too_many_vaults": "这把令牌能打开的保险库超过 64 个，请换一把少一些的。",
+      "too_large": "这个值太大，用不了。",
+      "list_too_large": "这个保险库的条目太多，列不出来。",
+      "helper_unavailable": "这台电脑上的 Avibe 连不了 1Password，需要先更新。",
+      "agent_required": "1Password 的条目现在用不了：Avibe 的保险库服务没有在运行。",
+      "use_totp": "这个字段是动态码，用 vibe vault totp 取。",
+      "not_totp": "这个字段不是动态码。",
+      "wrong_kind": "这是 1Password 里的条目，它的值在 1Password 里看和改。",
+      "failed": "向 1Password 取这个条目时出了问题，过一阵再试。",
+      "busy": "现在等着用 1Password 的太多了，过一会儿再试。",
+      "memory_limit": "这台电脑给不出更多受保护的内存：同时在用的 1Password 字段太多了，少用几个再试。",
+      "member_limit": "今天成员查看 1Password 的次数用完了，这台 Avibe 的所有者还可以打开。",
+      "not_to_file": "1Password 里的条目不写进文件，请用 vibe vault run 交给命令。"
+    },
     "policy": {
       "invalid_request": "此签名策略请求无效，请刷新后重试。",
       "authz_required": "关闭签名前询问需要重新通过通行密钥确认。",
@@ -1047,6 +1070,7 @@
     "checkFailed": "检查更新失败，请稍后重试。",
     "infoUnavailable": "更新信息不可用，请稍后重试。",
     "upgradeFailed": "更新失败，请检查日志。",
+    "wrongFile": "下载到的文件和这个版本公布的不一样，所以没有安装。现在的版本照常能用。请稍后再试，或者换个网络再试。",
     "downloadHelp": "如果无法访问 PyPI 或下载其依赖（包括在中国大陆），请在终端设置 HTTPS 代理后重试：{proxyCommand}\n也可以明确选择你信任的索引：{indexCommand}\n请把示例地址换成实际代理或可信索引地址。这些变量必须设置在执行更新的终端中，仅在浏览器中设置无效。固定版本不等于验证依赖文件的真实性。",
     "upgradeFailedShort": "更新失败",
     "upgradeFailedSlack": "❌ *更新失败*\n\n请检查日志获取详情。",
@@ -1858,7 +1882,9 @@
       "ownerWaiting": "重启前的活可能还在跑，后面的消息先等着。它结束了会自动接上；想现在就停，点「停止」。",
       "ownerAbandoned": "这个对话可以接着聊了。重启前的活可能还在跑，所以 OpenCode 重新开了头，不记得前面聊过什么。聊天记录都还在。",
       "serviceRestart": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。如需继续，请点击“重试”（如有显示），或发送“继续”。",
-      "browserWait": "Avibe 已重启。你的浏览器仍处于交出状态。准备好后，在这里回复即可继续。",
+      "databaseBusy": "Avibe 刚才太忙，这一步停下了。",
+      "databaseBusyKept": "Avibe 刚才太忙，这一步停下了。你的内容都在。",
+      "browserWait": "Avibe 已重启。你交出的标签页还在 Agent 那里。准备好后，在这里回复即可继续。",
       "serviceRestartWatch": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watch} 继续执行，结果会发到这里。",
       "serviceRestartWatches": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watches} 继续执行，结果会发到这里。"
     }

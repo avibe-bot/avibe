@@ -283,7 +283,7 @@ class BrowserChannel:
             try:
                 row = await _write(
                     _apply_account_refresh, admission, generation=self.generation, checked_at=checked_at,
-                    denied=result_received and authority is None,
+                    denied=result_received and authority is None, confirmed=authority is not None,
                     recovery_hold_id=hold_id if (recovering or deferred) and authority is not None else None,
                 )
             except BrowserRegistrationChanged:
@@ -1399,13 +1399,16 @@ def _capture_predecessor(admission, previous_id, *, generation):
         return current["id"]
 
 
-def _apply_account_refresh(admission, *, generation, checked_at, denied, recovery_hold_id):
+def _apply_account_refresh(admission, *, generation, checked_at, denied, confirmed, recovery_hold_id):
     from core.handlers.browser_account_channel import admission_writer, revoke_current_link
 
     with admission_writer(scope=admission.scope, admission=admission, generation=generation, checked_at=checked_at,
                           max_age=ACCOUNT_ACTIVE_MAX_AGE) as (db, _):
         if denied:
             revoke_current_link(db, admission)
+        if confirmed:
+            # `vibe device list` runs in a process of its own and knows a connected browser by this alone.
+            _touch_link(db, admission, int(time.time()))
         if recovery_hold_id is not None:
             return grants.find(db, hold_id=recovery_hold_id)
         return None

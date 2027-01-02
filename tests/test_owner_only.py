@@ -35,6 +35,8 @@ def owners_addresses():
 
 def test_an_address_asks_for_the_owner_only_for_what_is_his():
     asked = set(owners_addresses())
+    assert {"POST /api/vault/sources/challenge", "POST /api/vault/sources/connect",
+            "DELETE /api/vault/sources/example"} <= asked
     stray = {one for one in asked if not _OWNER_ONLY_HTTP.fullmatch(one)}
     assert not {one for one in stray if not any(re.fullmatch(wait, one) for wait in WAITING)}
     assert not [wait for wait in WAITING if not any(re.fullmatch(wait, one) for one in stray)]
