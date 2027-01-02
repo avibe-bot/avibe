@@ -763,6 +763,27 @@ def test_two_machines_answer_each_other_six_times_and_then_he_is_asked(out):
     assert _from_a_machine(out, 8, *refs)[0] == 0 and len(out.relay.amazon) == went + 8  # And from there they are counted anew.
 
 
+def test_what_waited_while_he_was_a_stranger_is_no_answer_that_went(out):
+    for n in range(4):
+        _from_a_machine(out, n, *([] if n == 0 else ["<0@acme.example>"]), **{"from": WU})
+    assert not out.relay.amazon and len({row.thread_id for row in _rows(out.homes, "Two", "outgoing")}) == 1
+    _contact(out.homes, WU)
+    for n in range(mail.MAX_HOPS):
+        code, said, before = _from_a_machine(out, 10 + n, "<0@acme.example>", **{"from": WU})
+        assert code == 0 and "user" not in said and "sees the answer first" not in before and len(out.relay.amazon) == n + 1
+    assert "After six such answers" in _from_a_machine(out, 20, "<0@acme.example>", **{"from": WU})[1] and len(out.relay.amazon) == mail.MAX_HOPS
+
+
+def test_two_of_his_people_in_one_matter_are_counted_each_for_himself(out):
+    _contact(out.homes, WU)
+    for n in range(mail.MAX_HOPS):
+        _from_a_machine(out, n, *([] if n == 0 else ["<0@acme.example>"]))
+    code, said, before = _from_a_machine(out, 30, "<0@acme.example>", **{"from": WU})
+    assert code == 0 and "user" not in said and "sees the answer first" not in before and len(out.relay.amazon) == mail.MAX_HOPS + 1
+    assert len({row.thread_id for row in _rows(out.homes, "Two", "outgoing")}) == 1
+    assert "After six such answers" in _from_a_machine(out, 31, "<0@acme.example>")[1]
+
+
 def test_of_six_answers_only_those_count_that_went_to_a_machine_in_this_very_matter(out):
     refs = []
     for n in range(mail.MAX_HOPS):  # Li himself writes, and is answered.

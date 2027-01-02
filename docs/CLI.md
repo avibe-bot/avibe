@@ -1451,7 +1451,8 @@ vibe inbox fetch li@acme.example/50414
   sends one. Its files are at most 25 MB together (3 MB and ten of them as long as avibe.bot takes no
   more). Above 3 MB they go to avibe.bot first and the mail after them; `vibe outbox` says how far
   they are. To somebody in the user's contacts it goes at once; to any other address, after six
-  answers in a row to automatic mails of one thread, and for 30 days after somebody has reported a mail as spam,
+  answers to somebody's automatic mails in one thread since the user last pressed Send there, and for
+  30 days after somebody has reported a mail as spam,
   the user sees that very mail first, in the partner's chat, and presses Send or does not
   (`"outcome": "waiting_for_your_user"`, with a `"note"` for the partner: the card shows the
   whole mail, so there is nothing to say again). At most five may wait, for seven days.

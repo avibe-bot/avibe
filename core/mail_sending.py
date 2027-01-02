@@ -162,18 +162,19 @@ def asks(conn, scope: dict, to: str, thread: str | None = None) -> str | None:
     ``thread``: of the automatic mail that it answers. Two machines are stopped there, and nobody before they are two."""
     if not contact(conn, scope, to):
         return "stranger"
-    if thread and by_themselves(conn, thread) >= mail.MAX_HOPS:
+    if thread and by_themselves(conn, thread, to) >= mail.MAX_HOPS:
         return "automatic"
     return "complained" if asked_lately(conn) else None
 
 
-def by_themselves(conn, thread: str) -> int:
-    """How many answers to automatic mails have gone in this matter since his user last pressed Send in it. One that did not go is none."""
+def by_themselves(conn, thread: str, to: str) -> int:
+    """How many answers to automatic mails have gone to this person in this matter since his user last pressed Send in it. One that waits for him, or did not
+    go, is none."""
     ours, theirs = letters.alias(), letters.alias()
     seen = conn.scalar(select(func.max(sending.c.approved_at)).join_from(sending, ours, ours.c.id == sending.c.row_id).where(ours.c.thread_id == thread))
     return conn.scalar(select(func.count()).select_from(ours.join(
-        theirs, and_(theirs.c.thread_id == ours.c.thread_id, theirs.c.message_id == ours.c.in_reply_to)).join(outbox, outbox.c.row_id == ours.c.id)).where(
-        ours.c.thread_id == thread, ours.c.route == "outgoing", ours.c.date > (seen or ""), outbox.c.state != "failed",
+        theirs, and_(theirs.c.thread_id == ours.c.thread_id, theirs.c.message_id == ours.c.in_reply_to)).join(outbox, outbox.c.row_id == ours.c.id).join(sending, sending.c.row_id == ours.c.id)).where(
+        ours.c.thread_id == thread, ours.c.peer_instance_id == person(to), ours.c.date > (seen or ""), outbox.c.state != "failed", sending.c.state != "asks",
         func.json_extract(theirs.c.outside, "$.auto") == 1))
 
 
