@@ -588,6 +588,9 @@ def trust_trial_env(required, env, temp):
     if len(matches) != 1:
         raise ValueError("Cannot identify the fixture simulator runtime")
     runtime, source = matches[0]
+    # A fixture before this one may already own a disposable simulator (it replaced the
+    # job's SIMULATOR_ID): then only this root is added to it, and it stays that fixture's.
+    borrowed = env["SIMULATOR_ID"] != os.environ.get("SIMULATOR_ID")
     owned = None
     proc = None
     previous = signal.getsignal(signal.SIGTERM)
@@ -618,17 +621,21 @@ def trust_trial_env(required, env, temp):
                 raise RuntimeError("Server-trust fixture did not become ready")
 
             try:
-                owned = subprocess.check_output(
-                    ["xcrun", "simctl", "create", f"Avibe Trust Question CI {os.getpid()}", source["deviceTypeIdentifier"], runtime],
-                    text=True,
-                ).strip()
+                if borrowed:
+                    owned = env["SIMULATOR_ID"]
+                else:
+                    owned = subprocess.check_output(
+                        ["xcrun", "simctl", "create", f"Avibe Trust Question CI {os.getpid()}", source["deviceTypeIdentifier"], runtime],
+                        text=True,
+                    ).strip()
                 if not re.fullmatch(r"[0-9A-Fa-f-]{36}", owned):
                     raise ValueError(f"Unexpected created simulator identifier: {owned!r}")
             except BaseException:
                 _stop_proc(proc)
                 raise
             try:
-                subprocess.run(["xcrun", "simctl", "boot", owned], check=True, timeout=60)
+                if not borrowed:
+                    subprocess.run(["xcrun", "simctl", "boot", owned], check=True, timeout=60)
                 subprocess.run(["xcrun", "simctl", "bootstatus", owned, "-b"], check=True, timeout=180)
                 subprocess.run(
                     ["xcrun", "simctl", "keychain", owned, "add-root-cert", report["ca_pem"]],
@@ -648,7 +655,8 @@ def trust_trial_env(required, env, temp):
                 if proc is not None:
                     _stop_proc(proc)
                 for op in ("shutdown", "delete"):
-                    subprocess.run(["xcrun", "simctl", op, owned], check=False, timeout=60)
+                    if not borrowed:
+                        subprocess.run(["xcrun", "simctl", op, owned], check=False, timeout=60)
     finally:
         signal.signal(signal.SIGTERM, previous)
 
