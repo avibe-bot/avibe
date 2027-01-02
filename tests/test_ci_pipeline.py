@@ -1182,7 +1182,7 @@ _BROWSER_COMMANDS = (
     "run test:safe-browser",
     "run test:show-system-entry",
     "run test:citations -- --project=desktop citations-egress.spec.ts",
-    "run test:workbench-general -- --project=chromium version-update-check.spec.ts unacknowledged-send.spec.ts home-bound-pending-work.spec.ts",
+    "run test:workbench-general -- --project=chromium --reporter=list version-update-check.spec.ts unacknowledged-send.spec.ts home-bound-pending-work.spec.ts",
     "run test:badge-triggers -- --project=desktop update-popover.spec.ts",
     "run test:vault-integrity -- --project=chromium integrity.spec.ts entry.spec.ts",
     "run test:onboarding-fidelity -- --project=chromium hub-ownership.spec.ts provider-gate.spec.ts mobile-otp.spec.ts",

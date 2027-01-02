@@ -1,16 +1,7 @@
 import type { TranslationKey } from '@/i18n/types';
 import { apiFetch } from './apiFetch';
 import {
-  canSendWorkForOrigin,
-  ensureConfirmedHomeIdentity,
-  getConfirmedHomeIdentity,
-  isDocumentHomeMismatched,
-  isLiveSessionConfirmed,
-  isOriginMismatchRejection,
-  isRemoteHostContext,
-  originHeadersFor,
-  parseOwnerKey,
-  quarantineRefusedWork,
+  prepareWorkSendOrigin,
   type HomeIdentity,
 } from './homeIdentity';
 import { getLocalSnapshotPrincipal } from './localSnapshots';
@@ -72,15 +63,11 @@ export async function uploadWorkbenchAttachment(
   if (file.size > MAX_WORKBENCH_ATTACHMENT_BYTES) {
     throw new WorkbenchUploadError('too_large', 'File exceeds the attachment size limit', 413);
   }
-  const capturedOrigin = origin !== undefined
-    ? origin
-    : (getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()));
-  if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
-    await ensureConfirmedHomeIdentity();
-  }
-  const effectiveOrigin = capturedOrigin ?? getConfirmedHomeIdentity();
-  const qKey = `attachment:${effectiveOrigin ? `${effectiveOrigin.homeMark}:${effectiveOrigin.principal}` : 'unmarked'}:${sessionId}:${uploadId}`;
-  if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
+  const send = await prepareWorkSendOrigin({
+    capturedOrigin: origin,
+    fallbackOwnerKey: getLocalSnapshotPrincipal(),
+  });
+  if (!send.allowed) {
     throw new WorkbenchUploadError('upload_failed', '', 409);
   }
 
@@ -88,12 +75,11 @@ export async function uploadWorkbenchAttachment(
   form.append('upload_id', uploadId);
   form.append('file', file, file.name);
 
-  const originHeaders = originHeadersFor(effectiveOrigin);
   let response: Response;
   try {
     response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: 'POST',
-      ...(Object.keys(originHeaders).length > 0 ? { headers: originHeaders } : {}),
+      ...(Object.keys(send.headers).length > 0 ? { headers: send.headers } : {}),
       body: form,
     });
   } catch (error) {
@@ -101,23 +87,6 @@ export async function uploadWorkbenchAttachment(
       'network_error',
       error instanceof Error ? error.message : 'Network request failed',
     );
-  }
-  if (response.status === 403 || response.status === 409) {
-    const body = (await response.clone().json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
-    const nestedError = body?.error && typeof body.error === 'object'
-      ? (body.error as { code?: unknown }).code
-      : undefined;
-    const code = typeof body?.code === 'string'
-      ? body.code
-      : typeof body?.error === 'string'
-        ? body.error
-        : typeof nestedError === 'string'
-          ? nestedError
-          : null;
-    if (isOriginMismatchRejection(response.status, code)) {
-      quarantineRefusedWork(qKey);
-      throw new WorkbenchUploadError('upload_failed', 'Origin mismatch', response.status);
-    }
   }
 
   let payload: (WorkbenchUploadResult & ErrorPayload) | null;

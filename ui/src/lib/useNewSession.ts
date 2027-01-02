@@ -10,6 +10,7 @@ import { sortProjectsByRecent } from './projectOrder';
 import { useLatestRef } from './useLatestRef';
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
+import { prepareWorkSendOrigin } from './homeIdentity';
 import { uploadWorkbenchAttachment, workbenchUploadErrorTranslationKey, WorkbenchUploadError, type WorkbenchUploadResult } from './workbenchUpload';
 import type { ComposerAttachment } from '../components/workbench/Composer';
 import { useRouteSurfaceActive } from './routeSurfaceActivity';
@@ -542,16 +543,28 @@ export function useNewSession({
           ? setTimeout(() => postAbort.abort(), postTimeoutMs)
           : null;
         try {
-          response = await apiFetch(`/api/sessions/${encodeURIComponent(pending.id)}/messages`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            ...(postAbort ? { signal: postAbort.signal } : {}),
-            body: JSON.stringify({
-              text: trimmed,
-              ...(uploaded.length ? { content: { text: trimmed, attachments: uploaded } } : {}),
-              ...(metadata ? { metadata } : {}),
-            }),
+          const send = await prepareWorkSendOrigin({
+            fallbackOwnerKey: getLocalSnapshotPrincipal(),
+            signal: postAbort?.signal,
           });
+          response = send.allowed
+            ? await apiFetch(`/api/sessions/${encodeURIComponent(pending.id)}/messages`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...send.headers,
+                },
+                ...(postAbort ? { signal: postAbort.signal } : {}),
+                body: JSON.stringify({
+                  text: trimmed,
+                  ...(uploaded.length ? { content: { text: trimmed, attachments: uploaded } } : {}),
+                  ...(metadata ? { metadata } : {}),
+                }),
+              })
+            : new Response(JSON.stringify({ ok: false, code: 'origin_revalidation_paused' }), {
+                status: 409,
+                headers: { 'Content-Type': 'application/json' },
+              });
         } catch {
           uncertain();
           return null;

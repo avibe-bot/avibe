@@ -1,4 +1,6 @@
 import { apiFetch } from './apiFetch';
+import { prepareWorkSendOrigin } from './homeIdentity';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 
 /** What a notice-bound Retry may also do: continue on another backend's built-in Agent. */
 export interface FailureRetryRequestOptions {
@@ -16,9 +18,20 @@ export async function requestFailureRetry(
   noticeId: string,
   options?: FailureRetryRequestOptions,
 ): Promise<{ response: Response; body: Record<string, unknown> | null }> {
+  const send = await prepareWorkSendOrigin({ fallbackOwnerKey: getLocalSnapshotPrincipal() });
+  if (!send.allowed) {
+    const response = new Response(JSON.stringify({ ok: false, code: 'origin_revalidation_paused' }), {
+      status: 409,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    return { response, body: { ok: false, code: 'origin_revalidation_paused' } };
+  }
   const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...send.headers,
+    },
     body: JSON.stringify({
       retry_for: noticeId,
       ...(options?.continueOnBackend ? { continue_on_backend: options.continueOnBackend } : {}),

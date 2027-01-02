@@ -1,15 +1,14 @@
-"""Fixed-label digest identifying one Avibe home for browser-side pending-work binding (H3).
+"""Fixed-label digest identifying one Avibe home for browser-side pending-work binding.
 
 The served SPA document carries ``<meta name="avibe-home-mark" content="...">``
 as an early-veto mark so a browser can recognize that a stored boot record or
 cached snapshot belongs to another Avibe before painting anything. It is NEVER
 proof of the current person and NEVER permission to send: outgoing pending work
-still requires a live ``GET /api/session`` with ``authorization_state="current"``
-whose ``home_mark`` and ``author_id`` match the work's own stored pair.
+still requires a live ``GET /api/session`` whose ``home_mark`` and person match
+the work's own stored pair.
 
 The same digest travels in ``X-Avibe-Origin-Instance`` alongside
-``X-Avibe-Origin-Principal`` so the server can reject mismatched work before
-parsing its body.
+``X-Avibe-Origin-Principal`` for marked remote work.
 """
 
 from __future__ import annotations

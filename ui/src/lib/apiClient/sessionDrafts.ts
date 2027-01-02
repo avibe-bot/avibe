@@ -2,11 +2,9 @@ import { apiFetch } from '../apiFetch';
 import {
   canSendWorkForOrigin,
   getConfirmedHomeIdentity,
-  isOriginMismatchRejection,
   LOCAL_HOME_MARK,
   originHeadersFor,
   parseOwnerKey,
-  quarantineRefusedWork,
   readDocumentHomeMark,
   sameHomeIdentity,
   subscribeConfirmedHomeIdentity,
@@ -24,7 +22,6 @@ import { passages } from '../passages';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
 import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
-  draftQuarantineKey,
   SessionDraftPersistence,
   type SessionDraftSaveResult,
   type SessionDraftServerState,
@@ -110,9 +107,8 @@ export function createSessionDraftsController(transport: ApiTransport) {
     draft: SessionDraftWrite,
   ): Promise<SessionDraftSaveResult> => {
     const origin = draft.origin ?? null;
-    const qKey = draftQuarantineKey(sessionId, origin);
     // Final recheck immediately before the request body leaves the browser.
-    if (!canSendWorkForOrigin(origin, qKey)) {
+    if (!canSendWorkForOrigin(origin)) {
       return { ok: false };
     }
     const controller = new AbortController();
@@ -138,15 +134,6 @@ export function createSessionDraftsController(transport: ApiTransport) {
         `/api/sessions/${sessionId}/draft`,
         { handleError: false },
       );
-      const rejectCode = typeof payloadJson?.code === 'string'
-        ? payloadJson.code
-        : typeof payloadJson?.error === 'string'
-          ? payloadJson.error
-          : null;
-      if (isOriginMismatchRejection(res.status, rejectCode)) {
-        quarantineRefusedWork(qKey);
-        return { ok: false, originMismatch: true };
-      }
       const hasServerDraft = payloadJson?.draft && typeof payloadJson.draft === 'object';
       const server = sessionDraftServerState(payloadJson?.draft);
       passages.read(sessionId, payloadJson?.draft?.passages);
@@ -219,7 +206,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       sessionDraftPersistence.discardAll(departingOwner);
       sessionDraftQuotes.discardAll();
       passages.discardAll();
-      sessionDraftAttachmentsCache.discardAll();
+      sessionDraftAttachmentsCache.discardAll(departingOwner);
       transport.clearReadCache();
     };
     // A plain read of who the instance says the reader is. It must not go through
@@ -251,6 +238,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       if (lastConfirmed && !sameHomeIdentity(next, lastConfirmed)) {
         // Switched to another home or person: drop in-memory drafts without deleting storage.
         sessionDraftPersistence.dropInMemoryForIdentityChange();
+        sessionDraftAttachmentsCache.dropInMemoryForIdentityChange();
       } else {
         // First confirmation: flush & drop any provisional entries owned by another person/home.
         sessionDraftPersistence.reconcileInMemoryForIdentity(next);

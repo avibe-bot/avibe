@@ -1,16 +1,20 @@
 import { expect, test, type Page } from '../support/browserTest';
 import { open, serveProduct } from './support';
 
-// H3 real-browser proofs against the live Web UI:
+// Real-browser proofs against the live Web UI:
 // (1) Home B receives ZERO PUT /draft and ZERO POST /api/asr/transcribe requests
 //     from Home A's pending work: on cold open, on an already-open tab resuming,
 //     with the same and with another account, with delayed /api/session, and
-//     with an empty main conversation (ses_main) at Home B.
-// (2) Positive control: a draft of the current home still saves with BOTH
-//     X-Avibe-Origin-Instance + X-Avibe-Origin-Principal headers and survives reload.
-// (3) Update case: an unmarked pre-update draft is still present and saves with
-//     neither origin header, while a NEW draft written after the update never
-//     reaches another home.
+//     with an empty main conversation (ses_main) at Home B; and Home B never
+//     paints Home A's cached conversation list while /api/session is still out.
+// (2) Positive control: a draft of the current home saves with BOTH
+//     X-Avibe-Origin-Instance + X-Avibe-Origin-Principal headers and survives reload,
+//     AND the same seeded kept voice recording IS uploaded at its own home with
+//     both origin headers.
+// (3) Update case: with a realistic pre-update v2 boot record and unmarked v1
+//     draft, the pre-update draft stays visible and saves with neither origin
+//     header, while words typed over it after the update are stamped to Home A
+//     and never reach Home B.
 
 const SESSION_ID = 'ses_main';
 const SECOND_SESSION_ID = 'ses_post_update';
@@ -42,6 +46,11 @@ type RecordedDraftPut = {
   originPrincipal: string | undefined;
 };
 
+type RecordedAsrPost = {
+  originInstance: string | undefined;
+  originPrincipal: string | undefined;
+};
+
 type HomeState = {
   homeMark: string;
   sub: string;
@@ -52,10 +61,12 @@ type HomeState = {
   revision: number;
   draftPuts: RecordedDraftPut[];
   asrPosts: number;
+  asrRequests: RecordedAsrPost[];
   sessionReads: number;
+  inboxTitles: string[];
 };
 
-function createHome(homeMark: string, sub: string): HomeState {
+function createHome(homeMark: string, sub: string, inboxTitles: string[] = []): HomeState {
   return {
     homeMark,
     sub,
@@ -66,7 +77,9 @@ function createHome(homeMark: string, sub: string): HomeState {
     revision: 0,
     draftPuts: [],
     asrPosts: 0,
+    asrRequests: [],
     sessionReads: 0,
+    inboxTitles,
   };
 }
 
@@ -201,14 +214,38 @@ async function attachHomeServer(page: Page, getHome: () => HomeState) {
     });
   }
 
+  await page.route('**/api/inbox**', async (route) => {
+    const home = getHome();
+    if (route.request().url().endsWith('/read')) {
+      await route.fulfill({ json: { ok: true } });
+      return;
+    }
+    const sessions = home.inboxTitles.map((title, idx) => ({
+      id: idx === 0 ? SESSION_ID : `ses_inbox_${idx}`,
+      title,
+      agent_name: 'main',
+      status: 'active',
+      pinned: idx === 0,
+      unread_count: 0,
+      updated_at: '2027-01-02T09:00:00Z',
+      last_active_at: '2027-01-02T09:00:00Z',
+    }));
+    await route.fulfill({ json: { sessions, unread_total: 0 } });
+  });
   await page.route('**/api/asr/status', (route) =>
     route.fulfill({ json: { available: true, consent: 'granted' } }),
   );
   await page.route('**/api/asr/telemetry', (route) => route.fulfill({ json: { ok: true } }));
   await page.route('**/api/cloud/token', (route) => route.fulfill({ status: 503, json: {} }));
   await page.route('**/api/asr/transcribe', async (route) => {
-    getHome().asrPosts += 1;
-    await route.fulfill({ json: { text: 'leaked transcription' } });
+    const headers = route.request().headers();
+    const home = getHome();
+    home.asrPosts += 1;
+    home.asrRequests.push({
+      originInstance: headers['x-avibe-origin-instance'],
+      originPrincipal: headers['x-avibe-origin-principal'],
+    });
+    await route.fulfill({ json: { text: 'transcribed kept voice take', cleanup: 'success' } });
   });
 
   return denied;
@@ -257,11 +294,11 @@ async function seedPendingVoiceTakeForHome(page: Page, homeMark: string, princip
   );
 }
 
-test('Home B receives ZERO draft PUTs and ZERO audio uploads from Home A across cold open (delayed, same & different account) and already-open tab resume', async ({
+test('Home B receives ZERO draft PUTs and ZERO audio uploads from Home A across cold open (delayed, same & different account) and already-open tab resume, and never paints Home A conversation list while /api/session is pending', async ({
   page,
   context,
 }) => {
-  let activeHome = createHome(HOME_A_MARK, 'alice');
+  let activeHome = createHome(HOME_A_MARK, 'alice', ['Home A Private Topic']);
   activeHome.failDraftPut = true; // Keep Home A's draft dirty locally.
 
   await attachHomeServer(page, () => activeHome);
@@ -298,16 +335,20 @@ test('Home B receives ZERO draft PUTs and ZERO audio uploads from Home A across 
   expect(homeBSame.asrPosts).toBe(0);
 
   // --- (1b) Cold open on Home B with DELAYED /api/session, SAME account (remote:alice), empty ses_main ---
+  // Also verify Home A's cached conversation list is NOT painted while Home B's /api/session is still out.
   const pageB1 = await context.newPage();
-  const homeBDelayed = createHome(HOME_B_MARK, 'alice');
-  homeBDelayed.sessionDelayMs = 400;
+  const homeBDelayed = createHome(HOME_B_MARK, 'alice', ['Home B Fresh Topic']);
+  homeBDelayed.sessionDelayMs = 600;
   await attachHomeServer(pageB1, () => homeBDelayed);
   await open(pageB1, `/chat/${SESSION_ID}`);
+  // While /api/session is still delayed, Home A's cached conversation title must NOT appear.
+  expect(await pageB1.getByText('Home A Private Topic').count()).toBe(0);
   await expect.poll(() => homeBDelayed.sessionReads).toBeGreaterThan(0);
   await expect(pageB1.getByRole('textbox').first()).toBeVisible();
   await pageB1.waitForTimeout(800);
   expect(homeBDelayed.draftPuts).toEqual([]);
   expect(homeBDelayed.asrPosts).toBe(0);
+  expect(await pageB1.getByText('Home A Private Topic').count()).toBe(0);
   expect((await pageB1.getByRole('textbox').first().textContent())?.trim() ?? '').toBe('');
   await pageB1.close();
 
@@ -334,7 +375,7 @@ test('Home B receives ZERO draft PUTs and ZERO audio uploads from Home A across 
   await pageB2.close();
 });
 
-test('positive control: current home draft saves with BOTH origin headers and survives reload', async ({ page }) => {
+test('positive control: current home draft and seeded kept voice recording upload with BOTH origin headers', async ({ page }) => {
   const homeB = createHome(HOME_B_MARK, 'bob');
   await attachHomeServer(page, () => homeB);
   await open(page, `/chat/${SESSION_ID}`);
@@ -349,21 +390,49 @@ test('positive control: current home draft saves with BOTH origin headers and su
   expect(lastPut.originInstance).toBe(HOME_B_MARK);
   expect(lastPut.originPrincipal).toBe('remote:bob');
 
-  // Reload and verify draft survives on Home B.
+  // Seed a kept voice recording for Home B (same helper used for Home A's zero-leak
+  // proof) and reload so the counter-test proves the recording IS uploaded at its own home.
+  await seedPendingVoiceTakeForHome(page, HOME_B_MARK, 'remote:bob', 'take-home-b-positive');
   await page.reload();
   await expect(page.getByRole('textbox').first()).toContainText('fresh draft on Home B');
+  await expect.poll(() => homeB.asrPosts, { timeout: 10_000 }).toBeGreaterThan(0);
+  const asrReq = homeB.asrRequests[0]!;
+  expect(asrReq.originInstance).toBe(HOME_B_MARK);
+  expect(asrReq.originPrincipal).toBe('remote:bob');
 });
 
-test('update case: unmarked pre-update draft stays visible and saves without origin headers, while post-update draft stays bound to Home A', async ({
+test('update case: with a pre-update boot record, untouched unmarked draft stays visible and saves without headers, while new words typed over it stay bound to Home A', async ({
   page,
   context,
 }) => {
   const homeA = createHome(HOME_A_MARK, 'alice');
 
-  // Seed an unmarked pre-update v1 dirty draft before opening the updated app.
-  await page.addInitScript(() => {
+  // Seed a realistic pre-update browser state: a v2 boot record (no home_mark),
+  // an unmarked v1 dirty draft, and a kept new-topic draft in sessionStorage.
+  await page.addInitScript((ownerCaps) => {
     if (!localStorage.getItem('__seeded_legacy_v1')) {
       localStorage.setItem('__seeded_legacy_v1', '1');
+      localStorage.setItem(
+        'avibe.boot-session.v1',
+        JSON.stringify({
+          version: 2,
+          savedAt: Date.now() - 1000,
+          generation: 0,
+          session: {
+            remote: true,
+            authenticated: true,
+            email: 'alice@example.com',
+            sub: 'alice',
+            author_id: 'remote:alice',
+            instance_kind: 'personal',
+            instance_role: 'owner',
+            capabilities: ownerCaps,
+            owns_instance: true,
+            authorization_state: 'current',
+            session_expires_at: Math.floor(Date.now() / 1000) + 3600,
+          },
+        }),
+      );
       localStorage.setItem(
         'avibe.session-draft.v1.ses_main',
         JSON.stringify({
@@ -375,8 +444,9 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
           savedAt: Date.now() - 5000,
         }),
       );
+      sessionStorage.setItem('avibe:new-topic-draft:v1:remote:alice', 'kept new topic words');
     }
-  });
+  }, OWNER_CAPABILITIES);
 
   await attachHomeServer(page, () => homeA);
   await open(page, `/chat/${SESSION_ID}`);
@@ -388,18 +458,24 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
   expect(legacyPut.originInstance).toBeUndefined();
   expect(legacyPut.originPrincipal).toBeUndefined();
 
-  // Now open a fresh conversation without a pre-update legacy record and write a
-  // brand-new post-update draft while offline -> stored marked under Home A's v2 key.
+  // Kept new-topic draft survived the first load after the update (v2 boot replay -> live answer).
+  expect(
+    await page.evaluate(() => sessionStorage.getItem('avibe:new-topic-draft:v1:remote:alice')),
+  ).toBe('kept new topic words');
+
+  // Typing new words over that old draft after the update stamps them to Home A (v2) and
+  // retires the old v1 key so they never reach Home B.
   homeA.failDraftPut = true;
-  await open(page, `/chat/${SECOND_SESSION_ID}`);
-  await expect(page.getByRole('textbox').first()).toBeVisible();
-  await page.getByRole('textbox').first().fill('post-update draft on Home A');
+  await page.getByRole('textbox').first().fill('new words typed after update on Home A');
   await expect
     .poll(async () =>
       page.evaluate((mark) => {
         const encoded = encodeURIComponent(mark);
-        return Object.keys(localStorage).some(
-          (k) => k.startsWith(`avibe.session-draft-mutation.v2.${encoded}:`),
+        return (
+          Object.keys(localStorage).some(
+            (k) => k.startsWith(`avibe.session-draft-mutation.v2.${encoded}:`),
+          )
+          && localStorage.getItem('avibe.session-draft.v1.ses_main') === null
         );
       }, HOME_A_MARK),
     )
@@ -409,7 +485,7 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
   const pageB = await context.newPage();
   const homeB = createHome(HOME_B_MARK, 'alice');
   await attachHomeServer(pageB, () => homeB);
-  await open(pageB, `/chat/${SECOND_SESSION_ID}`);
+  await open(pageB, `/chat/${SESSION_ID}`);
   await expect.poll(() => homeB.sessionReads).toBeGreaterThan(0);
   await expect(pageB.getByRole('textbox').first()).toBeVisible();
   await pageB.waitForTimeout(800);

@@ -19,6 +19,7 @@ import {
   recordLiveAuthSession,
   registerLiveSessionRevalidator,
   subscribeConfirmedHomeIdentity,
+  tagSessionInvalidationGeneration,
 } from '../homeIdentity';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
@@ -166,6 +167,10 @@ export function createWorkbenchEventsController(
       })
       : await transport.getJson('/api/session');
     const session = normalizeSessionInfo(payload);
+    // Tag the returned SessionInfo with the invalidation generation captured when
+    // the read started so InstanceAuthorizationProvider cannot re-confirm a stale
+    // pre-invalidation answer when it later commits that session object.
+    tagSessionInvalidationGeneration(session, startInvalidationGen);
     // If a quiet background recheck (stream reconnect or foreground resume)
     // discovers a DIFFERENT remote reader or home than currently rendered in
     // InstanceAuthorizationProvider, do NOT enable sending under the new

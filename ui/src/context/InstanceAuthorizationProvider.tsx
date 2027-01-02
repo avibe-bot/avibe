@@ -31,6 +31,7 @@ export const InstanceAuthorizationProvider = ({
   const value = useMemo<InstanceAuthorizationValue>(() => {
     if (!session.remote) {
       const localPrincipal = session.author_id ?? null;
+      const canChat = (session.capabilities ?? OWNER_INSTANCE_CAPABILITIES).can_chat;
       return {
         remote: false,
         instanceKind: session.instance_kind,
@@ -38,8 +39,7 @@ export const InstanceAuthorizationProvider = ({
         capabilities: session.capabilities ?? OWNER_INSTANCE_CAPABILITIES,
         ownsInstance: true,
         readerPrincipal: localPrincipal,
-        // Setup LAN origins have author_id === null and are never treated as "local".
-        homeMark: localPrincipal === 'local' ? (session.home_mark || LOCAL_HOME_MARK) : null,
+        homeMark: canChat ? (session.home_mark || LOCAL_HOME_MARK) : null,
         provisional,
         reviseLatest: session.revise_latest === true,
         letters: session.letters === true,

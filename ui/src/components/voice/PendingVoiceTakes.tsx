@@ -9,7 +9,6 @@ import {
   landVoiceTake,
   setVoiceTakeClientMessageId,
   voiceTakeDurationMs,
-  voiceTakeQuarantineKey,
   type VoiceTake,
 } from '@/lib/voiceTakeStore';
 import {
@@ -155,7 +154,7 @@ function useAutoRetry(takes: VoiceTake[], onFailed: (id: string) => void) {
       for (const take of takes) {
         if (take.status === 'transcribed' || isRetryingVoiceTake(take.id) || !keptVoiceTakeHasAudio(take)) continue;
         const takeOrigin = take.origin ?? null;
-        if (!canSendWorkForOrigin(takeOrigin, voiceTakeQuarantineKey(take.id, takeOrigin))) continue;
+        if (!canSendWorkForOrigin(takeOrigin)) continue;
         if (only && !only(take)) continue;
         // An online/visible attempt also satisfies the initial attempt. Otherwise
         // a render with the old pending row can start it again as that run ends.

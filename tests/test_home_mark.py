@@ -1,4 +1,4 @@
-"""Tests for fixed-label home-mark digest injection in remote SPA HTML and /api/session (H3)."""
+"""Tests for fixed-label home-mark digest injection in remote SPA HTML and /api/session."""
 
 from __future__ import annotations
 
@@ -120,3 +120,20 @@ def test_remote_index_and_current_session_emit_same_home_mark_digest(remote_home
     assert local_sess.json()["remote"] is False
     assert local_sess.json()["author_id"] == "local"
     assert local_sess.json()["home_mark"] == "local"
+
+
+def test_lan_owner_session_receives_local_home_mark(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.test_bound_network_position import LAN, LAN_PEER, _unbound
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("VIBE_REMOTE_HOME", str(tmp_path))
+    _unbound()
+    ensure_sqlite_state()
+    client = ui_server.app.test_client()
+    session = client.get("/api/session", base_url=LAN, environ_base=LAN_PEER).get_json()
+    assert session["remote"] is False
+    assert session["author_id"] is None
+    assert session["capabilities"]["can_chat"] is True
+    assert session["home_mark"] == home_mark.LOCAL_HOME_MARK

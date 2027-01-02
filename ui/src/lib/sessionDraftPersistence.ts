@@ -3,8 +3,8 @@ import {
   getConfirmedHomeIdentity,
   isDocumentHomeMismatched,
   isRemoteHostContext,
+  LOCAL_HOME_MARK,
   parseOwnerKey,
-  quarantineRefusedWork,
   sameHomeIdentity,
   type HomeIdentity,
 } from './homeIdentity';
@@ -26,17 +26,11 @@ export type SessionDraftWrite = {
 export type SessionDraftSaveResult = {
   ok: boolean;
   conflict?: boolean;
-  originMismatch?: boolean;
   server?: SessionDraftServerState;
   /** Retry one successor conflict only when the server contains this timed-out
    *  predecessor, never when an unrelated device wrote instead. */
   retryConflictIfServerText?: string;
 };
-
-export function draftQuarantineKey(sessionId: string, origin: HomeIdentity | null): string {
-  const scope = origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked';
-  return `draft:${scope}:${sessionId}`;
-}
 
 export type SessionDraftRead = {
   revision: number;
@@ -182,21 +176,25 @@ export class SessionDraftPersistence {
     const cached = !current ? this.localCache.read(sessionId) : null;
     const confirmedOrigin = getConfirmedHomeIdentity();
     const displayOrigin = parseOwnerKey(getLocalSnapshotPrincipal());
-    // Existing unmarked legacy records keep origin=null (never relabelled).
-    // Brand-new drafts on a remote host MUST NEVER fall back to unmarked v1
-    // storage while provisional or revalidating: bind to displayOrigin (v2,
-    // send-blocked until live confirmation) or omit originOverride so writeScope
-    // blocks persisting an unmarked record.
-    const hasExistingLegacyRecord = Boolean((current && current.origin === null) || (cached && originOfDraftRecord(cached) === null));
-    const entryOrigin: HomeIdentity | null | undefined = hasExistingLegacyRecord
-      ? null
-      : (
-        current?.origin
-        ?? originOfDraftRecord(cached)
-        ?? confirmedOrigin
-        ?? displayOrigin
-        ?? (!isRemoteHostContext() ? null : undefined)
-      );
+    // Anything typed after the update is NEW work: if a person edits an
+    // unmarked pre-update draft while on a confirmed (or display-bound) remote
+    // home, stamp that draft with the live home and person and retire the old
+    // unmarked v1 record so it can never reach another home. Untouched pre-update
+    // drafts that nobody edits stay untouched on v1.
+    const remoteStamp =
+      (confirmedOrigin && confirmedOrigin.homeMark !== LOCAL_HOME_MARK ? confirmedOrigin : null)
+      ?? (displayOrigin && displayOrigin.homeMark !== LOCAL_HOME_MARK ? displayOrigin : null);
+    const upgradingLegacyDraft = Boolean(
+      remoteStamp
+      && ((current && current.origin === null) || (cached && originOfDraftRecord(cached) === null)),
+    );
+    const entryOrigin: HomeIdentity | null | undefined =
+      remoteStamp
+      ?? current?.origin
+      ?? originOfDraftRecord(cached)
+      ?? confirmedOrigin
+      ?? displayOrigin
+      ?? (!isRemoteHostContext() ? null : undefined);
     const resolvesConflict = Boolean(current?.conflict && current.text !== text);
     const baseUpdatedAt = resolvesConflict && this.serverVersions.has(sessionId)
       ? this.serverVersions.get(sessionId)!
@@ -211,9 +209,9 @@ export class SessionDraftPersistence {
     // localStorage scans/writes by coalescing storage persistence (150 ms) and
     // rotating the mutation identity once on flush (so another tab's in-flight
     // acknowledgement for an earlier mutation can never delete a newer edit).
-    // Flush synchronously on send-clear (`text === ''`), conflict resolution,
-    // session switch, pagehide/visibilitychange(hidden), save, and read.
-    if (current?.localOwned && current.localId) {
+    // When upgrading an unmarked legacy draft to a marked remote scope, take
+    // the full write path so the new v2 mutation is written and v1 retired.
+    if (current?.localOwned && current.localId && !upgradingLegacyDraft) {
       const nextEntry: DraftEntry = {
         revision: current.revision + 1,
         text,
@@ -248,6 +246,9 @@ export class SessionDraftPersistence {
       rebaseOnConflictServerText,
       entryOrigin,
     );
+    if (upgradingLegacyDraft) {
+      this.localCache.clearLegacySession(sessionId);
+    }
     this.cancelSessionLocalFlush(sessionId);
     this.entries.set(sessionId, {
       revision: (current?.revision ?? 0) + 1,
@@ -576,7 +577,7 @@ export class SessionDraftPersistence {
     write: DraftSave,
   ): Promise<SessionDraftSaveResult> {
     if (entry.conflict) return Promise.resolve({ ok: false, conflict: true });
-    if (!canSendWorkForOrigin(entry.origin, draftQuarantineKey(sessionId, entry.origin))) {
+    if (!canSendWorkForOrigin(entry.origin)) {
       return Promise.resolve({ ok: false });
     }
     if (entry.pending && entry.pendingRevision === entry.revision) return entry.pending;
@@ -587,7 +588,6 @@ export class SessionDraftPersistence {
     const serverEpoch = entry.serverEpoch;
     const text = entry.text;
     const entryOrigin = entry.origin;
-    const qKey = draftQuarantineKey(sessionId, entryOrigin);
     const pending = (async (): Promise<SessionDraftSaveResult> => {
       const predecessorResult: SessionDraftSaveResult | undefined = await predecessor?.catch(
         (): SessionDraftSaveResult => ({ ok: false }),
@@ -629,7 +629,7 @@ export class SessionDraftPersistence {
         return { ok: false, conflict: true };
       }
       // Recheck right before the body leaves the browser.
-      if (!canSendWorkForOrigin(entryOrigin, qKey)) {
+      if (!canSendWorkForOrigin(entryOrigin)) {
         beforeWrite.pending = null;
         beforeWrite.pendingRevision = null;
         return { ok: false };
@@ -644,12 +644,6 @@ export class SessionDraftPersistence {
         });
       } catch {
         result = { ok: false };
-      }
-      if (result.originMismatch) {
-        quarantineRefusedWork(qKey);
-        beforeWrite.pending = null;
-        beforeWrite.pendingRevision = null;
-        return result;
       }
       // Answered after the reader was forgotten: not applied, not retried.
       if (epoch !== this.epoch) return { ok: false };

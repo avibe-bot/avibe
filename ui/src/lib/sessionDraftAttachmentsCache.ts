@@ -1,3 +1,13 @@
+import {
+  getConfirmedHomeIdentity,
+  isRemoteHostContext,
+  isValidHomeIdentity,
+  LOCAL_HOME_MARK,
+  parseOwnerKey,
+  unmarkedWorkDisposition,
+  type HomeIdentity,
+} from './homeIdentity';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
 
 export type SessionDraftAttachment = {
@@ -15,6 +25,8 @@ type SessionDraftAttachmentsCacheRecord = {
   version: 1;
   generation: number;
   attachments: SessionDraftAttachment[];
+  homeMark?: string;
+  principal?: string;
 };
 
 type AttachmentsStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -27,6 +39,7 @@ type CacheState = {
 };
 
 export const SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX = 'avibe.session-draft-attachments.v1.';
+export const SESSION_DRAFT_ATTACHMENTS_MARKED_PREFIX = 'avibe.session-draft-attachments.v2.';
 
 function isAttachment(value: unknown): value is SessionDraftAttachment {
   if (!value || typeof value !== 'object') return false;
@@ -68,7 +81,10 @@ function sameAttachmentTokens(
     && left.every((attachment, index) => attachment.token === right[index]?.token);
 }
 
-function parseRecord(raw: string | null): SessionDraftAttachmentsCacheRecord | null {
+function parseRecord(
+  raw: string | null,
+  expectedScope: HomeIdentity | null,
+): SessionDraftAttachmentsCacheRecord | null {
   if (!raw) return null;
   try {
     const value = JSON.parse(raw) as Partial<SessionDraftAttachmentsCacheRecord>;
@@ -83,10 +99,18 @@ function parseRecord(raw: string | null): SessionDraftAttachmentsCacheRecord | n
     ) {
       return null;
     }
+    if (expectedScope) {
+      if (value.homeMark !== expectedScope.homeMark || value.principal !== expectedScope.principal) {
+        return null;
+      }
+    } else if (value.homeMark !== undefined || value.principal !== undefined) {
+      return null;
+    }
     return {
       version: 1,
       generation,
       attachments: cloneAttachments(value.attachments),
+      ...(expectedScope ? { homeMark: expectedScope.homeMark, principal: expectedScope.principal } : {}),
     };
   } catch {
     return null;
@@ -109,20 +133,78 @@ export class SessionDraftAttachmentsCache {
     this.storage = storage;
   }
 
+  private activeRemoteScope(): HomeIdentity | null {
+    const confirmed = getConfirmedHomeIdentity();
+    if (confirmed && confirmed.homeMark !== LOCAL_HOME_MARK) return confirmed;
+    const display = parseOwnerKey(getLocalSnapshotPrincipal());
+    if (display && display.homeMark !== LOCAL_HOME_MARK) return display;
+    return null;
+  }
+
+  private writeScope(): { scope: HomeIdentity | null; blocked: boolean } {
+    const confirmed = getConfirmedHomeIdentity();
+    if (confirmed) {
+      return { scope: confirmed.homeMark === LOCAL_HOME_MARK ? null : confirmed, blocked: false };
+    }
+    const display = parseOwnerKey(getLocalSnapshotPrincipal());
+    if (display) {
+      return { scope: display.homeMark === LOCAL_HOME_MARK ? null : display, blocked: false };
+    }
+    if (isRemoteHostContext()) {
+      return { scope: null, blocked: true };
+    }
+    return { scope: null, blocked: false };
+  }
+
+  private memoryKey(sessionId: string, scope: HomeIdentity | null): string {
+    return scope
+      ? `${scope.homeMark}\u0000${scope.principal}\u0000${sessionId}`
+      : sessionId;
+  }
+
+  private scopePrefix(scope: HomeIdentity): string {
+    return `${SESSION_DRAFT_ATTACHMENTS_MARKED_PREFIX}${encodeURIComponent(scope.homeMark)}:${encodeURIComponent(scope.principal)}:`;
+  }
+
+  private key(sessionId: string, scope: HomeIdentity | null): string {
+    if (scope) return `${this.scopePrefix(scope)}${encodeURIComponent(sessionId)}`;
+    return `${SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX}${encodeURIComponent(sessionId)}`;
+  }
+
   read(sessionId: string): SessionDraftAttachment[] {
     return cloneAttachments(this.readState(sessionId).attachments);
   }
 
-  /** Session IDs with locally staged draft attachments. */
+  /** Session IDs with locally staged draft attachments for the active home+person. */
   listNonEmptySessionIds(): string[] {
     if (this.sealed) return [];
-    const candidates = new Set<string>(this.memory.keys());
+    const remoteScope = this.activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext() && !getLocalSnapshotPrincipal()) {
+      return [];
+    }
+    const candidates = new Set<string>();
+    const memPrefix = remoteScope ? `${remoteScope.homeMark}\u0000${remoteScope.principal}\u0000` : null;
+    for (const key of this.memory.keys()) {
+      if (memPrefix) {
+        if (key.startsWith(memPrefix)) candidates.add(key.slice(memPrefix.length));
+      } else if (!key.includes('\u0000')) {
+        candidates.add(key);
+      }
+    }
     const target = getSafeLocalStorage(this.storage);
     if (target && typeof target.length === 'number' && typeof target.key === 'function') {
       try {
+        const markedPrefix = remoteScope ? this.scopePrefix(remoteScope) : null;
         for (let i = 0; i < target.length; i += 1) {
           const key = target.key(i);
-          if (key && key.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)) {
+          if (!key) continue;
+          if (markedPrefix && key.startsWith(markedPrefix)) {
+            const encoded = key.slice(markedPrefix.length);
+            if (encoded) candidates.add(decodeURIComponent(encoded));
+          } else if (
+            (!remoteScope || unmarkedWorkDisposition() === 'legacy-passthrough')
+            && key.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)
+          ) {
             const encoded = key.slice(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX.length);
             if (encoded) candidates.add(decodeURIComponent(encoded));
           }
@@ -171,9 +253,9 @@ export class SessionDraftAttachmentsCache {
     return true;
   }
 
-  /** Remove every session's attachments and refuse further writes until
-   *  ``reopen``: the reader these belonged to was forgotten. */
-  discardAll(): void {
+  /** Remove the departing owner's staged attachments (never deleting another
+   *  home's marked v2 records) and refuse further writes until ``reopen``. */
+  discardAll(departingOwnerKey?: string | null): void {
     this.sealed = true;
     this.floor = this.highest + 1;
     this.highest = this.floor;
@@ -181,13 +263,25 @@ export class SessionDraftAttachmentsCache {
     const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     if (typeof target.length !== 'number' || typeof target.key !== 'function') return;
+    const departingParsed = parseOwnerKey(departingOwnerKey);
+    const activeScope = (departingParsed && departingParsed.homeMark !== LOCAL_HOME_MARK ? departingParsed : null)
+      ?? this.activeRemoteScope();
+    const markedPrefix = activeScope ? this.scopePrefix(activeScope) : null;
     try {
       const keys = Array.from({ length: target.length }, (_, index) => target.key!(index))
-        .filter((key): key is string => Boolean(key?.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)));
+        .filter((key): key is string => {
+          if (!key) return false;
+          if (markedPrefix && key.startsWith(markedPrefix)) return true;
+          return key.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX);
+        });
       for (const key of keys) target.removeItem(key);
     } catch {
       // Best-effort; the seal still refuses what a late writer would add.
     }
+  }
+
+  dropInMemoryForIdentityChange(): void {
+    this.memory.clear();
   }
 
   reopen(): void {
@@ -196,7 +290,12 @@ export class SessionDraftAttachmentsCache {
 
   private readState(sessionId: string): CacheState {
     if (this.sealed) return { generation: this.floor, attachments: [], persistenceFailed: false };
-    const remembered = this.memory.get(sessionId);
+    const remoteScope = this.activeRemoteScope();
+    if (!remoteScope && isRemoteHostContext() && !getLocalSnapshotPrincipal()) {
+      return { generation: this.floor, attachments: [], persistenceFailed: false };
+    }
+    const memKey = this.memoryKey(sessionId, remoteScope);
+    const remembered = this.memory.get(memKey);
     if (remembered?.persistenceFailed) return cloneState(remembered);
 
     const target = getSafeLocalStorage(this.storage);
@@ -206,14 +305,19 @@ export class SessionDraftAttachmentsCache {
         : { generation: this.floor, attachments: [], persistenceFailed: true };
     }
     try {
-      const key = this.key(sessionId);
-      const record = parseRecord(target.getItem(key));
+      const primaryKey = this.key(sessionId, remoteScope);
+      let record = parseRecord(target.getItem(primaryKey), remoteScope);
+      if (!record && remoteScope && unmarkedWorkDisposition() === 'legacy-passthrough') {
+        record = parseRecord(target.getItem(this.key(sessionId, null)), null);
+      }
       if (!record) {
-        this.memory.delete(sessionId);
-        try {
-          target.removeItem(key);
-        } catch {
-          // Invalid storage is still treated as empty; cleanup is best effort.
+        this.memory.delete(memKey);
+        if (target.getItem(primaryKey) !== null) {
+          try {
+            target.removeItem(primaryKey);
+          } catch {
+            // Invalid storage is still treated as empty; cleanup is best effort.
+          }
         }
         return { generation: this.floor, attachments: [], persistenceFailed: false };
       }
@@ -223,7 +327,7 @@ export class SessionDraftAttachmentsCache {
         attachments: record.attachments,
         persistenceFailed: false,
       };
-      this.memory.set(sessionId, state);
+      this.memory.set(memKey, state);
       return cloneState(state);
     } catch {
       return remembered
@@ -237,29 +341,39 @@ export class SessionDraftAttachmentsCache {
     state: CacheState,
   ): number {
     if (this.sealed) return state.generation;
+    const { scope, blocked } = this.writeScope();
+    if (blocked) return state.generation;
     this.highest = Math.max(this.highest, state.generation);
     const next = cloneState(state);
-    this.memory.set(sessionId, next);
+    const memKey = this.memoryKey(sessionId, scope);
+    this.memory.set(memKey, next);
     const target = getSafeLocalStorage(this.storage);
     if (!target) {
       next.persistenceFailed = true;
-      this.memory.set(sessionId, next);
+      this.memory.set(memKey, next);
       return next.generation;
     }
+    const key = this.key(sessionId, scope);
+    const validScope = scope && isValidHomeIdentity(scope) ? scope : null;
     try {
       target.setItem(
-        this.key(sessionId),
+        key,
         JSON.stringify({
           version: 1,
           generation: next.generation,
           attachments: next.attachments,
+          ...(validScope ? { homeMark: validScope.homeMark, principal: validScope.principal } : {}),
         } satisfies SessionDraftAttachmentsCacheRecord),
       );
+      // Any post-update write or clear on a remote home supersedes any old unmarked v1 key.
+      if (validScope) {
+        target.removeItem(this.key(sessionId, null));
+      }
       next.persistenceFailed = false;
     } catch {
       if (next.attachments.length === 0) {
         try {
-          target.removeItem(this.key(sessionId));
+          target.removeItem(key);
           next.persistenceFailed = false;
         } catch {
           next.persistenceFailed = true;
@@ -269,12 +383,8 @@ export class SessionDraftAttachmentsCache {
         // The in-memory entry remains authoritative until a later write succeeds.
       }
     }
-    this.memory.set(sessionId, next);
+    this.memory.set(memKey, next);
     return next.generation;
-  }
-
-  private key(sessionId: string): string {
-    return `${SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX}${encodeURIComponent(sessionId)}`;
   }
 }
 

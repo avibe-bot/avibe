@@ -12619,11 +12619,9 @@ def api_session():
                 # browser is ``local``; a LAN setup host is not remote either,
                 # but it is not the machine owner and writes no local author.
                 "author_id": "local" if _is_direct_loopback_connection() else None,
-                **(
-                    {"home_mark": home_mark.LOCAL_HOME_MARK}
-                    if _is_direct_loopback_connection()
-                    else {}
-                ),
+                # Every session answer that lets this caller chat carries the home's mark:
+                # loopback, LAN owner, and declared trusted proxies alike.
+                "home_mark": home_mark.LOCAL_HOME_MARK,
             }
         )
     else:

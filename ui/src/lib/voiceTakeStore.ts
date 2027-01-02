@@ -223,11 +223,6 @@ function hydrateVoiceTake(record: StoredTake): VoiceTake {
   return { ...rest, origin: parseOwnerKey(principal) };
 }
 
-export function voiceTakeQuarantineKey(takeId: string, origin: HomeIdentity | null | undefined): string {
-  const scope = origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked';
-  return `voice:${scope}:${takeId}`;
-}
-
 /** Who may write, and under which sign-out generation: a writer holds this from when its take
  *  begins, and every write it makes must still match it. */
 export type VoiceTakeFence = { principal: string; generation: number };
@@ -684,8 +679,9 @@ function watchReader(): void {
     // A reader named (again): writes are allowed under the generation of now.
     principalGeneration = readGenerationFor(next);
     // Readers that read while the reader was unknown found nothing: they read again.
-    // Delete ONLY another person's takes inside THIS SAME home; never delete another
-    // home's takes or unmarked pre-update takes.
+    // Delete another person's takes inside THIS SAME home AND another person's
+    // old unmarked pre-update takes (matching master's sign-in cleanup); never
+    // delete another home's marked takes or this person's own unmarked takes.
     const nextParsed = parseOwnerKey(next);
     void signedOut
       .then(() =>
@@ -693,7 +689,8 @@ function watchReader(): void {
           if (record.principal === next) return true;
           const recParsed = parseOwnerKey(record.principal);
           if (nextParsed) {
-            return recParsed === null || recParsed.homeMark !== nextParsed.homeMark;
+            if (recParsed === null) return record.principal === nextParsed.principal;
+            return recParsed.homeMark !== nextParsed.homeMark;
           }
           // Bare/local owner: keep any marked remote home's takes untouched.
           return recParsed !== null;

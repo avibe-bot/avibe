@@ -167,10 +167,34 @@ export class SessionDraftLocalCache {
         if (marked) return marked;
         return this.legacyFallbackAllowed() ? this.readForScope(target, sessionId, null) : null;
       }
-      if (isRemoteHostContext()) return null;
+      if (isRemoteHostContext()) {
+        // First load after update replaying a pre-update v2 boot record sets a bare
+        // principal (without homeMark): still read pre-update unmarked drafts so the
+        // server's empty draft cannot overwrite unsaved words before /api/session answers.
+        if (this.legacyFallbackAllowed() && getLocalSnapshotPrincipal()) {
+          return this.readForScope(target, sessionId, null);
+        }
+        return null;
+      }
       return this.readForScope(target, sessionId, null);
     } catch {
       return null;
+    }
+  }
+
+  /** Remove any superseded pre-update v1 keys for ``sessionId`` once a new
+   *  marked v2 edit has been persisted for that session. */
+  clearLegacySession(sessionId: string): void {
+    const target = getSafeLocalStorage(this.storage);
+    if (!target) return;
+    try {
+      target.removeItem(this.key(sessionId, null));
+      const mutPrefix = this.mutationPrefix(sessionId, null);
+      for (const key of this.keys(target)) {
+        if (key.startsWith(mutPrefix)) target.removeItem(key);
+      }
+    } catch {
+      // Best-effort cleanup.
     }
   }
 
@@ -294,14 +318,7 @@ export class SessionDraftLocalCache {
     serverUpdatedAt: string | null,
     originOverride?: HomeIdentity | null,
   ): SessionDraftCacheRecord | null {
-    let resolvedOverride = originOverride;
-    if (resolvedOverride === undefined && unmarkedWorkDisposition() === 'legacy-passthrough') {
-      const existing = this.read(sessionId);
-      if (existing && !existing.homeMark) {
-        resolvedOverride = null;
-      }
-    }
-    const { scope, blocked } = this.writeScope(resolvedOverride);
+    const { scope, blocked } = this.writeScope(originOverride);
     if (blocked) return null;
     if (!text) {
       try {

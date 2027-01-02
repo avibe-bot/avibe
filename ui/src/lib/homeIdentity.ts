@@ -1,7 +1,7 @@
 import type { SessionInfo } from './sessionInfo';
 
 /**
- * Home + person identity for client-side pending work (H3).
+ * Home + person identity for client-side pending work.
  *
  * Two deliberately separate rules live here:
  *
@@ -12,11 +12,11 @@ import type { SessionInfo } from './sessionInfo';
  *     work's person. The document mark is ONLY an early veto — never proof of
  *     the current person and never permission to send.
  *  2. SENDING (draft PUT, voice upload, pending topic, message, attachment)
- *     waits strictly for a live ``GET /api/session`` with
- *     ``authorization_state === 'current'`` (or direct loopback ``remote: false``
- *     with ``author_id === 'local'`` — never a LAN setup host). Confirmed
- *     remote identity is invalidated on resume/reconnect/account-change and
- *     rechecked immediately before any body leaves.
+ *     waits for a live ``GET /api/session`` where this home grants chat access
+ *     with its mark (remote current session, loopback, LAN owner, or declared
+ *     trusted proxy). Confirmed remote identity is invalidated on
+ *     resume/reconnect/account-change and rechecked immediately before any
+ *     body leaves.
  */
 
 export type HomeIdentity = {
@@ -33,10 +33,8 @@ const OWNER_SEP = '\u0000';
 
 /**
  * Single policy point governing pre-update records that carry no home/person
- * mark. In version 1 (Product ruling), unmarked work retains its previous
- * behavior so nobody loses an unsaved draft at the update, while NEVER being
- * adopted or stamped with the current home/person in storage or request headers.
- * The second half adds quarantine/adoption here without rewriting any store.
+ * mark. Unmarked work that has not been edited retains its previous behavior
+ * so existing unsaved drafts remain visible and save across the update.
  */
 export type UnmarkedWorkDisposition = 'legacy-passthrough' | 'quarantine';
 
@@ -83,20 +81,39 @@ export function parseOwnerKey(raw: string | null | undefined): HomeIdentity | nu
   return { homeMark: raw.slice(0, idx), principal: raw.slice(idx + 1) };
 }
 
+/** True when ``prev`` and ``next`` represent the same person on the same home,
+ *  including when a bare pre-update principal (``remote:alice``) upgrades to
+ *  ``homeMark\0remote:alice`` on the first live session answer after update. */
+export function isSameReaderOwner(
+  prev: string | null | undefined,
+  next: string | null | undefined,
+): boolean {
+  if (!prev || !next) return false;
+  if (prev === next) return true;
+  const parsedPrev = parseOwnerKey(prev);
+  const parsedNext = parseOwnerKey(next);
+  if (!parsedPrev && parsedNext) return prev === parsedNext.principal;
+  if (parsedPrev && !parsedNext) return parsedPrev.principal === next;
+  return false;
+}
+
 /**
  * Derive a live, authoritative ``HomeIdentity`` from a fresh ``GET /api/session``
- * response. Returns null for revoked, unavailable, unauthenticated, or setup-LAN
- * responses, and for remote current sessions missing ``home_mark`` or ``author_id``.
+ * response. Every session answer with which the home lets this caller chat
+ * carries the home's mark (remote current sessions, loopback, LAN owner, and
+ * declared trusted proxies alike).
  */
 export function homeIdentityFromSession(session: SessionInfo | null | undefined): HomeIdentity | null {
   if (!session) return null;
   if (!session.remote) {
-    // Only direct loopback (author_id === 'local') is local; setup LAN hosts have author_id === null.
-    if (session.author_id !== 'local') return null;
+    if (!session.capabilities?.can_chat) return null;
     const mark = typeof session.home_mark === 'string' && session.home_mark.trim()
       ? session.home_mark.trim()
       : LOCAL_HOME_MARK;
-    return { homeMark: mark, principal: 'local' };
+    const principal = typeof session.author_id === 'string' && session.author_id.trim()
+      ? session.author_id.trim()
+      : 'local';
+    return { homeMark: mark, principal };
   }
   if (!session.authenticated || session.authorization_state !== 'current') return null;
   const homeMark = typeof session.home_mark === 'string' ? session.home_mark.trim() : '';
@@ -110,12 +127,15 @@ export function homeIdentityFromSession(session: SessionInfo | null | undefined)
 // ---------------------------------------------------------------------------
 
 let confirmedIdentity: HomeIdentity | null = null;
-// True ONLY after a live GET /api/session answered current/loopback (even if an
-// older server/test omitted home_mark). Never true while provisional or resuming.
+// True ONLY after a live GET /api/session answered with chat permission
+// (even if an older server omitted home_mark). Never true while provisional or resuming.
 let liveSessionConfirmed = false;
 // Set once a live /api/session reports remote: true so loopback-proxied tests
 // keep enforcing the remote gate even if a document lacked the meta tag.
 let observedRemoteSession = false;
+// Set once a live /api/session reports remote: false (loopback, LAN owner, or
+// declared proxy) so non-loopback LAN addresses are not treated as remote.
+let observedLocalSession = false;
 // First remote homeMark this already-open document bound to (or its served meta).
 // If a live /api/session later answers a DIFFERENT remote homeMark in the same
 // document, this document belongs to the old home and is permanently sealed for
@@ -123,7 +143,24 @@ let observedRemoteSession = false;
 let boundRemoteHomeMark: string | null = null;
 let documentHomeMismatched = false;
 let confirmedEpoch = 0;
+let invalidationGeneration = 0;
 const confirmedListeners = new Set<(next: HomeIdentity | null) => void>();
+
+// Tracks which invalidation generation a SessionInfo object came from when read
+// by workbenchEvents, closing the second door where InstanceAuthorizationProvider
+// commits a session that was fetched before an invalidation occurred.
+const sessionReadGenerations = new WeakMap<object, number>();
+
+export function tagSessionInvalidationGeneration(session: SessionInfo, generation: number): void {
+  if (session && typeof session === 'object') {
+    sessionReadGenerations.set(session, generation);
+  }
+}
+
+export function getSessionInvalidationGeneration(session: SessionInfo | null | undefined): number | undefined {
+  if (!session || typeof session !== 'object') return undefined;
+  return sessionReadGenerations.get(session);
+}
 
 export function isDocumentHomeMismatched(): boolean {
   return documentHomeMismatched;
@@ -132,27 +169,22 @@ export function isDocumentHomeMismatched(): boolean {
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '']);
 
 /**
- * True whenever this document is operating in a remote (or non-loopback)
- * context where sending pending work must wait strictly for a live current
- * ``/api/session``. At ``127.0.0.1`` loopback with no remote mark/session,
- * nothing changes.
+ * True whenever this document is operating in a remote context where sending
+ * pending work must wait strictly for a live remote ``/api/session``. Loopback
+ * and confirmed local-network (``remote: false``) sessions return false.
  */
 export function isRemoteHostContext(): boolean {
   const docMark = readDocumentHomeMark();
   if (docMark && docMark !== LOCAL_HOME_MARK) return true;
   if (confirmedIdentity && confirmedIdentity.homeMark !== LOCAL_HOME_MARK) return true;
   if (observedRemoteSession) return true;
+  if (observedLocalSession) return false;
   if (typeof window !== 'undefined') {
     const hostname = (window.location?.hostname ?? '').toLowerCase();
     if (!LOOPBACK_HOSTNAMES.has(hostname)) return true;
   }
   return false;
 }
-
-// Work items permanently stopped in the current home after a server origin-mismatch refusal.
-let quarantinedForHomeMark: string | null = null;
-const quarantinedWorkKeys = new Set<string>();
-let invalidationGeneration = 0;
 
 export function getConfirmedHomeIdentity(): HomeIdentity | null {
   return confirmedIdentity;
@@ -181,10 +213,6 @@ export function setConfirmedHomeIdentity(
     ? { homeMark: next.homeMark, principal: next.principal }
     : null;
   const nextLive = normalized !== null ? true : options?.liveSession === true;
-  if (normalized && normalized.homeMark !== quarantinedForHomeMark) {
-    quarantinedForHomeMark = normalized.homeMark;
-    quarantinedWorkKeys.clear();
-  }
   if (
     nextLive === liveSessionConfirmed
     && (
@@ -214,7 +242,13 @@ export function recordLiveAuthSession(
   session: SessionInfo | null | undefined,
   expectedInvalidationGeneration?: number,
 ): HomeIdentity | null {
-  if (session?.remote) observedRemoteSession = true;
+  const taggedGen = expectedInvalidationGeneration ?? getSessionInvalidationGeneration(session);
+  if (session?.remote) {
+    observedRemoteSession = true;
+    observedLocalSession = false;
+  } else if (session && !session.remote && session.capabilities?.can_chat) {
+    observedLocalSession = true;
+  }
   const identity = homeIdentityFromSession(session);
   if (identity && identity.homeMark !== LOCAL_HOME_MARK) {
     const docMark = readDocumentHomeMark();
@@ -223,17 +257,13 @@ export function recordLiveAuthSession(
       || (docMark && docMark !== LOCAL_HOME_MARK && identity.homeMark !== docMark)
       || (boundRemoteHomeMark !== null && identity.homeMark !== boundRemoteHomeMark)
     ) {
-      // Already-open document of Home A just heard Home B answer: permanently
-      // seal this document so stale React state/Composer timers can never
-      // re-label or send Home A's text to Home B.
+      // Already-open document of one home just heard another home answer:
+      // permanently seal this document until a fresh reload.
       documentHomeMismatched = true;
       setConfirmedHomeIdentity(null, { liveSession: false });
       return null;
     }
-    if (
-      expectedInvalidationGeneration !== undefined
-      && expectedInvalidationGeneration !== invalidationGeneration
-    ) {
+    if (taggedGen !== undefined && taggedGen !== invalidationGeneration) {
       // A newer invalidation occurred while this /api/session read was in flight:
       // never re-enable sending confirmation from a stale pre-invalidation read.
       return null;
@@ -241,17 +271,14 @@ export function recordLiveAuthSession(
     if (boundRemoteHomeMark === null) {
       boundRemoteHomeMark = identity.homeMark;
     }
-  } else if (
-    expectedInvalidationGeneration !== undefined
-    && expectedInvalidationGeneration !== invalidationGeneration
-  ) {
+  } else if (taggedGen !== undefined && taggedGen !== invalidationGeneration) {
     return null;
   }
   const isCurrent = Boolean(
     !documentHomeMismatched
     && session
     && (
-      (!session.remote && session.author_id === 'local')
+      (!session.remote && session.capabilities?.can_chat)
       || (session.remote && session.authenticated && session.authorization_state === 'current')
     ),
   );
@@ -283,24 +310,22 @@ export function subscribeConfirmedHomeIdentity(
  * unmarked pre-update record) may be transmitted right now.
  *
  *  - Marked work: requires a live confirmed identity matching BOTH ``homeMark``
- *    and ``principal`` (never relabelled).
+ *    and ``principal`` (never relabelled). For local/LAN sessions where the
+ *    session is not remote and ``origin.homeMark === LOCAL_HOME_MARK``, loopback
+ *    is allowed without blocking when no mismatch exists.
  *  - Unmarked work: allowed ONLY while ``unmarkedWorkDisposition()`` is
- *    ``'legacy-passthrough'`` AND a live current session is confirmed (never
- *    sent while unauthenticated/provisional/revalidating), and sent with NO
- *    origin headers (both headers absent).
+ *    ``'legacy-passthrough'`` AND (on remote hosts) a live current session is
+ *    confirmed, and sent with NO origin headers.
  */
-export function canSendWorkForOrigin(
-  origin: HomeIdentity | null,
-  workQuarantineKey?: string,
-): boolean {
-  if (workQuarantineKey && isWorkQuarantinedInHome(workQuarantineKey)) return false;
+export function canSendWorkForOrigin(origin: HomeIdentity | null): boolean {
+  if (documentHomeMismatched) return false;
   if (origin !== null) {
-    // Marked work ALWAYS requires a live confirmed identity matching BOTH homeMark and principal.
+    if (origin.homeMark === LOCAL_HOME_MARK && !isRemoteHostContext()) {
+      return !confirmedIdentity || sameHomeIdentity(confirmedIdentity, origin);
+    }
     if (!liveSessionConfirmed) return false;
     return sameHomeIdentity(confirmedIdentity, origin);
   }
-  // Unmarked pre-update work: never sent if quarantined; on remote/non-loopback
-  // hosts still requires a live current session before any body may leave.
   if (unmarkedWorkDisposition() !== 'legacy-passthrough') return false;
   if (isRemoteHostContext() && !liveSessionConfirmed) return false;
   return true;
@@ -309,7 +334,7 @@ export function canSendWorkForOrigin(
 /**
  * Wire headers from the work item's OWN stored provenance (never from the
  * current session). Both headers are sent together for marked remote work, and
- * both are omitted for unmarked legacy work or loopback ``127.0.0.1``.
+ * both are omitted for unmarked legacy work or local/LAN sessions.
  */
 export function originHeadersFor(origin: HomeIdentity | null | undefined): Record<string, string> {
   if (!origin || !isValidHomeIdentity(origin)) return {};
@@ -320,28 +345,9 @@ export function originHeadersFor(origin: HomeIdentity | null | undefined): Recor
   };
 }
 
-export function isOriginMismatchRejection(status: number, code?: string | null): boolean {
-  if (status !== 403 && status !== 409) return false;
-  if (typeof code !== 'string') return false;
-  const lowered = code.trim().toLowerCase();
-  if (!lowered || !lowered.includes('mismatch')) return false;
-  return (
-    lowered.includes('origin')
-    || lowered.includes('home')
-    || lowered.includes('instance')
-    || lowered.includes('principal')
-  );
-}
-
-export function quarantineRefusedWork(key: string): void {
-  if (!key) return;
-  if (confirmedIdentity) quarantinedForHomeMark = confirmedIdentity.homeMark;
-  quarantinedWorkKeys.add(key);
-}
-
 // Single-flight live /api/session revalidator registered by workbenchEvents so
-// explicit user actions (Send, New Chat, Upload) during a brief reload/resume
-// revalidation wait for live confirmation instead of failing spuriously.
+// explicit user actions (Send, New Chat, Upload, Retry, Dictation) during a
+// brief reload/resume revalidation wait for live confirmation instead of failing.
 let sessionRevalidator: (() => Promise<HomeIdentity | null>) | null = null;
 let pendingRevalidation: Promise<HomeIdentity | null> | null = null;
 
@@ -351,27 +357,115 @@ export function registerLiveSessionRevalidator(
   sessionRevalidator = fn;
 }
 
-export async function ensureConfirmedHomeIdentity(): Promise<HomeIdentity | null> {
-  if (documentHomeMismatched) return null;
-  if (liveSessionConfirmed || !isRemoteHostContext()) return confirmedIdentity;
-  if (!sessionRevalidator) return null;
-  if (!pendingRevalidation) {
-    pendingRevalidation = sessionRevalidator()
-      .catch(() => null)
-      .finally(() => {
-        pendingRevalidation = null;
+/** Wait for a live ``/api/session`` confirmation if one is not already active.
+ *  Runs on both remote hosts and local/provisional sessions when a revalidator
+ *  is registered, or listens briefly for an in-flight confirmation (e.g. a
+ *  provider/stream confirmation already in progress). */
+export async function ensureConfirmedHomeIdentity(signal?: AbortSignal): Promise<HomeIdentity | null> {
+  if (documentHomeMismatched || signal?.aborted) return null;
+  if (liveSessionConfirmed) return confirmedIdentity;
+  if (sessionRevalidator) {
+    if (!pendingRevalidation) {
+      pendingRevalidation = sessionRevalidator()
+        .catch(() => null)
+        .finally(() => {
+          pendingRevalidation = null;
+        });
+    }
+    if (signal) {
+      await new Promise<void>((resolve) => {
+        const onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+        void pendingRevalidation?.finally(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        });
       });
+    } else {
+      await pendingRevalidation;
+    }
+    return documentHomeMismatched || signal?.aborted ? null : confirmedIdentity;
   }
-  await pendingRevalidation;
-  return documentHomeMismatched ? null : confirmedIdentity;
+  if (!isRemoteHostContext()) return confirmedIdentity;
+  // No explicit revalidator registered (e.g. isolated unit test or pre-mount):
+  // wait briefly for a live confirmation listener to fire before giving up.
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      stop();
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const stop = subscribeConfirmedHomeIdentity(() => {
+      if (liveSessionConfirmed || documentHomeMismatched) finish();
+    });
+    const timer = setTimeout(finish, 3_000);
+    signal?.addEventListener('abort', finish, { once: true });
+    if (liveSessionConfirmed || documentHomeMismatched || signal?.aborted) finish();
+  });
+  return documentHomeMismatched || signal?.aborted ? null : confirmedIdentity;
 }
 
-export function isWorkQuarantinedInHome(key: string): boolean {
-  if (!key) return false;
-  if (confirmedIdentity && quarantinedForHomeMark !== null && confirmedIdentity.homeMark !== quarantinedForHomeMark) {
-    return false;
+/** True when an interactive send needs to wait for live `/api/session` confirmation. */
+export function needsHomeRevalidationWait(): boolean {
+  if (documentHomeMismatched || liveSessionConfirmed) return false;
+  return isRemoteHostContext() || sessionRevalidator !== null;
+}
+
+/** Synchronous origin resolution for the fast path when no revalidation wait is needed. */
+export function resolveWorkSendOriginSync(options?: {
+  capturedOrigin?: HomeIdentity | null;
+  fallbackOwnerKey?: string | null;
+}): { allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> } {
+  const explicit = options?.capturedOrigin;
+  const effectiveOrigin = explicit !== undefined
+    ? explicit
+    : (parseOwnerKey(options?.fallbackOwnerKey) ?? getConfirmedHomeIdentity());
+  const allowed = canSendWorkForOrigin(effectiveOrigin);
+  return {
+    allowed,
+    origin: effectiveOrigin,
+    headers: allowed ? originHeadersFor(effectiveOrigin) : {},
+  };
+}
+
+/**
+ * Unified gate for every interactive road that sends newly created work
+ * (messages, new chats, retries, dictation, end-topic answers, attachments):
+ * captures originating provenance before waiting, awaits live confirmation
+ * when the page is currently asking who answers, then verifies the work still
+ * belongs to the confirmed home and person before returning wire headers.
+ */
+export async function prepareWorkSendOrigin(options?: {
+  capturedOrigin?: HomeIdentity | null;
+  fallbackOwnerKey?: string | null;
+  signal?: AbortSignal;
+}): Promise<{ allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> }> {
+  const explicit = options?.capturedOrigin;
+  const initialOrigin = explicit !== undefined
+    ? explicit
+    : (
+      parseOwnerKey(options?.fallbackOwnerKey)
+      ?? getConfirmedHomeIdentity()
+    );
+  if (needsHomeRevalidationWait()) {
+    await ensureConfirmedHomeIdentity(options?.signal);
   }
-  return quarantinedWorkKeys.has(key);
+  if (options?.signal?.aborted) {
+    return { allowed: false, origin: initialOrigin ?? null, headers: {} };
+  }
+  const effectiveOrigin = explicit !== undefined
+    ? explicit
+    : (initialOrigin ?? getConfirmedHomeIdentity());
+  const allowed = canSendWorkForOrigin(effectiveOrigin);
+  return {
+    allowed,
+    origin: effectiveOrigin,
+    headers: allowed ? originHeadersFor(effectiveOrigin) : {},
+  };
 }
 
 // Capture-phase invalidation on remote tab resume / network reconnect so no

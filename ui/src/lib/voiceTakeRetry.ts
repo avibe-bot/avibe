@@ -10,7 +10,6 @@ import {
   claimVoiceTake,
   readVoiceTakeAudio,
   updateVoiceTake,
-  voiceTakeQuarantineKey,
   type VoiceTake,
 } from './voiceTakeStore';
 
@@ -85,9 +84,8 @@ export const keptVoiceTakeHasAudio = (take: Pick<VoiceTake, 'segments'>): boolea
 export function retryKeptVoiceTake(take: VoiceTake): Promise<string> {
   if (!desktopVoiceLock.allowed()) return Promise.reject(new VoiceTranscriptionError('cancelled'));
   const takeOrigin = take.origin ?? null;
-  const qKey = voiceTakeQuarantineKey(take.id, takeOrigin);
-  if (!canSendWorkForOrigin(takeOrigin, qKey)) {
-    return Promise.reject(new VoiceTranscriptionError('cancelled'));
+  if (!canSendWorkForOrigin(takeOrigin)) {
+    return Promise.reject(new VoiceTranscriptionError('unavailable'));
   }
   const token = desktopVoiceLock.token();
   const existing = running.get(take.id);
@@ -95,12 +93,12 @@ export function retryKeptVoiceTake(take: VoiceTake): Promise<string> {
   const read = take.revision ?? 0;
   const run = (async () => {
     const claimed = await claimVoiceTake(take.id, async () => {
-      if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin, qKey)) {
-        throw new VoiceTranscriptionError('cancelled');
+      if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin)) {
+        throw new VoiceTranscriptionError('unavailable');
       }
       const { segments, truncated } = keptVoiceSegments(take, await readVoiceTakeAudio(take.id));
-      if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin, qKey)) {
-        throw new VoiceTranscriptionError('cancelled');
+      if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin)) {
+        throw new VoiceTranscriptionError('unavailable');
       }
       if (!segments.some((segment) => segment.blob)) throw new VoiceTranscriptionError('failed');
       try {

@@ -92,8 +92,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('H3 home + person identity contract', () => {
-  it('treats document home mark as early veto on bootSession and iOS avibeReplayedShell, never on setup LAN hosts', async () => {
+describe('home + person identity contract', () => {
+  it('treats document home mark as early veto on bootSession and iOS avibeReplayedShell, and accepts local/LAN owner sessions with can_chat', async () => {
     const docA = await freshDocument(HOME_A);
     const root = document.createElement('html');
     const sessA = remoteSession(HOME_A, 'alice');
@@ -115,15 +115,27 @@ describe('H3 home + person identity contract', () => {
     const docNone = await freshDocument(null);
     expect(docNone.bootSession.readBootSession()).toBeNull();
 
-    // Setup LAN host (remote: false, author_id: null) is NEVER treated as local.
-    expect(docNone.homeIdentity.homeIdentityFromSession({ remote: false, instance_kind: null, author_id: null })).toBeNull();
-    expect(docNone.homeIdentity.homeIdentityFromSession({ remote: false, instance_kind: null, author_id: 'local' })).toEqual({
+    // Local/LAN owner sessions with can_chat carry homeMark='local'; non-chat sessions return null.
+    const { normalizeSessionInfo } = await import('./sessionInfo');
+    expect(
+      docNone.homeIdentity.homeIdentityFromSession(
+        normalizeSessionInfo({ remote: false, instance_kind: null, author_id: null, home_mark: 'local' }),
+      ),
+    ).toEqual({
+      homeMark: docNone.homeIdentity.LOCAL_HOME_MARK,
+      principal: 'local',
+    });
+    expect(
+      docNone.homeIdentity.homeIdentityFromSession(
+        normalizeSessionInfo({ remote: false, instance_kind: null, author_id: 'local' }),
+      ),
+    ).toEqual({
       homeMark: docNone.homeIdentity.LOCAL_HOME_MARK,
       principal: 'local',
     });
   });
 
-  it('isolates marked drafts across homes (same and different account), sends both wire headers, and stops on server mismatch', async () => {
+  it('isolates marked drafts across homes (same and different account) and sends both wire headers', async () => {
     const docA = await freshDocument(HOME_A);
     docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
     docA.localSnapshots.setLocalSnapshotPrincipal(
@@ -165,33 +177,16 @@ describe('H3 home + person identity contract', () => {
     await persistenceB.retryAll(putSpy);
     expect(putSpy).not.toHaveBeenCalled();
     expect(window.localStorage.getItem(storedKeys[0]!)).not.toBeNull();
-
-    // Back on Home A: server origin-mismatch refusal stops retry for good in Home A without deleting storage.
-    const docA2 = await freshDocument(HOME_A);
-    docA2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
-    docA2.localSnapshots.setLocalSnapshotPrincipal(
-      docA2.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
-    );
-    const persistenceA2 = new docA2.draftPersistence.SessionDraftPersistence(
-      new docA2.draftCache.SessionDraftLocalCache(window.localStorage),
-    );
-    const refuseSpy = vi.fn().mockResolvedValue({ ok: false, originMismatch: true });
-    await persistenceA2.retryAll(refuseSpy);
-    expect(refuseSpy).toHaveBeenCalledTimes(1);
-    expect(refuseSpy.mock.calls[0]?.[1]?.origin).toEqual({ homeMark: HOME_A, principal: 'remote:alice' });
-    await persistenceA2.retryAll(refuseSpy);
-    expect(refuseSpy).toHaveBeenCalledTimes(1);
-    expect(window.localStorage.getItem(storedKeys[0]!)).not.toBeNull();
   });
 
-  it('preserves null provenance when editing and acknowledging an unmarked legacy draft without leaving duplicate v1/v2 records (Codex P2)', async () => {
+  it('stamps new words typed over an unmarked pre-update draft to the live home+person and retires v1 so they never reach another home', async () => {
     window.localStorage.setItem(
       'avibe.session-draft.v1.ses_main',
       JSON.stringify({
         version: 1,
-        text: 'old unsaved draft',
-        serverUpdatedAt: null,
-        dirty: true,
+        text: 'old saved draft',
+        serverUpdatedAt: 'rev-0',
+        dirty: false,
         mutationId: 'legacy-m1',
         savedAt: Date.now() - 5000,
       }),
@@ -202,26 +197,54 @@ describe('H3 home + person identity contract', () => {
       docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
     );
 
-    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+    const persistenceA = new docA.draftPersistence.SessionDraftPersistence(
       new docA.draftCache.SessionDraftLocalCache(window.localStorage),
     );
-    expect(persistence.peek('ses_main')).toBe('old unsaved draft');
+    expect(persistenceA.peek('ses_main')).toBe('old saved draft');
 
-    // Editing an existing unmarked legacy draft MUST preserve null provenance on v1 (never create a shadow v2).
-    persistence.cache('ses_main', 'old unsaved draft edited');
-    persistence.flushLocalCache('ses_main');
-    expect(Object.keys(window.localStorage).some((k) => k.startsWith('avibe.session-draft-mutation.v2.'))).toBe(false);
+    // First edit after the update stamps the draft to Home A + alice and removes v1.
+    persistenceA.cache('ses_main', 'NEW words typed on home A after the update');
+    persistenceA.flushLocalCache('ses_main');
+    expect(window.localStorage.getItem('avibe.session-draft.v1.ses_main')).toBeNull();
+    expect(Object.keys(window.localStorage).some((k) => k.startsWith('avibe.session-draft-mutation.v2.'))).toBe(true);
 
+    // On Home B as bob, the new words typed on Home A are neither shown nor PUT.
+    const docB = await freshDocument(HOME_B);
+    docB.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB.localSnapshots.setLocalSnapshotPrincipal(
+      docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    const persistenceB = new docB.draftPersistence.SessionDraftPersistence(
+      new docB.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    const putToB = vi.fn().mockResolvedValue({ ok: false });
+    expect(persistenceB.peek('ses_main')).toBeNull();
+    await persistenceB.retryAll(putToB);
+    expect(putToB).not.toHaveBeenCalled();
+
+    // Back on Home A, saving sends BOTH origin headers and clearing removes cleanly.
+    const docA2 = await freshDocument(HOME_A);
+    docA2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA2.localSnapshots.setLocalSnapshotPrincipal(
+      docA2.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const persistenceA2 = new docA2.draftPersistence.SessionDraftPersistence(
+      new docA2.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
     const writes: Array<{ text: string; origin: unknown }> = [];
-    await persistence.retryAll(async (_sid, draft) => {
+    await persistenceA2.retryAll(async (_sid, draft) => {
       writes.push({ text: draft.text, origin: draft.origin });
       return { ok: true, server: { text: draft.text, updatedAt: 'rev-1' } };
     });
-    expect(writes).toEqual([{ text: 'old unsaved draft edited', origin: undefined }]);
-    // Clearing/sending removes the v1 draft cleanly with no stale dirty v1 left behind.
-    persistence.cache('ses_main', '');
-    await persistence.retryAll(async () => ({ ok: true, server: { text: '', updatedAt: 'rev-2' } }));
-    expect(persistence.peek('ses_main')).toBeNull();
+    expect(writes).toEqual([
+      {
+        text: 'NEW words typed on home A after the update',
+        origin: { homeMark: HOME_A, principal: 'remote:alice' },
+      },
+    ]);
+    persistenceA2.cache('ses_main', '');
+    await persistenceA2.retryAll(async () => ({ ok: true, server: { text: '', updatedAt: 'rev-2' } }));
+    expect(persistenceA2.peek('ses_main')).toBeNull();
   });
 
   it('invalidates confirmed remote identity in capture phase on visibility resume and online reconnect', async () => {
@@ -348,9 +371,7 @@ describe('H3 home + person identity contract', () => {
     const res = await pending;
     expect(res.status).toBe(409);
     const body = (await res.json()) as { code: string };
-    // Transient revalidation pause is distinct from authoritative server mismatch!
     expect(body.code).toBe('origin_revalidation_paused');
-    expect(docA.homeIdentity.isOriginMismatchRejection(res.status, body.code)).toBe(false);
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/draft'))).toBe(false);
   });
 
@@ -836,7 +857,7 @@ describe('H3 home + person identity contract', () => {
     expect(found?.summary).toEqual({ text: 'hello from alice', speaker: { kind: 'you' } });
   });
 
-  it('preserves legacy v1 provenance through clean server draft reconciliation without creating a v2 shadow', async () => {
+  it('stamps edited clean legacy drafts to v2 and retires v1 so clearing never resurrects old text', async () => {
     const docA = await freshDocument(HOME_A);
     docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
     window.localStorage.setItem(
@@ -862,20 +883,17 @@ describe('H3 home + person identity contract', () => {
       },
     });
 
-    // 1. Bootstrap/read reconciles the clean server draft without creating a v2 shadow.
+    // 1. Bootstrap/read reconciles the clean server draft without losing it.
     const readToken = persistence.beginRead('ses_legacy_clean');
     persistence.reconcileRead('ses_legacy_clean', readToken, {
       text: 'old clean legacy draft',
       updatedAt: '2027-01-02T10:00:00Z',
     });
-    const encA = encodeURIComponent(HOME_A);
-    expect(
-      Object.keys(window.localStorage).some((k) => k.startsWith(`avibe.session-draft.v2.${encA}:`)),
-    ).toBe(false);
 
-    // 2. Edit, save, then clear and save -> v1 record is deleted and old text never resurrects.
+    // 2. Edit, save, then clear and save -> v1 record is retired and old text never resurrects.
     persistence.cache('ses_legacy_clean', 'edited legacy draft');
     await persistence.save('ses_legacy_clean', 'edited legacy draft', writer);
+    expect(window.localStorage.getItem('avibe.session-draft.v1.ses_legacy_clean')).toBeNull();
     persistence.cache('ses_legacy_clean', '');
     await persistence.save('ses_legacy_clean', '', writer);
     expect(window.localStorage.getItem('avibe.session-draft.v1.ses_legacy_clean')).toBeNull();
@@ -1243,5 +1261,279 @@ describe('H3 home + person identity contract', () => {
       window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onAuthState);
       fetchSpy.mockRestore();
     }
+  });
+
+  it('allows all 5 pending-work requests and keeps drafts on a local-network address (LAN owner)', async () => {
+    vi.resetModules();
+    setDocumentHomeMark(null);
+    // Simulate a LAN origin (192.168.1.20) receiving a non-remote owner session with home_mark="local".
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, hostname: '192.168.1.20', href: 'http://192.168.1.20:5123/' },
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('csrf')) return new Response(JSON.stringify({ csrf_token: 't' }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const { normalizeSessionInfo } = await import('./sessionInfo');
+      const homeIdentity = await import('./homeIdentity');
+      const { apiFetch } = await import('./apiFetch');
+      const { SessionDraftPersistence } = await import('./sessionDraftPersistence');
+      const { SessionDraftLocalCache } = await import('./sessionDraftLocalCache');
+
+      const lanSession = normalizeSessionInfo({
+        remote: false,
+        instance_kind: null,
+        instance_role: 'owner',
+        owns_instance: true,
+        event_stream_transport: 'websocket-sse-v1',
+        author_id: null,
+        home_mark: 'local',
+      });
+      homeIdentity.recordLiveAuthSession(lanSession);
+      expect(homeIdentity.isLiveSessionConfirmed()).toBe(true);
+      expect(homeIdentity.isRemoteHostContext()).toBe(false);
+
+      const statuses: number[] = [];
+      for (const [method, url] of [
+        ['POST', '/api/sessions/ses_main/messages'],
+        ['POST', '/api/sessions'],
+        ['PUT', '/api/sessions/ses_main/draft'],
+        ['POST', '/api/sessions/ses_main/attachments'],
+        ['POST', '/api/asr/transcribe'],
+      ] as const) {
+        const res = await apiFetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        statuses.push(res.status);
+      }
+      expect(statuses).toEqual([200, 200, 200, 200, 200]);
+
+      const first = new SessionDraftPersistence(new SessionDraftLocalCache(window.localStorage));
+      first.cache('ses_main', 'typed on the local network');
+      first.flushLocalCache('ses_main');
+      const afterReload = new SessionDraftPersistence(new SessionDraftLocalCache(window.localStorage)).peek('ses_main');
+      expect(afterReload).toBe('typed on the local network');
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
+  });
+
+  it('isolates waiting draft attachments across homes and persons without deleting other homes', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const { sessionDraftAttachmentsCache: cacheA } = await import('./sessionDraftAttachmentsCache');
+    cacheA.write('ses_main', [
+      {
+        token: 'tok-A',
+        name: 'salary-alice.pdf',
+        mime: 'application/pdf',
+        size: 10,
+        kind: 'file',
+        url: '/api/media/tok-A',
+      },
+    ]);
+    expect(cacheA.read('ses_main').map((a) => a.token)).toEqual(['tok-A']);
+
+    // Home B as Bob sees nothing and does not delete Home A's staged attachments.
+    const docB = await freshDocument(HOME_B);
+    docB.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB.localSnapshots.setLocalSnapshotPrincipal(
+      docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    const { sessionDraftAttachmentsCache: cacheB } = await import('./sessionDraftAttachmentsCache');
+    expect(cacheB.read('ses_main')).toEqual([]);
+    expect(cacheB.listNonEmptySessionIds()).toEqual([]);
+
+    // Explicit sign-out on Home B preserves Home A's staged attachments.
+    cacheB.discardAll(docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }));
+    const docA2 = await freshDocument(HOME_A);
+    docA2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA2.localSnapshots.setLocalSnapshotPrincipal(
+      docA2.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const { sessionDraftAttachmentsCache: cacheA2 } = await import('./sessionDraftAttachmentsCache');
+    expect(cacheA2.read('ses_main').map((a) => a.token)).toEqual(['tok-A']);
+  });
+
+  it('keeps pre-update new-topic drafts and uncertain keys when v2 boot replay upgrades to live home+person owner', async () => {
+    const React = await import('react');
+    const { act, cleanup, render } = await import('@testing-library/react');
+    const KEY = 'avibe:new-topic-draft:v1:remote:alice';
+    const KEY2 = 'avibe:new-topic-uncertain:v1:remote:alice';
+    window.sessionStorage.setItem(KEY, 'words of a topic that could not be created');
+    window.sessionStorage.setItem(KEY2, JSON.stringify({ sessionId: 'ses1', error: 'x' }));
+    const legacySession = { ...remoteSession(HOME_A, 'alice') } as Record<string, unknown>;
+    delete legacySession.home_mark;
+    window.localStorage.setItem(
+      'avibe.boot-session.v1',
+      JSON.stringify({ version: 2, savedAt: Date.now() - 1000, generation: 0, session: legacySession }),
+    );
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+
+    const docA = await freshDocument(HOME_A);
+    const { InstanceAuthorizationProvider } = await import('../context/InstanceAuthorizationProvider');
+    const boot = docA.bootSession.readBootSession();
+    expect(boot).not.toBeNull();
+    const view = render(
+      React.createElement(InstanceAuthorizationProvider, { session: boot!, provisional: true }, 'x'),
+    );
+    await act(async () => {});
+    expect(window.sessionStorage.getItem(KEY)).toBe('words of a topic that could not be created');
+
+    view.rerender(
+      React.createElement(
+        InstanceAuthorizationProvider,
+        { session: remoteSession(HOME_A, 'alice'), provisional: false },
+        'x',
+      ),
+    );
+    await act(async () => {});
+    expect(window.sessionStorage.getItem(KEY)).toBe('words of a topic that could not be created');
+    expect(window.sessionStorage.getItem(KEY2)).not.toBeNull();
+    cleanup();
+  });
+
+  it('keeps an untouched pre-update draft visible if the server empty draft arrives before /api/session on first load', async () => {
+    window.localStorage.setItem(
+      'avibe.session-draft.v1.ses_main',
+      JSON.stringify({
+        version: 1,
+        text: 'pre-update words',
+        serverUpdatedAt: null,
+        dirty: true,
+        mutationId: 'm1',
+        savedAt: Date.now() - 5000,
+      }),
+    );
+    const docA = await freshDocument(HOME_A);
+    // Replayed pre-update v2 boot record sets bare principal before live /api/session answers.
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    expect(persistence.peek('ses_main')).toBe('pre-update words');
+    const read = persistence.beginRead('ses_main');
+    const composer = persistence.reconcileRead('ses_main', read, { text: '', updatedAt: null });
+    expect(composer).toBe('pre-update words');
+  });
+
+  it('stamps live dictation and failure retry with both origin headers and waits during revalidation', async () => {
+    const sent: Array<{ url: string; origin: string | null; person: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        sent.push({
+          url,
+          origin: headers.get('X-Avibe-Origin-Instance'),
+          person: headers.get('X-Avibe-Origin-Principal'),
+        });
+        if (url.includes('csrf')) return new Response(JSON.stringify({ csrf_token: 't' }), { status: 200 });
+        if (url.includes('/api/cloud/token')) return new Response('{}', { status: 503 });
+        if (url.includes('/api/asr/transcribe')) {
+          return new Response(JSON.stringify({ text: 'spoken words', cleanup: 'success' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+    );
+
+    const docA = await freshDocument(HOME_A);
+    const voice = await import('./voiceTranscription');
+    const { requestFailureRetry } = await import('./failureRetryRequest');
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    docA.voiceConsent.noteVoiceStatus({ consent: 'granted', available: true });
+
+    // Live dictation (no explicit origin) stamps Home A + alice.
+    const take = () => [
+      { blob: new Blob(['x'.repeat(4000)], { type: 'audio/webm' }), sequence: 0, final: true, durationMs: 1200 },
+    ];
+    const r1 = await voice.finalizeVoiceDictation(
+      take() as never,
+      { dictationId: 'd1', before: '', after: '' },
+      { retryDelaysMs: [] } as never,
+    );
+    expect(r1.text).toBe('spoken words');
+    const asr1 = sent.find((s) => s.url.includes('/api/asr/transcribe'));
+    expect(asr1?.origin).toBe(HOME_A);
+    expect(asr1?.person).toBe('remote:alice');
+
+    // Live dictation during revalidation pause waits for confirmation instead of failing with 'cancelled'.
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+    setTimeout(() => docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice')), 80);
+    const r2 = await voice.finalizeVoiceDictation(
+      take() as never,
+      { dictationId: 'd2', before: '', after: '' },
+      { retryUntil: Date.now() + 10_000 } as never,
+    );
+    expect(r2.text).toBe('spoken words');
+
+    // Failure retry stamps both origin headers and waits during revalidation pause.
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+    setTimeout(() => docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice')), 80);
+    const retryRes = await requestFailureRetry('ses_main', 'n1');
+    expect(retryRes.response.status).toBe(200);
+    const retryReq = sent.find((s) => s.url.includes('/messages'));
+    expect(retryReq?.origin).toBe(HOME_A);
+    expect(retryReq?.person).toBe('remote:alice');
+  });
+
+  it('prevents InstanceAuthorizationProvider from re-confirming a session fetched before invalidation', async () => {
+    const React = await import('react');
+    const { act, cleanup, render } = await import('@testing-library/react');
+    const docA = await freshDocument(HOME_A);
+    const { InstanceAuthorizationProvider } = await import('../context/InstanceAuthorizationProvider');
+    const sess = remoteSession(HOME_A, 'alice');
+    const gen = docA.homeIdentity.getHomeInvalidationGeneration();
+    docA.homeIdentity.tagSessionInvalidationGeneration(sess, gen);
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+
+    render(React.createElement(InstanceAuthorizationProvider, { session: sess, provisional: false }, 'x'));
+    await act(async () => {});
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+    cleanup();
+  });
+
+  it('deletes another persons old unmarked snapshots and voice takes at sign-in', async () => {
+    const docA = await freshDocument(HOME_A);
+    // Write an unmarked pre-update snapshot and voice take for Alice (bare principal).
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    await docA.localSnapshots.writeLocalSnapshot('inbox', 1, { v: 'alice-old' });
+    await docA.voiceStore.saveVoiceTake({
+      id: 'take-alice-old',
+      target: 'ses_main',
+      intent: 'send',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      status: 'pending',
+      segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+    });
+
+    // Bob signs in on Home A -> Alice's old unmarked snapshot & voice take are deleted.
+    const docBob = await freshDocument(HOME_A);
+    docBob.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+    docBob.localSnapshots.setLocalSnapshotPrincipal(
+      docBob.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Switch back to Alice -> Alice's old unmarked records were deleted when Bob signed in.
+    const docAlice = await freshDocument(HOME_A);
+    docAlice.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    expect(await docAlice.localSnapshots.readLocalSnapshot('inbox', 1, (v) => v)).toBeNull();
+    expect(await docAlice.voiceStore.readVoiceTakes('ses_main')).toEqual([]);
   });
 });

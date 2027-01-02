@@ -31,16 +31,7 @@ import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import {
-  canSendWorkForOrigin,
-  ensureConfirmedHomeIdentity,
-  getConfirmedHomeIdentity,
-  isDocumentHomeMismatched,
-  isLiveSessionConfirmed,
-  isOriginMismatchRejection,
-  isRemoteHostContext,
-  originHeadersFor,
-  parseOwnerKey,
-  quarantineRefusedWork,
+  prepareWorkSendOrigin,
   type HomeIdentity,
 } from '../../homeIdentity';
 import type {
@@ -147,14 +138,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       payload: WorkbenchSessionCreate,
       options?: { quiet?: boolean; origin?: HomeIdentity | null },
     ): Promise<WorkbenchSession> => {
-      const capturedOrigin = options?.origin !== undefined
-        ? options.origin
-        : (getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()));
-      if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
-        await ensureConfirmedHomeIdentity();
-      }
-      const origin = capturedOrigin ?? getConfirmedHomeIdentity();
-      if (!canSendWorkForOrigin(origin)) {
+      const send = await prepareWorkSendOrigin({
+        capturedOrigin: options?.origin,
+        fallbackOwnerKey: getLocalSnapshotPrincipal(),
+      });
+      if (!send.allowed) {
         throw new ApiError('', 409, 'origin_revalidation_paused');
       }
       if (payload.reuse_empty) {
@@ -172,7 +160,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       }
       return postJson('/api/sessions', payload, {
         quiet: options?.quiet,
-        headers: originHeadersFor(origin),
+        headers: send.headers,
       });
     },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
@@ -517,38 +505,22 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       },
       options?: { origin?: HomeIdentity | null },
     ): Promise<WorkbenchMessage> => {
-      const capturedOrigin = options?.origin !== undefined
-        ? options.origin
-        : (getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()));
-      if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
-        await ensureConfirmedHomeIdentity();
-      }
-      const origin = capturedOrigin ?? getConfirmedHomeIdentity();
-      const clientId = typeof payload.metadata?.client_message_id === 'string'
-        ? payload.metadata.client_message_id
-        : '';
-      const qKey = clientId
-        ? `msg:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${sessionId}:${clientId}`
-        : undefined;
-      if (!canSendWorkForOrigin(origin, qKey)) {
+      const send = await prepareWorkSendOrigin({
+        capturedOrigin: options?.origin,
+        fallbackOwnerKey: getLocalSnapshotPrincipal(),
+      });
+      if (!send.allowed) {
         throw new ApiError('', 409, 'origin_revalidation_paused');
       }
-      try {
-        return await postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
-          headers: originHeadersFor(origin),
-          // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
-          // message. What is dictated in the pet has no card.
-          unnamed: (status) => {
-            const told = payload.metadata?.input_surface === 'mini' ? !REFUSED_SEND_STATUSES.has(status) : payload.metadata?.input === 'voice';
-            return told ? null : 'chat.queue.sendFailed';
-          },
-        });
-      } catch (error) {
-        if (error instanceof ApiError && isOriginMismatchRejection(error.status, error.code) && qKey) {
-          quarantineRefusedWork(qKey);
-        }
-        throw error;
-      }
+      return postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, {
+        headers: send.headers,
+        // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
+        // message. What is dictated in the pet has no card.
+        unnamed: (status) => {
+          const told = payload.metadata?.input_surface === 'mini' ? !REFUSED_SEND_STATUSES.has(status) : payload.metadata?.input === 'voice';
+          return told ? null : 'chat.queue.sendFailed';
+        },
+      });
     },
     markSessionRead: (
       sessionId: string,
@@ -800,6 +772,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       messageId: string,
       choice: string,
     ): Promise<AnswerEndTopicResult> => {
+      const send = await prepareWorkSendOrigin({ fallbackOwnerKey: getLocalSnapshotPrincipal() });
+      if (!send.allowed) {
+        throw new ApiError('', 409, 'origin_revalidation_paused');
+      }
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
       const { res, payloadJson } = await requestJson<{
         answer?: { outcome?: string; choice?: string | null; undo_token?: string | null };
@@ -809,7 +785,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         path,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...send.headers,
+          },
           body: JSON.stringify({ text: choice, metadata: { quick_reply_for: messageId } }),
         },
         `POST ${path}`,

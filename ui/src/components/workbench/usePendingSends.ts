@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
+import { isSameReaderOwner } from '../../lib/homeIdentity';
 import {
   getLocalSnapshotPrincipal,
   subscribeLocalSnapshotEpoch,
@@ -105,13 +106,16 @@ export function usePendingSends(
   const [pending, setPending] = useState<PendingSend[]>([]);
 
   // A send made before the reader was named belongs to the reader named next;
-  // any other change of reader drops what the last one sent.
+  // upgrading a bare pre-update principal to homeMark\0principal is the same
+  // reader; any other change of reader drops what the last one sent.
   useEffect(() => subscribeLocalSnapshotPrincipal((next) => {
     setPending((current) => {
       if (current.length === 0) return current;
       return current.flatMap((entry) => {
-        if (entry.principal === null) return [{ ...entry, principal: next }];
-        return entry.principal === next ? [entry] : [];
+        if (entry.principal === null || isSameReaderOwner(entry.principal, next)) {
+          return [{ ...entry, principal: next }];
+        }
+        return [];
       });
     });
   }), []);

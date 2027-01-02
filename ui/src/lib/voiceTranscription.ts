@@ -1,10 +1,12 @@
 import {
   canSendWorkForOrigin,
-  isOriginMismatchRejection,
+  needsHomeRevalidationWait,
   originHeadersFor,
-  quarantineRefusedWork,
+  prepareWorkSendOrigin,
+  resolveWorkSendOriginSync,
   type HomeIdentity,
 } from './homeIdentity';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { apiFetch } from './apiFetch';
 import { blobToBase64 } from './blobToBase64';
 import {
@@ -369,11 +371,8 @@ const transcribeLocally = async (
   origin?: HomeIdentity | null,
 ): Promise<VoiceServerResponse> => {
   const effectiveOrigin = origin === undefined ? null : origin;
-  const qKey = metadata?.dictationId
-    ? `voice:${effectiveOrigin ? `${effectiveOrigin.homeMark}:${effectiveOrigin.principal}` : 'unmarked'}:${metadata.dictationId}`
-    : undefined;
-  if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
-    throw new VoiceTranscriptionError('cancelled');
+  if (!canSendWorkForOrigin(effectiveOrigin)) {
+    throw new VoiceTranscriptionError('unavailable');
   }
   try {
     if (signal.aborted) {
@@ -383,8 +382,8 @@ const transcribeLocally = async (
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
     }
-    if (!canSendWorkForOrigin(effectiveOrigin, qKey)) {
-      throw new VoiceTranscriptionError('cancelled');
+    if (!canSendWorkForOrigin(effectiveOrigin)) {
+      throw new VoiceTranscriptionError('unavailable');
     }
     const response = await localFetch('/api/asr/transcribe', {
       method: 'POST',
@@ -418,19 +417,10 @@ const transcribeLocally = async (
       }),
       signal,
     });
-    if (response.status === 403 || response.status === 409) {
-      const body = (await response.clone().json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
-      const code = typeof body?.code === 'string'
-        ? body.code
-        : typeof body?.error === 'string'
-          ? body.error
-          : null;
-      if (isOriginMismatchRejection(response.status, code)) {
-        if (qKey) quarantineRefusedWork(qKey);
-        throw new VoiceTranscriptionError('cancelled', { status: response.status });
-      }
+    if (response.status === 403) {
+      const body = (await response.clone().json().catch(() => null)) as { error?: unknown } | null;
       // This account has not allowed voice input (any more): read the answer again.
-      if (response.status === 403 && typeof window !== 'undefined' && body?.error === 'voice_consent_required') {
+      if (typeof window !== 'undefined' && body?.error === 'voice_consent_required') {
         window.dispatchEvent(new Event(VOICE_CONSENT_REQUIRED_EVENT));
       }
     }
@@ -448,12 +438,21 @@ const requestVoiceServer = async (
   // Every take, a retry or a kept one included, is sent only while this account allows voice
   // input (lib/voiceConsent): a yes taken back here or on another device stops it.
   if (!voiceSendAllowed()) throw new VoiceTranscriptionError('unavailable');
-  const origin = dependencies.origin === undefined ? null : dependencies.origin;
-  const voiceQKey = (metadata?.dictationId ?? dependencies.dictationId)
-    ? `voice:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${metadata?.dictationId ?? dependencies.dictationId}`
-    : undefined;
-  if (!canSendWorkForOrigin(origin, voiceQKey)) {
-    throw new VoiceTranscriptionError('cancelled');
+  // Unified origin gate: live dictation (origin omitted) captures the current
+  // home+person and waits while the page is asking who answers; kept takes pass
+  // their own stored origin (or null if pre-update unmarked) and wait likewise.
+  const originOpts = {
+    capturedOrigin: dependencies.origin,
+    fallbackOwnerKey: getLocalSnapshotPrincipal(),
+    signal: dependencies.signal,
+  };
+  const prepared = needsHomeRevalidationWait()
+    ? await prepareWorkSendOrigin(originOpts)
+    : resolveWorkSendOriginSync(originOpts);
+  const origin = prepared.origin;
+  if (!prepared.allowed) {
+    if (dependencies.signal?.aborted) throw new VoiceTranscriptionError('cancelled');
+    throw new VoiceTranscriptionError('unavailable');
   }
   const cloudFetch = dependencies.cloudFetch ?? avibeFetch;
   const localFetch = dependencies.localFetch ?? apiFetch;
@@ -575,7 +574,7 @@ const requestVoiceServer = async (
         bodyFor: formFor,
         signal: timeout.signal,
         onAttempt: handleCloudAttempt,
-        originGuard: () => canSendWorkForOrigin(origin, voiceQKey),
+        originGuard: () => canSendWorkForOrigin(origin),
       });
       const payload = await responsePayload(response);
       requestSettled = true;
@@ -765,7 +764,7 @@ const requestVoiceServer = async (
           bodyFor: formFor,
           signal: cloudController.signal,
           onAttempt: handleCloudAttempt,
-          originGuard: () => canSendWorkForOrigin(origin, voiceQKey),
+          originGuard: () => canSendWorkForOrigin(origin),
         });
         return await responsePayload(response);
       })().then(

@@ -142,11 +142,13 @@ function isStaleKeyForOwner(key: IDBValidKey, owner: string): boolean {
   const currentParsed = parseOwnerKey(owner);
   const recordParsed = parseOwnerKey(recordOwner);
   if (currentParsed) {
-    // Delete only another person's records inside THIS SAME home; never delete
-    // another home's records or unmarked pre-update records.
-    return recordParsed !== null && recordParsed.homeMark === currentParsed.homeMark;
+    // Delete another person's records inside THIS SAME home AND another
+    // person's old unmarked pre-update records (matching master's sign-in cleanup);
+    // never delete another home's marked records or this person's own old unmarked records.
+    if (recordParsed === null) return recordOwner !== currentParsed.principal;
+    return recordParsed.homeMark === currentParsed.homeMark;
   }
-  // Bare/local owner: never touch another remote home's marked records.
+  // Bare/local owner: delete other bare principals; never touch another remote home's marked records.
   return recordParsed === null;
 }
 

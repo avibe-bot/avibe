@@ -574,8 +574,8 @@ jobs:
               npm run test:citations -- --project=desktop citations-egress.spec.ts
           - lane: 2
             suites: |
-              # U1 update-check contract + unacknowledged-send & H3 home-bound pending-work proofs.
-              npm run test:workbench-general -- --project=chromium version-update-check.spec.ts unacknowledged-send.spec.ts home-bound-pending-work.spec.ts
+              # U1 update-check contract + unacknowledged-send & home-bound pending-work proofs.
+              npm run test:workbench-general -- --project=chromium --reporter=list version-update-check.spec.ts unacknowledged-send.spec.ts home-bound-pending-work.spec.ts
               # Update-panel permission and host-installing guards.
               npm run test:badge-triggers -- --project=desktop update-popover.spec.ts
           - lane: 3

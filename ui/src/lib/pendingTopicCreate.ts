@@ -22,11 +22,10 @@ import {
   getConfirmedHomeIdentity,
   isDocumentHomeMismatched,
   isLiveSessionConfirmed,
-  isOriginMismatchRejection,
   isRemoteHostContext,
+  isSameReaderOwner,
   LOCAL_HOME_MARK,
   parseOwnerKey,
-  quarantineRefusedWork,
   unmarkedWorkDisposition,
   type HomeIdentity,
 } from '@/lib/homeIdentity';
@@ -353,7 +352,7 @@ subscribeLocalSnapshotForget((departingOwner) => {
 
 subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
-  if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
+  if (lastKnownPrincipal !== null && !isSameReaderOwner(lastKnownPrincipal, next)) {
     const prev = lastKnownPrincipal;
     lastKnownPrincipal = next;
     resetOnReaderBoundary(false, prev);
@@ -566,10 +565,7 @@ function formatCreateError(err: unknown, fallbackError: string, partnerGoneError
   if ((code === 'bot_unavailable' || code === 'unknown_bot') && partnerGoneError) {
     return partnerGoneError;
   }
-  if (
-    code === 'origin_revalidation_paused'
-    || (err instanceof ApiError && isOriginMismatchRejection(err.status, code))
-  ) {
+  if (code === 'origin_revalidation_paused' || code === 'origin_mismatch') {
     return fallbackError;
   }
   const serverMessage = serverLocalizedRejectionMessage(rejection);
@@ -635,16 +631,10 @@ function runCreate(
 ): Promise<WorkbenchSession | null> {
   const payload = buildPayload(entry.partner, entry.projectId);
   const startCreate = (): Promise<WorkbenchSession> => {
-    const qKey = `pending-topic:${entry.origin ? `${entry.origin.homeMark}:${entry.origin.principal}` : 'unmarked'}:${entry.id}`;
-    if (!canSendWorkForOrigin(entry.origin, qKey)) {
+    if (!canSendWorkForOrigin(entry.origin)) {
       return Promise.reject(new ApiError('', 409, 'origin_revalidation_paused'));
     }
-    return api.createSession(payload, { quiet: true }).catch((err: unknown) => {
-      if (err instanceof ApiError && isOriginMismatchRejection(err.status, err.code)) {
-        quarantineRefusedWork(qKey);
-      }
-      throw err;
-    });
+    return api.createSession(payload, { quiet: true });
   };
   const needsRevalidation =
     !isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched();

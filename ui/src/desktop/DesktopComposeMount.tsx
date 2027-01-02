@@ -6,6 +6,8 @@ import { useStandaloneAppTab } from '../context/StandaloneAppTabContext';
 import { ToastContext } from '../context/ToastContext';
 import { botSessionPath, MAIN_BOT_SESSION_ID } from '../lib/bots';
 import { apiFetch } from '../lib/apiFetch';
+import { prepareWorkSendOrigin } from '../lib/homeIdentity';
+import { getLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { ANSWER_RECEIVER, createAnswerReceiver } from './desktopAnswerReceiver';
 import { createReceiver, RECEIVER } from './desktopComposeReceiver';
 
@@ -45,11 +47,23 @@ export function DesktopComposeMount() {
 
   useEffect(() => {
     if (standalone) return;
-    const receiver = createAnswerReceiver((path, body) => apiFetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }));
+    const receiver = createAnswerReceiver(async (path, body) => {
+      const send = await prepareWorkSendOrigin({ fallbackOwnerKey: getLocalSnapshotPrincipal() });
+      if (!send.allowed) {
+        return new Response(JSON.stringify({ ok: false, code: 'origin_revalidation_paused' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return apiFetch(path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...send.headers,
+        },
+        body: JSON.stringify(body),
+      });
+    });
     const host = window as unknown as Record<string, unknown>;
     host[ANSWER_RECEIVER] = receiver;
     return () => {
