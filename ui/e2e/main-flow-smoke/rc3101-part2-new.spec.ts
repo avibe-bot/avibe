@@ -1826,7 +1826,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       // Everything he may open next has come by itself: no line is needed for it now.
       cut(true);
       await page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, '/settings/messages');
-      await expect.poll(text, { timeout: 8_000, message: '[R_IDLE_FETCH] Settings is here without a line' }).toMatch(/返回应用|快捷键|通讯平台/);
+      await expect.poll(text, { timeout: 8_000, message: '[R_IDLE_FETCH] Settings is here without a line' }).toMatch(/统一配置全局回复行为/);
       await shot(page, outDir, 'r3-settings-without-a-line');
       expect(RELOAD.test(await text()), '[R_NO_RELOAD] Settings').toBe(false);
       ok = true;
