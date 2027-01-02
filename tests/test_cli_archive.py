@@ -1,0 +1,179 @@
+"""Tests for offline Owner CLI commands `vibe archive restore` and `vibe archive rehydrate-all`."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from config import paths
+from storage import archive_maintenance, archive_restore, session_archive
+from tests.test_archive_reads import SID, freeze, history  # noqa: F401
+from vibe import authorization, cli, cli_archive
+
+
+def _bind_home(tmp_path: Path, db_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = db_path.parent.parent
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: home)
+    monkeypatch.setattr(paths, "get_state_dir", lambda: db_path.parent)
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: db_path)
+    monkeypatch.setattr(paths, "get_state_backups_dir", lambda: db_path.parent / "backups")
+    return home
+
+
+def test_archive_cli_parser_and_local_owner_admission() -> None:
+    parser = cli.build_parser()
+    a1 = parser.parse_args(["archive", "restore", "/tmp/bak.archive.sqlite", "--json"])
+    assert (a1.command, a1.archive_command, a1.source, a1.json) == ("archive", "restore", "/tmp/bak.archive.sqlite", True)
+    a2 = parser.parse_args(["archive", "rehydrate-all"])
+    assert (a2.command, a2.archive_command, a2.json) == ("archive", "rehydrate-all", False)
+
+    assert cli._CLI_COMMAND_FLOORS[("archive", "restore")] == "owner"
+    assert cli._CLI_COMMAND_FLOORS[("archive", "rehydrate-all")] == "owner"
+
+    # Represented remote Owner invocations must still be refused (local Owner terminal only),
+    # and non-owner callers must be refused by the owner floor.
+    remote_owner = authorization.instance_owner_context()
+    with authorization.invocation_authority(remote_owner):
+        with pytest.raises(cli.TaskCliError) as exc_info:
+            cli._require_command_path_admission(("archive", "restore"))
+        assert exc_info.value.code == "forbidden"
+        with pytest.raises(cli.TaskCliError) as exc_info2:
+            cli._require_command_path_admission(("archive", "rehydrate-all"))
+        assert exc_info2.value.code == "forbidden"
+
+    member_ctx = authorization.context_from_session_payload({"role": "member"})
+    with authorization.invocation_authority(member_ctx):
+        with pytest.raises(cli.TaskCliError) as exc_info3:
+            cli._require_command_path_admission(("archive", "restore"))
+        assert exc_info3.value.code == "instance_access_forbidden"
+
+
+def test_archive_cli_never_creates_missing_home_or_runs_migrations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing_home = tmp_path / "does-not-exist"
+    monkeypatch.setenv("AVIBE_HOME", str(missing_home))
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: missing_home)
+    monkeypatch.setattr(paths, "get_state_dir", lambda: missing_home / "state")
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: missing_home / "state" / "vibe.sqlite")
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("CLI archive commands must never call migrations or engine setup")
+
+    monkeypatch.setattr("storage.importer.ensure_sqlite_state", _boom)
+
+    assert cli_archive.cmd_archive_restore(SimpleNamespace(source=str(tmp_path / "no.sqlite"), json=True)) == 1
+    assert not missing_home.exists()
+    out = json.loads(capsys.readouterr().err)
+    assert out["code"] == "archive_restore_refused"
+
+    assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=True)) == 1
+    assert not missing_home.exists()
+    out2 = json.loads(capsys.readouterr().err)
+    assert out2["code"] == "archive_restore_refused"
+
+
+def test_archive_cli_restore_and_rehydrate_all_end_to_end(
+    history: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from vibe import runtime
+
+    # Place history DB at <home>/state/vibe.sqlite as offline_pair requires.
+    home = tmp_path / "real_home"
+    state = home / "state"
+    state.mkdir(parents=True)
+    db_path = state / "vibe.sqlite"
+    shutil.copyfile(history, db_path)
+    cold = freeze(db_path)
+    backup_copy = tmp_path / "2027-01-03.archive.sqlite"
+    shutil.copyfile(cold, backup_copy)
+
+    _bind_home(tmp_path, db_path, monkeypatch)
+    monkeypatch.setattr(runtime, "offline_maintenance", lambda: closing(SimpleNamespace(close=lambda: None)))
+
+    # Break archive.sqlite and verify vibe.sqlite bytes stay identical across CLI restore.
+    hot_before = db_path.read_bytes()
+    cold.write_bytes(b"corrupt-archive-bytes")
+
+    assert cli_archive.cmd_archive_restore(SimpleNamespace(source=str(backup_copy), json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["kind"] == "archive_restore"
+    assert payload["verified_sessions"] == 1
+    assert payload["displaced_path"] and Path(payload["displaced_path"]).is_file()
+    assert payload["uncleaned_purges"] == []
+    assert db_path.read_bytes() == hot_before
+
+    # Now run `vibe archive rehydrate-all` in human text mode and verify conversation returns to vibe.sqlite.
+    assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=False)) == 0
+    text_out = capsys.readouterr().out
+    assert "Returned 1 archived conversation" in text_out
+    assert "archive.sqlite was kept in place" in text_out
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT count(*) FROM state_meta WHERE key GLOB 'archive.live:*'").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM messages WHERE session_id = ?", (SID,)).fetchone()[0] >= 1
+
+    # Second rehydrate-all is a clean no-op.
+    assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=False)) == 0
+    assert "No archived conversations needed returning" in capsys.readouterr().out
+
+
+def test_archive_cli_surfaces_uncleaned_purges_and_error_codes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        archive_restore,
+        "restore",
+        lambda src: {
+            "restored_path": "/h/state/archive.sqlite",
+            "displaced_path": "/h/state/replaced-archive/archive.sqlite",
+            "source_path": str(src),
+            "verified_sessions": 2,
+            "generations": ["gen1", "gen2"],
+            "uncleaned_purges": ["gen_deleted_1", "gen_deleted_2"],
+        },
+    )
+    assert cli_archive.cmd_archive_restore(SimpleNamespace(source="/tmp/old.archive.sqlite", json=False)) == 0
+    out = capsys.readouterr().out
+    assert "Restored archive.sqlite for 2 archived conversations" in out
+    assert "Live vibe.sqlite and device state were not modified." in out
+    assert "Previous archive file preserved at /h/state/replaced-archive/archive.sqlite." in out
+    assert "2 previously purged generation(s)" in out
+    assert "gen_deleted_1, gen_deleted_2" in out
+
+    # Verify every documented ArchiveMaintenanceError code formats cleanly with exit code 1.
+    for code in (
+        "service_running",
+        "archive_busy",
+        "insufficient_space",
+        "archive_unavailable",
+        "archive_restore_refused",
+        "archive_schema_mismatch",
+        "archive_cleanup_pending",
+    ):
+        monkeypatch.setattr(
+            archive_restore,
+            "restore",
+            lambda _src, c=code: (_ for _ in ()).throw(archive_restore.ArchiveMaintenanceError(c)),
+        )
+        assert cli_archive.cmd_archive_restore(SimpleNamespace(source="/tmp/x.sqlite", json=True)) == 1
+        err_payload = json.loads(capsys.readouterr().err)
+        assert err_payload["code"] == code
+        assert err_payload["error"]
+
+    monkeypatch.setattr(
+        archive_maintenance,
+        "rehydrate_all",
+        lambda: (_ for _ in ()).throw(archive_restore.ArchiveMaintenanceError("archive_cleanup_pending")),
+    )
+    assert cli_archive.cmd_archive_rehydrate_all(SimpleNamespace(json=True)) == 1
+    err_payload = json.loads(capsys.readouterr().err)
+    assert err_payload["code"] == "archive_cleanup_pending"
+    assert "rehydrate-all" in err_payload["hint"]
