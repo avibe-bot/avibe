@@ -152,12 +152,15 @@ export function AppleHealthSheet({
   origin,
   member = false,
   full = false,
+  told,
   underneath,
 }: {
   instance: string;
   origin: string;
   member?: boolean;
   full?: boolean;
+  /** The one sentence on who can read the data; with it the sheet is the short one. */
+  told?: ReactNode;
   underneath: ReactNode;
 }) {
   const t = useDraft();
@@ -173,6 +176,30 @@ export function AppleHealthSheet({
       {t('步数、活动、锻炼、睡眠和心率', 'Steps, activity, workouts, sleep, and heart rate')}
     </div>
   );
+  if (told) {
+    // Everybody his own: whoever may connect reads one sentence on who can read it; the rest is behind
+    // the details button. As tall as what it says.
+    return (
+      <FormSheet
+        underneath={underneath}
+        title={t('连接 Apple 健康', 'Connect Apple Health')}
+        details
+        fit
+        bar={(
+          <>
+            <span className={yes}>{t('允许并继续', 'Allow and Continue')}</span>
+            <span className={later}>{t('暂不连接', 'Not Now')}</span>
+          </>
+        )}
+      >
+        <div className={cn(group, 'mt-2')}>
+          {target}
+          {kinds}
+        </div>
+        <p data-health-told="" className="px-4 pt-4 text-[17px] leading-[24px]">{told}</p>
+      </FormSheet>
+    );
+  }
   if (member) {
     return (
       <FormSheet
