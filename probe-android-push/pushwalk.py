@@ -95,6 +95,16 @@ def write(text: str) -> None:
     time.sleep(1)
 
 
+def hide_keyboard() -> None:
+    """It covers the lower half of the page, and a press there would hit the keyboard."""
+    for _ in range(3):
+        if "mInputShown=true" not in adb("shell", "dumpsys", "input_method"):
+            return
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        time.sleep(1)
+    raise Stop("the keyboard does not go away")
+
+
 # --- the App ------------------------------------------------------------------------------------------------------
 def start() -> None:
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -127,28 +137,47 @@ def sign_in(address: str) -> None:
     press(first_page())
     press(wait("", 30, "the field for the address", "EditText"))
     write(address)
+    hide_keyboard()
     button = wait("^Send verification code$", 30, "the button that sends the code")
     request = Request(CODES_MAX)
     row("note", "asks for code {count} of at most {count}", request.number, CODES_MAX)
     press(button)
-    press(wait("", 60, "the field for the code", "EditText"))
+    # The address field stays on the page until the mail is on its way, and it is an EditText too.
+    wait(r"^Check your inbox\.$", 60, "the page for the code")
+    press(wait("", 30, "the field for the code", "EditText"))
     ready(("code1", "code2")[request.number - 1], "the field for the code is there")
-    write(code(request))
-    if button := find("^Verify and sign in$"):
-        press(button)
+    write(code(request))  # The page sends the sixth digit off by itself.
     wait(re.escape(CURRENT), 90, "the list with the Avibe of this walk")
     check(True, "signed in with code {count}", request.number)
 
 
 def open_avibe(name: str, what: str) -> None:
     press(wait(re.escape(name), 60, what))
-    wait("current instance|^Inbox$", 90, "the Avibe, opened")
+    wait(re.escape(name) + ", current instance", 90, "the Avibe, opened")
     time.sleep(8)
 
 
+def in_front() -> bool:
+    return bool(re.search(rf"ResumedActivity.*{re.escape(PACKAGE)}", adb("shell", "dumpsys", "activity", "activities")))
+
+
 def switch_to(name: str, what: str) -> None:
-    press(wait("current instance", 60, "the name of the Avibe at the top"))
-    open_avibe(name, what)
+    """The name at the top stands on the main pages only; the App may come back in a conversation or in the settings.
+    Back is pressed only when neither the name nor the list shows up, for from the list it leaves the App."""
+    for _ in range(5):
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            if node := find(r"current instance\. Switch instance|Add an instance"):
+                if "Add an instance" not in f"{node.get('text')}{node.get('content-desc')}":
+                    press(node)
+                    time.sleep(2)
+                return open_avibe(name, what)
+            time.sleep(1)
+        if in_front():
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        else:
+            start()
+    raise Stop("neither the name at the top nor the list", about=what)
 
 
 def notification_settings() -> None:
