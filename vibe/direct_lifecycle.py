@@ -28,6 +28,7 @@ from config.v2_config import V2Config
 from vibe import binding_cut
 from vibe.connection_settings import relay_enrollment_status, suspend_elapsed
 from vibe.direct_certificates import CertificateResult, DirectCertificateClient
+from vibe.home_statement import LIFETIME, Statement
 from vibe.direct_rendezvous import LASTING_RENEW_SECONDS, DirectRendezvous, rendezvous as default_rendezvous
 
 logger = logging.getLogger(__name__)
@@ -342,6 +343,11 @@ class DirectAccessLifecycle:
         self._request_sequence = 0
         self._last_response_sequence = 0
         self._certificate_result: CertificateResult | None = None
+        self._home_cloud = None
+        self._home_inputs: tuple | None = None
+        self._home_task: asyncio.Task | None = None
+        self._home_retry = 0.0
+        self._home_issued: int | None = None
         self._certificate_retry_delay = INSTALL_RETRY_INITIAL_SECONDS
         self._poll_at: float | None = 0.0
         self._retry_cancelled = False
@@ -421,7 +427,12 @@ class DirectAccessLifecycle:
         if self._shutdown:
             return
         signature = _config_signature(config)
+        self._home_cloud = config.remote_access.vibe_cloud
         if signature == self._signature:
+            # The signing generation is not a transport setting. Do not restart
+            # the endpoint or ask for a new permission when just this key changes.
+            with contextlib.suppress(Exception):
+                self._refresh_statement()
             return
         previous = self._signature
         self._install_failed = False
@@ -889,11 +900,62 @@ class DirectAccessLifecycle:
             if self._shutdown and self._turnover_retry_at is None:
                 return
             with contextlib.suppress(Exception):
+                self._refresh_statement()
+            with contextlib.suppress(Exception):
                 self._renew_lasting()
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=TICK_SECONDS)
             except asyncio.TimeoutError:
                 pass
+
+    def _refresh_statement(self) -> None:
+        """Loop only. One off-loop custody operation, fenced by every input to the statement."""
+        from vibe.home_signing import refresh
+
+        cloud, cert = self._home_cloud, self._certificate_result
+        if self._shutdown or cloud is None:
+            return
+        endpoint = None
+        tls = ()
+        if (self._resource_generation == self._generation and self._supervisor and _certificate_usable(cert)
+                and cert.public_key_fingerprint):
+            endpoint = self._supervisor.status.endpoint_id
+            tls = tuple(filter(None, (cert.public_key_fingerprint, cert.pending_key_fingerprint)))
+        inputs = (self._generation, cloud.home_signing_key_ref, cloud.home_signing_key_generation,
+                  cloud.instance_id, endpoint, tls)
+        if inputs != self._home_inputs:
+            self._home_inputs, self._home_retry, self._home_issued = inputs, 0, None
+            self._rendezvous.publish_statement(None, publisher=self._publisher)
+        now = int(time.time())
+        if self._home_task is not None:
+            if not self._home_task.done():
+                return
+            task, self._home_task = self._home_task, None
+            if task.cancelled():
+                return
+            asked, fields, wire = task.result()
+            if asked == inputs and fields and wire and fields.issued_at <= now < fields.expires_at:
+                self._rendezvous.publish_statement((fields, wire), publisher=self._publisher)
+                self._home_issued = fields.issued_at
+        if not endpoint and (cloud.home_signing_key_ref is not None or cloud.home_signing_key_generation is not None):
+            # Tidy once per observed key while direct is off, not on every poll.
+            from config.credential_fields import HOME_SIGNING_KEY, valid_generation
+
+            if (self._home_retry or cloud.home_signing_key_ref != HOME_SIGNING_KEY.key
+                    or not valid_generation(cloud.home_signing_key_generation)):
+                return
+        if self._home_issued is not None and 0 <= now - self._home_issued < LIFETIME - 3600:
+            return
+        if suspend_elapsed() < self._home_retry:
+            return
+        self._home_retry = suspend_elapsed() + 60
+        fields = Statement(cloud.instance_id, endpoint, tls, now, now + LIFETIME) if endpoint else None
+
+        async def sign():
+            return inputs, fields, await asyncio.to_thread(refresh, cloud, fields)
+
+        self._home_task = asyncio.create_task(sign(), name='direct-home-statement')
+        self._home_task.add_done_callback(self._worker_done)
 
     def _renew_lasting(self) -> None:
         """Keep the lasting client keys admitted while their sessions count.
@@ -1175,6 +1237,8 @@ class DirectAccessLifecycle:
                     self._deny("certificate_reload_failed")
                 return
         self._certificate_result = result
+        with contextlib.suppress(Exception):
+            self._refresh_statement()
         self._poll_at = getattr(result, "next_poll_at", None)
         if (not result.ready and result.status == "failed" and result.last_error_code in
                 {"order_failed", "acme_rate_limited", "backend_unavailable", "dns_challenge_visibility_timeout"}):

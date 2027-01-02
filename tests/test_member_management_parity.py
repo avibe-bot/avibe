@@ -374,7 +374,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
     # + 1 clearing one's own Health at an address that older versions, which clear everybody's, refuse (POST /api/devices/self/health-clear).
     # + 3 Owner-only source lifecycle methods and 2 Member Vault metadata methods.
-    assert len(endpoints) == 563
+    # + 1 signed key statement for admitted peers on the direct ingress.
+    assert len(endpoints) == 564
+    assert ('GET', '/api/direct/home-statement') in endpoints
     for operation in ("sync", "item"):
         path = f"/api/vault/sources/{operation}"
         assert ("POST", path) in endpoints and http_authorization_policy("POST", path).minimum_role == "member"

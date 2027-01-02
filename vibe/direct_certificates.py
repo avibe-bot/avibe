@@ -100,6 +100,8 @@ class CertificateResult:
     last_error_code: str | None = None
     order_id: str | None = None
 
+    pending_key_fingerprint: str | None = None
+
     def failure_fields(self) -> dict[str, str]:
         code = self.last_error_code
         fields = {"direct_error_code": code if code in _ERROR_CODES else "unknown"}
@@ -479,6 +481,8 @@ def _result(state: _State, now: float, *, changed: bool = False) -> CertificateR
         certificate_file=str(_chain_path(state.active_certificate)) if ready and not state.blocked else None,
         key_file=str(_key_path(state.active_fingerprint)) if ready and not state.blocked else None,
         public_key_fingerprint=state.active_fingerprint or state.public_key_fingerprint,
+        pending_key_fingerprint=(state.public_key_fingerprint if ready and state.status not in _TERMINAL_FAILURE
+                                 and state.active_fingerprint != state.public_key_fingerprint else None),
         certificate_not_after=state.certificate_not_after,
         next_poll_at=_next_work(state)[1], last_error_code=state.last_error_code,
         order_id=state.order_id or state.conflict_order_id or state.failed_order_id,

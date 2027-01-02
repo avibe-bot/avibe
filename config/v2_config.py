@@ -4437,6 +4437,10 @@ class VibeCloudRemoteAccessConfig:
     session_secret_generation: Optional[str] = None
     session_secret_masked: Optional[str] = None
 
+    # Local signing identity: only a reference, never a value or a mask.
+    home_signing_key_ref: Optional[str] = field(default=None, repr=False)
+    home_signing_key_generation: Optional[str] = field(default=None, repr=False)
+
     # Internal publication receipt. Old installations have no pending handover.
     _health_handover: str = field(default='', repr=False)
 
@@ -5422,6 +5426,12 @@ class V2Config:
         vibe_cloud_payload = remote_access_payload.get("vibe_cloud") or {}
         if not isinstance(vibe_cloud_payload, dict):
             raise ValueError("Config 'remote_access.vibe_cloud' must be an object")
+        if _disk:
+            # A damaged optional reference on disk is not an absent key or a damaged binding.
+            # Keep ordinary config inputs subject to strict type checks.
+            for name in ('home_signing_key_ref', 'home_signing_key_generation'):
+                if not isinstance(vibe_cloud_payload.get(name), (str, type(None))):
+                    vibe_cloud_payload = {**vibe_cloud_payload, name: ''}
         remote_access = RemoteAccessConfig(
             provider=remote_access_provider,
             vibe_cloud=VibeCloudRemoteAccessConfig(

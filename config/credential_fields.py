@@ -85,6 +85,8 @@ FIELDS = tuple(
     )
     for field in names
 )
+# Local-only: never an editable credential, a pairing input or a general consumer value.
+HOME_SIGNING_KEY = CredentialField('remote_access.vibe_cloud', 'remote.vibe_cloud', 'home_signing_key')
 BY_KEY = {item.key: item for item in FIELDS}
 SYSTEM_KEY = re.compile(r"sys(?:\.[a-z0-9_-]{1,64}){4}")
 GENERATION = re.compile(r"[0-9a-f]{32}")
