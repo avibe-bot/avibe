@@ -1,4 +1,4 @@
-name: Paired warm collector measurement
+name: Retained stream graph
 on:
   push:
     branches: [test/gc-paired-load]
@@ -7,21 +7,11 @@ permissions:
 jobs:
   synthetic:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 28dc88ba2f20cca89d660f480887bd9b455b0f82
-          path: candidate-source
-          sparse-checkout: |
-            main.py
-            core/loop_watchdog.py
-            core/warm_gc_baseline.py
-          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -29,34 +19,12 @@ jobs:
         with:
           version: '0.13.7'
           enable-cache: false
-      - name: Verify policies, then replay equal arrivals on fresh synthetic homes
+      - name: Count retained objects at a blocked synthetic response
         run: |
           set -euo pipefail
           uv sync --frozen --no-install-project --python "$(command -v python3.12)" -q
-          gcc -shared -fPIC -O2 -Wall -o "$RUNNER_TEMP/wal.so" scripts/wal_time.c -lsqlite3 -ldl
-          files=(main.py core/loop_watchdog.py core/warm_gc_baseline.py)
-          master=(4e859d5ef7eb234cc51330acd231305343b2912b 5565dab6c6b456550f4acc8fad27ae928ff5d857 c7487dfb5e88486ede1e9a98f5dc31f34c502ce5)
-          candidate=(3cd8c7a0fbd67cf61786edc2b0f688285aeeab64 e86988a3739a45d1d36cc7fd1a8315f62555d80b f2aba17f4a861fe1bd16a3ca58f9461e1dd5df61)
-          function select_arm() {
-            local -n blobs="$1"
-            for i in 0 1 2; do
-              f="${files[i]}"
-              if [[ $1 == master ]]; then git show "HEAD:$f" > "$f"; else cp "candidate-source/$f" "$f"; fi
-              test "$(git hash-object "$f")" = "${blobs[i]}"
+          for width in 1 36; do
+            for route in http native; do
+              .venv/bin/python -IB scripts/stream_heap.py "$route" "$width"
             done
-          }
-          function trial() {
-            LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py "$@" --repo . --mix hour --pressure 4
-          }
-          for side in master candidate; do
-            select_arm "$side"
-            trial smoke --label "$side"
-          done
-          for side in master candidate; do
-            select_arm "$side"
-            root="$RUNNER_TEMP/letter-bench-pair-$side"
-            .venv/bin/python -IB scripts/test_letters.py seed --repo . --root "$root"
-            trial run --label "$side" --root "$root"
-            test -f "$root/synthetic-letters-v1"
-            rm -rf -- "$root"
           done
