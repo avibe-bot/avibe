@@ -6413,10 +6413,11 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
   });
 
   it('detaches a suspended failed send when the surface unmounts before the follow-up press ends', async () => {
+    const onUnsentAway = vi.fn();
     let settleFirst!: (ok: boolean) => void;
     send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }));
 
-    const view = render(<Harness send={send} onTap={onTap} keep={() => ({ target: 'ses_a' })} />);
+    const view = render(<Harness send={send} onTap={onTap} onUnsentAway={onUnsentAway} keep={() => ({ target: 'ses_a' })} />);
     const el = view.getByTestId('held');
     await flush();
     await holdFor(el);
@@ -6432,8 +6433,43 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await flush();
     expect(pipeline.takes[0].detach).not.toHaveBeenCalled();
 
+    expect(onUnsentAway).not.toHaveBeenCalled();
+
     view.unmount();
     expect(pipeline.takes[0].detach).toHaveBeenCalledOnce();
+    expect(onUnsentAway).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('tells a send out from one that waits behind another, and keeps nothing of a take thrown away meanwhile', async () => {
+    const onUnsentAway = vi.fn();
+    const settle: Array<(ok: boolean) => void> = [];
+    send.mockImplementation(() => new Promise<boolean>((resolve) => { settle.push(resolve); }));
+
+    const el = await mount({ keep: () => ({ target: 'ses_a' }), onUnsentAway });
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句'));
+    await flush();
+    expect([hold.phase, hold.sendOut]).toEqual(['settling', true]);
+
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[1].resolve('第二句'));
+    await flush();
+    // It waits its turn: no message of it has left, so its card has to stay.
+    expect([hold.phase, hold.sendOut, settle.length]).toEqual(['settling', false, 1]);
+
+    await act(async () => settle[0](true));
+    await flush();
+    expect([hold.phase, hold.sendOut, settle.length]).toEqual(['settling', true, 2]);
+
+    // Its Bot was removed, say: the recording is gone, and the send fails.
+    act(() => hold.discard());
+    await act(async () => settle[1](false));
+    await flush();
+    expect(onUnsentAway).toHaveBeenCalledExactlyOnceWith(false);
   });
 
   it('keeps startLocked from detaching a slow send when another capture is already active, and preserves non-detachable Cancel+Undo words on App Lock', async () => {

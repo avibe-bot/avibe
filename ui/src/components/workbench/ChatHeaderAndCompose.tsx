@@ -90,6 +90,8 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
       <Composer
         ref={composerRef}
         onSend={onSend}
+        // The chat draws a message as it leaves. A topic not begun yet makes its session first (`stageMedia`).
+        drawsSent={!stageMedia}
         busy={busy}
         sessionId={sessionId}
         onInputReady={onInputReady}

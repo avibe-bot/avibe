@@ -573,6 +573,8 @@ export interface ComposerProps {
   disabled?: boolean;
   /** Keep a retained draft editable while an uncertain send is inspected. */
   sendDisabled?: boolean;
+  /** ``onSend`` draws the message in the conversation at once, before it is answered. */
+  drawsSent?: boolean;
   /** Override the row container — e.g. a narrower max-width on the home canvas. */
   className?: string;
   /** ``inline`` (default): one row — Attach and Voice, the input, Send.
@@ -715,6 +717,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   busySendsNow = false,
   disabled = false,
   sendDisabled = false,
+  drawsSent = false,
   className,
   layout = 'inline',
   actions,
@@ -3204,6 +3207,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       to={holdTarget}
       attachments={readyAttachments.map((attachment) => attachment.name)}
       onEditFirst={putHeardInDraft}
+      drawsSent={drawsSent}
       pending={{
         target: voiceKeepTarget,
         onInsert: insertKeptVoiceText,

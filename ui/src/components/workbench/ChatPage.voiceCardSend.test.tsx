@@ -636,6 +636,21 @@ describeInRooms(
     return view;
   };
 
+  // The card of the hold itself, while it finishes or after it was cut.
+  const holdCard = () => document.querySelector('[role="dialog"]');
+
+  it('takes the card away when the bubble is drawn, and brings it back with the words when the send fails', async () => {
+    await openChat();
+    await holdAndSpeak('only once please', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(ownBubblesWith('only once please')).toHaveLength(1);
+    expect(holdCard()).toBeNull();
+
+    await act(async () => posts[0]!.reply.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 })));
+    await waitFor(() => expect(holdCard()?.textContent).toContain('only once please'));
+    expect(ownBubblesWith('only once please')).toHaveLength(0);
+  });
+
   it('after an uncertain 503 while a second hold runs, keeps the words once, sends from the card with the SAME client id, and settles once', async () => {
     await openChat();
 
@@ -648,6 +663,7 @@ describeInRooms(
     expect(ownBubblesWith('first spoken take')).toHaveLength(1);
     expect(keptCardsWith('first spoken take')).toHaveLength(0);
     expect(visibleCopiesOf('first spoken take')).toBe(1);
+    expect(holdCard()).toBeNull();
 
     // Hold #2 detaches Hold #1 and finishes while POST #1 is still waiting.
     await holdAndSpeak('second spoken take', 2);
