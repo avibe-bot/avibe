@@ -16,6 +16,7 @@ function FormSheet({
   underneath,
   title,
   details = false,
+  done,
   fit = false,
   bar,
   children,
@@ -24,9 +25,11 @@ function FormSheet({
   title: string;
   /** The button at the bar's end that opens the sheet's details. */
   details?: boolean;
+  /** The word at the bar's end that closes the sheet (the details sheet has no buttons below). */
+  done?: string;
   /** As tall as what it says (a sheet of little content), the page behind it in view; else the full sheet. */
   fit?: boolean;
-  bar: ReactNode;
+  bar?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -43,9 +46,12 @@ function FormSheet({
         <header className="relative flex h-14 shrink-0 items-center justify-center px-12">
           <h1 className="truncate text-[17px] font-semibold leading-6">{title}</h1>
           {details && <Info aria-hidden className="absolute right-4 size-[22px] text-primary-ink" />}
+          {done && <span className="absolute right-4 text-[17px] font-semibold leading-6 text-primary-ink">{done}</span>}
         </header>
         <div className={cn('px-4 pb-4', !fit && 'min-h-0 flex-1 overflow-y-auto')}>{children}</div>
-        <footer className={cn('flex shrink-0 flex-col gap-2 bg-background px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.25rem)]', !fit && 'border-t border-edge')}>{bar}</footer>
+        {bar ? (
+          <footer className={cn('flex shrink-0 flex-col gap-2 bg-background px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.25rem)]', !fit && 'border-t border-edge')}>{bar}</footer>
+        ) : <div className="h-[calc(env(safe-area-inset-bottom)+0.5rem)] shrink-0" />}
       </section>
     </div>
   );
@@ -153,6 +159,8 @@ export function AppleHealthSheet({
   member = false,
   full = false,
   told,
+  replaces,
+  connected,
   underneath,
 }: {
   instance: string;
@@ -161,6 +169,10 @@ export function AppleHealthSheet({
   full?: boolean;
   /** The one sentence on who can read the data; with it the sheet is the short one. */
   told?: ReactNode;
+  /** The Avibe this iPhone syncs to now, which connecting replaces: one more row of the short sheet. */
+  replaces?: string;
+  /** He is connected: when it last came, and the two ways to end it in the buttons' place. */
+  connected?: { last: string };
   underneath: ReactNode;
 }) {
   const t = useDraft();
@@ -176,6 +188,34 @@ export function AppleHealthSheet({
       {t('步数、活动、锻炼、睡眠和心率', 'Steps, activity, workouts, sleep, and heart rate')}
     </div>
   );
+  if (connected) {
+    return (
+      <FormSheet
+        underneath={underneath}
+        title={t('Apple 健康', 'Apple Health')}
+        details
+        fit
+        bar={(
+          <>
+            <span data-health-stop="" className="flex min-h-12 items-center justify-center rounded-xl border border-edge bg-surface text-[17px] font-semibold">
+              {t('停止同步', 'Stop Syncing')}
+            </span>
+            {/* The one that cannot be undone: the App's red, as text. */}
+            <span data-health-clear="" className="flex min-h-11 items-center justify-center text-[17px] text-destructive-ink">{t('停止并清空', 'Stop and Clear')}</span>
+          </>
+        )}
+      >
+        <div className={cn(group, 'mt-2')}>
+          {target}
+          <div className={cn(row, 'justify-between')}>
+            <span>{t('上次同步', 'Last synced')}</span>
+            <span className="min-w-0 truncate text-muted">{connected.last}</span>
+          </div>
+          {kinds}
+        </div>
+      </FormSheet>
+    );
+  }
   if (told) {
     // Everybody his own: whoever may connect reads one sentence on who can read it; the rest is behind
     // the details button. As tall as what it says.
@@ -194,6 +234,12 @@ export function AppleHealthSheet({
       >
         <div className={cn(group, 'mt-2')}>
           {target}
+          {replaces && (
+            <div data-health-replaces="" className={cn(row, 'justify-between')}>
+              <span>{t('替换', 'Replaces')}</span>
+              <span className="min-w-0 truncate text-muted">{replaces}</span>
+            </div>
+          )}
           {kinds}
         </div>
         <p data-health-told="" className="px-4 pt-4 text-[17px] leading-[24px]">{told}</p>
@@ -253,5 +299,68 @@ export function AppleHealthSheet({
         </div>
       ))}
     </FormSheet>
+  );
+}
+
+/** Behind the sheet's details button, for everybody: where it goes, and four short lines on one ground.
+ *  `replaces` names the Avibe this iPhone syncs to now. */
+export function AppleHealthDetails({
+  instance,
+  origin,
+  replaces,
+  underneath,
+}: {
+  instance: string;
+  origin: string;
+  replaces?: string;
+  underneath: ReactNode;
+}) {
+  const t = useDraft();
+  const en = useTranslation().i18n.language.startsWith('en');
+  // Chinese: each half stays whole when a line breaks.
+  const lines: [string[], string][] = [
+    [['Avibe 只读取你允许的数据，', '不会写入 Apple 健康。'], 'Avibe reads only what you allow and never writes to Apple Health.'],
+    [['数据存在这台 Avibe 上，', '也会留在用到它的会话里。'], 'The data is kept on this Avibe and stays in the conversations that used it.'],
+    [['随时可以在「Apple 健康」里', '停止或清空。'], 'Stop or clear it under Apple Health at any time.'],
+    replaces
+      ? [['一台 iPhone 一次只同步到一台 Avibe，', `连接后会替换「${replaces}」。`], `An iPhone syncs to one Avibe at a time; connecting replaces ${replaces}.`]
+      : [['一台 iPhone 一次只同步到一台 Avibe，', '连接后会替换原来的。'], 'An iPhone syncs to one Avibe at a time; connecting replaces the previous one.'],
+  ];
+  return (
+    <FormSheet underneath={underneath} title={t('隐私与连接说明', 'Privacy and connection details')} done={t('好', 'OK')} fit>
+      <div className={cn(group, 'mt-2')}>
+        <div className={cn(row, 'justify-between')}>
+          <span>{t('同步到', 'Sync to')}</span>
+          <span className="min-w-0 truncate text-muted">{instance}</span>
+        </div>
+        <div className={cn(row, 'text-[13px] leading-[18px] text-muted')}>{origin}</div>
+      </div>
+      <ul data-health-details="" className={cn(group, 'mt-5')}>
+        {lines.map(([zh, english]) => (
+          <li key={english} className="px-4 py-2.5 text-[17px] leading-[22px]">
+            {en ? english : zh.map((half) => <span key={half} className="inline-block">{half}</span>)}
+          </li>
+        ))}
+      </ul>
+    </FormSheet>
+  );
+}
+
+/** The system's own question over a sheet (an alert): a title, one line, the answer that cannot be undone in
+ *  the App's red, and the way back. The system draws it; this stands in for it. */
+export function SystemQuestion({ title, message, answer, cancel }: { title: string; message: string; answer: string; cancel: string }) {
+  return (
+    <div className="absolute inset-0 z-40 grid place-items-center bg-foreground/25 px-14">
+      <div role="alertdialog" data-system-question="" className="w-full overflow-hidden rounded-3xl bg-surface text-center text-foreground shadow-elevation-3">
+        <div className="px-5 pt-5 pb-4">
+          <p className="text-[17px] font-semibold leading-[22px]">{title}</p>
+          <p className="mt-1 text-[13px] leading-[18px]">{message}</p>
+        </div>
+        <div className="grid grid-cols-2 divide-x divide-border border-t border-border text-[17px] leading-[22px]">
+          <span className="py-3 font-semibold text-primary-ink">{cancel}</span>
+          <span className="py-3 text-destructive-ink">{answer}</span>
+        </div>
+      </div>
+    </div>
   );
 }
