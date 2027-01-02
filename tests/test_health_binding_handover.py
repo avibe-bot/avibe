@@ -12,6 +12,7 @@ from core.scheduled_tasks import ScheduledTaskService
 from storage.db import get_cached_sqlite_engine
 from tests.test_device_health_consent import install, phones  # noqa: F401
 from tests.test_mail_identity import synthetic_slots  # noqa: F401
+from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mobile_health import upload_payload
 from tests.test_pairing_recovery import _response
 from vibe import permissions, remote_access
@@ -53,7 +54,9 @@ def home(phones, install, monkeypatch, tmp_path):
     monkeypatch.setattr(permissions, '_get_current_permissions', issuer)
     monkeypatch.setattr(remote_access, '_resolve_pairing_backend_addresses',
                         lambda *_: (ipaddress.ip_address('93.184.216.34'),))
-    monkeypatch.setattr(remote_access, '_json_request', lambda *a, **kw: _response('inst_B'))
+    from tests.test_instance_device_registry import ORIGIN
+    monkeypatch.setattr(remote_access, '_json_request', lambda *a, **kw: dict(
+        _response('inst_B'), public_url=ORIGIN, redirect_uri=ORIGIN + '/auth/callback'))
     monkeypatch.setattr(remote_access, 'start', lambda config: {'ok': True, 'running': True})
     monkeypatch.setattr(remote_access, 'status', lambda *a, **kw: {'ok': True, 'paired': True, 'running': True})
     monkeypatch.setattr(remote_access, 'connector_connects', lambda **kw: True)
@@ -70,14 +73,57 @@ def rebind(home):
     assert days(home.store) == home.before
 
 
-def test_same_person_keeps_every_day_under_new_name_key_and_instance(home):
+@pytest.mark.parametrize('road', ['normal', 'absent', 'off'])
+def test_same_person_keeps_every_day_under_new_name_key_and_instance(home, road):
     home.subject = 'owner'
+    if road == 'absent':
+        paths.get_config_path().unlink()
+    elif road == 'off':
+        cfg = V2Config.load()
+        cfg.remote_access.vibe_cloud.enabled = False
+        cfg.save()
+        remote_access.rotate_session_secret(cfg)
     rebind(home)
     tick()
     assert days(home.store) == home.before
 
 
-def test_new_owner_loses_the_previous_pool_not_just_its_link(home):
+def test_enrollment_with_no_days_is_still_a_pool(home):
+    with home.store.transaction() as db:
+        db.execute('DELETE FROM health_days')
+        assert db.execute('SELECT 1 FROM devices').fetchone()
+    home.before = []
+    rebind(home)
+    tick()
+    assert not home.store.path.exists()
+
+
+def test_new_schedule_before_first_pass_keeps_the_pool_and_logs_once(home, caplog):
+    from storage.device_health_handover import RETAINED
+
+    rebind(home)
+    binding = remote_access.device_binding(V2Config.load())
+    with get_cached_sqlite_engine().begin() as reg:
+        reg.exec_driver_sql('INSERT INTO device_schedule_links(operation_id,registry_binding) VALUES(?,?)',
+                            ('new-operation', binding))
+    with caplog.at_level('INFO', logger='storage.device_health_handover'):
+        tick()
+        tick()
+    assert days(home.store) == home.before
+    assert [r.message for r in caplog.records if r.name == 'storage.device_health_handover'] == [
+        'Health handover: mixed or unattributed pool retained']
+    with get_cached_sqlite_engine().connect() as reg:
+        assert reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (RETAINED,)).first()
+
+
+def test_change_of_issuer_cannot_authorize_erasure(home):
+    for key in ('new-key', 'again'):
+        assert remote_access.pair(key, 'https://backend.test')['ok']
+        tick()
+        assert days(home.store) == home.before
+
+
+def test_new_owner_loses_the_previous_pool_not_just_its_link(home, monkeypatch, tmp_path):
     rebind(home)
     tick()
     assert not home.store.path.exists() or not days(home.store)
@@ -85,6 +131,35 @@ def test_new_owner_loses_the_previous_pool_not_just_its_link(home):
         assert not reg.exec_driver_sql('SELECT 1 FROM device_channel_links').first()
     assert not home.store.path.exists()
     assert not list(home.parent.glob('.device-retired-*'))
+    restart_and_link(monkeypatch, tmp_path)
+
+
+def restart_and_link(monkeypatch, tmp_path):
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_consent import Phone
+    from tests.test_instance_device_registry import login, mock_device_access
+    from vibe.authorization import AuthorizationContext
+
+    config = V2Config.load()
+    mock_device_access(monkeypatch, {'other': ('owner', 'owner')})
+    with started_pair(monkeypatch, config, test_root=tmp_path) as source:
+        assert source.existing_store() is None
+        cookie = login(config, 'other', 'owner', installation='second-phone')
+        sid = remote_access.parse_session_identity(config, cookie)['browser_session_id']
+        with get_cached_sqlite_engine().connect() as reg:
+            device = reg.exec_driver_sql('SELECT device_id FROM remote_device_sessions WHERE session_id=?',
+                                         (sid,)).scalar_one()
+        ctx = AuthorizationContext(is_remote=True, subject='other', instance_id='inst_B', instance_role='owner',
+                                   instance_kind='personal')
+        phone = Phone((remote_access.device_binding(config), 'other', True, sid), device, ctx, paired=True).enroll()
+        from core.handlers import devices
+        from tests.test_device_health_service import connect
+        grant = connect(phone, devices.invocation(), ['steps'])
+        with phone.writer() as writer:
+            day = datetime.now(timezone.utc).date().isoformat()
+            payload = dict(upload_payload(seq=2, day=day, names=['steps']), stream='recent', grant_id=grant)
+            assert writer.upload(phone.token, payload)['accepted_seq'] == 2
+        assert len(days(source.mobile_store())) == 1
 
 
 @pytest.mark.parametrize('second', [None, 'other'])
@@ -113,7 +188,7 @@ def test_mixed_pool_is_kept_and_logged_once(home, second, caplog):
 
 
 @pytest.mark.parametrize('stage', ['detach', 'purge'])
-def test_failed_cleanup_is_durable_and_a_new_scheduler_finishes(home, monkeypatch, stage):
+def test_failed_cleanup_is_durable_and_a_new_scheduler_finishes(home, monkeypatch, stage, tmp_path):
     from storage import device_pool_erase as pool
     from storage.device_detach import Detachment
     from storage.device_cutover import CutoverNotReady, open_paired_source
@@ -133,10 +208,22 @@ def test_failed_cleanup_is_durable_and_a_new_scheduler_finishes(home, monkeypatc
         assert len(retired) == int(stage == 'purge')
         assert (pool._get(reg, pool.INTENT) is not None) == (stage == 'detach')
     assert bool(list(home.parent.glob('.device-retired-*'))) == (stage == 'purge')
+    if stage == 'detach':
+        import os
+        from vibe import device_cutover_handoff as handoff, runtime
+        with monkeypatch.context() as census:
+            census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+            runtime.acquire_service_instance_lock()
+            try:
+                assert handoff.prepare_device_storage() == handoff.UNUSABLE
+            finally:
+                runtime.release_service_instance_lock()
     tick()
     assert not home.store.path.exists() and not list(home.parent.glob('.device-retired-*'))
     with get_cached_sqlite_engine().connect() as reg:
         assert not reg.exec_driver_sql('SELECT key FROM state_meta WHERE key GLOB ?', (pool.RETIRED + '*',)).first()
+    if stage == 'detach':
+        restart_and_link(monkeypatch, tmp_path)
 
 
 def test_recovery_publishes_order_with_credentials_and_off_preserves_it(home, monkeypatch):
@@ -294,3 +381,39 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
         assert not reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (identity._HANDOVER,)).first()
         assert not reg.execute(select(mail_decisions).where(mail_decisions.c.recipient_key_id == key)).first()
         assert reg.scalar(select(mail_held.c.sealed)) == b'held for A'
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_mail_exchange_after_publication_with_a_hold(homes, monkeypatch, same):
+    from core.mail_exchange import State
+    from tests.test_mail_exchange import _hold_after_rotation, uid
+    from vibe import mail_identity as identity
+    from vibe.account_session_revoke import pairing_epoch
+
+    _hold_after_rotation(homes)
+    homes.use('Two')
+    before = identity.mail_key_path().read_bytes()
+    config = V2Config.load()
+    prior = pairing_epoch(config)
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_id = 'Third'
+    cloud.instance_kind = 'personal'
+    cloud.instance_secret = homes.relay.devices['Third'] = uid()
+    cloud.public_url = 'https://third-app.example.test'
+    cloud._health_handover = f'{prior}:{pairing_epoch(config)}:' + 'a' * 64
+    config.save()
+    monkeypatch.setattr('core.handlers.mobile_health.live_owner',
+                        lambda config: {'owner_subject': 'owner' if same else 'another'})
+    # The relay fixture creates a mail-only metadata DB, not a migrated
+    # service registry. The paired-home cases exercise writer admission.
+    monkeypatch.setattr('storage.db.try_admitted_sqlite_writer', homes.use('Two').engine.begin)
+    identity.finish_handover()
+    if same:
+        assert homes.tick('Two') == State.OWNER
+        assert identity.mail_key_path().read_bytes() == before
+        assert not homes.relay.live('Third')
+    else:
+        assert homes.tick('Two') == State.READY
+        assert homes.relay.live('Third')
+        assert identity.read_snapshot().current.instance_id == 'Third'
+        assert len(homes.received()) == 1

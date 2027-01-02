@@ -1507,6 +1507,10 @@ class ScheduledTaskService:
             from core import device_channel_release
 
             def pairing_changed(event, data):
+                if (event == DEFINITIONS_UPDATED_EVENT and device_channel_release.SHIPS_V1
+                        and data == {'definition_type': 'binding-handover'}):
+                    loop.call_soon_threadsafe(self._handover_published)
+                    return
                 channel_changed = device_channel_release.SHIPS_V1 and data == {"definition_type": "device-channel"}
                 if event == DEFINITIONS_UPDATED_EVENT and (data == {"definition_type": "mobile-health"} or channel_changed):
                     # Every Health commit that may owe a continuation publishes this hint.
@@ -1628,6 +1632,10 @@ class ScheduledTaskService:
         else:
             self.scheduler.add_job(self._device_channel_wake, 'date', run_date=datetime.fromtimestamp(due, timezone.utc),
                                    id=_DEVICE_CHANNEL_WAKE, replace_existing=True, misfire_grace_time=None)
+
+    def _handover_published(self):
+        self._retired_device_retry_after = 0
+        self._request_mobile_probe()
 
     async def _retry_retired_device_cleanup(self) -> None:
         from storage.device_pool_erase import cleanup

@@ -58,13 +58,13 @@ def _pool_owner(db):
                 if not _subject(subject):
                     return None
                 accounts.add(subject)
-    if len(accounts) != 1:
+    if len(accounts) > 1:
         return None
     # Unattributed orphan days cannot be destroyed with an otherwise known pool.
     if db.execute('SELECT 1 FROM health_days h LEFT JOIN devices d ON d.id=h.device_id '
                   'WHERE d.id IS NULL LIMIT 1').fetchone():
         return None
-    return accounts.pop()
+    return accounts.pop() if accounts else ''
 
 
 def _successor_work(reg, binding):
@@ -80,7 +80,7 @@ def _successor_work(reg, binding):
 def _candidate(reg, binding, publication):
     if (pool._get(reg, SETTLED) == publication or pool._get(reg, pool.INTENT) is not None
             or pool._get(reg, pool.CLEANUP_ONLY) is not None or pool._get(reg, pool.RESTAGE_KEY) is not None
-            or device_registry.binding_retired(reg, binding) or _successor_work(reg, binding)):
+            or device_registry.binding_retired(reg, binding)):
         return None
     return open_paired_source(reg)
 
@@ -89,12 +89,10 @@ def _version(db):
     return db.execute('PRAGMA data_version').fetchone()[0]
 
 
-def _retain(publication):
-    with try_admitted_sqlite_writer() as reg:
-        if pool._get(reg, RETAINED) == publication:
-            return
+def _retain(reg, publication):
+    if pool._get(reg, RETAINED) != publication:
         pool._set(reg, RETAINED, publication)
-    logger.info('Health handover: mixed or unattributed pool retained')
+        logger.info('Health handover: mixed or unattributed pool retained')
 
 
 def _resume():
@@ -119,10 +117,10 @@ def reconcile() -> None:
         return
     cfg = V2Config.load()
     cloud = cfg.remote_access.vibe_cloud
-    if not cloud._health_handover or cloud.backend_url.rstrip('/') != 'https://avibe.bot':
+    if not cloud._health_handover:
         return
-    _, epoch, publication = cloud._health_handover.split(':')
-    if not sources.valid_digest(publication):
+    prior, epoch, publication = cloud._health_handover.split(':')
+    if prior == 'foreign' or not sources.valid_digest(publication):
         return
     with get_cached_sqlite_engine().connect() as reg:
         if pool._get(reg, SETTLED) == publication:
@@ -142,17 +140,22 @@ def _decide(cfg, scope, publication, stack):
         source = _candidate(reg, binding, publication)
         if source is None:
             return
+        if _successor_work(reg, binding):
+            if pool._get(reg, RETAINED) != publication:
+                with try_admitted_sqlite_writer() as writer:
+                    _retain(writer, publication)
+            return
         store = source.existing_store()
     previous = subject = None
     if store is not None:
         db = stack.enter_context(closing(store.open_reader(0)))
         db.row_factory = sqlite3.Row
         version = _version(db)
-        if db.execute('SELECT 1 FROM health_days LIMIT 1').fetchone():
-            previous = _pool_owner(db)
-            if not previous:
-                _retain(publication)
-                return
+        previous = _pool_owner(db)
+        if previous is None:
+            with try_admitted_sqlite_writer() as reg:
+                _retain(reg, publication)
+            return
         # Keep only the handle, not its read transaction, over the GET. A
         # commit from any other connection invalidates this scan. No scan of
         # historical days under the registry writer or the configuration lock.
@@ -173,6 +176,9 @@ def _decide(cfg, scope, publication, stack):
             return
         with try_admitted_sqlite_writer() as reg:
             if _candidate(reg, binding, publication) != source:
+                return
+            if _successor_work(reg, binding):
+                _retain(reg, publication)
                 return
             if store is not None and _version(db) != version:
                 return

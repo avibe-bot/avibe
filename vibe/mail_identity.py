@@ -343,9 +343,11 @@ def finish_handover() -> None:
 
     cfg = V2Config.load()
     receipt = cfg.remote_access.vibe_cloud._health_handover
-    if not receipt or cfg.remote_access.vibe_cloud.backend_url.rstrip('/') != 'https://avibe.bot':
+    if not receipt:
         return
     prior, successor, publication = receipt.split(':')
+    if prior == 'foreign':
+        return
     done = _HANDOVER + '.checked'
     with get_cached_sqlite_engine().connect() as reg:
         order = _get(reg, _HANDOVER)
@@ -394,14 +396,15 @@ def finish_handover() -> None:
                     _remove(reg, _HANDOVER)
                     _set(reg, done, publication)
                     return
-                order = dict(instance=old.instance_id, key=old.key_id, prior=prior, publication=publication)
+                order = dict(instance=old.instance_id, key=old.key_id, prior=prior, publication=publication,
+                             origin=scope.backend_origin)
                 _set(reg, _HANDOVER, order)
             _publish(scope, raw, None, None)
         with try_admitted_sqlite_writer() as reg:
             if _get(reg, _HANDOVER) != order:
                 return
             reg.execute(mail_decisions.delete().where(
-                mail_decisions.c.backend_origin == scope.backend_origin,
+                mail_decisions.c.backend_origin == order['origin'],
                 mail_decisions.c.local_instance_id == order['instance'],
                 mail_decisions.c.recipient_key_id == order['key']))
             _set(reg, done, order['publication'])
