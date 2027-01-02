@@ -452,6 +452,35 @@ jobs:
           R=0; PYTHONDONTWRITEBYTECODE=1 python3 row17/away.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" $REST || R=$?
           if [ $R != 0 ]; then echo "== what was asked and what broke off"; cat "$RUNNER_TEMP"/work/home/.avibe/logs/vibe_remote.log* 2>/dev/null | grep -E 'finish_attempt|opencode|_log_failure|quota|Retry' | grep -v heartbeat | cut -c1-330 | head -400; fi
           exit $R
+  slowlist:
+    if: contains(github.event.head_commit.message, '[slowlist]')
+    name: The engine offers its models late, ${{ matrix.version }}, ${{ matrix.seconds }} s
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [head, 3.3.1rc11]
+        seconds: [95, 300]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.version }}" = head ]; then source row17/slowlist.env; for _ in $(seq 1 60); do gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D raw 2>/dev/null && break; sleep 20; done; diag/first-starts/renumber.sh raw ci
+          else gh release download "gh-v${{ matrix.version }}" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
+          W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
+          PYTHONDONTWRITEBYTECODE=1 python3 row17/slowlist.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" ${{ matrix.seconds }}
   together:
     if: contains(github.event.head_commit.message, '[together]')
     name: Refused together, ${{ matrix.version }}, ${{ matrix.how }}
