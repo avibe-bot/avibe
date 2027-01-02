@@ -89,7 +89,7 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
         origin = (
             f"message from sender/{payload['run']['number']}"
             if sender
-            else f"message {payload['run']['number']} from the CLI. It has no address, so it cannot be answered."
+            else f"message {payload['run']['number']} from the CLI (it has no address, so it cannot be answered)"
         )
         # A script has no address to write back to. A Session that asks for nothing says nothing of it.
         owed = f", {words}" if bool(sender) is ("--no-reply" not in flags) else ""
@@ -127,7 +127,7 @@ async def test_a_partner_that_speaks_with_a_command_is_told_when_its_final_messa
     if sender:
         assert "final message" not in line
     elif no_reply:
-        assert line == f"[Harness: message {number} from the CLI. It has no address, so it cannot be answered., no reply needed]"
+        assert line == f"[Harness: message {number} from the CLI (it has no address, so it cannot be answered), no reply needed]"
     else:
         assert line == f"[Harness: message {number} from the CLI, in this Turn the user sees your final message, and it is also the answer to this]"
     assert bool(context.platform_specific.get("speaks_by_send")) is (bool(sender) or no_reply)

@@ -95,11 +95,11 @@ def test_speaking_texts_verbatim_constants_and_renderers():
     )
     assert (
         speaking_texts.cli_input_source(number=50433)
-        == "message 50433 from the CLI. It has no address, so it cannot be answered."
+        == "message 50433 from the CLI (it has no address, so it cannot be answered)"
     )
     assert (
         speaking_texts.cli_input_source(run_id="run123")
-        == "agent run run123 from the CLI. It has no address, so it cannot be answered."
+        == "agent run run123 from the CLI (it has no address, so it cannot be answered)"
     )
     for removed in (
         "T06_REACH_OTHERS",
@@ -244,14 +244,14 @@ def test_harness_source_and_hint_under_mark():
     assert harness_source(cli_numbered, speaks_by_send=False) == "message 50433 from the CLI"
     assert (
         harness_source(cli_numbered, speaks_by_send=True)
-        == "message 50433 from the CLI. It has no address, so it cannot be answered."
+        == "message 50433 from the CLI (it has no address, so it cannot be answered)"
     )
 
     cli_unnumbered = {"task_trigger_kind": "agent_run", "task_execution_id": "run123", "source_kind": "cli"}
     assert harness_source(cli_unnumbered, speaks_by_send=False) == "agent run run123 from the CLI"
     assert (
         harness_source(cli_unnumbered, speaks_by_send=True)
-        == "agent run run123 from the CLI. It has no address, so it cannot be answered."
+        == "agent run run123 from the CLI (it has no address, so it cannot be answered)"
     )
 
     from_session = {
@@ -343,7 +343,7 @@ def test_carry_members_preserves_marked_headers_on_partial_carry():
     assert carry_members.member_record(payload_b, speaks_by_send=False)["source"] == "message 50415 from the CLI"
     assert (
         carry_members.member_record(payload_b, speaks_by_send=True)["source"]
-        == "message 50415 from the CLI. It has no address, so it cannot be answered."
+        == "message 50415 from the CLI (it has no address, so it cannot be answered)"
     )
 
     label_a = harness_source(spec_a, speaks_by_send=True)
