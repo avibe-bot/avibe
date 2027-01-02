@@ -876,6 +876,45 @@ describe('ChatPage optimistic send', () => {
       await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
     });
 
+    const goAway = {
+      'through another chat': async () => {
+        fireEvent.click(screen.getByText('open chat b'));
+        await waitFor(() => expect(screen.queryByText('earlier answer')).toBeNull());
+        live = deferred();
+        fireEvent.click(screen.getByText('open chat a'));
+        await act(async () => live.resolve(bootstrap([message('m1', 'earlier answer')])));
+        await screen.findByText('earlier answer');
+      },
+      'on a page of its own': async () => {
+        cleanup();
+        live = deferred();
+        await openChat();
+      },
+    };
+    it.each(Object.entries(goAway))('comes back into the empty box of the chat he left and is in again: %s', async (_name, leaveAndReturn) => {
+      mocks.readerPrincipal = 'local';
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await openChat();
+      const { post, result } = send('the first one');
+      await leaveAndReturn();
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe('kept');
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+      expect(mocks.restoreUnsent).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'the first one' }));
+      expect(unsentKept()).toEqual([]);
+    });
+
+    it('goes to the saved draft as before when he has left and is not back', async () => {
+      mocks.readerPrincipal = 'local';
+      await openChat();
+      const { post, result } = send('the first one');
+      fireEvent.click(screen.getByText('open chat b'));
+      await waitFor(() => expect(screen.queryByText('earlier answer')).toBeNull());
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe(false);
+      expect(unsentKept()).toEqual([]);
+    });
+
     it('does not come back when the instance has it after all', async () => {
       let clientId = '';
       mocks.api.listSessionMessages.mockImplementation(async () => ({
