@@ -111,11 +111,13 @@ export function TodosProvider({ children }: { children: ReactNode }) {
       onConnected: () => {
         if (!sawFirstConnect) {
           sawFirstConnect = true;
-          // Initial mount already triggered a read; only catch up if neither is still in flight.
-          if (canManageRef.current && !store.isTodosReadInFlight() && store.getSnapshot().todosLoadedOnce) {
+          // Initial mount already triggered a read; only catch up if neither is still in flight. One that failed
+          // (started without a net) is made up for here, or nothing would read it again.
+          const { todosStatus, todosLoadedOnce, keepsStatus, keepsLoadedOnce } = store.getSnapshot();
+          if (canManageRef.current && !store.isTodosReadInFlight() && (todosLoadedOnce || todosStatus === 'failed')) {
             void store.refreshTodos();
           }
-          if (canReadRef.current && !store.isKeepsReadInFlight() && store.getSnapshot().keepsLoadedOnce) {
+          if (canReadRef.current && !store.isKeepsReadInFlight() && (keepsLoadedOnce || keepsStatus === 'failed')) {
             void store.refreshKeeps();
           }
           return;

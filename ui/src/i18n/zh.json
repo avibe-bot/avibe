@@ -11770,8 +11770,6 @@
     "tab": "待办",
     "empty": "都办完了。",
     "unreadWaiting": "都看完了，还有这些在等你",
-    "waitingCount_one": "{{count}} 件待办",
-    "waitingCount_other": "{{count}} 件待办",
     "urgent": "急",
     "later": "不急",
     "plain": "平常",

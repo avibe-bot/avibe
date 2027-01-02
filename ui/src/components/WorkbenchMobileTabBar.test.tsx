@@ -450,14 +450,15 @@ describe('WorkbenchMobileTabBar', () => {
       </TodosContext.Provider>
     );
     const quiet = () => document.querySelector('[data-nav-todo-count]')?.textContent ?? null;
-    const tab = () => screen.getByRole('link', { name: /nav\.inbox/ });
+    const tab = () => screen.getByRole('link', { name: /inbox/ });
     const view = render(bar({}));
-    expect(quiet()).toBe('6todo.waitingCount:{"count":6}');
+    expect(quiet()).toBe('6');
+    expect(screen.getByRole('link', { name: 'workbench.inbox.navTodos:{"count":6}' })).toBe(tab());
     act(() => store.seed({ todos: open(120) }));
-    expect(quiet()).toMatch(/^99\+/);
+    expect(quiet()).toBe('99+');
 
     view.rerender(bar({ badgeTotal: 3, totalUnread: 3 }));
-    expect([quiet(), tab().textContent]).toEqual([null, '3nav.inbox']);
+    expect([quiet(), tab().textContent, tab().getAttribute('aria-label')]).toEqual([null, '3nav.inbox', null]);
     // Unread only in a kind whose notifications are off: nothing here, as before.
     view.rerender(bar({ totalUnread: 3 }));
     expect([quiet(), tab().textContent]).toEqual([null, 'nav.inbox']);

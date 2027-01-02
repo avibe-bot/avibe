@@ -14,7 +14,7 @@ export function useQuietTodoCount({ badge, totalUnread, unreadLoaded }: {
 }): number {
   const { capabilities } = useInstanceAuthorization();
   const { todos, todosStatus, todosLoadedOnce } = useTodos();
-  if (badge > 0 || totalUnread > 0 || unreadLoaded === false) return 0;
+  if (badge > 0 || totalUnread > 0 || unreadLoaded !== true) return 0;
   if (!capabilities.can_manage_instance || todosStatus === 'forbidden' || !todosLoadedOnce) return 0;
   return listedTodoCount(todos);
 }

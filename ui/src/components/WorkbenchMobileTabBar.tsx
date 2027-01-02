@@ -21,6 +21,7 @@ import { sendVoiceTakeMessage } from '../lib/voiceSendIdentity';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
 function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
+  const { t } = useTranslation();
   const needsLiveInboxBadge = items.some((item) => item.to === '/inbox' && item.badge === undefined);
   const inbox = useWorkbenchInbox({ feed: false });
   const { requests: pendingVaultRequests } = usePendingVaultRequestsList();
@@ -29,15 +30,16 @@ function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
     ? (inbox.badgeTotal ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
     : 0;
   const todo = useQuietTodoCount({ badge: liveBadge, totalUnread: inbox.totalUnread ?? 0, unreadLoaded: inbox.unreadLoaded });
+  const spokenName = todo > 0 ? t('workbench.inbox.navTodos', { count: todo }) : undefined;
 
   return useMemo(() => {
     if (!needsLiveInboxBadge) return items;
     return items.map((item) =>
       item.to === '/inbox' && item.badge === undefined
-        ? { ...item, badge: liveBadge, todo }
+        ? { ...item, badge: liveBadge, todo, spokenName }
         : item,
     );
-  }, [items, liveBadge, needsLiveInboxBadge, todo]);
+  }, [items, liveBadge, needsLiveInboxBadge, spokenName, todo]);
 }
 
 // The Workbench's phone tab bar and what sits in its middle. For everyone who can

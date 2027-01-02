@@ -11770,8 +11770,6 @@
     "tab": "To-do",
     "empty": "All done.",
     "unreadWaiting": "All caught up. These are still waiting.",
-    "waitingCount_one": "{{count}} to-do",
-    "waitingCount_other": "{{count}} to-dos",
     "urgent": "Urgent",
     "later": "No rush",
     "plain": "Normal",
