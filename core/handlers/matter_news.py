@@ -44,12 +44,13 @@ class MatterNews:
             if len(items) <= limit and turn_speech.slip_enabled(conn):  # Switched off, nobody reads the answer.
                 now = datetime.now(timezone.utc)
                 items += [RuntimeWorkItem(f"his:{sid}", {"his": sid}) for sid in dict.fromkeys(row["session_id"] for row in matters.he_wrote_since(conn, now)) if f"his:{sid}" not in occupied]
-                rested = (now - matters.REST).isoformat()[:19]
+                rested = now - matters.REST
                 for row in conn.execute(sql(matters.SOMEBODY_WAITS)).mappings():
                     key = f"ask:{row['session_id']}"
                     # One who waits for something himself will be woken: he rests, and nothing is forgotten (``does_nothing``).
                     if key not in occupied and (row["turns"] >= matters.SAME_WORDS or (
-                            row["rests_since"][:19] <= rested and does_nothing(conn, row["session_id"], row["set_at"]))):
+                            all(datetime.fromisoformat(at.replace('Z', '+00:00')) <= rested for at in (row['set_at'], row['waiting_since'], row['last_end']) if at)
+                            and does_nothing(conn, row["session_id"], row["set_at"]))):
                         items.append(RuntimeWorkItem(key, dict(row)))
         return items[:limit], len(items) > limit
 
@@ -69,13 +70,14 @@ class MatterNews:
         return False
 
     def _ask(self, observation: Mapping[str, Any]) -> bool:
-        """Once for each matter, once for each wait. The question is news like any other."""
+        """Once for each group of waits. The question is news like any other."""
         with run_update_event_transaction(self.service.request_store.sqlite_backend.engine) as conn:
             reserve_write_lock(conn)
             if "his" in observation:
                 matters.ask_whether_it_came(conn, observation["his"], datetime.now(timezone.utc))
             else:
-                matters.ask(conn, observation["session_id"], observation["key"], datetime.now(timezone.utc), seen=observation["set_at"])
+                matters.ask(conn, observation["session_id"], observation["key"], datetime.now(timezone.utc),
+                            seen=observation["set_at"], waiting_since=observation["waiting_since"])
         self.service._wake_runtime_work(RuntimeWorkLane.MATTER_NEWS)
         return False
 

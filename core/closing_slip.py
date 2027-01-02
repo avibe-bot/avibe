@@ -163,20 +163,14 @@ def _known(value: dict) -> dict:
 def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """The slips of one Turn in their order: a later key counts over an earlier one, of ``next`` and of what is in hand each name
     for itself, however it is spelled (``storage.matters.named``)."""
-    from storage.matters import NotKept, named
-
-    def key(name: str) -> str:
-        try:
-            return named(name)[0]
-        except NotKept:
-            return name
+    from storage.matters import by_name
 
     facts: dict[str, Any] = {}
     latest: dict[str, dict[str, tuple[str, Any]]] = {"next": {}, "matters": {}}
     for slip in slips:
         facts.update(slip)
         for part, of in latest.items():
-            of.update({key(name): (name, value) for name, value in slip.get(part, {}).items()})
+            of.update(by_name(slip.get(part, {})))
     return {**facts, **{part: dict(of.values()) for part, of in latest.items() if of}}
 
 
@@ -566,13 +560,13 @@ def _wait(conn: Connection, session_id: str, turn_id: str, plans: Mapping[str, A
     """Write what the Turn waits for; returns what was not kept, and why."""
     from storage import matters
 
-    wrong, stranger = [], bool(plans) and matters.by_a_stranger(conn, turn_id)
-    for name, plan in plans.items():
+    wrong, stranger = {}, bool(plans) and matters.by_a_stranger(conn, turn_id)
+    for name, plan in sorted(plans.items(), key=lambda item: item[1] is not None):
         try:
             matters.wait(conn, session_id, name, plan, now, authority=authority, stranger=stranger)
         except matters.NotKept as why:
-            wrong.append((matters.plain(name)[:matters.LONGEST_NAME], why))
-    return wrong
+            wrong[name] = (matters.plain(name)[:matters.LONGEST_NAME], why)
+    return [wrong[name] for name in plans if name in wrong]
 
 
 UNREAD = "Your last slip was not read: it is not valid JSON."
