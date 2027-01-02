@@ -76,10 +76,16 @@ _SAME_FILES = ("uv.lock", "desktop/runtime-sources.json", "scripts/show_runtime_
 _ROOTS = "desktop/program-layer/roots.json"
 _SHELL = ("desktop/src-tauri/src/", "desktop/runtime-host/src/")
 _PROGRAM = ("vibe/", "core/", "config/", "modules/", "storage/", "ui/src/", "main.py")
-#: What shapes the database: the migrations and, in the rest of the program, every statement of this form.
-_DATABASE = ("storage/alembic", "storage/models.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py")
+#: What shapes the database: the migrations, the models and the one file that builds a table without a
+#: statement; the epochs (`_STAMPED`) by which an older program accepts or refuses it; and, in the whole
+#: program, every statement of this form.
+_DATABASE = ("storage/alembic/versions", "storage/models.py", "storage/device_pool_erase.py")
 _SHAPES = r"(create|alter|drop)[[:space:]]+((virtual|unique)[[:space:]]+)*(table|index|trigger|view)"
 _SHAPES_RE = re.compile(_SHAPES.replace("[[:space:]]", r"\s"), re.IGNORECASE)
+#: These run the migrations and mend old rows at a start. Going back brings the program back and not
+#: a row they rewrote, so in them every statement that writes is compared as well.
+_RUNS_MIGRATIONS = ("storage/alembic/env.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py")
+_REWRITES_RE = re.compile(r"\b(update\s+\S+\s+set|delete\s+from|insert\s+(or\s+\w+\s+)?into|replace\s+into)\b", re.IGNORECASE)
 _TAG_RE = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
 #: The owner's GitHub account, which everybody merges with. Its number is the same for every reader; the
 #: comment's `author_association` is not: a private membership shows as MEMBER to members only, never to this workflow.
@@ -190,25 +196,38 @@ def _version_key(tag: str) -> tuple[int, ...]:
     return *map(int, core.split(".")), int(candidate) if candidate else 1 << 30
 
 
+def _said(node: ast.Constant | ast.JoinedStr) -> str:
+    """What a string says, with a mark where an f-string puts something in."""
+
+    parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+    return "".join(part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}" for part in parts)
+
+
 def shapes_database(revision: str, *, repo: Path) -> tuple[bytes, frozenset[str]]:
     """What gives the database its form at `revision`: the migrations, and every such statement elsewhere.
 
     Some stores add their columns and triggers when they are opened, outside the
     migrations. Their statements are compared, not their files: most changes to
-    those files leave the database alone.
+    those files, and to the ones that run the migrations, leave the database
+    alone. In the latter the statements that rewrite rows count too. The check
+    before signing compares a real database as well.
     """
 
     migrations = _git("ls-tree", revision, "--", *_DATABASE, repo=repo)
     statements = set()
     found = _git("grep", "-lziE", _SHAPES, revision, "--", *_PROGRAM, repo=repo, nothing=1).decode().split("\0")
-    for path in (name.partition(":")[2] for name in found):
+    for path in {*(name.partition(":")[2] for name in found), *_RUNS_MIGRATIONS}:
         if not path.endswith(".py") or path.startswith(_DATABASE):
             continue
         tree = ast.parse(_at(revision, path, repo=repo) or b"")
+        if path == _STAMPED:
+            statements |= {ast.unparse(node) for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))}
         spoken = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}  # Docstrings.
         for node in ast.walk(tree):
-            if isinstance(node, (ast.Constant, ast.JoinedStr)) and id(node) not in spoken and _SHAPES_RE.search(text := ast.unparse(node)):
-                statements.add(text)
+            if not isinstance(node, (ast.Constant, ast.JoinedStr)) or id(node) in spoken:
+                continue
+            if _SHAPES_RE.search(text := _said(node)) or path in _RUNS_MIGRATIONS and _REWRITES_RE.search(text):
+                statements.add(ast.unparse(node))
     return migrations, frozenset(statements)
 
 

@@ -212,7 +212,7 @@ class App:
         self.runs(self.plan["version"])
 
     def shape(self, paths: Iterable[Path] = ()) -> dict[Path, set[tuple[str, ...]]]:
-        """The tables, indexes and triggers of the home's databases, and the number a store keeps of its form."""
+        """The tables, indexes and triggers of the home's databases, and the numbers by which a program knows their form."""
 
         shapes = {}
         for path in paths or sorted((self.home / ".avibe" / "state").rglob("*")):
@@ -221,6 +221,10 @@ class App:
             with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as database:
                 shapes[path] = set(database.execute("select type, name, coalesce(sql, '') from sqlite_master"))
                 shapes[path] |= {("version", str(number), "") for number, in database.execute("pragma user_version")}
+                for table, what in (("alembic_version", "version_num"), ("state_meta", "value_json")):
+                    if any(name == table for kind, name, _sql in shapes[path] if kind == "table"):
+                        where = " where key = 'compatibility_epoch'" if table == "state_meta" else ""
+                        shapes[path] |= {(table, str(stamp), "") for stamp, in database.execute(f"select {what} from {table}{where}")}
         return shapes
 
     def leaves_by_itself(self) -> None:
