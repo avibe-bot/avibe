@@ -127,43 +127,65 @@ impl Drop for HandshakePermit {
     }
 }
 
-/// How long a key counts as just connected. A first packet waits at most three
-/// seconds for its relay in the pinned client before it is dropped there.
-const JUST_CONNECTED: Duration = Duration::from_secs(3);
-const JUST_CONNECTED_KEYS: usize = 64;
+/// How long the relay's copy of a first packet is expected after its sender
+/// connected by an address. A first packet waits at most three seconds for its
+/// relay in the pinned client before it is dropped there.
+const COPY_EXPECTED: Duration = Duration::from_secs(3);
+const COPY_KEYS: usize = 64;
+const COPIES_PER_KEY: u8 = 8;
 
-/// Keys whose handshake by an address has just finished here.
+/// For each key, how many handshakes by an address have just finished here
+/// whose relay copy has not arrived yet.
 ///
 /// A device sends its first packet by every way it has. When the copy by the
 /// relay arrives after the device is already connected by an address, it belongs
 /// to a handshake the device has left; started, it would stand until the
-/// deadline in the relay's one budget. Such a copy gets no answer instead.
+/// deadline in the relay's one budget. So each handshake by an address lets the
+/// next relay arrival of its key pass without an answer, once. A real dial by
+/// the relay that is taken for such a copy is sent again by QUIC about a second
+/// later and is then taken.
 #[derive(Clone, Default)]
-pub struct JustConnected(Arc<Mutex<HashMap<[u8; 32], Instant>>>);
+pub struct ExpectedCopies(Arc<Mutex<HashMap<[u8; 32], (Instant, u8)>>>);
 
-impl JustConnected {
+impl ExpectedCopies {
+    /// A handshake of this key by an address has finished.
     pub fn note(&self, key: [u8; 32]) {
         self.note_at(key, Instant::now());
     }
 
-    pub fn holds(&self, key: &[u8; 32]) -> bool {
-        self.holds_at(key, Instant::now())
+    /// Whether a relay arrival of this key is taken for an expected copy. It is
+    /// then no longer expected.
+    pub fn take(&self, key: &[u8; 32]) -> bool {
+        self.take_at(key, Instant::now())
     }
 
     fn note_at(&self, key: [u8; 32], now: Instant) {
-        let mut keys = self.0.lock().expect("just-connected keys poisoned");
-        keys.retain(|_, at| now.duration_since(*at) < JUST_CONNECTED);
-        // Full of keys that connected within three seconds: the newcomer is not
-        // remembered, and its relay copy is then treated as any first packet.
-        if keys.len() < JUST_CONNECTED_KEYS || keys.contains_key(&key) {
-            keys.insert(key, now);
+        let mut keys = self.0.lock().expect("expected copies poisoned");
+        keys.retain(|_, (at, _)| now.duration_since(*at) < COPY_EXPECTED);
+        if let Some((at, copies)) = keys.get_mut(&key) {
+            *at = now;
+            *copies = (*copies + 1).min(COPIES_PER_KEY);
+        } else if keys.len() < COPY_KEYS {
+            // Full of keys that connected within three seconds: a newcomer is not
+            // remembered, and its relay copy is then treated as any first packet.
+            keys.insert(key, (now, 1));
         }
     }
 
-    fn holds_at(&self, key: &[u8; 32], now: Instant) -> bool {
-        let keys = self.0.lock().expect("just-connected keys poisoned");
-        keys.get(key)
-            .is_some_and(|at| now.duration_since(*at) < JUST_CONNECTED)
+    fn take_at(&self, key: &[u8; 32], now: Instant) -> bool {
+        let mut keys = self.0.lock().expect("expected copies poisoned");
+        let Some((at, copies)) = keys.get_mut(key) else {
+            return false;
+        };
+        if now.duration_since(*at) >= COPY_EXPECTED {
+            keys.remove(key);
+            return false;
+        }
+        *copies -= 1;
+        if *copies == 0 {
+            keys.remove(key);
+        }
+        true
     }
 }
 
@@ -172,28 +194,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_key_counts_as_just_connected_for_three_seconds_and_the_list_is_bounded() {
-        let seen = JustConnected::default();
+    fn each_handshake_by_an_address_lets_one_relay_arrival_of_its_key_pass_unanswered() {
+        let copies = ExpectedCopies::default();
         let start = Instant::now();
-        assert!(!seen.holds_at(&[1; 32], start));
-        seen.note_at([1; 32], start);
-        assert!(seen.holds_at(&[1; 32], start + Duration::from_millis(2999)));
-        assert!(!seen.holds_at(&[2; 32], start));
-        assert!(!seen.holds_at(&[1; 32], start + Duration::from_secs(3)));
-        // A later handshake of the same key counts from its own moment.
-        seen.note_at([1; 32], start + Duration::from_secs(2));
-        assert!(seen.holds_at(&[1; 32], start + Duration::from_secs(4)));
-        // Sixty-four keys within three seconds: one more is not remembered, and
-        // is again once the others have aged out.
-        let busy = JustConnected::default();
-        for byte in 0..64 {
-            busy.note_at([byte; 32], start);
+        assert!(!copies.take_at(&[1; 32], start));
+        copies.note_at([1; 32], start);
+        assert!(!copies.take_at(&[2; 32], start));
+        // One handshake, one copy: the arrival after it is a dial of its own.
+        assert!(copies.take_at(&[1; 32], start + Duration::from_millis(2999)));
+        assert!(!copies.take_at(&[1; 32], start + Duration::from_millis(2999)));
+        // After three seconds no copy is expected any more.
+        copies.note_at([1; 32], start);
+        assert!(!copies.take_at(&[1; 32], start + Duration::from_secs(3)));
+        // Three handshakes in a row, three copies, counted from the last.
+        for millis in [0, 100, 200] {
+            copies.note_at([3; 32], start + Duration::from_millis(millis));
         }
-        busy.note_at([200; 32], start + Duration::from_secs(1));
-        assert!(!busy.holds_at(&[200; 32], start + Duration::from_secs(1)));
-        assert!(busy.holds_at(&[63; 32], start + Duration::from_secs(1)));
-        busy.note_at([200; 32], start + Duration::from_secs(3));
-        assert!(busy.holds_at(&[200; 32], start + Duration::from_secs(3)));
+        for _ in 0..3 {
+            assert!(copies.take_at(&[3; 32], start + Duration::from_millis(3100)));
+        }
+        assert!(!copies.take_at(&[3; 32], start + Duration::from_millis(3100)));
+        // Never more than eight for one key.
+        for _ in 0..20 {
+            copies.note_at([4; 32], start);
+        }
+        let taken = (0..20).filter(|_| copies.take_at(&[4; 32], start)).count();
+        assert_eq!(taken, 8);
+    }
+
+    #[test]
+    fn expected_copies_remember_sixty_four_keys_and_skip_the_next() {
+        let copies = ExpectedCopies::default();
+        let start = Instant::now();
+        for byte in 0..64 {
+            copies.note_at([byte; 32], start);
+        }
+        copies.note_at([200; 32], start + Duration::from_secs(1));
+        assert!(!copies.take_at(&[200; 32], start + Duration::from_secs(1)));
+        // A key that is remembered is counted on, also when the list is full.
+        copies.note_at([63; 32], start + Duration::from_secs(1));
+        assert!(copies.take_at(&[63; 32], start + Duration::from_secs(1)));
+        assert!(copies.take_at(&[63; 32], start + Duration::from_secs(1)));
+        for byte in 0..63 {
+            assert!(copies.take_at(&[byte; 32], start + Duration::from_secs(1)));
+        }
+        // Once the others have aged out the newcomer is remembered.
+        copies.note_at([200; 32], start + Duration::from_secs(4));
+        assert!(copies.take_at(&[200; 32], start + Duration::from_secs(4)));
     }
 
     #[test]

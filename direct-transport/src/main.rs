@@ -3,7 +3,7 @@ mod handshake_limit;
 mod path_report;
 
 use admission::Admissions;
-use handshake_limit::{HandshakeLimit, HandshakePermit, JustConnected};
+use handshake_limit::{ExpectedCopies, HandshakeLimit, HandshakePermit};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use iroh::{
@@ -400,7 +400,7 @@ async fn handle_connection(
     reports: tokio::sync::mpsc::Sender<path_report::Queued>,
     _connection_permit: tokio::sync::OwnedSemaphorePermit,
     config: Arc<StartConfig>,
-    by_address: Option<JustConnected>,
+    by_address: Option<ExpectedCopies>,
 ) {
     let connection = match time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
         Ok(Ok(connection)) => connection,
@@ -413,8 +413,8 @@ async fn handle_connection(
         control.peer_closed(&endpoint_id, "admission_ended").await;
         return;
     };
-    if let Some(just_connected) = by_address {
-        just_connected.note(*connection.remote_id().as_bytes());
+    if let Some(expected_copies) = by_address {
+        expected_copies.note(*connection.remote_id().as_bytes());
     }
     connection.set_max_concurrent_bi_streams(VarInt::from_u32(config.max_streams_per_connection));
     let stream_permits = Arc::new(Semaphore::new(config.max_streams_per_connection as usize));
@@ -498,15 +498,17 @@ enum FirstPacket {
 /// relay this sidecar was given and only for a key that is admitted now. So it
 /// is not asked to come again, which would cost one more round trip through
 /// the relay; every other relay source gets no answer at all. Neither does the
-/// relay's copy of a first packet whose sender has just connected by an address
-/// (`JustConnected`). The relay's word for the sender is used for this choice
-/// and for accounting only: the handshake itself proves the key.
+/// relay arrival that is taken for the copy of a first packet whose sender has
+/// just connected by an address (`ExpectedCopies`: one per such handshake; a
+/// real dial taken for it passes at its first retransmission). The relay's word
+/// for the sender is used for this choice and for accounting only: the
+/// handshake itself proves the key.
 fn first_packet(
     validated: bool,
     source: &IncomingAddr,
     relay: Option<&RelayMap>,
     admitted: impl Fn(&str) -> bool,
-    just_connected: impl Fn(&[u8; 32]) -> bool,
+    copy_expected: impl Fn(&[u8; 32]) -> bool,
 ) -> FirstPacket {
     match source {
         IncomingAddr::Ip(_) if !validated => FirstPacket::Retry,
@@ -514,7 +516,7 @@ fn first_packet(
         IncomingAddr::Relay { url, endpoint_id }
             if relay.is_some_and(|map| map.contains(url)) && admitted(&endpoint_id.to_string()) =>
         {
-            if just_connected(endpoint_id.as_bytes()) {
+            if copy_expected(endpoint_id.as_bytes()) {
                 FirstPacket::Ignore
             } else {
                 FirstPacket::Handshake(None)
@@ -663,7 +665,7 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
     let expiry_task = tokio::spawn(async move { admissions.run_expiration(expiry_stop).await });
     let control_task = tokio::spawn(run_control_reader(stdin, control.clone()));
     let handshake_limit = HandshakeLimit::new();
-    let just_connected = JustConnected::default();
+    let expected_copies = ExpectedCopies::default();
     let connection_limit = Arc::new(Semaphore::new(config.max_connections as usize));
     let (report_tx, mut report_rx) = path_report::queue(config.max_connections as usize);
     let report_writer = tokio::spawn(async move {
@@ -697,7 +699,7 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
                     &incoming.remote_addr(),
                     config.relay.as_ref(),
                     |id| control.admissions.contains(id),
-                    |key| just_connected.holds(key),
+                    |key| expected_copies.take(key),
                 ) {
                     FirstPacket::Retry => { let _ = incoming.retry(); continue; }
                     FirstPacket::Ignore => { incoming.ignore(); continue; }
@@ -705,7 +707,7 @@ async fn run(control: &Control, #[cfg(test)] fixture: Option<TestRelay>) -> Resu
                 };
                 let Ok(permit) = connection_limit.clone().try_acquire_owned() else { incoming.ignore(); continue; };
                 let Some(handshake_permit) = handshake_limit.acquire_source(source) else { incoming.ignore(); continue; };
-                connection_tasks.spawn(handle_connection(incoming, handshake_permit, control.clone(), report_tx.clone(), permit, Arc::clone(&config), source.map(|_| just_connected.clone())));
+                connection_tasks.spawn(handle_connection(incoming, handshake_permit, control.clone(), report_tx.clone(), permit, Arc::clone(&config), source.map(|_| expected_copies.clone())));
             }
         }
     }
@@ -796,7 +798,7 @@ mod relay_tests {
                 ),
                 FirstPacket::Handshake(None)
             );
-            // Its relay copy gets no answer while it has just connected by an address.
+            // A relay arrival that is taken for the copy of its dial by an address gets no answer.
             assert_eq!(
                 first_packet(
                     validated,
