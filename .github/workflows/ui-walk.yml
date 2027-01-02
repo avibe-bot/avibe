@@ -1,36 +1,20 @@
-name: 3.3.1rc12 UI walk
+name: 3.3.1rc12 Vault A6 walk
 on:
   push:
-    branches: [scratch/rc3109-ui-walk]
+    branches: [scratch/rc12-vault-a6]
 permissions:
   contents: read
   actions: read
 env:
   TARGET_VERSION: "3.3.1rc12"
+  WHEEL_COMMIT: "42cffa0e2adb"
+  WHEEL_RUN_ID: "53341072362"
   WHL: /tmp/wheel/avibe_os-3.3.1rc12-py3-none-any.whl
 jobs:
-  walk:
-    name: "3.3.1rc12 ${{ matrix.label }}"
+  vault-a6:
+    name: "3.3.1rc12 Vault A6 (Chromium Linux)"
     runs-on: ubuntu-latest
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { label: FTM-Cr-Desktop, kind: ftm, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: FTM-WK-Desktop, kind: ftm, browser: webkit, device: desktop, only: '', hold_engine: '1' }
-          - { label: FTM-Cr-Phone, kind: ftm, browser: chromium, device: phone, only: '', hold_engine: '0' }
-          - { label: FTM-WK-Phone, kind: ftm, browser: webkit, device: phone, only: '', hold_engine: '0' }
-          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a,b,b4,c,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a,b,b4,c,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a,b,b4,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a,b,b4,d,e,f,h,i,p,q', hold_engine: '0' }
-          - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
-          - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: Todo-WK, kind: todo, browser: webkit, device: desktop, only: '', hold_engine: '0' }
-          - { label: FirstHold-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'g', hold_engine: '0' }
-          - { label: FirstHold-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'g', hold_engine: '0' }
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -43,39 +27,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          mkdir -p /tmp/wheel; gh run download 53337295197 -R avibe-bot/avibe -n trial-3.3.1rc12-primary -D /tmp/early && F="$(find /tmp/early -name avibe_os-3.3.1rc12-py3-none-any.whl | head -1)" && mv "$F" "$WHL"
-          test "$(stat -c%s "$WHL")" = 26210863
-          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = 1088d509dcd14a0e9918e30a21c7e327dfdc53445cf8d260fecaf2226a05e249
-          uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/wheel
+          gh run download 53341072362 -R avibe-bot/avibe -n trial-3.3.1rc12-primary -D /tmp/early
+          F="$(find /tmp/early -name avibe_os-3.3.1rc12-py3-none-any.whl | head -1)"
+          mv "$F" "$WHL"
+          test "$(stat -c%s "$WHL")" = 26214376
+          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = d75441a43c3d846fd685e488aafe3c8cdb72c21aa66ed2c380b816d16600db69
+          uv venv --python 3.12 .venv-walk
+          uv pip install --python .venv-walk/bin/python "$WHL"
+          PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
-          for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
-      - name: Playwright
+          for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done
+          echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+      - name: Playwright Chromium
         working-directory: ui
-        run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}
-      - name: Walk
+        run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
+      - name: Walk Rows 1, 2, and 3
         working-directory: ui
-        env:
-          FTM_DEVICE: ${{ matrix.device }}
-          FTM_LANG: zh
-          FTM_LABEL: ${{ matrix.label }}
-          FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
-          P2_DEVICE: ${{ matrix.device }}
-          P2_LABEL: ${{ matrix.label }}
-          P2_ONLY: ${{ matrix.only }}
-        run: |
-          case "${{ matrix.kind }}" in
-            ftm) set -- --config=playwright.rc37-row5.config.ts e2e/main-flow-smoke/rc309-first-ten-min.spec.ts --grep "FTM Full";;
-            notes) set -- --config=playwright.rc37-row5.config.ts e2e/main-flow-smoke/rc3010-notes-free.spec.ts;;
-            todo) set -- --config=playwright.rc37-row5.config.ts e2e/main-flow-smoke/rc3011-todo-ordinary.spec.ts --grep "RC11 #7260";;
-            part2) set -- --config=playwright.rc3101-part2.config.ts e2e/main-flow-smoke/rc3101-part2-new.spec.ts;;
-          esac
-          npx playwright test --project=${{ matrix.browser }} "$@"
+        run: npx playwright test --project=chromium --config=playwright.rc12-vault-a6.config.ts e2e/main-flow-smoke/rc12-vault-a6.spec.ts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
-          name: walk-${{ matrix.label }}
-          path: ui/e2e/.artifacts
+          name: vault-a6-${{ env.WHEEL_COMMIT }}
+          path: ui/e2e/.artifacts/vault-a6
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
