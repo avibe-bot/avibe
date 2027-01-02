@@ -854,9 +854,10 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const r1 = apiFetch('/api/vault/requests?status=pending');
-    const r2 = apiFetch('/api/vault/requests?status=pending');
-    const r3 = apiFetch('/api/vault/requests?status=pending');
+    // Callers that act on getting no answer; the others wait for one (unansweredReads.test.ts).
+    const r1 = apiFetch('/api/vault/requests?status=pending', { unanswered: 'fail' });
+    const r2 = apiFetch('/api/vault/requests?status=pending', { unanswered: 'fail' });
+    const r3 = apiFetch('/api/vault/requests?status=pending', { unanswered: 'fail' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const networkError = new TypeError('Failed to fetch');
@@ -877,7 +878,7 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const first = await (await apiFetch('/api/bots')).json();
-    const secondError = apiFetch('/api/bots');
+    const secondError = apiFetch('/api/bots', { unanswered: 'fail' });
     await expect(secondError).rejects.toThrow('transient failure');
     const third = await (await apiFetch('/api/bots')).json();
 
@@ -1015,7 +1016,7 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
           }, { once: true });
         },
       });
-      return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+      return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/plain' } }));
     });
     vi.stubGlobal('fetch', fetchMock);
 

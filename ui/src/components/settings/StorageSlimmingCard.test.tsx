@@ -228,7 +228,7 @@ describe('StorageSlimmingCard', () => {
     });
     await flushMicrotasks();
 
-    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true, unanswered: 'fail' });
     expect(screen.getByText('settings.storageSlim.notices.onlineCompleted:freed=2.4 GB')).toBeTruthy();
 
     // Resolve the refresh AFTER polling cleanup has already run; UI must apply the refreshed metrics
@@ -279,7 +279,7 @@ describe('StorageSlimmingCard', () => {
     await flushMicrotasks();
 
     expect(screen.getByText('settings.storageSlim.notices.onlineCancelled:freed=50 MB')).toBeTruthy();
-    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true, unanswered: 'fail' });
   });
 
   it('disables offline compaction when disk space is low and handles null disk_free_bytes without showing 0 MB', async () => {
@@ -629,7 +629,7 @@ describe('StorageSlimmingCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
     await flushMicrotasks();
     expect(screen.getByText('settings.storageSlim.notices.errorInsufficientDiskUnknown:required=27.0 GB')).toBeTruthy();
-    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true, unanswered: 'fail' });
   });
 
   it('recovers from page reload mid-restart and shows non-fatal warning when compact failed', async () => {
@@ -737,6 +737,6 @@ describe('StorageSlimmingCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.healthy.rescanButton' }));
     await flushMicrotasks();
 
-    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true, unanswered: 'fail' });
   });
 });

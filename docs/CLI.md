@@ -604,6 +604,31 @@ rewrite, final checkpoint, and database cleanup. Disk-space and checkpoint safet
 checks still apply, so compaction can be skipped or deferred. Without `--compact`,
 manual and automatic retention remain online; they do not run `VACUUM`.
 
+### `vibe data archive restore` / `vibe data archive rehydrate-all`
+
+Offline local commands for recovering or returning older archived conversation
+history (`archive.sqlite`). Both require Avibe to be stopped first and never
+create a missing home or run schema migrations.
+
+```bash
+vibe stop
+vibe data archive restore ~/.avibe/state/backups/daily/2027-01-03.archive.sqlite
+# Or return every archived conversation back into vibe.sqlite:
+vibe data archive rehydrate-all
+vibe start
+```
+
+- `vibe data archive restore <source>` accepts a backup `archive.sqlite`, a daily
+  `<date>.archive.sqlite`, or a backup directory containing `archive.sqlite`. It
+  deep-verifies the companion against every live pointer in `vibe.sqlite`,
+  moves any existing `archive.sqlite` into `state/replaced-archive-<id>/`, and
+  replaces only `archive.sqlite` — never modifying `vibe.sqlite` or device
+  state. Pass `--json` for the structured envelope (including `uncleaned_purges`
+  if an older backup lacked any permanently deleted conversation).
+- `vibe data archive rehydrate-all` returns every archived conversation back into
+  `vibe.sqlite` in per-conversation order while keeping newer messages and
+  leaving `archive.sqlite` in place. Pass `--json` for counts by table.
+
 ### `vibe data skill-usage`
 
 Instance Owner-only local maintenance; these commands return JSON diagnostics,

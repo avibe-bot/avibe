@@ -187,6 +187,45 @@ const approvalDialog = (
   <VaultApprovalDialog request={opApprovalRequest} onResolved={noop} onClose={noop} />
 );
 
+// 40 Chinese characters: verifies long vault names wrap cleanly on a 390px phone approval card without cutting.
+const LONG_ZH_VAULT = '亚太区华东生产环境多活集群核心支付与订单结算共享基础运维凭证统一管理专用总保险库';
+const opLongVaultApprovalRequest: VaultRequest = {
+  ...opApprovalRequest,
+  id: 'vrq_op_long_vault',
+  card: {
+    ...opApprovalRequest.card,
+    grant_options: [
+      {
+        grant_id: 'grt_op_long_vault',
+        default_ttl_seconds: 300,
+        session_binding_default: true,
+        member_count: 1,
+        member_snapshot: ['TAOBAO_COM'],
+        member_fields: [
+          {
+            name: 'TAOBAO_COM',
+            default_field: 'password',
+            fields: ['username', 'password'],
+            onepassword: {
+              source_id: SOURCE_ID,
+              vault_id: VAULT_AVIBE_ID,
+              vault_title: LONG_ZH_VAULT,
+              item_id: 'item0000000000000000000009',
+              title: '淘宝',
+              category: 'Login',
+              fields_known: true,
+            },
+          },
+        ],
+      },
+    ],
+  },
+};
+
+const longVaultApprovalDialog = (
+  <VaultApprovalDialog request={opLongVaultApprovalRequest} onResolved={noop} onClose={noop} />
+);
+
 function makeSources(
   lastCode: string | null = null,
   extra: Partial<VaultSourceSummary> = {},
@@ -445,6 +484,13 @@ const designFrames = frames([
     '⑥ 审批 · 手机 · 每次先问的 1Password 条目：名称旁标出标题和所属保险库',
     920,
     approvalDialog,
+    approvalPhoneFixtures,
+  ),
+  phone(
+    'approval-long-vault-phone',
+    '⑥ 审批 · 手机 · 40 字中文保险库名换行展示、不截断且仍在标题前',
+    960,
+    longVaultApprovalDialog,
     approvalPhoneFixtures,
   ),
 ]);

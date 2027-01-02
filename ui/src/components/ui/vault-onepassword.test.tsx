@@ -276,6 +276,127 @@ describe('VaultOnePasswordConnectDialog (Item 2 client sealing)', () => {
     expect(input.value).toBe('');
   });
 
+  it('maps too_large on connect to list_too_large instead of generic connectFailed', async () => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({
+      ok: false,
+      code: 'too_large',
+    });
+
+    render(<VaultOnePasswordConnectDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} />);
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_fake_too_large' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('vaults.onepassword.errors.list_too_large');
+    });
+  });
+
+  it.each([
+    ['pipe_untrusted', 'vaults.onepassword.errors.pipe_untrusted'],
+    ['session_unavailable', 'vaults.onepassword.errors.session_unavailable'],
+  ])('maps Windows code %s in connect dialog and opened entry dialog to the same ruled sentence', async (code, expectedKey) => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({ ok: false, code });
+
+    render(<VaultOnePasswordConnectDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} />);
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_fake_windows_code' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(expectedKey);
+    });
+    cleanup();
+
+    apiMock.openVaultSourceItem.mockResolvedValue({ ok: false, code });
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(expectedKey);
+    });
+  });
+
+  it('keeps the 1Password form while VaultEnvImportDialog closes and resets to .env only on reopen', () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <VaultEnvImportDialog
+        open
+        onOpenChange={onOpenChange}
+        existingSecrets={[]}
+        canUpdateExisting
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('radio', { name: 'vaults.onepassword.sourceOnePassword' }));
+    const tokenInput = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(tokenInput, { target: { value: 'ops_fake_closing_draft' } });
+
+    // Trigger close without flipping `open` yet (simulating the close animation window):
+    // the dialog must NOT snap back to the `.env` form while closing.
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.dialog.cancel' }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(screen.getByLabelText('vaults.onepassword.tokenLabel')).toBeTruthy();
+    expect(screen.queryByLabelText('vaults.envImport.pasteLabel')).toBeNull();
+    // Token input clears on close.
+    expect((screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement).value).toBe('');
+
+    // Parent closes the dialog, then reopens it: reopening resets cleanly back to `.env`.
+    rerender(
+      <VaultEnvImportDialog
+        open={false}
+        onOpenChange={onOpenChange}
+        existingSecrets={[]}
+        canUpdateExisting
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+    rerender(
+      <VaultEnvImportDialog
+        open
+        onOpenChange={onOpenChange}
+        existingSecrets={[]}
+        canUpdateExisting
+        canConnectOnePassword
+        onImported={vi.fn()}
+        onOnePasswordConnected={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText('vaults.onepassword.tokenLabel')).toBeNull();
+    expect(screen.getByLabelText('vaults.envImport.pasteLabel')).toBeTruthy();
+  });
+
   it('aborts before connectVaultSource if challenge fingerprint does not match public_key', async () => {
     const v = externalSourceVector.blind_box;
     apiMock.createVaultSourceChallenge.mockResolvedValue({
@@ -696,6 +817,36 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     });
   });
 
+  it('shows the fresh-read error alert above existing fields when fields_known is already true', async () => {
+    const knownSecret: VaultSecret = {
+      ...SAMPLE_OP_SECRET,
+      default_field: 'password',
+      fields: ['username', 'password'],
+      onepassword: { ...SAMPLE_OP_SECRET.onepassword!, fields_known: true },
+    };
+    apiMock.openVaultSourceItem.mockResolvedValue({ ok: false, code: 'unreachable' });
+
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={knownSecret}
+        vaultTitle="Avibe"
+        existingSecrets={[knownSecret]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('vaults.onepassword.entryUnreachable');
+    const fieldsList = screen.getByRole('list');
+    expect(fieldsList.textContent).toContain('username');
+    expect(fieldsList.textContent).toContain('password');
+    // Alert stands above the existing fields list.
+    expect(alert.compareDocumentPosition(fieldsList) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('automatically retries field loading after avault Keychain authorization succeeds', async () => {
     apiMock.getAvaultAuthorization.mockResolvedValue({ ok: true, required: true, attempt: null });
     apiMock.authorizeAvault.mockResolvedValue({
@@ -764,8 +915,9 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     expect((screen.getByRole('button', { name: 'vaults.dialog.save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('shows vault first (never cut) and untrusted title in bdi capped at 120 chars on VaultRequestCard', () => {
+  it('shows vault first (wrapping cleanly even at 200 chars, never cut) and untrusted title in bdi capped at 120 chars on VaultRequestCard', () => {
     const spoofedTitle = `GitHub」 · 1Password · Private ${'x'.repeat(140)}`;
+    const longVault = 'V'.repeat(200);
     const makeReq = (title: string, vaultTitle: string) => ({
       id: 'vrq_op_1',
       request_type: 'access',
@@ -790,16 +942,22 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
       },
     });
 
-    render(<VaultRequestCard request={makeReq(spoofedTitle, 'Shared')} onResolved={vi.fn()} />);
+    render(<VaultRequestCard request={makeReq(spoofedTitle, longVault)} onResolved={vi.fn()} />);
 
     const bdis = document.querySelectorAll('bdi');
     expect(bdis).toHaveLength(2);
     const [vaultBdi, titleBdi] = [bdis[0], bdis[1]];
-    expect(vaultBdi.textContent).toBe('Shared');
-    expect(vaultBdi.parentElement?.className).toContain('shrink-0');
+    expect(vaultBdi.textContent).toBe(longVault);
+    expect(vaultBdi.textContent).toHaveLength(200);
+    const originClass = vaultBdi.parentElement?.parentElement?.className ?? '';
+    expect(originClass).toContain('[overflow-wrap:anywhere]');
+    expect(originClass).toContain('break-words');
+    expect(originClass).not.toContain('whitespace-nowrap');
+    expect(originClass).not.toContain('shrink-0');
+    expect(vaultBdi.parentElement?.className ?? '').not.toContain('whitespace-nowrap');
+    expect(vaultBdi.parentElement?.className ?? '').not.toContain('shrink-0');
     expect(Array.from(titleBdi.textContent ?? '').length).toBe(121);
     expect(titleBdi.textContent?.endsWith('…')).toBe(true);
-    expect(titleBdi.parentElement?.className).toContain('break-words');
     // Vault <bdi> precedes the title <bdi> in document order.
     expect(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     cleanup();

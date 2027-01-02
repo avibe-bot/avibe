@@ -283,7 +283,7 @@ function scheduleNextBrowserHintRetry(store: VersionProbeStore): void {
 
 async function fetchBrowserVersionPayload(signal?: AbortSignal): Promise<Record<string, unknown> | null> {
   return withApiDeadline(BROWSER_VERSION_DEADLINE_MS, signal, async (reqSignal) => {
-    const res = await apiFetch('/api/version', { cache: 'no-store', signal: reqSignal });
+    const res = await apiFetch('/api/version', { cache: 'no-store', signal: reqSignal, unanswered: 'fail' });
     if (!res.ok) return null;
     const payload: unknown = await res.json();
     if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null;

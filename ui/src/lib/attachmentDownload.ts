@@ -146,6 +146,7 @@ export async function receiveAttachment(
       redirect: 'manual',
       cache: 'no-store',
       signal,
+      unanswered: 'fail',
     });
     if (response.type === 'opaqueredirect' || response.status === 401) {
       if (!signal.aborted) recoverFromExpiredSession();

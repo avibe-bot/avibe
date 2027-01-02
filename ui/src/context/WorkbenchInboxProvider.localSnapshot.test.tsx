@@ -267,6 +267,33 @@ describe('the Inbox local snapshot', () => {
       },
     };
 
+    // While its first read only waits for an answer, the same rows are there, and nothing has failed.
+    const live = { sessions: [row('ses_live_only', 0, 1)], next_cursor: null, unread_by_session: { ses_live_only: 1 } };
+    const waits: { asked?: { onUnanswered?: () => void }; answer?: (value: unknown) => void } = {};
+    const failing = apiRef.current;
+    apiRef.current = {
+      ...(failing as object),
+      listInbox: vi.fn(async (params: { onUnanswered?: () => void }) => {
+        if (waits.asked) return live;
+        waits.asked = params;
+        return new Promise((resolve) => { waits.answer = resolve; });
+      }),
+    } as typeof apiRef.current;
+    const waiting = mount('remote:alice');
+    await settle();
+    await act(async () => { waits.asked!.onUnanswered!(); });
+    await settle();
+    expect(waiting.current!.inboxSessions).toHaveLength(30);
+    expect(waiting.current!.feedStatus).not.toBe('failed');
+    await act(async () => { await waiting.current!.loadMore('all'); });
+    await settle();
+    expect(waiting.current!.inboxSessions).toHaveLength(33);
+    await act(async () => { waits.answer!(live); });
+    await settle();
+    expect(waiting.current!.inboxSessions.map((s) => s.session_id)).toEqual(['ses_live_only']);
+    cleanup();
+    apiRef.current = failing;
+
     const state = mount('remote:alice');
     await settle();
 

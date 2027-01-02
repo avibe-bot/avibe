@@ -35,6 +35,9 @@ describe('vaultOnePassword helpers', () => {
     expect(accountStateFromCode('cannot_open')).toBe('cannot-open');
     expect(accountStateFromCode('helper_unavailable')).toBe('error');
     expect(accountStateFromCode('agent_required')).toBe('error');
+    expect(accountStateFromCode('too_large')).toBe('error');
+    expect(accountStateFromCode('pipe_untrusted')).toBe('error');
+    expect(accountStateFromCode('session_unavailable')).toBe('error');
     expect(accountStateFromCode('busy')).toBe('error');
   });
 
@@ -86,6 +89,9 @@ describe('vaultOnePassword helpers', () => {
 
   it('maps place-specific error sentences for account (A), opened entry (C), and connect (D) and ignores Error.message (Finding 2)', () => {
     // A. Account banner
+    expect(onePasswordAccountErrorMessage(fakeT, 'too_large')).toBe('vaults.onepassword.errors.list_too_large');
+    expect(onePasswordAccountErrorMessage(fakeT, 'pipe_untrusted')).toBe('vaults.onepassword.errors.pipe_untrusted');
+    expect(onePasswordAccountErrorMessage(fakeT, 'session_unavailable')).toBe('vaults.onepassword.errors.session_unavailable');
     expect(onePasswordAccountErrorMessage(fakeT, 'helper_unavailable')).toBe('vaults.onepassword.errors.helper_unavailable');
     expect(onePasswordAccountErrorMessage(fakeT, 'agent_required')).toBe('vaults.onepassword.errors.agent_required');
     expect(onePasswordAccountErrorMessage(fakeT, 'busy')).toBe('vaults.onepassword.noticeFailed');
@@ -101,11 +107,16 @@ describe('vaultOnePassword helpers', () => {
     expect(onePasswordEntryErrorMessage(fakeT, { code: 'busy' })).toBe('vaults.onepassword.errors.busy');
     expect(onePasswordEntryErrorMessage(fakeT, { code: 'not_found' })).toBe('vaults.onepassword.errors.not_found');
     expect(onePasswordEntryErrorMessage(fakeT, { code: 'too_large' })).toBe('vaults.onepassword.errors.too_large');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'pipe_untrusted' })).toBe('vaults.onepassword.errors.pipe_untrusted');
+    expect(onePasswordEntryErrorMessage(fakeT, { code: 'session_unavailable' })).toBe('vaults.onepassword.errors.session_unavailable');
     expect(onePasswordEntryErrorMessage(fakeT, { code: 'unknown' })).toBe('vaults.onepassword.errors.failed');
 
     // D. Connect & replace dialog
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'token_refused' })).toBe('vaults.onepassword.tokenRefused');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'too_many_vaults' })).toBe('vaults.onepassword.errors.too_many_vaults');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'too_large' })).toBe('vaults.onepassword.errors.list_too_large');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'pipe_untrusted' })).toBe('vaults.onepassword.errors.pipe_untrusted');
+    expect(onePasswordConnectErrorMessage(fakeT, { code: 'session_unavailable' })).toBe('vaults.onepassword.errors.session_unavailable');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'busy' })).toBe('vaults.onepassword.errors.busy');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'unreachable' })).toBe('vaults.onepassword.connectUnreachable');
     expect(onePasswordConnectErrorMessage(fakeT, { code: 'failed' })).toBe('vaults.onepassword.connectFailed');
@@ -136,6 +147,20 @@ describe('vaultOnePassword helpers', () => {
     );
     expect(zh.vaults.onepassword.errors.member_limit).toBe(
       '今天成员查看 1Password 的次数用完了，这台 Avibe 的所有者还可以打开。',
+    );
+    expect(zh.vaults.onepassword.errors.pipe_untrusted).toBe(
+      '这台电脑上的另一个帐户占用了 Avibe 的连接，这些条目暂时用不了。',
+    );
+    expect(en.vaults.onepassword.errors.pipe_untrusted).toBe(
+      'Another account on this computer is using Avibe’s connection, so these entries can’t be used for now.',
+    );
+    expect(zh.vaults.onepassword.errors.pipe_untrusted_hint).toBe('没有把任何东西交给它。');
+    expect(en.vaults.onepassword.errors.pipe_untrusted_hint).toBe('Nothing has been handed to it.');
+    expect(zh.vaults.onepassword.errors.session_unavailable).toBe(
+      'Avibe 是远程启动的，这样打不开 1Password 的令牌；在这台电脑上登录后重新启动 Avibe 就好。',
+    );
+    expect(en.vaults.onepassword.errors.session_unavailable).toBe(
+      'Avibe was started remotely, and that way it can’t open the 1Password token. Start Avibe again while signed in at this computer.',
     );
   });
 

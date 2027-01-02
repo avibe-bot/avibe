@@ -838,6 +838,8 @@ export function VaultEnvImportDialog({
   const { t } = useTranslation();
   const api = useApi();
   const protectedVault = useProtectedVault();
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [openSeq, setOpenSeq] = useState(0);
   const [importSource, setImportSource] = useState<VaultImportSource>('env');
   const [sourceSwitched, setSourceSwitched] = useState(false);
   const [onePasswordSubmitting, setOnePasswordSubmitting] = useState(false);
@@ -875,6 +877,37 @@ export function VaultEnvImportDialog({
   const [done, setDone] = useState<EnvImportDoneSummary | null>(null);
   const [copiedCommand, setCopiedCommand] = useState(false);
 
+  // Reset form state only when reopening (false -> true) so closing keeps the active tab
+  // and copy stable through the exit animation instead of snapping back to `.env`.
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      setOpenSeq((n) => n + 1);
+      setImportSource('env');
+      setSourceSwitched(false);
+      setOnePasswordSubmitting(false);
+      setStep(1);
+      setRawText('');
+      setFileName(null);
+      setMode('create');
+      setSecretName('APP_ENV');
+      setNameEdited(false);
+      setProtectionOverride(null);
+      setTags([]);
+      setTargetSecretName('');
+      setConflictPolicy('keep');
+      setSelectedIds(new Set());
+      setSubmitting(false);
+      setError(null);
+      setNeedsAvaultAuthorization(false);
+      setDone(null);
+      setCopiedCommand(false);
+    } else {
+      // Drop sensitive plaintext draft immediately on close without changing visible tab/step.
+      setRawText('');
+    }
+  }
+
   const parsed = useMemo(() => parseEnvContent(rawText), [rawText]);
   const targetSecret = useMemo(
     () => updatableSecrets.find((s) => s.name === targetSecretName) ?? updatableSecrets[0] ?? null,
@@ -894,35 +927,13 @@ export function VaultEnvImportDialog({
     }
   }, [open, step, effectiveProtection, entryIssue, refreshProtectedVault]);
 
-  const resetAll = useCallback(() => {
-    setImportSource('env');
-    setSourceSwitched(false);
-    setOnePasswordSubmitting(false);
-    setStep(1);
-    setRawText('');
-    setFileName(null);
-    setMode('create');
-    setSecretName('APP_ENV');
-    setNameEdited(false);
-    setProtectionOverride(null);
-    setTags([]);
-    setTargetSecretName('');
-    setConflictPolicy('keep');
-    setSelectedIds(new Set());
-    setSubmitting(false);
-    setError(null);
-    setNeedsAvaultAuthorization(false);
-    setDone(null);
-    setCopiedCommand(false);
-  }, []);
-
   const handleOpenChange = useCallback(
     (next: boolean) => {
       if (!next && (submitting || onePasswordSubmitting)) return;
-      if (!next) resetAll();
+      if (!next) setRawText('');
       onOpenChange(next);
     },
-    [onOpenChange, onePasswordSubmitting, resetAll, submitting],
+    [onOpenChange, onePasswordSubmitting, submitting],
   );
 
   const applySelectionForMode = useCallback(
@@ -1324,6 +1335,8 @@ export function VaultEnvImportDialog({
       alternateContent={
         showOnePassword ? (
           <VaultOnePasswordConnectPanel
+            key={openSeq}
+            open={open}
             sourceChoice={sourceChoice}
             onSubmittingChange={setOnePasswordSubmitting}
             onClose={() => handleOpenChange(false)}

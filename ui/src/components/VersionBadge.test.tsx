@@ -21,6 +21,7 @@ import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json
 import windowsPipFixture from './update/__fixtures__/windows_pip_self_update.json';
 import type { DesktopRemoteUpdateResult, ProgramUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
 import { ApiError } from '../lib/apiClient/transport';
+import { scheduleUpgradeReload } from '../lib/upgradeReload';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
   DESKTOP_UPDATE_STATE_EVENT,
@@ -75,6 +76,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // A page looks for its Avibe after a restart until it reloads; a test ends before that.
+  scheduleUpgradeReload(() => undefined)();
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   vi.useRealTimers();
   cleanup();
@@ -1549,6 +1552,63 @@ describe('a silent release on a standalone Runtime', () => {
     await act(async () => finish({ ok: true, message: 'Upgrade successful', output: null, restarting: false }));
   });
 
+  const quiet = { current: '3.2.8rc1', latest: '3.2.7', has_update: false, error: null, prereleases: true };
+  const unread: UpdateControlResult = { ok: false, error: 'update_check_failed' };
+
+  it.each([
+    ['could not read the list', () => api.requestUpdateControl.mockResolvedValueOnce(unread)],
+    // Through the tunnel the edge answers a 502 with a page of its own, and a phone may be offline.
+    ['never got an answer', () => api.requestUpdateControl.mockRejectedValueOnce(new Error('offline'))],
+  ])('never calls it the latest version when the check %s, until a check can', async (_case, fails) => {
+    api.getVersion.mockResolvedValue(quiet);
+    await openBrowserPopup('v3.2.8rc1');
+    fails();
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.check') }));
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    // A later unprompted read knows nothing of the list, and does not turn that into "up to date".
+    await act(async () => {});
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true });
+    expect(screen.getByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: quiet });
+    fireEvent.click(screen.getAllByRole('button', { name: i18n.t('update.action.check') })[0]);
+    await vi.waitFor(() => expect(screen.queryByText(i18n.t('update.status.checkFailed'))).toBeNull());
+  });
+
+  it.each([
+    ['was answered', () => api.requestUpdateControl.mockResolvedValueOnce(unread)],
+    ['was lost', () => api.requestUpdateControl.mockRejectedValueOnce(new Error('offline'))],
+  ])('says so as well when previews were just switched on and the check that follows %s', async (_case, fails) => {
+    const stable = { ...quiet, current: '3.2.7', prereleases: false };
+    api.getVersion.mockResolvedValue(stable);
+    await openBrowserPopup('v3.2.7');
+    const previews = await screen.findByRole('switch', { name: i18n.t('update.setting.prereleases') }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(previews.disabled).toBe(false));
+    fails();
+    api.getVersion.mockResolvedValue({ ...stable, prereleases: true });
+    fireEvent.click(previews);
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    await act(async () => {});
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(screen.getByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+  });
+
+  it('keeps an offer on screen when the next check fails', async () => {
+    api.getVersion.mockResolvedValue(quiet);
+    await openBrowserPopup('v3.2.8rc1');
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: { ...quiet, latest: '3.2.8rc2', has_update: true } });
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.check') }));
+    expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+
+    api.requestUpdateControl.mockResolvedValueOnce(unread);
+    fireEvent.click(screen.getAllByRole('button', { name: i18n.t('update.action.check') })[0]);
+    await vi.waitFor(() => expect(api.requestUpdateControl).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.status.checkFailed'))).toBeNull();
+  });
+
   it('lets a newer announced release or another running version replace the kept offer', async () => {
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.7', has_update: false });
     await openBrowserPopup('v3.2.7');
@@ -2282,6 +2342,36 @@ describe('Windows pip self-update block contract', () => {
         async () => ({ ok: false, code: 'restart_pending', message: 'x', output: null, restarting: false }),
       );
       expect(result).toEqual({ seenFailed: false, stillFailed: false, reloaded: true });
+    });
+
+    it('reloads as soon as the new version answers after an accepted update, and not into a restart', async () => {
+      await import('./update/UpdatePanel');
+      vi.useFakeTimers();
+      const reload = vi.fn();
+      const origLocation = window.location;
+      Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+      try {
+        let answers: () => Promise<unknown> = () => Promise.resolve(base);
+        api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+        api.getVersion.mockReset().mockImplementation((() => answers()) as never);
+        api.doUpgrade.mockResolvedValueOnce({ ok: true, message: 'x', output: null, restarting: true });
+        render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+        const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        await pass(0);
+        fireEvent.click(screen.getByTitle('v3.2.12'));
+        await pass(0);
+        fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+        await pass(3_000);
+        answers = down;
+        await pass(40_000);
+        expect(reload).not.toHaveBeenCalled();
+        answers = () => Promise.resolve(done);
+        await pass(1_000);
+        expect(reload).toHaveBeenCalledTimes(1);
+      } finally {
+        Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+        vi.useRealTimers();
+      }
     });
 
     it('falls back to failed after two clear reads on the old version when restart_pending ends without updating', async () => {

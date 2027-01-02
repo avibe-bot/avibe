@@ -189,7 +189,7 @@ const mint = (): Promise<CloudToken | null> => {
     });
     try {
       const res = await Promise.race([
-        apiFetch('/api/cloud/token', { signal: controller.signal }),
+        apiFetch('/api/cloud/token', { signal: controller.signal, unanswered: 'fail' }),
         deadline,
       ]);
       if (!res.ok) {

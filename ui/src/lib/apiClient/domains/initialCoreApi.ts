@@ -154,21 +154,22 @@ export function createInitialSystemApi({
       const uncached = Boolean(options?.background || options?.cache === false);
       const request = options?.background
         ? withApiDeadline(10_000, options.signal, async (signal) => {
-          const response = await apiFetch('/api/version', { signal });
+          const response = await apiFetch('/api/version', { signal, unanswered: 'fail' });
           // Reconnect failures belong to the update status, not repeated toasts.
           if (!response.ok) throw new ApiError('Version read unavailable', response.status, null);
           const payload = await response.json();
           if (typeof payload?.current !== 'string') throw new Error('Invalid version response');
           return payload as VersionInfo;
         })
-        : getCachedJson<VersionInfo>('/api/version', 10_000, options);
+        // Asked for anew, it is a press or a check with its own next tries.
+        : getCachedJson<VersionInfo>('/api/version', 10_000, uncached ? { ...options, unanswered: 'fail' } : options);
       return request.then((payload) => {
         observeBrowserVersionRestartHint(payload, seq, { dropCache: uncached });
         return payload;
       });
     },
-    remoteAccessStatus: (): Promise<RemoteAccessStatus> =>
-      getJson<RemoteAccessStatus>('/api/remote-access/status'),
+    remoteAccessStatus: (opts?: { unanswered?: 'fail' }): Promise<RemoteAccessStatus> =>
+      getJson<RemoteAccessStatus>('/api/remote-access/status', opts),
     getAuthSession: (): Promise<SessionInfo> => readAuthSession(),
     /** `account`: the sign-in at avibe.bot that this browser came with ends as well. `goesOn`: this page can go by avibe.bot for
      *  that, and `go` says where, if it has to. */

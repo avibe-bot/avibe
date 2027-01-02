@@ -58,19 +58,23 @@ vi.mock('../ui/vault-key-notice', () => ({ VaultKeyNoticeBanner: () => null }));
 vi.mock('../ui/avault-authorization-notice', () => ({ AvaultAuthorizationNotice: () => null }));
 vi.mock('../ui/vault-pending-requests', () => ({ VaultPendingRequests: () => null }));
 
+const mockT = (key: string, opts?: Record<string, unknown>) => {
+  if (key === 'vaults.search.count') return `${opts?.count} secrets`;
+  if (key === 'vaults.search.filtered') return `${opts?.visible} / ${opts?.total} secrets`;
+  if (key === 'vaults.proxyHost') return `proxy · ${opts?.host}`;
+  if (key === 'vaults.onepassword.groupHeading') return `1Password · ${opts?.vault}`;
+  if (key === 'vaults.onepassword.entryVaultMeta') return `1Password · ${opts?.vault} · ${opts?.title}`;
+  if (key === 'vaults.onepassword.noticeLimit') return `limit:${opts?.until}`;
+  if (key === 'vaults.onepassword.tomorrowTime') return `tomorrow ${opts?.time}`;
+  return key;
+};
+const mockTranslation = {
+  t: mockT,
+  i18n: { language: 'en', resolvedLanguage: 'en' },
+};
+
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key: string, opts?: Record<string, unknown>) => {
-      if (key === 'vaults.search.count') return `${opts?.count} secrets`;
-      if (key === 'vaults.search.filtered') return `${opts?.visible} / ${opts?.total} secrets`;
-      if (key === 'vaults.proxyHost') return `proxy · ${opts?.host}`;
-      if (key === 'vaults.onepassword.groupHeading') return `1Password · ${opts?.vault}`;
-      if (key === 'vaults.onepassword.noticeLimit') return `limit:${opts?.until}`;
-      if (key === 'vaults.onepassword.tomorrowTime') return `tomorrow ${opts?.time}`;
-      return key;
-    },
-    i18n: { language: 'en', resolvedLanguage: 'en' },
-  }),
+  useTranslation: () => mockTranslation,
   Trans: ({ i18nKey }: { i18nKey: string }) => <span>{i18nKey}</span>,
 }));
 
@@ -353,7 +357,7 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
     expect(screen.queryByRole('radiogroup', { name: 'vaults.onepassword.sourceLabel' })).toBeNull();
   });
 
-  it('grows a large 1Password group 60 rows at a time via useIncrementalList (Item 6) and shows list_too_large per vault (Item B)', async () => {
+  it('grows a large 1Password group 60 rows at a time via useIncrementalList (Item 6) and maps account last_code too_large to list_too_large', async () => {
     const manyEntries: VaultSecret[] = Array.from({ length: 130 }, (_, index) => ({
       ...OP_SECRET_1,
       name: `OP_ITEM_${String(index + 1).padStart(3, '0')}`,
@@ -363,14 +367,14 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
         title: `Entry ${index + 1}`,
       },
     }));
+    // Real backend shape: `too_large` arrives on `source.last_code`, while vault state stays `active`.
     const sourcesWithLarge: VaultSourceSummary[] = [
       {
         source_id: SOURCE_A,
         last_look: 1800000000,
-        last_code: null,
+        last_code: 'too_large',
         vaults: [
           { id: 'va1', title: 'Avibe', state: 'active', content_version: 1, active_items: 130 },
-          { id: 'va2', title: 'Huge', state: 'too_large', content_version: null, active_items: 0 },
         ],
       },
     ];
@@ -386,8 +390,8 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
 
     const avibeGroup = await screen.findByRole('region', { name: '1Password · Avibe' });
     expect(within(avibeGroup).getAllByRole('listitem')).toHaveLength(60);
-    const hugeGroup = screen.getByRole('region', { name: '1Password · Huge' });
-    expect(within(hugeGroup).getByText('vaults.onepassword.errors.list_too_large')).toBeTruthy();
+    expect(screen.getByText('vaults.onepassword.errors.list_too_large')).toBeTruthy();
+    expect(screen.queryByText('vaults.onepassword.noticeFailed')).toBeNull();
 
     fireEvent.click(within(avibeGroup).getByRole('button', { name: 'workbench.inbox.loadMore' }));
     expect(within(avibeGroup).getAllByRole('listitem')).toHaveLength(120);
@@ -448,29 +452,176 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
     expect(ownList.compareDocumentPosition(avibeGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('keeps Disconnect dialog vault names intact while open transitions to false (Item 11)', async () => {
+  it('restores focus to the originating ⋯ button after closing New token, Disconnect, and opened entry dialogs', async () => {
     apiMock.listVaultSecrets.mockResolvedValue({
       ok: true,
       secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
       capabilities: { onepassword: true, onepassword_manage: true },
       sources: SOURCES_OK,
     });
+    apiMock.openVaultSourceItem.mockResolvedValue({
+      ok: true,
+      secret: { ...OP_SECRET_1, fields: ['password'], default_field: 'password', onepassword: { ...OP_SECRET_1.onepassword!, fields_known: true } },
+    });
 
     renderPage();
 
     const avibeGroup = await screen.findByRole('region', { name: '1Password · Avibe' });
-    fireEvent.click(within(avibeGroup).getByRole('button', { name: 'vaults.onepassword.groupActionsLabel' }));
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'vaults.onepassword.menuDisconnect' }));
+    const groupTrigger = within(avibeGroup).getByRole('button', { name: 'vaults.onepassword.groupActionsLabel' });
 
-    await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeTruthy();
-      expect(screen.getByRole('dialog').textContent).toContain('vaults.onepassword.disconnectTitle');
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
-    // Dialog closes cleanly without flashing an empty-vault single-group description.
+    // 1. Replace token (`换令牌`)
+    fireEvent.click(groupTrigger);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'vaults.onepassword.menuNewToken' }));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.dialog.cancel' }));
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.activeElement).toBe(groupTrigger);
     });
+
+    // 2. Disconnect (`断开`)
+    fireEvent.click(groupTrigger);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'vaults.onepassword.menuDisconnect' }));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.activeElement).toBe(groupTrigger);
+    });
+
+    // 3. Opened entry (`编辑密钥`)
+    const rowTrigger = within(avibeGroup).getByRole('button', { name: 'vaults.rowActions' });
+    fireEvent.click(rowTrigger);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'vaults.editSecret' }));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.dialog.cancel' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.activeElement).toBe(rowTrigger);
+    });
+  });
+
+  it('shows the disambiguated vault label (Avibe · 2) when opening a 1Password entry via ?edit=NAME link', async () => {
+    const secondAccountSecret: VaultSecret = {
+      ...OP_SECRET_1,
+      name: 'GITHUB_PERSONAL',
+      onepassword: {
+        ...OP_SECRET_1.onepassword!,
+        source_id: SOURCE_B,
+        vault_id: 'vb1',
+        vault_title: 'Avibe',
+        item_id: 'ib1',
+      },
+    };
+    const twoSources: VaultSourceSummary[] = [
+      {
+        source_id: SOURCE_A,
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [{ id: 'va1', title: 'Avibe', state: 'active', content_version: 1, active_items: 1 }],
+      },
+      {
+        source_id: SOURCE_B,
+        last_look: 1800000000,
+        last_code: null,
+        vaults: [{ id: 'vb1', title: 'Avibe', state: 'active', content_version: 1, active_items: 1 }],
+      },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: twoSources });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [OP_SECRET_1, secondAccountSecret],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: twoSources,
+    });
+    apiMock.openVaultSourceItem.mockResolvedValue({
+      ok: true,
+      secret: { ...secondAccountSecret, fields: ['password'], default_field: 'password', onepassword: { ...secondAccountSecret.onepassword!, fields_known: true } },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/vaults?edit=GITHUB_PERSONAL']}>
+        <VaultsPage />
+      </MemoryRouter>,
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('Avibe · 2');
+  });
+
+  it('surfaces ReadFailed (and lets Retry re-run manual refresh) when the ⟳ sync request itself fails', async () => {
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: SOURCES_OK,
+    });
+    apiMock.syncVaultSources
+      .mockResolvedValueOnce({ ok: true, sources: SOURCES_OK })
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce({ ok: true, sources: SOURCES_OK });
+
+    renderPage();
+
+    await screen.findByRole('region', { name: '1Password · Avibe' });
+    expect(screen.queryByText('waits.loadError')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.refresh' }));
+    await waitFor(() => {
+      expect(screen.getByText('waits.loadError')).toBeTruthy();
+    });
+    // Must not falsely display the 1Password account-unusable banner when entries are still usable.
+    expect(screen.queryByText('vaults.onepassword.noticeFailed')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    await waitFor(() => {
+      expect(screen.queryByText('waits.loadError')).toBeNull();
+    });
+    expect(apiMock.syncVaultSources).toHaveBeenLastCalledWith({ force: true });
+  });
+
+  it('shows pipe_untrusted sentence with ⓘ hint and no button above dimmed groups', async () => {
+    const pipeUntrustedSources: VaultSourceSummary[] = [
+      { ...SOURCES_OK[0], last_code: 'pipe_untrusted' },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: pipeUntrustedSources });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: pipeUntrustedSources,
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.errors.pipe_untrusted')).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
+    const infoBtn = screen.getByRole('button', { name: 'vaults.onepassword.errors.pipe_untrusted_hint_label' });
+    fireEvent.click(infoBtn);
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.errors.pipe_untrusted_hint')).toBeTruthy();
+    });
+  });
+
+  it('shows session_unavailable sentence above dimmed groups with no New token button even for owner', async () => {
+    const sessionUnavailableSources: VaultSourceSummary[] = [
+      { ...SOURCES_OK[0], last_code: 'session_unavailable' },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: sessionUnavailableSources });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: sessionUnavailableSources,
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.errors.session_unavailable')).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
   });
 });

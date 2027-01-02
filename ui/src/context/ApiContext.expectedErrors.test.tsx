@@ -81,6 +81,7 @@ describe('ApiProvider expected error codes', () => {
     await expect(api.listInbox({ platform: 'avibe', limit: 1, countsOnly: true, backgroundPush: true })).resolves.toEqual(inbox);
     expect(apiFetch).toHaveBeenLastCalledWith('/api/inbox?platform=avibe&counts_only=1&limit=1', {
       headers: { 'X-Avibe-Background-Push': '1' },
+      unanswered: 'fail',
     });
 
     await expect(api.listInbox({ platform: 'avibe', limit: 1, cache: false })).resolves.toEqual(inbox);

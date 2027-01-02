@@ -106,7 +106,7 @@ function failClosedVaultSandboxPolicy(): VaultSessionPolicy {
  */
 export async function refreshVaultSandboxPolicy(): Promise<VaultSessionPolicy> {
   try {
-    const res = await apiFetch('/api/vault/settings');
+    const res = await apiFetch('/api/vault/settings', { unanswered: 'fail' });
     if (!res.ok) return failClosedVaultSandboxPolicy();
     const body = (await res.json()) as { ok?: unknown; policy?: unknown };
     // Require a genuine success payload carrying a *complete, well-formed* policy before trusting
