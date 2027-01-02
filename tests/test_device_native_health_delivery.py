@@ -96,14 +96,14 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     claim, = post(routes.CLAIM_PATH, {**POLL, 'request_id': preserved}).json()['requests']
     assert set(claim) == {'id','operation','item_id','instance_id','device_id','link_epoch','session_id','generation',
                           'lease_token','deadline_at','lease_expires_at','args','display_id'}
-    assert claim['args'] == {'metrics': list(METRICS), 'confirmed_metrics': []}
+    assert claim['args'] == {'metrics': list(METRICS), 'confirmed_metrics': [], 'notice': 2}
     assert claim['id'] == preserved and claim['item_id'] is None
     signed = client(login(install, 'member', 'viewer', installation='target'))
     approval = {**{k: claim[k] for k in ('id','display_id')}, 'metrics': ['steps']}
     path = routes.SIGNED_APPROVAL_PATH
-    not_his = signed.post(path, base_url=ORIGIN, headers=csrf_headers(signed, ORIGIN), json=approval)
-    assert not_his.status_code == 403 and not_his.json()['code'] == 'health_connect_owner_only'
-    signed = client(login(install, 'member', 'owner', installation='target'))
+    viewer = signed.post(path, base_url=ORIGIN, headers=csrf_headers(signed, ORIGIN), json=approval)
+    assert viewer.status_code == 403 and viewer.json()['code'] == 'health_connect_members_only'
+    signed = client(login(install, 'member', 'member', installation='target'))
     assert signed.post(path, base_url=ORIGIN, json=approval).status_code == 403
     headers = csrf_headers(signed, ORIGIN)
     issue = signed.post(path, base_url=ORIGIN, headers=headers, json=approval)
@@ -543,20 +543,21 @@ def test_restart_expires_health_only_epoch_without_a_phone(delivery, leased):
 
 
 @pytest.mark.parametrize('phones', ['paired'], indirect=True)
-def test_self_health_connect_creates_and_reuses_one_open_request_for_owners_iphone(delivery, install):
+def test_self_health_connect_creates_and_reuses_one_open_request_for_this_iphone(delivery, install):
     store, p, native = delivery
     path = routes.SIGNED_HEALTH_CONNECT_PATH
-    # A non-owner member cannot open a Health connect request (HTTP Owner-only boundary).
-    member = client(login(install, 'member', 'member', installation='target'))
-    assert member.post(path, base_url=ORIGIN, headers=csrf_headers(member, ORIGIN), json={}).status_code == 403
+    # A viewer cannot, and the App learns why from the code.
+    viewer = client(login(install, 'member', 'viewer', installation='target'))
+    refused = viewer.post(path, base_url=ORIGIN, headers=csrf_headers(viewer, ORIGIN), json={})
+    assert refused.status_code == 403 and refused.json()['code'] == 'health_connect_members_only'
     # An owner session that is not an iphone_app installation (web browser) is refused.
     browser = client(login(install, 'member', 'owner'))
     assert browser.post(path, base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={}).status_code == 403
     # An unlinked iPhone of the owner cannot target another device's link.
     unlinked = client(login(install, 'member', 'owner', installation='other-phone'))
     assert unlinked.post(path, base_url=ORIGIN, headers=csrf_headers(unlinked, ORIGIN), json={}).status_code == 409
-    # The signed-in owner on this very iPhone creates one health.connect request for its own link.
-    signed = client(login(install, 'member', 'owner', installation='target'))
+    # A member on this very iPhone creates one health.connect request for its own link.
+    signed = client(login(install, 'member', 'member', installation='target'))
     headers = csrf_headers(signed, ORIGIN)
     # Missing CSRF is refused.
     assert signed.post(path, base_url=ORIGIN, json={}).status_code == 403

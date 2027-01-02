@@ -1091,33 +1091,53 @@ def _asks(person, role='member'):
                                open_source=invocation().open_source)
 
 
-@pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
-def test_only_the_owner_connects_and_nobody_else_stops_or_clears_his_health(phones, role):
-    """A person's self-service commands never mean the owner's phone."""
+def test_a_viewer_cannot_connect_and_stops_or_clears_nobody_elses(phones):
     store, add = phones
     his = add('owner','his-phone').enroll()
     grant = connect(his,invocation(),['steps'])
     other = add('member','other-phone').enroll()
-    asked = _asks(other, role)  # 'owner': an administrator put there is not the person the Avibe belongs to
-    open_before = other.claim(other.enqueue())  # a request from before this rule
+    asked = _asks(other, 'viewer')
+    open_before = other.claim(other.enqueue())  # he was a member when it began
     before = values(store)
-    for refused_code, command in [
-            ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{},device=other.device)),
-            ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{})),
-            ('health_connect_owner_only', lambda: devices.issue_health_approval(
+    for command in [
+            lambda: devices.create_request(asked,'health.connect',{},device=other.device),
+            lambda: devices.create_request(asked,'health.connect',{}),
+            lambda: devices.issue_health_approval(
                 asked.authority, other.viewer, {'id':open_before['id'],'metrics':['steps'],'display_id':open_before['display_id']},
-                open_source=asked.open_source))]:
+                open_source=asked.open_source)]:
         with pytest.raises(MobileError) as refused:
             command()
-        assert (refused.value.code,refused.value.status,refused.value.details) == (refused_code,403,None)
+        assert (refused.value.code,refused.value.status,refused.value.details) == ('health_connect_members_only',403,None)
     assert not devices.disconnect_health(asked, device=his.device)['disconnected']
     assert not devices.disconnect_health(asked)['disconnected']
     assert devices.erase_health(asked)['purged']
     assert values(store) == before and before
     assert his.upload(grant,2,['steps'])['accepted_seq'] == 2  # still the connected phone
-    signed_owner = schedule.Invocation(None, his.ctx, open_source=asked.open_source)
-    assert devices.disconnect_health(signed_owner) == {'disconnected':True}
-    assert devices.erase_health(signed_owner) == {'purged':True} and not values(store)
+
+
+@pytest.mark.parametrize('role', ['member', 'owner'])
+def test_a_member_connects_his_own_beside_the_owner(phones, role):
+    """Through a partner, as the owner does; 'owner': an administrator put there connects as himself too."""
+    store, add = phones
+    his = add('owner','his-phone').enroll()
+    request = devices.create_request(invocation(),'health.connect',{},device=his.device)['request']
+    claim = his.claim(request['id'])
+    assert 'notice' not in claim['args']  # every App knows the words for an Avibe of one's own
+    his.upload(his.consume(claim,['steps'],his.approve(claim,['steps'])),1,['steps'])
+    grant = devices.health_people(invocation())['people']
+    other = add('member','other-phone').enroll()
+    asked = _asks(other, role)
+    claim = other.claim(devices.create_request(asked,'health.connect',{},device=other.device)['request']['id'])
+    assert claim['args']['notice'] == 2 and 'replaces_device_name' not in claim['args']
+    approval = devices.issue_health_approval(
+        asked.authority, other.viewer, {'id':claim['id'],'metrics':['steps'],'display_id':claim['display_id']},
+        open_source=asked.open_source)['approval']
+    other.upload(other.consume(claim,['steps'],approval),1,['steps'])
+    people = devices.health_people(invocation())['people']
+    assert len(people) == 2 and [p for p in people if p['self']] == [{**grant[0], 'last_contact_at': people[
+        [p['self'] for p in people].index(True)]['last_contact_at']}]
+    assert devices.health_status(asked)['person']['self'] and devices.health_status(asked)['device']['id'] == other.device
+    assert devices.health_status(invocation())['device']['id'] == his.device
 
 
 def test_whose_phone_is_connected_may_stop_his_own(phones):

@@ -386,7 +386,7 @@ def issue_health_approval(context, viewer, data, *, open_source=None):
     _enabled()
     require_health_instance()
     from core.handlers.device_health_transaction import live_writer
-    from core.mobile_health_authority import require_health_authority, require_health_owner
+    from core.mobile_health_authority import require_health_authority, require_health_member
     object_fields(data, {'id', 'metrics', 'display_id'})
     text(data['id']); metrics(data['metrics'])
     if not registry.usable_epoch(data['display_id']):
@@ -394,7 +394,7 @@ def issue_health_approval(context, viewer, data, *, open_source=None):
     require_health_authority(context)
     if not viewer or not context.is_remote or not viewer[3] or viewer[1] != context.subject:
         raise MobileError('instance_not_eligible', 403)
-    require_health_owner(context, 'connect')  # also a request that was open before this rule
+    require_health_member(context)  # also when he was a member as the request began
     with _preflight_read() as db:
         registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))
     with live_writer(open_source=open_source, new_health_work=True) as w:

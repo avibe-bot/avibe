@@ -230,7 +230,7 @@ def test_permissions_026_personal_health_authority_preserves_read_roles_without_
     assert compare(devices.health_read, ['steps', 'sleep'], start=day, end=day)['metrics']['sleep']['items'][0]['value']
     compare(devices.health_read, ['steps'], period='last30d')
     for op, args, refusal in [('health.refresh', {'metrics': ['steps']}, 'not_connected'),
-                              ('health.connect', {}, 'health_connect_owner_only')]:
+                              ('health.connect', {}, 'device_unavailable')]:  # he has no iPhone here
         req = _as_caller(owner, devices.create_request, op, args)['request']
         assert req['operation'] == op and req['state'] == 'waiting_for_device'
         assert _as_caller(owner, devices.show_request, req['id'])['request'] == req

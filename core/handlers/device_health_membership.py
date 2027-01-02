@@ -5,8 +5,9 @@ and nothing else. The service's periodic pass runs it: never startup, a request,
 """
 from __future__ import annotations
 
-#: One pass asks for at most this many groups of people; whoever is left is due on the next pass.
-GROUPS_PER_PASS = 10
+#: One pass asks for at most this many groups of people, fewer than avibe.bot answers at a stretch; whoever is left
+#: is due on the next pass.
+GROUPS_PER_PASS = 5
 
 
 def ask() -> None:

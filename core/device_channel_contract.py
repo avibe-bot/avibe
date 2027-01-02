@@ -9,6 +9,8 @@ from core.mobile_health_contract import METRICS, PHONE_ERRORS, MobileError, at_f
 SCHEDULE = frozenset({'alarm.create', 'alarm.cancel', 'reminder.create', 'reminder.cancel'})
 HEALTH = frozenset({'health.connect', 'health.refresh'})
 ALREADY_CONNECTED = 'already_connected'
+#: The words before the consent that an App has to know to ask somebody who does not own the Avibe.
+HEALTH_NOTICE = 2
 _CALLBACK_REASONS = frozenset({'deadline_elapsed', 'withdrawn', 'permission_denied', 'user_denied',
                                'failed', 'expired', 'cancelled'})
 

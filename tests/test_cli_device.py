@@ -614,9 +614,9 @@ def service_codes() -> set[str]:
         text = (ROOT / source).read_text()
         for match in re.finditer(r"MobileError\(", text):
             codes |= first_argument_codes(text, match.end())
-    from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, HEALTH_OWNER_ONLY
+    from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, HEALTH_CONNECT_MEMBERS_ONLY
 
-    return codes | {HEALTH_AUTHORITY_REQUIRED, *HEALTH_OWNER_ONLY.values()}
+    return codes | {HEALTH_AUTHORITY_REQUIRED, HEALTH_CONNECT_MEMBERS_ONLY}
 
 
 #: Codes the CLI has a text for before any service code raises them (they arrive with later cutover PRs).
@@ -640,16 +640,18 @@ def test_every_code_the_service_raises_to_the_cli_has_its_own_next():
             assert_filled(text)
 
 
-def test_connecting_is_the_owners_alone_and_says_so_in_one_sentence(monkeypatch, capsys):
-    from core.mobile_health_authority import require_health_owner
+def test_a_viewer_cannot_connect_and_reads_so_in_one_sentence(monkeypatch, capsys):
+    from core.mobile_health_authority import require_health_member
     from core.mobile_health_contract import MobileError
     from vibe.authorization import AuthorizationContext
 
     with pytest.raises(MobileError) as refused:
-        require_health_owner(AuthorizationContext(instance_role="member", subject="sub", is_remote=True), "connect")
+        require_health_member(AuthorizationContext(instance_role="viewer", subject="sub", is_remote=True))
+    for role in ("member", "owner"):
+        require_health_member(AuthorizationContext(instance_role=role, subject="sub", is_remote=True))
     _code, body, _ = run(monkeypatch, capsys, "vibe device health connect", FakeService(create_request=refused.value))
-    assert (body["ok"], body["code"]) == (False, "health_connect_owner_only")
-    assert body["error"] == "For now, only the owner of this Avibe can connect Apple Health."
+    assert (body["ok"], body["code"]) == (False, "health_connect_members_only")
+    assert body["error"] == "Viewers can't connect Apple Health."
     assert body["next"] == "Nothing was done. Tell the user this; do not try another way."
 
 

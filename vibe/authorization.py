@@ -157,7 +157,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
          ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),
     "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
     "his phone and its health data": (
-        r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(?:self/health-connect|(?:unlinked-health/)?[^/]+/revoke)", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.
+        r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(?:unlinked-health/)?[^/]+/revoke", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.
     "no person at all": (r"POST /api/internal/.+|POST /api/remote-access/direct/(suspend|release)", ()),
 }
 _OWNER_ONLY_HTTP = re.compile("|".join(requests for requests, _ in OWNER_ONLY.values()))
@@ -944,7 +944,7 @@ def http_authorization_policy(
     if _OWNER_ONLY_HTTP.fullmatch(f"{'GET' if normalized_method in {'HEAD', 'OPTIONS'} else normalized_method} {path}"):
         return HttpAuthorizationPolicy("owner")
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
-            and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
+            and path in {'/api/devices/self/link', '/api/devices/self/health-approval', '/api/devices/self/health-connect'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
     if _path_in_namespaces(path, _VIEWER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("viewer")

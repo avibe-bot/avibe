@@ -218,6 +218,10 @@ class _HealthWriter:
         name = sources.replacement_name(self.reg, self.owner, src, link)
         if name is not None:
             args['replaces_device_name'] = name
+        if link['subject'] != self.owner.subject:
+            # Somebody else's Avibe: only an App that says who else can read it may show this. One that does not
+            # know the argument leaves the claim alone.
+            args['notice'] = wire.HEALTH_NOTICE
         return {**claim,'args':args,'lease_token':lease,'display_id':display_id}
 
     def _scope(self, src, link, req, names):

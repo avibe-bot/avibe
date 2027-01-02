@@ -581,7 +581,8 @@ HEALTH = Capability(
         ),
         "connect:expired": (
             "The connect did not complete in time. If the user had already approved on {device}, Health may still "
-            "be connected: check `vibe device health status` before telling the user. Ask again only if they want."
+            "be connected: check `vibe device health status` before telling the user. If nothing came up on the "
+            "iPhone when they opened Avibe there, the Avibe App needs an update. Ask again only if they want."
         ),
         # A failed connect usually carries the phone's reason; these keep the same hedge.
         "connect:reason:protected_data_unavailable": (
@@ -716,8 +717,7 @@ HEALTH_REFUSED = "health_sign_in_required"
 #: Codes whose output also carries a fixed ``error`` sentence for the user, and nothing else.
 ERROR_SENTENCE = {
     HEALTH_REFUSED: "Sign in to this Avibe again to use Health.",
-    # core.mobile_health_authority.require_health_owner, until connecting is opened to every member
-    "health_connect_owner_only": "For now, only the owner of this Avibe can connect Apple Health.",
+    "health_connect_members_only": "Viewers can't connect Apple Health.",
 }
 
 ERROR_NEXT = {
@@ -738,7 +738,7 @@ ERROR_NEXT = {
     "device_channel_not_ready:windows_unavailable": _t("device.storageWindowsUnavailable", "en"),
     "device_channel_not_ready:no_restart": _UNAVAILABLE,
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
-    "health_connect_owner_only": "Nothing was done. Tell the user this; do not try another way.",
+    "health_connect_members_only": "Nothing was done. Tell the user this; do not try another way.",
     "health_person_ambiguous": (
         "Several people here have that name: {candidates}. Ask the user whom they mean, then rerun with --person ID."
     ),

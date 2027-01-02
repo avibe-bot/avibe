@@ -15,7 +15,8 @@ day reducer could pick a different phone for each day of one person's series.
 * Scope replacement, replay, uploads, refresh and withdrawal by person. Filter
   **before** ranking. A member or owner can explicitly select another person;
   a viewer cannot read, but retains the right to stop or clear their own data.
-  Local commands act for the owner. Connect remains owner-only at both doors.
+  Local commands act for the owner. Every member and the owner connect their own, by command or on the
+  iPhone; a viewer does not.
 * Keep disconnect distinct from clear. Record a durable personal decision before
   private cleanup, scoped to the selected store. Recovery cannot consume a new
   enrollment. Only full-store reset, unbind and transfer operate on everybody.
