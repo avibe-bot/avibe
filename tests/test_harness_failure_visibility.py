@@ -3528,7 +3528,7 @@ def test_the_drain_does_not_turn_an_owed_notice_into_a_live_auth_prompt(
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_SENT
     # ...and what the user got is the notice, not an OAuth prompt.
     assert len(controller.im_client.sent) == 1
-    assert "harness.notice" in controller.im_client.sent[0][2]
+    assert 'service log' in controller.im_client.sent[0][2] and '401' not in controller.im_client.sent[0][2]
 
 
 def test_auth_recovery_stays_on_for_every_other_caller() -> None:
@@ -3953,7 +3953,7 @@ def test_a_replayed_notice_reaches_the_user_without_touching_the_live_lifecycle(
     channel, _thread, sent_text = controller.im_client.sent[0]
     assert channel == "C123"
     assert sent_text == emissions[0]["text"]
-    assert "backend exploded" in sent_text
+    assert 'service log' in sent_text and 'backend exploded' not in sent_text
 
     rows = _persisted_messages()
     assert [row["type"] for row in rows] == ["notify"], (
@@ -12221,7 +12221,8 @@ def test_a_watch_that_outlives_its_delivery_target_dies_visibly(
         ("avibe", "notify", WORKSPACE_NOTICE_SESSION_ID)
     ], f"exactly one actionable notice, in the workspace inbox: {rows}"
     body = str(rows[0]["content_text"])
-    assert body == i18n_t("harness.notice.watchFailedFallback", "en", name="lane-b-pr5")
+    assert body == (i18n_t("harness.notice.watchFailedFallback", "en", name="lane-b-pr5")
+                    + '\n' + i18n_t('vibeyAgent.error.internal', 'en', backend='Avibe'))
     settled = sqlite_b.owed_failure_notice(claimed.id)
     assert settled["state"] == NOTICE_SENT, f"the notice must be marked delivered: {settled}"
 
@@ -13995,7 +13996,8 @@ def test_workspace_task_notice_does_not_broadcast_its_creation_origin(tmp_path: 
     ]
     assert _avibe_sends(controller) == [WORKSPACE_NOTICE_SESSION_ID]
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_SENT
-    assert rows[0]["content_text"] == i18n_t("harness.notice.taskFailedFallback", "en", name="nightly report")
+    assert rows[0]["content_text"] == (i18n_t("harness.notice.taskFailedFallback", "en", name="nightly report")
+                                       + '\n' + i18n_t('vibeyAgent.error.internal', 'en', backend='Avibe'))
 
 
 # --- command-task notice copy (tests/scenarios/harness_command_task) -------

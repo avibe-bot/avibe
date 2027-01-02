@@ -127,12 +127,21 @@ class ReceiptHarness:
                 assert deliveries.materialize_steer_acceptance(conn, leader_delivery_id=web["id"],
                     expected_attempt_id=attempt, turn_id=tid, evidence={"kind": "owner_fixture"})
             parent = deliveries.get_delivery(conn, self.states[rid]["delivery_id"])["message_id"]
+            evidence = {}
+            if steered_from and addressed:
+                # The model answered this capture. Seed the read boundary too:
+                # an unconsumed steer would instead be waiting for a new Turn.
+                from storage.agent_transcript import _next_context_seq
+
+                seq = _next_context_seq(conn, 'ses_main')
+                conn.execute(messages.update().where(messages.c.id == parent).values(context_seq=seq))
+                evidence = {'output_provenance': {deliveries.READ_THROUGH_KEY: seq}}
             row = messages_service.append(conn, scope_id=None, session_id="ses_main", platform="avibe",
                 author="agent", source="agent", message_type="result", text=body, content={"kind": "result"},
                 metadata={"turn_id": tid, **({"answer_to": parent} if addressed else {})})
             if outcome is not None:
                 assert deliveries.terminalize_turn(conn, tid, outcome=outcome, settled_by="terminal_result",
-                                                   evidence_kind="owner_fixture")["changed"]
+                                                   evidence_kind="owner_fixture", evidence=evidence)["changed"]
         return row
 
     async def emit(self, event):

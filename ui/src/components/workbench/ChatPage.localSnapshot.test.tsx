@@ -1226,13 +1226,28 @@ describe('ChatPage history this device saved', () => {
     await scrollUp();
     // From this device, while the server's page is still out.
     await screen.findByText('history 1');
-    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith(SESSION, { limit: 50, beforeId: 'h021' });
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith(SESSION, expect.objectContaining({ limit: 50, beforeId: 'h021' }));
 
     // The server no longer has row 1; the rows it answered keep their place.
     await act(async () => older.resolve({ messages: span(2, 20), next_before_id: null }));
     await waitFor(() => expect(screen.queryByText('history 1')).toBeNull());
     expect(screen.getByText('history 2')).toBeTruthy();
     expect(screen.getByText('history 20')).toBeTruthy();
+  });
+
+  it('goes on through the older rows the device has while the page of the server waits for its answer', async () => {
+    await storePage('tail', span(1, 170), null, true);
+    serve({ older: deferred<Page>().promise });
+    mount();
+    await act(async () => live.resolve(liveWindow(span(121, 170), 'h121')));
+    await screen.findByText('history 170');
+    await scrollUp();
+    await screen.findByText('history 71');
+    const asked = mocks.api.listSessionMessages.mock.calls.at(-1)![1] as { onUnanswered: () => void };
+    await act(async () => asked.onUnanswered());
+    await scrollUp();
+    await screen.findByText('history 21');
+    expect(screen.queryByText('chat.olderLoadFailed')).toBeNull();
   });
 
   it('keeps a saved chat readable when the server cannot be reached, pages its saved history, and marks where it ends', async () => {
@@ -1270,6 +1285,27 @@ describe('ChatPage history this device saved', () => {
     expect(screen.queryByText('history 81')).toBeNull();
     expect(screen.queryByText('chat.offline.historyGap')).toBeNull();
     expect(screen.queryByText('chat.olderLoadFailed')).toBeNull();
+    expect(screen.getByText('history 111')).toBeTruthy();
+  });
+
+  it('reads a saved chat while its first read waits for an answer, says nothing by itself, and takes the answer when it comes', async () => {
+    await storePage('tail', span(21, 130), 'h021', true);
+    // A later load: only IndexedDB holds it, and the line is gone before the device has read it.
+    asALaterLoad();
+    serve({});
+    mount();
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalled());
+    const options = mocks.api.getSessionBootstrap.mock.calls.at(-1)![1] as { onUnanswered: () => void };
+    await act(async () => options.onUnanswered());
+    await screen.findByText('history 130');
+    // Its saved history is there without the server; the words belong to the open chat's own notice, after its wait.
+    await scrollUp();
+    await screen.findByText('history 31');
+    expect(screen.queryByText('chat.offline.notice')).toBeNull();
+    expect(mocks.api.listSessionMessages).not.toHaveBeenCalledWith(SESSION, expect.objectContaining({ beforeId: expect.any(String) }));
+
+    await act(async () => live.resolve(liveWindow(span(111, 130), 'h111')));
+    await waitFor(() => expect(screen.queryByText('history 31')).toBeNull());
     expect(screen.getByText('history 111')).toBeTruthy();
   });
 

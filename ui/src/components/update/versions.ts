@@ -112,6 +112,18 @@ export function keepCheckedOffer<T extends UpdateSnapshot>(read: T, checked: Upd
   return { ...read, latest: checked.latest, has_update: true };
 }
 
+/** The user's own check failed. The quiet reads around it do not say that they could not read a list, and the panel
+ *  would call that the latest version. So the failure stands until a check succeeds, something is offered, or the
+ *  running version or the channel is another. It never takes an offer away. */
+export function keepFailedCheck<T extends UpdateSnapshot>(read: T, failed: UpdateSnapshot | null): T {
+  if (!failed || read.has_update || read.managed_by
+    || normalizeVersion(read.current) !== normalizeVersion(failed.current)
+    || (read.prereleases ?? null) !== (failed.prereleases ?? null)) {
+    return read;
+  }
+  return { ...read, error: read.error ?? 'update_check_failed' };
+}
+
 const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
 
 /** Bounded reconnect window while a restarting desktop-managed host does not answer. */

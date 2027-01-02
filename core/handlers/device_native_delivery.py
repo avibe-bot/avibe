@@ -8,6 +8,7 @@ from core.handlers.device_health_transaction import live_writer
 from core.mobile_health_contract import MobileError
 from storage.device_legacy_provider import serving_resolver
 from storage import device_channel_registry as links, device_health_data as health, device_request_store as queue
+from storage.device_health_access import link_closed
 
 
 @dataclass(frozen=True)
@@ -32,12 +33,15 @@ def _eligible(db, row, req):
 
 def mixed_head(db, private, row, target, now, rows, *, exact=False, reconciled=False):
     organization = devices.V2Config.load().remote_access.vibe_cloud.instance_kind == 'organization'
+    closed = None
     for req in rows:
         if req['operation'] in wire.SCHEDULE and not req['lease_token'] and req['deadline'] <= now:
             continue  # B would expire this row before selection. Only its writer may actually do so.
         if req['operation'] in wire.HEALTH:
-            if organization:
-                continue
+            if closed is None:
+                closed = organization or link_closed(db, row)
+            if closed:
+                continue  # don't send a schedule poll through a forbidden Health recovery
             if not reconciled and (exact or req['deadline'] <= now):
                 return req  # needs a live decision, not a disclosure
             if req['grant_revision'] != target.grant_revision:
@@ -71,6 +75,8 @@ def hint(token, *, request_id=None, claim=None, open_source=None, on_link=None):
                         and devices.V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization'):
                     # A parked poll also wakes on excluded leased Health work's expiry.
                     req = queue.due_health(private, target, now)
+                    if req and link_closed(db, row):
+                        req = None
             if req is not None:
                 return Hint(marker, target.work_scope, req['id'], req['operation'])
 

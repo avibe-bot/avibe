@@ -120,6 +120,8 @@ _REGISTERED_MODEL_LIST_MAX_BYTES = 4 * 1024 * 1024
 # misses never wait or retry.
 MODEL_HUB_STARTUP_ROUTE_GRACE_SECONDS = 5.0
 _STARTUP_ROUTE_POLL_INTERVAL_SECONDS = 0.05
+# So long after its start a model the engine does not know is taken for one it has not registered yet.
+_STILL_STARTING_SECONDS = 600.0
 _ERROR_OBSERVATION_BYTES = 256 * 1024
 # Projecting a response body that has already arrived is local work. It has
 # its own budget so the client's connection budget never limits it.
@@ -1040,6 +1042,8 @@ class EngineClient:
                         error_code=None if model_miss else "engine_down",
                         message="engine has not registered the routed model",
                         local_model_unregistered=model_miss,
+                        engine_still_starting=model_miss and self.connection.ready_at is not None
+                        and time.monotonic() - self.connection.ready_at < _STILL_STARTING_SECONDS,
                     )
                     if response is not None:
                         response.close()
@@ -2844,6 +2848,7 @@ def _outcome(
     hosted_tools: frozenset[str] = frozenset(),
     served_tier: ServedTier | None = None,
     local_model_unregistered: bool = False,
+    engine_still_starting: bool = False,
     engine_auth_unavailable: bool = False,
     dropped_stream: bool = False,
 ) -> RawCallOutcome:
@@ -2868,6 +2873,7 @@ def _outcome(
         hosted_tools=hosted_tools,
         served_tier=served_tier,
         local_model_unregistered=local_model_unregistered,
+        engine_still_starting=engine_still_starting,
         engine_auth_unavailable=engine_auth_unavailable,
         dropped_stream=dropped_stream,
     )

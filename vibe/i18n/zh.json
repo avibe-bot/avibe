@@ -1884,7 +1884,7 @@
       "serviceRestart": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。如需继续，请点击“重试”（如有显示），或发送“继续”。",
       "databaseBusy": "Avibe 刚才太忙，这一步停下了。",
       "databaseBusyKept": "Avibe 刚才太忙，这一步停下了。你的内容都在。",
-      "browserWait": "Avibe 已重启。你的浏览器仍处于交出状态。准备好后，在这里回复即可继续。",
+      "browserWait": "Avibe 已重启。你交出的标签页还在 Agent 那里。准备好后，在这里回复即可继续。",
       "serviceRestartWatch": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watch} 继续执行，结果会发到这里。",
       "serviceRestartWatches": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watches} 继续执行，结果会发到这里。"
     }

@@ -376,7 +376,7 @@ Agent 用它回忆当前 Session 或其他 Session 里之前做过的事。
 
 ```bash
 vibe data query --sql "select session_id, title, excerpt(text, '报税') from digests where text like '%报税%' order by last_active_at desc" --format text
-vibe data query --sql "select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc" --format text
+vibe data query --sql "select session_id, at, excerpt(text, 'watch list') from transcript where session_id = 'sesk8m4q2p7x' and text like '%watch list%' order by at desc" --format text
 vibe data query --sql "select session_id, at, role, text from transcript where number = 50431" --format text
 vibe data query --sql "select started_at, input, reply from turns where session_id = 'sesk8m4q2p7x' order by started_at" --format text
 vibe data query --sql "select session_id, title from sessions where parent_session_id = 'sesk8m4q2p7x'"
@@ -468,6 +468,28 @@ vibe start
 重写、最终 checkpoint 和连接清理完成前，服务和 UI 的启动会被阻止。磁盘空间和
 checkpoint 安全检查仍然有效，因此压缩可能被跳过或推迟。不加 `--compact` 时，
 手动和自动保留清理都可以在线执行，不会运行 `VACUUM`。
+
+### `vibe data archive restore` / `vibe data archive rehydrate-all`
+
+仅限本机终端在离线状态下执行的归档历史恢复命令（操作 `archive.sqlite`）。
+两条命令都要求先停止 Avibe，且不会在缺失目录时新建主目录或执行数据库迁移。
+
+```bash
+vibe stop
+vibe data archive restore ~/.avibe/state/backups/daily/2027-01-03.archive.sqlite
+# 或者把全部已归档旧对话迁回 vibe.sqlite：
+vibe data archive rehydrate-all
+vibe start
+```
+
+- `vibe data archive restore <source>` 接受备份中的 `archive.sqlite`、每日备份的
+  `<日期>.archive.sqlite` 或包含 `archive.sqlite` 的备份目录。命令会对
+  `vibe.sqlite` 中的全部有效指针做深度校验，先把原有的 `archive.sqlite` 移入
+  `state/replaced-archive-<id>/` 完整留存，再仅替换 `archive.sqlite`——**不会改动
+  `vibe.sqlite` 或设备状态**。加 `--json` 返回结构化结果（若旧备份中没有某些已永久
+  删除的对话，会在 `uncleaned_purges` 中列出）。
+- `vibe data archive rehydrate-all` 按各会话原有顺序把全部已归档旧对话迁回 `vibe.sqlite`，
+  保留之后新增的消息，并将 `archive.sqlite` 原位留存。加 `--json` 查看按表统计行数。
 
 ### `vibe data skill-usage`
 

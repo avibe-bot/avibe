@@ -1168,9 +1168,12 @@ export const ChatPage: React.FC = () => {
   // this device saved: it stays, readable, until a bootstrap answers.
   const [offlineSessionId, setOfflineSessionIdState] = useState<string | null>(null);
   const offlineSessionIdRef = useRef<string | null>(null);
-  const setOfflineSessionId = useCallback((id: string | null) => {
+  // Its first read got no answer yet and goes on by itself: the words come from the open chat's own notice, after its wait.
+  const [offlineUnanswered, setOfflineUnanswered] = useState(false);
+  const setOfflineSessionId = useCallback((id: string | null, unanswered = false) => {
     offlineSessionIdRef.current = id;
     setOfflineSessionIdState(id);
+    setOfflineUnanswered(id !== null && unanswered);
   }, []);
   // Rows shown from what this device saved rather than from a server answer,
   // while a painted chat could not reach the server: they leave when its
@@ -2433,8 +2436,12 @@ export const ChatPage: React.FC = () => {
       type ServerPageResult =
         | { ok: true; value: Awaited<ReturnType<typeof api.listSessionMessages>> }
         | { ok: false; error: unknown };
+      let noAnswer: (() => void) | null = null;
+      const unanswered = new Promise<ServerPageResult>((resolve) => {
+        noAnswer = () => resolve({ ok: false, error: new TypeError('No answer yet') });
+      });
       const serverRead: Promise<ServerPageResult> | null = !painted
-        ? api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor }).then(
+        ? api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor, onUnanswered: () => noAnswer?.() }).then(
             (value) => ({ ok: true as const, value }),
             (error: unknown) => ({ ok: false as const, error }),
           )
@@ -2472,7 +2479,9 @@ export const ChatPage: React.FC = () => {
         if (!more) retryBootstrapRef.current();
         return more;
       }
-      const serverResult = await serverRead;
+      // Where the device has more, it goes on from there; otherwise the read waits for its answer.
+      const deviceHasMore = saved.length > 0 || Boolean(local?.startReached || local?.moreStored);
+      const serverResult = await (deviceHasMore ? Promise.race([serverRead, unanswered]) : serverRead);
       if (!serverResult.ok) {
         const error = serverResult.error;
         if (replaced()) return true;
@@ -2974,6 +2983,16 @@ export const ChatPage: React.FC = () => {
     setLoading(true);
     setError(null);
     setFailedBootstrapSessionId((current) => current === sessionId ? null : current);
+    let answered = false;
+    const readSavedChat = (unanswered = false) => {
+      setOfflineSessionId(sessionId, unanswered);
+      if (workingSeededRef.current) {
+        workingSeededRef.current = false;
+        workingRef.current = false;
+        setWorking(false);
+      }
+      if (unanswered) setLoading(false);
+    };
     try {
       // This component is reused across chat routes. A visibility click from the
       // previous route must settle before the next bootstrap reads global config,
@@ -3012,7 +3031,13 @@ export const ChatPage: React.FC = () => {
           backgroundSig: backgroundActivitySigRef.current,
         };
       }
-      const bootstrap = await api.getSessionBootstrap(sessionId);
+      const bootstrap = await api.getSessionBootstrap(sessionId, {
+        onUnanswered: () => void (async () => {
+          if (!isSavedChatPainted()) await whenChatSnapshotRead();
+          if (!answered && requestIsCurrent() && isSavedChatPainted()) readSavedChat(true);
+        })(),
+      });
+      answered = true;
       const atRest = untilFirstWindowMayLand();
       if (atRest) await atRest;
       // Drop a response if the user switched chats or a newer bootstrap for
@@ -3185,6 +3210,7 @@ export const ChatPage: React.FC = () => {
       setOfflineSessionId(null);
       setHistoryGap(false);
     } catch (err) {
+      answered = true;
       // A superseded failure must not stamp an error onto the newer request's
       // loading state, even when both requests belong to the same route.
       // A saved chat may still be on its way from IndexedDB: the server failing
@@ -3198,12 +3224,7 @@ export const ChatPage: React.FC = () => {
           // device saved stays readable, and the bootstrap runs again once the
           // event stream reconnects. A run only the list said was going on is
           // not one anything confirmed.
-          setOfflineSessionId(sessionId);
-          if (workingSeededRef.current) {
-            workingSeededRef.current = false;
-            workingRef.current = false;
-            setWorking(false);
-          }
+          readSavedChat();
         } else {
           // Gone: the page says so in its own words, not by the code of the answer.
           setError((err as { status?: unknown } | null)?.status === 404 ? null : errorMessage(err) ?? String(err));
@@ -6889,7 +6910,7 @@ export const ChatPage: React.FC = () => {
             ) : null}
           </div>
         )}
-        {serviceMigrating || offlineSessionId === sessionId ? (
+        {serviceMigrating || (offlineSessionId === sessionId && !offlineUnanswered) ? (
           <div className="shrink-0 px-3 pt-3 pb-2 md:px-8">
             <ChatOfflineNotice migrating={serviceMigrating} />
           </div>

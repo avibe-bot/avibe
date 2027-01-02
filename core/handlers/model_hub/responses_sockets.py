@@ -314,9 +314,9 @@ class SocketTurn:
         try:
             await socket.send(wire, text=True)
             if expired:  # connection_lost(None) can wake drain without an exception
-                raise AmbiguousWrite
+                raise AmbiguousWrite("upload_silent")
         except (ConnectionClosed, OSError):
-            raise AmbiguousWrite from None
+            raise AmbiguousWrite("upload_silent" if expired else "upload_closed") from None
         finally:
             timer.cancel()
 
@@ -325,8 +325,10 @@ class SocketTurn:
             raise RuntimeError("not an active model write")
         try:
             return await asyncio.wait_for(self._entry.socket.recv(), timeout=seconds)
-        except (ConnectionClosed, OSError, asyncio.TimeoutError):
-            raise AmbiguousWrite from None
+        except asyncio.TimeoutError:
+            raise AmbiguousWrite("silent") from None
+        except (ConnectionClosed, OSError):
+            raise AmbiguousWrite("closed") from None
 
     def commit(self, terminal_response: str, receipt: CommittedResponse) -> Parent | None:
         """Match a decoded engine commit against the independently completed provider stream and launch."""

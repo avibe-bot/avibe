@@ -58,6 +58,7 @@ describe('avibeFetch', () => {
     await expect(request).rejects.toMatchObject({ name: 'TimeoutError' });
     expect(apiFetch).toHaveBeenCalledWith('/api/cloud/token', {
       signal: expect.any(AbortSignal),
+      unanswered: 'fail',
     });
   });
 

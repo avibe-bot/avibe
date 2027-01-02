@@ -1356,7 +1356,10 @@ describe('AUTH-SETUP-916 the optional remote-access step after Setup', () => {
   });
 
   it('AUTH-SETUP-916 goes straight home when the status cannot be read', async () => {
-    mock.api.remoteAccessStatus.mockRejectedValue(new Error('offline'));
+    // A lost answer is waited for, unless the caller says that it is a failure (lib/unansweredReads).
+    mock.api.remoteAccessStatus.mockImplementation((opts?: { unanswered?: 'fail' }) => (
+      opts?.unanswered === 'fail' ? Promise.reject(new Error('offline')) : new Promise(() => {})
+    ));
     await finishSetup();
     expect(await screen.findByTestId('destination')).toBeTruthy();
     expect(mock.api.mutateConfig).toHaveBeenCalledExactlyOnceWith(FINISH_EN);

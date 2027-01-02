@@ -205,7 +205,7 @@ def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
 
 
 def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
-    """The failure's kind as Model Hub records it: a kind the engine names, never an unexpected exception's class."""
+    """Only engine-named kinds are attributable to a model source."""
     return kind if kind in NAMED_ERROR_KINDS else None
 
 
@@ -676,6 +676,27 @@ class VibeyAgent(BaseAgent):
             resume_turn_inputs = None
             async for event in stream:
                 await self._on_event(turn, event)
+            if await self._claim_local_resume(turn):
+                # The Agent closed admission and joined its writes. Recover the
+                # same transcript, not a second native start or a new Delivery.
+                if await self._take_committed_final(turn):
+                    # A committed answer can still have unstored steers. Close
+                    # them under the same receipt fence as an ordinary final.
+                    turn.cause = None
+                    agent_input = await self._continuing_input(turn)
+                    if agent_input is not None:
+                        turn.final_row = turn.committed_display = None
+                    continue
+                turn.deferred_steers = await turn.agent.take_pending_inputs()
+                if not await self._resume(runtime, stop=turn.stop_event, wait_for_legacy=True, pending=turn.deferred_steers):
+                    break  # Never send a request with unresolved tool calls.
+                if self._service_stopping(turn):
+                    break
+                resume_turn_inputs = await asyncio.to_thread(self._resume_turn_inputs, session_id, turn.turn_id)
+                turn.reason = turn.cause = None
+                turn.overflow_relieved = False
+                transcript_resume = True
+                continue
             if self._can_auto_continue(turn) and (
                 turn.continuations < _MAX_AUTO_CONTINUATIONS or await self._native_search_switch_available(turn)
             ):
@@ -805,6 +826,20 @@ class VibeyAgent(BaseAgent):
                     )
                 ).scalars())
         return tuple(sorted(pins))
+
+    async def _claim_local_resume(self, run: _Run) -> bool:
+        # Named outcomes have their own policies. Don't continue through a
+        # broken invariant, malformed checkpoint or unreleased foreground job.
+        cause = run.cause
+        if (run.stop_requested or self._service_stopping(run) or run.came_back or run.final_row
+                or run.reason != 'error' or cause is None or cause.origin != 'local'
+                or cause.kind in NAMED_ERROR_KINDS
+                or cause.kind in {'TranscriptError', 'UnsupportedResume', 'ForegroundCleanupError',
+                                  'AssertionError', 'UnicodeEncodeError', 'UnicodeDecodeError'}
+                # If another error came first, the failed sweep is only a diagnostic.
+                or any(error.kind == 'ForegroundCleanupError' for error in run.errors)):
+            return False
+        return await self._transcript.claim_local_resume(run.session_id, run.turn_id, run.native_turn_id)
 
     @staticmethod
     def _can_auto_continue(run: _Run) -> bool:
@@ -2377,6 +2412,7 @@ class VibeyAgent(BaseAgent):
         stop: Optional[asyncio.Event] = None,
         defer_continued: bool = False,
         wait_for_legacy: bool = False,
+        pending: tuple[AgentInput, ...] = (),
     ) -> bool:
         """T2, then T3. A deferred job lookup leaves both steps to the recovery owner."""
         session_id = runtime.session_id
@@ -2394,8 +2430,10 @@ class VibeyAgent(BaseAgent):
             # T3 cannot close an Anthropic server-tool turn. Startup leaves the accepted
             # rows untouched; Agent.resume restores them to its queue before admission opens.
             return True
+        waiting = {item.message_id for item in pending}
         for item in await self._recovered_inputs(session_id):
-            await self.store.consume_input(session_id, item.message_id, item.message)
+            if item.message_id not in waiting:
+                await self.store.consume_input(session_id, item.message_id, item.message)
         from storage.person_stop import finish_vibey
 
         try:
@@ -3725,8 +3763,7 @@ class VibeyAgent(BaseAgent):
     ) -> None:
         """A failed Turn's notice; a Model Hub ``refusal`` copy takes precedence, as at preflight.
 
-        A failure the served ``source`` produced (``AgentError.origin``) replaces that served attempt, as for the
-        other backends; any other (a context that cannot fit, a Stop, a local error) leaves Model Hub's record as it is.
+        Report source failures through the router. A local fault ends the Turn without charging the source.
         """
         if source:
             await self.record_model_hub_native_failure(
@@ -3742,9 +3779,24 @@ class VibeyAgent(BaseAgent):
         if lost:
             output = replace(output, metadata={**output.metadata, "connection_lost": True})
         context = request.context
-        user_copy = refusal or await self._failure_copy(
-            context, kind, reason, overflow_relieved=overflow_relieved
-        )
+        local = not source and not refusal and error_key(kind, reason=reason) == 'vibeyAgent.error.internal'
+        if local:
+            from core.local_failure import local_failure
+
+            failure = local_failure(diagnostic, self._language(), kind=kind, backend=display_name_for_backend(BACKEND))
+            user_copy = failure.detail
+            output = replace(output, metadata={**output.metadata, 'error_kind': failure.kind,
+                                                'local_error_detail': user_copy})
+            gateway = getattr(getattr(self.controller, 'model_hub_runtime', None), 'turn_gateway', None)
+            if gateway is not None:
+                gateway.correlation.fail_hub_attempt(
+                    (context.platform_specific or {}).get('turn_token'), error_kind=failure.kind,
+                    local_error_detail=user_copy,
+                )
+        else:
+            user_copy = refusal or await self._failure_copy(
+                context, kind, reason, overflow_relieved=overflow_relieved
+            )
         if kind == "TranscriptError":
             from modules.agents.model_hub import said_in_a_topic
 
@@ -3771,7 +3823,7 @@ class VibeyAgent(BaseAgent):
             # Keep the diagnostic of an explained stop and of a resume in the log, not in a Run's text.
             sender_text(kind, user_copy, self._language()) if kind in {*_EXPLAINED_STOPS, "UnsupportedResume"}
             else (diagnostic or (kind or "error")),
-            display_text=f"❌ {user_copy}",
+            display_text=user_copy if local else f"❌ {user_copy}",
             request=request,
             output=output,
             cause=cause,

@@ -1778,11 +1778,11 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-old'));
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-old', expect.anything()));
     expect(mocks.api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
 
     act(() => screen.getByRole('button', { name: 'switch chat' }).click());
-    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-running'));
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-running', expect.anything()));
 
     // Switching sessions must reuse the live SSE subscription rather than tearing it
     // down and re-subscribing (which would trigger redundant gap-catchup fetches).
@@ -2135,7 +2135,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
 
     await act(async () => activityWrite.resolve({ ui: { show_agent_activity: true } }));
     await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledTimes(2));
-    expect(mocks.api.getSessionBootstrap).toHaveBeenLastCalledWith('session-running');
+    expect(mocks.api.getSessionBootstrap).toHaveBeenLastCalledWith('session-running', expect.anything());
     await waitFor(() => expect(screen.queryByRole('button', {
       name: 'chat.agentActivity.enable',
     })).toBeNull());
@@ -3295,7 +3295,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     );
 
     await screen.findByText('newest reply');
-    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-new'));
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-new', expect.anything()));
     // Must not swap in an around_id historical window or center the older message.
     expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
     expect(scrollIntoView).not.toHaveBeenCalled();
@@ -3326,10 +3326,10 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     );
 
     await screen.findByText('older search match');
-    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', {
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', expect.objectContaining({
       aroundId: 'msg-old-search',
       cache: false,
-    });
+    }));
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
   });
 
@@ -3369,7 +3369,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     if (when === 'once it stands there') fireEvent.click(quote);
     await screen.findByText('And the headings.');
     await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(1));
-    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', { aroundId: 'msg-asked', cache: false });
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', expect.objectContaining({ aroundId: 'msg-asked', cache: false }));
     // A jump lets go of its target two frames after it scrolled. A finger is slower than that.
     await act(async () => { await new Promise((done) => { setTimeout(done, 100); }); });
     fireEvent.click(screen.getByRole('button', { name: 'Which picture?' }));

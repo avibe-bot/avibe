@@ -7,7 +7,7 @@ from storage import device_health_source as sources, device_health_data as data
 from storage.models import state_meta
 
 
-PARTITION = 'device.health.partition.v1'
+PARTITION = 'device.health.partition.v2'  # includes accounts with only historical days
 
 
 def receipts(db, *, applied_only):
@@ -76,14 +76,14 @@ def split(reg, db, incarnation):
     if not needed(reg, incarnation):
         return
     from storage.device_request_store import require_incarnation
+    from storage.device_health_access import track
     require_incarnation(db, incarnation)
     for g, proposal in proposals(db):
+        track(reg, g)
         if g.account != g.owner and proposal['mode'] == 'new':
             db.execute('UPDATE devices SET instance_id=? WHERE id=? AND instance_id=?',
                        (data.private_key(g), g.mobile, g.instance))
     for key, raw in list(sources.publications(reg)):
-        if not key.startswith(sources.SLOT_PREFIX):
-            continue
         try:
             slot = json.loads(raw)
             if slot['kind'] != 'grant':
@@ -91,7 +91,7 @@ def split(reg, db, incarnation):
             g = sources.published_grant(slot)
         except (ValueError, TypeError, KeyError, RecursionError):
             continue  # damaged slots are not evidence and must not prevent unrelated work
-        if g.account != g.owner and key == sources._slot_key(sources.grant_owner(g)):
+        if g.account != g.owner and key in (sources.grant_key(g), sources._slot_key(sources.grant_owner(g))):
             # Older in-place transfers could leave the old slot after revoking
             # its link and purging its private receipt. Never move or revive a
             # publication without its receipt, or make it veto a successor.
@@ -100,6 +100,9 @@ def split(reg, db, incarnation):
                                            (g.id, g.epoch)).first():
                     continue
             data.checked_proposal(db, g)
+            track(reg, g)
+            if key == sources.grant_key(g):
+                continue
             if reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (sources.grant_key(g),)).first():
                 raise data.unavailable()
             reg.execute(state_meta.update().where(state_meta.c.key == key).values(key=sources.grant_key(g)))
