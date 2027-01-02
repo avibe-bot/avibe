@@ -136,12 +136,9 @@ def _is_connector(line: list[psutil.Process]) -> bool:
     unread: list = []
     hints, _ = local_origin._generation(unread, settings=False)
     for process in line:
-        starts, _, tokens = hints.get(process.pid, ((), None, ()))
+        starts, _ = hints.get(process.pid, ((), None))
         try:
-            # As at the listener: where the system's own start is recorded, the wall clock is not asked as well.
-            if (tokens and getattr(process, "_ident", (None, None))[1] in tokens) or any(
-                abs(process.create_time() - started) <= local_origin._START_SLACK for started in starts
-            ):
+            if any(abs(process.create_time() - started) <= local_origin._START_SLACK for started in starts):
                 return True
         except (psutil.Error, OSError, ValueError):
             continue

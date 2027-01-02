@@ -436,11 +436,8 @@ class _Connectors:
                 process = _process(pid)
                 if process in self._retired:
                     continue
-                # On macOS _process already checked the same raw birth time
-                # as process_start_token. Don't reopen the PID across exec.
-                recorded = (bool(tokens) and process._ident[1] in tokens) or any(
-                    abs(process.create_time() - started) <= _START_SLACK for started in starts
-                )
+                # Wall time is only for the initial association with a launch record.
+                recorded = any(abs(process.create_time() - started) <= _START_SLACK for started in starts)
                 if recorded or binaries.matches(os.path.normcase(process._proc.exe())):
                     self._known.add(process)
             except psutil.NoSuchProcess:
