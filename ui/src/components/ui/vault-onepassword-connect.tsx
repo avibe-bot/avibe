@@ -330,12 +330,14 @@ export function VaultOnePasswordConnectView({
 
 /** Stateful body without `<Dialog>` wrapper, used inside `VaultEnvImportDialog` and `VaultOnePasswordConnectDialog`. */
 export function VaultOnePasswordConnectPanel({
+  open = true,
   replaceSourceId,
   sourceChoice,
   onSubmittingChange,
   onClose,
   onConnected,
 }: {
+  open?: boolean;
   replaceSourceId?: string | null;
   sourceChoice?: ReactNode;
   onSubmittingChange?: (submitting: boolean) => void;
@@ -375,6 +377,14 @@ export function VaultOnePasswordConnectPanel({
       onSubmittingChange?.(false);
     };
   }, [onSubmittingChange]);
+
+  // Empty the uncontrolled token DOM input immediately whenever the dialog closes,
+  // without flipping the dialog content back to `.env` during the exit fade.
+  useEffect(() => {
+    if (!open && tokenInputElRef.current) {
+      tokenInputElRef.current.value = '';
+    }
+  }, [open]);
 
   const handleClose = useCallback(() => {
     if (submitting) return;
@@ -518,6 +528,7 @@ export function VaultOnePasswordConnectDialog({
   sourceChoice,
   onSubmittingChange,
   onConnected,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -526,6 +537,7 @@ export function VaultOnePasswordConnectDialog({
   sourceChoice?: ReactNode;
   onSubmittingChange?: (submitting: boolean) => void;
   onConnected: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   const { t } = useTranslation();
   const [submitting, setSubmitting] = useState(false);
@@ -548,8 +560,14 @@ export function VaultOnePasswordConnectDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent keepOnOutsideClick className="max-w-xl" closeLabel={t('common.close')}>
+      <DialogContent
+        keepOnOutsideClick
+        className="max-w-xl"
+        closeLabel={t('common.close')}
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <VaultOnePasswordConnectPanel
+          open={open}
           replaceSourceId={replaceSourceId}
           sourceChoice={sourceChoice}
           onSubmittingChange={handleSubmittingChange}

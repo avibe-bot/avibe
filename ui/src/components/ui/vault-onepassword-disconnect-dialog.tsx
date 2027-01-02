@@ -20,6 +20,7 @@ export type VaultOnePasswordDisconnectViewProps = {
   vaults: string[];
   error?: string | null;
   onConfirm: () => void | Promise<void>;
+  onCloseAutoFocus?: (event: Event) => void;
 };
 
 /** Pure props-only view shared by the shipped dialog and `ui/design: vault/onepassword/disconnect`. */
@@ -29,6 +30,7 @@ export function VaultOnePasswordDisconnectView({
   vaults,
   error = null,
   onConfirm,
+  onCloseAutoFocus,
 }: VaultOnePasswordDisconnectViewProps) {
   const { t, i18n } = useTranslation();
   const lang = i18n.resolvedLanguage || i18n.language || 'en';
@@ -45,6 +47,7 @@ export function VaultOnePasswordDisconnectView({
       open={open}
       onOpenChange={onOpenChange}
       onConfirm={onConfirm}
+      onCloseAutoFocus={onCloseAutoFocus}
       destructive
       title={t('vaults.onepassword.disconnectTitle')}
       description={
@@ -91,12 +94,14 @@ export function VaultOnePasswordDisconnectDialog({
   sourceId,
   vaults,
   onDisconnected,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   sourceId: string;
   vaults: string[];
   onDisconnected: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   const { t } = useTranslation();
   const api = useApi();
@@ -127,6 +132,7 @@ export function VaultOnePasswordDisconnectDialog({
       vaults={vaults}
       error={error}
       onConfirm={handleConfirm}
+      onCloseAutoFocus={onCloseAutoFocus}
     />
   );
 }

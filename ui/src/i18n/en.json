@@ -8919,6 +8919,10 @@
         "busy": "Too many uses are waiting for 1Password just now. Try again in a moment.",
         "memory_limit": "This computer cannot give more locked memory: too many 1Password fields are in use at once. Use fewer and try again.",
         "member_limit": "Members’ looks into 1Password are used up for today; the owner of this Avibe can still open it.",
+        "pipe_untrusted": "Another account on this computer is using Avibe’s connection, so these entries can’t be used for now.",
+        "pipe_untrusted_hint": "Nothing has been handed to it.",
+        "pipe_untrusted_hint_label": "Whether anything was handed to it",
+        "session_unavailable": "Avibe was started remotely, and that way it can’t open the 1Password token. Start Avibe again while signed in at this computer.",
         "failed": "Something went wrong while asking 1Password for this entry. Try again later."
       }
     },

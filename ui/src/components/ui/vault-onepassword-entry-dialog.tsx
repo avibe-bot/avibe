@@ -49,6 +49,7 @@ export type VaultOnePasswordEntryViewProps = {
   onTagPendingChange?: (pending: boolean) => void;
   saveDisabled?: boolean;
   onSave?: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
 };
 
 function ReadOnlyChips({ values, mono = false }: { values: string[]; mono?: boolean }) {
@@ -96,6 +97,7 @@ export function VaultOnePasswordEntryView({
   onTagPendingChange,
   saveDisabled = false,
   onSave,
+  onCloseAutoFocus,
 }: VaultOnePasswordEntryViewProps) {
   const { t } = useTranslation();
   const title = secret.onepassword?.title || secret.description || secret.name;
@@ -107,7 +109,12 @@ export function VaultOnePasswordEntryView({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent keepOnOutsideClick className="max-w-xl" closeLabel={t('common.close')}>
+      <DialogContent
+        keepOnOutsideClick
+        className="max-w-xl"
+        closeLabel={t('common.close')}
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogTitle className="sr-only">{t('vaults.onepassword.entryTitle')}</DialogTitle>
         <div className="flex min-w-0 items-center gap-3 pr-6">
           <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent-ink">
@@ -155,18 +162,20 @@ export function VaultOnePasswordEntryView({
               />
             </div>
 
-            {loadingFields && !fieldsKnown ? (
-              <div className="flex items-center gap-2 rounded-xl border border-edge bg-card px-3.5 py-3 text-xs text-muted">
-                <Loader2 className="size-3.5 animate-spin" />
-                {t('vaults.onepassword.loadingFields')}
-              </div>
-            ) : loadError && !fieldsKnown ? (
+            {loadError ? (
               <div
                 role="alert"
                 className="flex items-start gap-2 rounded-xl border border-gold/40 bg-gold/10 px-3.5 py-2.5 text-xs text-foreground"
               >
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-gold-ink" />
                 <span>{loadError}</span>
+              </div>
+            ) : null}
+
+            {loadingFields && !fieldsKnown ? (
+              <div className="flex items-center gap-2 rounded-xl border border-edge bg-card px-3.5 py-3 text-xs text-muted">
+                <Loader2 className="size-3.5 animate-spin" />
+                {t('vaults.onepassword.loadingFields')}
               </div>
             ) : fields.length > 0 ? (
               <ul className="divide-y divide-border rounded-xl border border-edge bg-card shadow-elevation-0">
@@ -185,7 +194,7 @@ export function VaultOnePasswordEntryView({
                   </li>
                 ))}
               </ul>
-            ) : !avaultAuthorizationNotice && fieldsKnown ? (
+            ) : !loadError && !avaultAuthorizationNotice && fieldsKnown ? (
               <div className="rounded-xl border border-edge bg-card px-3.5 py-2.5 text-xs text-muted">
                 {t('vaults.onepassword.noFields')}
               </div>
@@ -304,6 +313,7 @@ export function VaultOnePasswordEntryDialog({
   canManage,
   onSecretLoaded,
   onSaved,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -313,6 +323,7 @@ export function VaultOnePasswordEntryDialog({
   canManage: boolean;
   onSecretLoaded?: (updated: VaultSecret) => void;
   onSaved: (name: string) => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   const { t } = useTranslation();
   const tRef = useLatestRef(t);
@@ -485,6 +496,7 @@ export function VaultOnePasswordEntryDialog({
       onSave={() => {
         void handleSave();
       }}
+      onCloseAutoFocus={onCloseAutoFocus}
     />
   );
 }
