@@ -79,7 +79,7 @@ from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.os_errors import local_os_errno
 from vibe.model_hub_runtime import card_use
 from vibe.model_hub_runtime.controls import EngineJobs, auto_update_enabled, project
-from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
+from vibe.model_hub_runtime.admission import ENGINE_OPERATION_ORDERS_WAIT_SECONDS, EngineAdmission, engine_operation
 from vibe.model_hub_runtime.client import (
     _OFFICIAL_BASE_URLS,
     EngineClient,
@@ -1976,6 +1976,10 @@ class CLIProxyEngineAdapter:
                    update_state=terminal["update_state"], update_reason=terminal["update_reason"])
         self._engine_job = job
         await run_owned_in_thread(jobs.store, job)
+
+    async def wait_out_routine_swap(self) -> None:
+        """Bounded, and for nothing else: whatever still refuses after it says so itself."""
+        await self._engine_admission.wait_until_open(ENGINE_OPERATION_ORDERS_WAIT_SECONDS)
 
     async def _drain_engine(self, *, withdrawal: bool = False) -> bool:
         # Recovery/routine callers cannot downgrade an existing recall gate or

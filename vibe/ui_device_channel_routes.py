@@ -20,6 +20,7 @@ PREFIX = "/api/device/v1"
 LINK_PATH = PREFIX + "/link"
 SIGNED_LINK_PATH = '/api/devices/self/link'
 SIGNED_APPROVAL_PATH = '/api/devices/self/health-approval'
+SIGNED_HEALTH_CONNECT_PATH = '/api/devices/self/health-connect'
 CONSENT_PATH = PREFIX + '/requests/consent'
 DAYS_PATH = PREFIX + '/health/days'
 REDEEM_PATH = PREFIX + '/redeem'
@@ -32,6 +33,7 @@ CHANNEL_NATIVE_ROUTES = frozenset({('DELETE', LINK_PATH), ('POST', REDEEM_PATH),
                                    ('POST', CLAIM_PATH), ('POST', PROGRESS_PATH), ('POST', RESULT_PATH)})
 DEVICE_ROUTE_LABELS = {
     LINK_PATH: 'link', SIGNED_LINK_PATH: 'signed_link', SIGNED_APPROVAL_PATH: 'approval',
+    SIGNED_HEALTH_CONNECT_PATH: 'health_connect',
     CONSENT_PATH: 'consent', DAYS_PATH: 'days', REDEEM_PATH: 'redeem', MANIFEST_PATH: 'manifest',
     CLAIM_PATH: 'claim', PROGRESS_PATH: 'progress', RESULT_PATH: 'result',
 }
@@ -180,7 +182,7 @@ def register_device_channel_routes(app):
                 from storage.device_cutover import open_paired_source
                 if request.scope.get('raw_path') != path.encode('ascii') or request.scope.get('query_string'):
                     raise MobileError('device_unauthorized', 401)
-                signed = path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH}
+                signed = path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH, SIGNED_HEALTH_CONNECT_PATH}
                 if signed:
                     # Signed session, origin and CSRF checks ran in the shared dispatcher.
                     from vibe.ui_server import _device_viewer, _request_authorization_context
@@ -192,10 +194,13 @@ def register_device_channel_routes(app):
                     raise MobileError('device_channel_not_ready', 503)
                 proved = True
                 if signed:
-                    data = await body(request, limit=4096)
+                    data = await body(request, optional=path == SIGNED_HEALTH_CONNECT_PATH, limit=4096)
                     context = _request_authorization_context()
                     if path == SIGNED_APPROVAL_PATH:
                         result = await asyncio.to_thread(devices.issue_health_approval, context, viewer, data, open_source=open_paired_source)
+                    elif path == SIGNED_HEALTH_CONNECT_PATH:
+                        object_fields(data, set())
+                        result = await asyncio.to_thread(devices.request_self_health_connect, context, viewer, open_source=open_paired_source)
                     else:
                         result = await asyncio.to_thread(devices.issue_paired_link, viewer, context.instance_id, data)
                 elif path == REDEEM_PATH:
@@ -278,5 +283,5 @@ def register_device_channel_routes(app):
 
         return await app.dispatch_native_request(request, handler, parse_json=False)
 
-    for method, path in sorted(CHANNEL_NATIVE_ROUTES | {('POST', SIGNED_LINK_PATH), ('POST', SIGNED_APPROVAL_PATH)}):
+    for method, path in sorted(CHANNEL_NATIVE_ROUTES | {('POST', SIGNED_LINK_PATH), ('POST', SIGNED_APPROVAL_PATH), ('POST', SIGNED_HEALTH_CONNECT_PATH)}):
         app.add_api_route(path, dispatch, methods=[method], include_in_schema=False)

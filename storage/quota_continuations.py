@@ -322,8 +322,9 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
     if cut.get("away"):
         beside = previous[-1].get("failed_beside_others", 0) if previous and previous[-1]["original_route"] == list(route) else 0
         # room: the mark that every silent ending in a chat app leaves is no progress.
+        state = store.outage_route_state(conn, route)
         beside = 0 if quota_episode._progress(conn, turn, cut, room=True) else beside + bool(
-            store.outage_route_state(conn, route).get("verified"))
+            state.get("verified") or state.get("others_got_through"))
         if beside > _TRIES_BESIDE_OTHERS:
             return None
         event["failed_beside_others"] = beside
