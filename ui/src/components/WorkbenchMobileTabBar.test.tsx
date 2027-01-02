@@ -21,12 +21,14 @@ import { TodoStore } from './workbench/todo/todoStore';
 import type { TodoItem } from '../lib/apiClient/types';
 import { noteAppVoice } from '../lib/appVoice';
 
+const toast = vi.hoisted(() => ({ showToast: vi.fn() }));
 const api = vi.hoisted(() => ({ sendSessionMessage: vi.fn(), listSessionMessages: vi.fn() }));
 // The hold's own path is useHoldToTalk's test; here the bar hands it what to send and where a tap goes.
 const hold = vi.hoisted(() => ({
   options: null as null | {
     send: (text: string, metadata: object) => Promise<boolean>;
     onTap?: () => void;
+    onUnsentAway?: (kept: boolean) => void;
     onRingStart?: () => void;
     context?: () => unknown;
     startsAtRecognition?: () => boolean;
@@ -43,6 +45,7 @@ const hold = vi.hoisted(() => ({
   cancelEdit: vi.fn(),
   startLocked: vi.fn(),
 }));
+vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../context/ApiContext')>()),
   useApi: () => api,
@@ -317,6 +320,15 @@ describe('WorkbenchMobileTabBar', () => {
 
     fireEvent.click(center);
     expect(screen.getByTestId('chat').textContent).toBe('ses_main');
+  });
+
+  it('says that a spoken message did not go when its card is no longer there', () => {
+    renderBar(bots({ enabled: true, canManage: false }), { ses_main: 1 }, vi.fn(), capabilitiesFor('member'));
+    toast.showToast.mockReset();
+    act(() => hold.options?.onUnsentAway?.(true));
+    expect(toast.showToast).toHaveBeenLastCalledWith('voice.interrupted.sendFailed', 'error');
+    act(() => hold.options?.onUnsentAway?.(false));
+    expect(toast.showToast).toHaveBeenLastCalledWith('chat.queue.sendFailed', 'error');
   });
 
   it('reads and chats: shows the main Bot in the center with both tap and hold-to-talk enabled', async () => {

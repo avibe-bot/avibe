@@ -231,6 +231,9 @@ export type HoldToTalkOptions = {
   canHold?: (pointerType: string) => boolean;
   /** A press released before `holdMs` without moving: called inside pointerup, so it may focus. */
   onTap?: () => void;
+  /** A send failed when its card was no longer there to say so: a new hold had begun, or this surface was gone.
+   *  `kept`: the words wait above the input box of the one it was spoken to. Not called while App Lock is on. */
+  onUnsentAway?: (kept: boolean) => void;
   /** Called once when the press enters the ring-filling state (`ringDelayMs`, or immediately if `ringDelayMs <= 0`). */
   onRingStart?: () => void;
   /** The gesture's numbers, or the numbers for a press's `pointerType` (a mouse and a finger
@@ -1030,13 +1033,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (mounted.current) setCanDetachSend(false);
     }
     if (sending.pendingOutcome) {
-      const { ok } = sending.pendingOutcome;
+      const { ok, blockedByLock } = sending.pendingOutcome;
       sending.pendingOutcome = undefined;
       if (!ok) {
         for (const prior of sending.detachedPriors) prior.dictation.detach();
         sending.take?.priorTakes?.forEach((prior) => prior.dictation.detach());
         if (sending.take) sending.take.priorTakes = undefined;
         sending.take?.dictation.detach();
+        if (!blockedByLock) latest.current.onUnsentAway?.(Boolean(sending.take?.hasKeep));
       }
     }
     detachedSendMetadataRef.current = null;
@@ -1364,6 +1368,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         reset();
         toPhase('idle');
       }
+      if (!blockedByLock && desktopVoiceLock.allowed()) latest.current.onUnsentAway?.(Boolean(current?.hasKeep));
       return;
     }
     // Still attached to this surface: restore prior takes so "Send again" settles them on retry.

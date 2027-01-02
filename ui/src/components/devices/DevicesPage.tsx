@@ -594,6 +594,8 @@ export function DevicesPage() {
   const desktopClient = hasDesktopClient();
   const statusPaired = status?.paired;
   const statusRunning = status?.running;
+  // Only at this computer: anywhere else turning it off would shut him out.
+  const statusStuck = localOwner && status?.enabled === true && status.local_reconnect_available === true;
   const statusPidState = status?.pid_state;
   const statusDirectOn = status?.direct?.enabled === true && status.direct.state === 'running';
   const liveTunnel = status && (statusRunning || statusPidState === 'unknown')
@@ -658,7 +660,7 @@ export function DevicesPage() {
         ...damagedFlags,
       };
     }
-    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...damagedFlags };
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...(statusStuck && !damaged ? { stuck: true } : {}), ...damagedFlags };
   }, [
     claimIssue,
     claimRequest.refused,
@@ -687,6 +689,7 @@ export function DevicesPage() {
     statusPidState,
     statusRead,
     statusRunning,
+    statusStuck,
     switching,
   ]);
 

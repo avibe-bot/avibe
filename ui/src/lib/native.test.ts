@@ -4,7 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Blob as NodeBlob, Buffer } from 'node:buffer';
 
 import {
+  ANDROID_COMPAT_BRIDGE_READY,
+  confirmAndroidPush,
   disableNativeLocalNotifications,
+  dismissNativeNotificationSetup,
+  onNativeLocalNotificationsChanged,
   enableNativeLocalNotifications,
   hasAndroidLocalNotifications,
   hasAndroidNotificationSettings,
@@ -194,17 +198,36 @@ describe('native shell bridge', () => {
         state: 'on',
       });
       await expect(disableNativeLocalNotifications()).resolves.toMatchObject({ state: 'off' });
+      await expect(dismissNativeNotificationSetup()).resolves.toMatchObject({ state: 'on' });
       expect(call.mock.calls).toEqual([
         ['localNotifications.status', {}],
         ['localNotifications.enable', {}],
         ['localNotifications.test', {}],
         ['localNotifications.disable', {}],
+        ['localNotifications.dismissSetup', {}],
       ]);
 
       Reflect.deleteProperty(window, 'avibeNative');
       Reflect.deleteProperty(window, 'avibeAndroidVoice');
       vi.restoreAllMocks();
     }
+  });
+
+  it('observes notification changes after a late compatibility bridge and detaches on unmount', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const listener = vi.fn();
+    const off = vi.fn();
+    const on = vi.fn(() => off);
+    const stop = onNativeLocalNotificationsChanged(listener);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { localNotificationSettings: 1 }, call: vi.fn(), on },
+    });
+    window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+    window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+    expect(on).toHaveBeenCalledExactlyOnceWith('localNotifications.changed', listener);
+    stop();
+    expect(off).toHaveBeenCalledOnce();
   });
 
   it('keeps the released local-notification capability compatible with older Workbench UI', () => {
@@ -238,6 +261,32 @@ describe('native shell bridge', () => {
       ['app.showInstances', {}],
       ['app.setAccountActionAvailable', { available: true }],
     ]);
+  });
+
+  it('allows notification reconciliation on the compatibility bridge without exposing unrelated capabilities', async () => {
+    const call = vi.fn(async () => null);
+    const capabilities = { notifications: 1, app: 1, badge: 1, viewport: 1 };
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities, call, on: vi.fn() },
+    });
+    expect(reconcileNativeNotifications({ ses_a: 1 }, 1_000)).toBe(false);
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    expect(isNativeShell()).toBe(false);
+    for (const capability of ['app', 'badge', 'viewport']) {
+      expect(hasNativeCapability(capability)).toBe(false);
+    }
+    await expect(nativeAppInfo()).resolves.toBeNull();
+    await expect(openNativeExternal('https://avibe.bot')).resolves.toBe(false);
+    expect(setNativeBadge(3)).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    expect(reconcileNativeNotifications({ ses_a: 1 }, 1_000)).toBe(true);
+    expect(call.mock.calls).toEqual([
+      ['notifications.reconcile', { unreadSessions: ['ses_a'], asOf: 1_000 }],
+    ]);
+    capabilities.notifications = 0;
+    expect(reconcileNativeNotifications({}, 2_000)).toBe(false);
+    expect(call).toHaveBeenCalledOnce();
   });
 
   it('accepts only the versioned native contract', () => {
@@ -483,18 +532,47 @@ describe('native shell bridge', () => {
     ]);
   });
 
-  it('normalizes same-origin native notification paths and rejects foreign origins', () => {
+  it.each([1, 2])('waits for an Android compatibility bridge and respects push version %s tap ownership', async (version) => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const handler = vi.fn();
+    const stop = onNativePushOpened(handler);
+    const call = vi.fn(async () => ({}));
+    const off = vi.fn();
+    const on = vi.fn((_event: string, receive: (payload: unknown) => void) => {
+      receive({ id: 'bad', url: '//another.example/chat/1' });
+      receive({ id: 'tap', url: '/chat/ses_1' });
+      return off;
+    });
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { push: version }, call, on },
+    });
+    window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+    await confirmAndroidPush('endpoint');
+    expect(handler).toHaveBeenCalledExactlyOnceWith('/chat/ses_1');
+    expect(call.mock.calls).toEqual([
+      ...(version === 1 ? [['push.openedAck', { id: 'tap' }], ['push.openedReady', {}]] : []),
+      ['push.confirm', { endpoint: 'endpoint' }],
+    ]);
+    stop();
+    expect(off).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['ios', 1], ['ios', 2], ['android', 1], ['android', 2],
+  ] as const)('normalizes native paths on %s push:%s and leaves the handshake with its owner', (platform, version) => {
     const on = vi.fn((event: string, handler: (payload: unknown) => void) => {
       if (event === 'push.opened') {
-        handler({ url: '/chat/ses_1?from=push#latest' });
+        handler({ id: 'tap', url: '/chat/ses_1?from=push#latest' });
         handler({ url: 'https://avibe.bot/chat/ses_2' });
         handler({ url: '//evil.example/phish' });
         handler({ url: '/\\evil.example/phish' });
       }
       return () => undefined;
     });
-    installBridge({
-      capabilities: { push: 1 },
+    const call = installBridge({
+      platform,
+      capabilities: { push: version },
       on,
     });
 
@@ -503,6 +581,9 @@ describe('native shell bridge', () => {
 
     expect(handler).toHaveBeenCalledTimes(1);
     expect(handler).toHaveBeenCalledWith('/chat/ses_1?from=push#latest');
+    expect(call.mock.calls).toEqual(platform === 'android' && version === 1
+      ? [['push.openedAck', { id: 'tap' }], ['push.openedReady', {}]]
+      : []);
   });
 });
 

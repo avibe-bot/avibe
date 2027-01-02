@@ -37,7 +37,8 @@ export function GettingStarted({
   name: string;
   onAction: (item: SetupItem) => void;
   onNotNeeded: (item: SetupItem) => void;
-  onLater: () => void;
+  /** Omitted for a device invitation that can only be accepted or dismissed. */
+  onLater?: () => void;
   /** A Windows host turns Computer Use on without macOS permission grants, in Preview. */
   computerUseHost?: ComputerUseHost;
 }) {
@@ -69,9 +70,11 @@ export function GettingStarted({
             <ChevronDown className="size-3.5" />
           </button>
         )}
-        <button type="button" onClick={onLater} className="px-1 text-xs text-muted hover:text-foreground">
-          {t('workbench.home.setup.later')}
-        </button>
+        {onLater && (
+          <button type="button" onClick={onLater} className="px-1 text-xs text-muted hover:text-foreground">
+            {t('workbench.home.setup.later')}
+          </button>
+        )}
       </header>
       {shown.map((item) => {
         const Icon = ICONS[item];

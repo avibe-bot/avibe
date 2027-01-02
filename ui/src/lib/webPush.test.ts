@@ -2219,3 +2219,104 @@ describe('web push recovery', () => {
     expect(subscription.unsubscribe).toHaveBeenCalledOnce();
   });
 });
+
+
+describe('Android phone-wide notification consent', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function phone(local: Record<string, unknown>, registered = true) {
+    const storage = writableLocalStorage();
+    const store = createNativePushDisabledIntentStore(storage);
+    store.beginDisable(); // A was turned off before notifications were enabled in B.
+    const endpoint = 'https://push.example.test/android/current';
+    const subscription = { endpoint, keys: { p256dh: 'key', auth: 'auth' } };
+    let instanceEnabled = false;
+    const call = vi.fn(async (method: string) => {
+      if (method === 'localNotifications.status') return local;
+      if (method === 'push.status') return registered
+        ? { state: 'on', permission: 'granted', ...subscription }
+        : { state: 'off', permission: 'granted' };
+      if (method === 'push.subscribe') { registered = true; return subscription; }
+      if (method === 'push.confirm') return { confirmed: true };
+      throw new Error(`unexpected method ${method}`);
+    });
+    vi.stubGlobal('window', {
+      avibeNative: { contract: 1, platform: 'android', shellVersion: 'test',
+        capabilities: { push: 2, localNotificationSettings: 1 }, call, on: vi.fn() },
+      localStorage: storage,
+    });
+    const api = {
+      getWebPushVapidPublicKey: vi.fn(async () => ({ public_key: 'AQIDBA' })),
+      getWebPushStatus: vi.fn(async () => ({ current_subscription_enabled: instanceEnabled })),
+      subscribeWebPush: vi.fn(async () => { instanceEnabled = true; return { accepted: true }; }),
+      unsubscribeWebPush: vi.fn(),
+    } as unknown as ApiContextType;
+    return { api, call, store, subscription };
+  }
+
+  it.each([true, false])('restores A from native consent despite its stale opt-out (registration exists: %s)', async (registered) => {
+    const { api, call, store } = phone({ state: 'on', permission: 'granted', pushOptInRequired: false }, registered);
+    const pending = pendingRegistrationStore();
+    await expect(reconcileWebPush(api, pending, store)).resolves.toMatchObject({ status: 'enabled' });
+    expect(store.isDisabled()).toBe(false);
+    expect(api.subscribeWebPush).toHaveBeenCalledWith(
+      expect.objectContaining({ endpoint: 'https://push.example.test/android/current' }),
+      'Android App', undefined, expect.any(Array), undefined,
+    );
+    expect(call).not.toHaveBeenCalledWith('localNotifications.enable', expect.anything());
+    expect(api.unsubscribeWebPush).not.toHaveBeenCalled();
+    expect(call.mock.calls.some(([method]) => method === 'push.unsubscribe')).toBe(false);
+    await expect(reconcileWebPush(api, pending, store)).resolves.toMatchObject({ status: 'enabled' });
+    expect(api.subscribeWebPush).toHaveBeenCalledOnce();
+  });
+
+  it('preserves a real Android enable press when its registration must be retried', async () => {
+    const { api, call, store, subscription } = phone({ state: 'on', permission: 'granted', pushOptInRequired: false });
+    const pending = pendingRegistrationStore();
+    vi.mocked(api.subscribeWebPush).mockRejectedValueOnce(new Error('offline'));
+    await expect(enableWebPush(api, { pendingRegistrationStore: pending, disabledIntentStore: store })).rejects.toThrow('offline');
+    expect(pending.value?.intent).toBe('explicit_enable');
+    await expect(reconcileWebPush(api, pending, store)).resolves.toMatchObject({ status: 'enabled' });
+    expect(vi.mocked(api.subscribeWebPush).mock.calls).toEqual([
+      [subscription, 'Android App', undefined, [subscription.endpoint], undefined, 'explicit_enable'],
+      [subscription, 'Android App', undefined, [subscription.endpoint], undefined, 'explicit_enable'],
+    ]);
+    expect(pending.value).toBeNull();
+    expect(call).toHaveBeenCalledWith('push.confirm', { endpoint: subscription.endpoint });
+  });
+
+  it.each([true, false])('uses binding repair on Android and respects acceptance: %s', async (accepted) => {
+    const { api, call, store, subscription } = phone({ state: 'on', permission: 'granted', pushOptInRequired: false });
+    vi.mocked(api.getWebPushStatus).mockResolvedValue({
+      current_subscription_enabled: false,
+      current_subscription_binding_retired: true,
+    } as Awaited<ReturnType<ApiContextType['getWebPushStatus']>>);
+    vi.mocked(api.subscribeWebPush).mockResolvedValue({ accepted } as Awaited<ReturnType<ApiContextType['subscribeWebPush']>>);
+    const pending = pendingRegistrationStore();
+    await expect(reconcileWebPush(api, pending, store)).resolves.toMatchObject({ status: accepted ? 'enabled' : 'disabled' });
+    expect(api.subscribeWebPush).toHaveBeenCalledExactlyOnceWith(
+      subscription, 'Android App', undefined, [], undefined, 'binding_repair',
+    );
+    expect(pending.value).toBeNull();
+    expect(call.mock.calls.filter(([method]) => method === 'push.confirm')).toHaveLength(accepted ? 1 : 0);
+  });
+
+  it.each([
+    ['carried permission', { state: 'on', permission: 'granted', pushOptInRequired: true }],
+    ['Android 12 before opt-in', { state: 'on', permission: 'granted', pushOptInRequired: true, pushSetupRequired: true }],
+    ['refused permission', { state: 'off', permission: 'denied', pushOptInRequired: false }],
+    ['phone switch off', { state: 'off', permission: 'granted', pushOptInRequired: false }],
+  ])('never registers on its own for %s', async (_name, local) => {
+    const { api, call, store } = phone(local);
+    await expect(reconcileWebPush(api, pendingRegistrationStore(), store)).resolves.toMatchObject({ status: 'disabled' });
+    expect(call.mock.calls).toEqual([['localNotifications.status', {}]]);
+    expect(api.getWebPushVapidPublicKey).not.toHaveBeenCalled();
+    expect(api.subscribeWebPush).not.toHaveBeenCalled();
+    expect(store.isDisabled()).toBe(true);
+  });
+
+  it('reads the native subscription despite a legacy per-instance off marker', async () => {
+    const { api } = phone({ state: 'on', permission: 'granted', pushOptInRequired: false });
+    await expect(readWebPushDeviceState(api)).resolves.toBe('on');
+  });
+});

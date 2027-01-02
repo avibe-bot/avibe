@@ -61,6 +61,12 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
         if (!response.body.optBoolean("ok")) throw AccountError("network")
     }
 
+    fun bindPush(id: String, authorization: String, generation: Long): bot.avibe.android.push.RelayResponse {
+        val result = request("$control/api/push/apns/installations/$id/binding", "PUT",
+            JSONObject().put("bind_generation", generation), mapOf("Origin" to control, "Authorization" to authorization), true)
+        return bot.avibe.android.push.RelayResponse(result.status, result.body, result.retryAfter)
+    }
+
     fun endSession() { controlRequest("DELETE", "/api/mobile/session").requireSuccess() }
 
     private fun establish(response: Response, password: Boolean): JSONArray? {

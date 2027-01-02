@@ -9,6 +9,7 @@
   const pending = new Map();
   const listeners = new Map();
   let nextId = 0;
+  let deliveredTap;
 
   port.onmessage = ({ data }) => {
     let reply;
@@ -20,16 +21,24 @@
     if (reply === null || typeof reply !== 'object') return;
     if (typeof reply.event === 'string') {
       const handlers = listeners.get(reply.event);
+      const tap = reply.event === 'push.opened' && metadata.capabilities.push >= 2 ? reply.payload : null;
+      if (tap && (typeof tap.id !== 'string' || !tap.id || typeof tap.url !== 'string' || tap.id === deliveredTap)) return;
+      let delivered = false;
       if (handlers) {
         for (const handler of [...handlers]) {
           if (handlers.has(handler)) {
             try {
               handler(reply.payload);
+              delivered = true;
             } catch {
               console.error('An Avibe native event handler failed.');
             }
           }
         }
+      }
+      if (tap && delivered) {
+        deliveredTap = tap.id;
+        void call('push.openedAck', { id: tap.id }).catch(() => { if (deliveredTap === tap.id) deliveredTap = undefined; });
       }
       return;
     }
@@ -74,6 +83,10 @@
       listeners.set(event, handlers);
     }
     handlers.add(handler);
+    if (first && event === 'push.opened' && metadata.capabilities.push >= 2) {
+      // Older Workbench bundles only install the event handler.
+      void call('push.openedReady').catch(() => {});
+    }
     if (first && event === 'android.workbenchRouteReady') {
       // The route can be ready before page code mounts the Workbench listener.
       // Refresh this document's subscription after the handler is in place.

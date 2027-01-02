@@ -16,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 import bot.avibe.android.direct.WorkbenchRouteReady
+import bot.avibe.android.push.PushBridge
 import java.io.ByteArrayInputStream
 import org.json.JSONObject
 
@@ -47,6 +48,8 @@ internal class InstanceWebView(
     private val compatibility: Boolean = false,
     onStatusBarColor: (Int) -> Unit = {},
     onTheme: (ChosenTheme) -> Unit = {},
+    push: PushBridge? = null,
+    dismissPushSetup: (() -> LocalNotificationStatus)? = null,
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -66,7 +69,7 @@ internal class InstanceWebView(
         openExternal, ::isForegroundInstance, voice, { method, params -> documents.generated(this, method, params) },
         ::receiveUnreadCount, ::receiveUnreadSessions,
         localNotificationStatus, enableLocalNotifications, testLocalNotifications, disableLocalNotifications,
-        showAccount, setAccountActionAvailable, instanceName, compatibility)
+        showAccount, setAccountActionAvailable, instanceName, compatibility, push, dismissPushSetup)
     val bridgeInstalled: Boolean
 
     init {
@@ -94,6 +97,10 @@ internal class InstanceWebView(
 
     private fun receiveUnreadSessions(counts: Map<String, Int>) {
         if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadSessions(counts)
+    }
+
+    fun emit(event: String, payload: JSONObject) {
+        if (isForegroundInstance()) bridge.emit(event, payload)
     }
 
     private fun emitVoice(event: String, payload: JSONObject) {
