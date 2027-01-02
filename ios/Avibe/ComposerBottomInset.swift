@@ -16,6 +16,13 @@ enum ComposerBottomInset {
     static let fallbackBottomPadding: CGFloat = fallbackChromeHeight + gap
     /// Keeps the banner clear of the top bar even if a composer grows very tall.
     static let topReserve: CGFloat = 140
+    /// Maximum gap between `[data-composer-root]`'s bottom edge and the layout
+    /// viewport bottom for the composer to count as bottom-docked. In a chat,
+    /// `ChatHeaderAndCompose` pads below the composer by
+    /// `max(1rem, env(safe-area-inset-bottom))` (16–34 px); on the Home page
+    /// (`MainBotHome`), the in-flow composer sits at least `--mobile-nav-clearance`
+    /// (>= 110 px) above the bottom while the tab bar is shown.
+    static let maxBottomGap: CGFloat = 48
     /// Tolerance between the JS layout viewport height and UIKit's WebView
     /// height; a wider mismatch means a keyboard/rotation layout frame is still
     /// in flight and we hold the previous padding to avoid a one-frame jump.
@@ -174,6 +181,7 @@ enum ComposerBottomInset {
           const el = nodes[i];
           const rect = el.getBoundingClientRect();
           if (!rect || rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.top >= vh) continue;
+          if (vh - rect.bottom > \(Int(maxBottomGap)) || rect.bottom > vh + 2) continue;
           const style = window.getComputedStyle(el);
           if (style && (style.visibility === "hidden" || style.display === "none")) continue;
           if (!bestRect || rect.bottom > bestRect.bottom || (rect.bottom === bestRect.bottom && rect.top < bestRect.top)) {
@@ -245,6 +253,7 @@ enum ComposerBottomInset {
 
       const onResize = () => schedule(false);
       window.addEventListener("resize", onResize, { passive: true });
+      document.addEventListener("scroll", onResize, { passive: true, capture: true });
       if (window.visualViewport) {
         window.visualViewport.addEventListener("resize", onResize, { passive: true });
         window.visualViewport.addEventListener("scroll", onResize, { passive: true });
@@ -275,6 +284,7 @@ enum ComposerBottomInset {
             mutationObserver = null;
           }
           window.removeEventListener("resize", onResize);
+          document.removeEventListener("scroll", onResize, true);
           if (window.visualViewport) {
             window.visualViewport.removeEventListener("resize", onResize);
             window.visualViewport.removeEventListener("scroll", onResize);

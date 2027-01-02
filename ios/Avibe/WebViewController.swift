@@ -726,6 +726,8 @@ final class WebViewController: UIViewController {
     private var observesComposerBottomInset = false
     private var lastComposerMeasurement: ComposerBottomInset.Measurement?
     private var lastPublishedComposerBottomPadding: CGFloat = ComposerBottomInset.fallbackBottomPadding
+    private var pendingComposerBottomPadding: CGFloat?
+    private var composerBottomPaddingDeliveryScheduled = false
     /// The page shown from the cache is uncovered (it keeps its shell while
     /// the instance cannot be reached): a live navigation from it leaves it
     /// only once a document replaces it.
@@ -1530,11 +1532,12 @@ final class WebViewController: UIViewController {
     }
 
     private func publishResolvedComposerBottomInset(for webView: WKWebView) {
+        let currentPadding = pendingComposerBottomPadding ?? lastPublishedComposerBottomPadding
         let next = ComposerBottomInset.resolvedBottomPadding(
             measurement: lastComposerMeasurement,
             webViewBoundsHeight: webView.bounds.height,
             webViewSafeAreaBottom: webView.safeAreaInsets.bottom,
-            previousPadding: lastPublishedComposerBottomPadding
+            previousPadding: currentPadding
         )
         publishComposerBottomPadding(next)
     }
@@ -1545,9 +1548,29 @@ final class WebViewController: UIViewController {
     }
 
     private func publishComposerBottomPadding(_ padding: CGFloat) {
-        guard abs(padding - lastPublishedComposerBottomPadding) > 0.5 else { return }
-        lastPublishedComposerBottomPadding = padding
-        composerBottomInsetChanged(padding)
+        let currentPadding = pendingComposerBottomPadding ?? lastPublishedComposerBottomPadding
+        guard abs(padding - currentPadding) > 0.5 else { return }
+        pendingComposerBottomPadding = padding
+        guard !composerBottomPaddingDeliveryScheduled else { return }
+        composerBottomPaddingDeliveryScheduled = true
+        // Defer out of SwiftUI's `updateUIViewController` / UIKit's
+        // `viewDidLayoutSubviews` pass so `@State` is never mutated
+        // synchronously during a view update.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.composerBottomPaddingDeliveryScheduled = false
+            guard
+                !self.isInvalidatedForAccountTransition,
+                let next = self.pendingComposerBottomPadding
+            else {
+                self.pendingComposerBottomPadding = nil
+                return
+            }
+            self.pendingComposerBottomPadding = nil
+            guard abs(next - self.lastPublishedComposerBottomPadding) > 0.5 else { return }
+            self.lastPublishedComposerBottomPadding = next
+            self.composerBottomInsetChanged(next)
+        }
     }
 
     @discardableResult

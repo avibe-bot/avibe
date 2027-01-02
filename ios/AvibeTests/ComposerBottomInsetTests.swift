@@ -274,9 +274,16 @@ final class ComposerBottomInsetTests: XCTestCase {
             accuracy: 2
         )
 
-        // Keyboard up: WebView frame shrinks to 390 x 516 and composer sits 94 px tall above keyboard.
+        // Keyboard up: first shrink WebView frame alone (testing window resize listener
+        // independently of ResizeObserver), then shrink composer to 94 px above keyboard.
         webView.frame = CGRect(x: 0, y: 0, width: 390, height: 516)
         webView.layoutIfNeeded()
+        try await waitForUpdate(in: { updates }) { list in
+            if case .composer(let m)? = list.last {
+                return abs(m.viewportHeight - 516) <= 2 && abs(m.distanceFromViewportBottom - 210) <= 2
+            }
+            return false
+        }
         _ = try await webView.evaluateJavaScript(
             "(() => { document.getElementById('composer').style.height = '94px'; return true; })();",
             in: nil,
@@ -297,7 +304,9 @@ final class ComposerBottomInsetTests: XCTestCase {
             accuracy: 2
         )
 
-        // Removing [data-composer-root] falls back to .absent (72 pt) via MutationObserver.
+        // Restore full viewport height and remove the bottom-docked composer.
+        webView.frame = CGRect(x: 0, y: 0, width: 390, height: 852)
+        webView.layoutIfNeeded()
         _ = try await webView.evaluateJavaScript(
             "(() => { document.getElementById('composer').remove(); return true; })();",
             in: nil,
@@ -305,7 +314,58 @@ final class ComposerBottomInsetTests: XCTestCase {
         )
         try await waitForUpdate(in: { updates }) { $0.last == .absent }
 
-        // Stopping disconnects observers so further DOM mutations emit nothing.
+        // In-flow composer mid-screen inside a scrollable <main> above a tab bar (Home page):
+        // when sitting > 48 px above the viewport bottom it must report .absent (72 pt fallback),
+        // and scrolling <main> so it enters/leaves the bottom zone must update via capture-phase scroll.
+        _ = try await webView.evaluateJavaScript(
+            """
+            (() => {
+              const main = document.createElement('main');
+              main.id = 'scroller';
+              main.style.cssText = 'position:fixed;inset:0;overflow-y:auto;';
+              const topSpacer = document.createElement('div');
+              topSpacer.style.height = '852px';
+              const homeComposer = document.createElement('div');
+              homeComposer.id = 'home-composer';
+              homeComposer.setAttribute('data-composer-root', '');
+              homeComposer.style.height = '94px';
+              const bottomSpacer = document.createElement('div');
+              bottomSpacer.style.height = '400px';
+              main.appendChild(topSpacer);
+              main.appendChild(homeComposer);
+              main.appendChild(bottomSpacer);
+              document.getElementById('app').appendChild(main);
+              // Place composer mid-screen: top ~ 400, bottom ~ 494 (vh - bottom = 358 > 48).
+              main.scrollTop = 452;
+              return true;
+            })();
+            """,
+            in: nil,
+            contentWorld: .page
+        )
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(updates.last, .absent, "mid-screen Home composer above tab bar must keep 72 pt fallback")
+
+        // Scroll <main> so the composer's bottom sits 16 px above the viewport bottom (<= 48 px).
+        _ = try await webView.evaluateJavaScript(
+            "(() => { document.getElementById('scroller').scrollTop = 110; return true; })();",
+            in: nil,
+            contentWorld: .page
+        )
+        try await waitForUpdate(in: { updates }) { list in
+            if case .composer(let m)? = list.last { return abs(m.distanceFromViewportBottom - 110) <= 4 }
+            return false
+        }
+
+        // Scroll <main> again so the composer moves back up mid-screen (> 48 px above bottom) -> .absent.
+        _ = try await webView.evaluateJavaScript(
+            "(() => { document.getElementById('scroller').scrollTop = 452; return true; })();",
+            in: nil,
+            contentWorld: .page
+        )
+        try await waitForUpdate(in: { updates }) { $0.last == .absent }
+
+        // Stopping disconnects observers and scroll listener so further DOM/scroll changes emit nothing.
         _ = try await webView.evaluateJavaScript(
             ComposerBottomInset.stopScript,
             in: nil,
@@ -315,9 +375,10 @@ final class ComposerBottomInsetTests: XCTestCase {
         _ = try await webView.evaluateJavaScript(
             """
             (() => {
+              document.getElementById('scroller').scrollTop = 110;
               const el2 = document.createElement('div');
               el2.setAttribute('data-composer-root', '');
-              el2.style.height = '128px';
+              el2.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:128px;';
               document.getElementById('app').appendChild(el2);
               return true;
             })();
