@@ -271,6 +271,8 @@ class EngineStateStore:
         self._lock = threading.RLock()
         # Credential refs the engine's applied config was rendered without. Derived, never stored.
         self.unreadable: frozenset[str] = frozenset()
+        # Addresses that answered a large request as if it had been next to empty. Derived, never stored.
+        self.plain_addresses: frozenset[str] = frozenset()
 
     @property
     def auth_dir(self) -> Path:

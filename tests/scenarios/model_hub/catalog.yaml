@@ -1079,6 +1079,14 @@ scenarios:
     kind: recovery
     layer: e2e
     test: tests/e2e/test_model_hub_engine_wire.py::test_a_relay_that_takes_no_compressed_request_serves_as_before
+  - id: MH-GZIP-003
+    name: A relay that answers a compressed request without having read it gets plain ones from the next request on
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_engine_wire.py::test_a_relay_that_answers_without_having_read_gets_plain_ones_from_the_next_request_on
+    related_tests:
+      - tests/test_model_hub_read_nothing.py::test_only_an_answer_to_next_to_nothing_counts
   - id: MH-PERSON-ASKS-001
     name: A person's message asks a used-up Source once before its reset, and an answer ends the wait for everybody
     status: covered

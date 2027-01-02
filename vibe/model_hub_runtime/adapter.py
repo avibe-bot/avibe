@@ -57,6 +57,7 @@ from core.handlers.model_hub.adapter import (
 from core.handlers.model_hub.errors import ModelDiscoveryError
 from core.handlers.model_hub.oauth import oauth_failure_detail
 from core.handlers.model_hub.identifiers import model_id_without_credential_address
+from core.handlers.model_hub.stream_wire import ProtocolSSEState
 from core.handlers.model_hub import reset_cards
 from core.handlers.model_hub.balance import (
     BALANCE_FETCH_TIMEOUT_SECONDS,
@@ -107,12 +108,13 @@ from vibe.model_hub_runtime.installer import (
     INSTALL_RECOVERY_TIMEOUT_REASON,
     InstallClaimTransition,
 )
-from vibe.model_hub_runtime.config import image_prefix
+from vibe.model_hub_runtime.config import goes_compressed, image_prefix
 from vibe.model_hub_runtime.state import (
     EngineCredentialDamagedError,
     EngineCredentialHelperUnavailableError,
     EngineStateError,
     EngineStateStore,
+    SourceRecord,
 )
 from vibe.model_hub_runtime.supervisor import (
     EngineConfigLostError,
@@ -132,6 +134,10 @@ _ENGINE_WITHDRAWAL_DRAIN_SECONDS = 300.0
 _ENGINE_LOOK_SECONDS = (240.0, 360.0)
 # A line that never brings an engine down whole would fetch its 50 MB from the beginning all day.
 _ENGINE_FETCH_REST_SECONDS = 3600.0
+# The engine compresses from this size on (helps/custom_address_gzip.go). Whatever our programs send that is this large
+# is thousands of tokens, whoever counts.
+_COMPRESSED_FROM_BYTES = 32 << 10
+_READ_NOTHING_TOKENS = 500
 
 # The subscription vendors the engine can start an OAuth flow for, and the three
 # names each one answers to on the way through it:
@@ -1781,6 +1787,8 @@ class CLIProxyEngineAdapter:
         self._withdrawal_interrupt_task: asyncio.Task | None = None
         self._routing_lock = asyncio.Lock()
         self._projection_epoch = 0
+        # Addresses whose next request first takes their compression back.
+        self._read_nothing: set[str] = set()
         self._active_transports = 0
         self._transports_idle = asyncio.Event()
         self._transports_idle.set()
@@ -2781,6 +2789,44 @@ class CLIProxyEngineAdapter:
                 self._transports_idle.set()
 
         return release
+
+    def _notice_nothing_was_read(
+        self, source: SourceRecord, sent_bytes: int, observed: ProtocolSSEState | None,
+    ) -> None:
+        """An address that answers a compressed request without reading it gets plain ones from its next request on.
+
+        Compressed, a body is read whole or not at all, so what shows is an answer to next to nothing. Half the tokens
+        we expect would say nothing: images are many bytes and few tokens. One that only counts badly looks the same,
+        and loses no more than the saving. This answer stands, for a request that ran is never sent twice. It lasts
+        until Avibe restarts.
+        """
+
+        if (
+            sent_bytes < _COMPRESSED_FROM_BYTES or observed is None or observed.terminal_outcome != "served"
+            or observed.usage is None or not 0 < observed.usage.input_tokens < _READ_NOTHING_TOKENS
+            or source.base_url in self._read_nothing or not goes_compressed(source, self.state_store)
+        ):
+            return
+        logger.warning(
+            "Model Hub source %s read %d tokens of a request of %d bytes; its address gets no compressed ones any more",
+            source.source_id, observed.usage.input_tokens, sent_bytes,
+        )
+        self._read_nothing.add(source.base_url)
+
+    async def _take_compression_back(self) -> None:
+        """Apply what was noticed; the caller holds the routing lock.
+
+        Everybody's requests wait behind it, so this is tried once. Failed, the next reload or start brings it along.
+        """
+
+        self.state_store.plain_addresses |= self._read_nothing
+        self._read_nothing.clear()
+        self._projection_epoch += 1
+        await self._requests_sent.wait()
+        try:
+            await self._locked_engine_call(self.supervisor.reload_config_if_running)
+        except Exception:
+            logger.warning("Model Hub could not take compressed requests back yet", exc_info=True)
 
     async def _restart_lost_engine(self) -> None:
         """Restore an engine that lost its configuration; the caller holds the routing lock.
@@ -4464,6 +4510,8 @@ class CLIProxyEngineAdapter:
                 raise EngineStateError("source is not registered")
             if source.allowed_origins and origin not in source.allowed_origins:
                 raise OriginNotAllowedError(f"origin {origin!r} is not allowed to use source {source_id!r}")
+            if self._read_nothing:
+                await self._take_compression_back()
             try:
                 client = await self._locked_engine_call(self.supervisor.client)
             except EngineUnavailableError as exc:
@@ -4513,6 +4561,19 @@ class CLIProxyEngineAdapter:
             ):
                 return None
             return self._hold_unsent_request()
+
+        sent_bytes = 0
+        handle: EngineInvokeHandle | None = None
+
+        def encoded(size: int) -> None:
+            nonlocal sent_bytes
+            sent_bytes = size
+
+        def transport_done() -> None:
+            release()
+            if handle is not None:
+                self._notice_nothing_was_read(source, sent_bytes, handle.observed)
+
         try:
             request_protocol = {
                 "claude": "anthropic",
@@ -4528,15 +4589,18 @@ class CLIProxyEngineAdapter:
                 stream=stream,
                 request_protocol=request_protocol,
                 request_headers=getattr(request, "headers", None),
-                on_transport_done=release,
+                on_transport_done=transport_done,
                 on_request_sent=request_sent,
                 prepare_startup_retry=begin_startup_retry,
+                on_encoded=encoded,
                 **probe_args,
                 # Vibey gives measured streams its larger caller-owned pre-response
                 # patience; the engine resumes the measured inter-byte bound once
                 # the first response byte arrives.
                 silence_bound_s=PROVIDER_SILENCE_TIMEOUT_S if origin == "vibey" else None,
             )
+            if handle.outcome_available:  # Its transport ended before there was a handle.
+                self._notice_nothing_was_read(source, sent_bytes, handle.observed)
             handle.engine_release = admitted_engine_release
             transport_lease.abort = getattr(handle, "withdraw", handle.close_stream)
             if handle.engine_disowned or (handle.outcome_available and engine_disowned_call(await handle.outcome())):
