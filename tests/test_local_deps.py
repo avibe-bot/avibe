@@ -549,12 +549,19 @@ def test_install_avault_downloads_the_pinned_archive_verifies_and_installs(monke
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_p2", lambda: True)
     monkeypatch.setattr("platform.system", lambda: system)
     monkeypatch.setattr("platform.machine", lambda: machine)
-    calls, _ = _installable_avault_release(monkeypatch, target=target)
+    from core import avault_verification as av
+
+    helper = None if system == "Windows" else "avault-op-0123456789ab"
+    calls, _ = _installable_avault_release(monkeypatch, target=target, helper=helper)
+    probe = Mock(return_value=helper)
+    monkeypatch.setattr(api, "_source_helper_name", probe)
+    monkeypatch.setattr(api, "vault_totp_capabilities", lambda: {})
+    monkeypatch.setattr(api, "_reset_avault_agent_after_binary_change", lambda **_: None)
 
     out = api.install_avault()
 
     name = "avault.exe" if system == "Windows" else "avault"
-    installed = Path.home() / ".local" / "bin" / "avault-versions" / "0.1.22" / name
+    installed = Path.home() / ".local" / "bin" / "avault-versions" / "0.1.23" / name
     assert out["ok"] is True
     assert out["path"] == str(installed)
     assert installed.exists()
@@ -566,6 +573,17 @@ def test_install_avault_downloads_the_pinned_archive_verifies_and_installs(monke
     assert api.V2Config.load().agents.avault.cli_path == str(installed)
     assert api._resolve_avault_cli_path() == str(installed.resolve())
     assert calls == [f"https://dl.avibe.bot/avault/releases/v{api.AVAULT_VERSION}/avault-{api.AVAULT_VERSION}-{target}.tar.gz"]
+    assert api.get_vault_secrets()["capabilities"]["onepassword"] is (helper is not None)
+    launch = api._prepare_verified_avault_launch()
+    expected = {name, helper} if helper else {name}
+    assert {p.name for p in installed.parent.iterdir()} == expected
+    assert {p.name for p in Path(launch.exec_dir).iterdir()} == expected
+    assert av.verify_staged_avault_path(launch.exec_path, expected_sha256=launch.sha256,
+                                       expected_size=launch.size, expected_binary_name=name)
+    if helper:
+        probe.assert_called_once_with(launch.exec_path)
+    else:
+        probe.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -675,8 +693,8 @@ def test_refresh_avault_upgrades_beside_verified_legacy_and_activates_pin(monkey
     monkeypatch.setattr(api, "_check_avault_keychain_authorization_after_upgrade", lambda: activated.append("check"))
 
     out = api.refresh_avault_if_stale()
-    managed = legacy.parent / "avault-versions" / "0.1.22" / "avault"
-    assert out["ok"] and out["changed"] and out["version"] == "0.1.22"
+    managed = legacy.parent / "avault-versions" / api.AVAULT_VERSION / "avault"
+    assert out["ok"] and out["changed"] and out["version"] == api.AVAULT_VERSION
     assert managed.read_bytes() == b"new" and len(calls) == 1
     assert api.V2Config.load().agents.avault.cli_path == str(managed)
     assert activated == [str(managed.resolve()), "check"]
@@ -692,7 +710,7 @@ def test_install_avault_rejects_redirect_to_legacy_bin(monkeypatch):
     versions = legacy.parent / "avault-versions"
     versions.mkdir(parents=True)
     legacy.write_bytes(b"old")
-    (versions / "0.1.22").symlink_to(legacy.parent, target_is_directory=True)
+    (versions / api.AVAULT_VERSION).symlink_to(legacy.parent, target_is_directory=True)
     assert not api.install_avault(force=True)["ok"]
     assert not calls and legacy.read_bytes() == b"old"
 
@@ -765,7 +783,14 @@ def test_install_avault_force_redownloads_when_present(monkeypatch):
 
 
 def test_install_avault_force_resets_resident_agent_after_binary_change(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
+    from core import avault_verification as av
+
+    previous = av.versioned_avault_path("0.1.22", "macos-arm64")
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"old")
+    previous.chmod(0o755)
+    api._persist_avault_cli_path(str(previous))
+    monkeypatch.setattr(api, "_check_avault_keychain_authorization_after_upgrade", lambda: None)
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("platform.machine", lambda: "arm64")
     manager = Mock()
@@ -773,11 +798,15 @@ def test_install_avault_force_resets_resident_agent_after_binary_change(monkeypa
     monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", manager)
     quarantined: list[api.Path] = []
     monkeypatch.setattr(api, "_quarantine_resident_agent_socket", lambda path: quarantined.append(path))
-    _installable_avault_release(monkeypatch, target="macos-arm64")
+    _installable_avault_release(monkeypatch, target="macos-arm64", content=b"new", helper="avault-op-0123456789ab")
+    av._load_digest_table().by_target_digest["macos-arm64"][hashlib.sha256(b"old").hexdigest()] = ("0.1.22", 3)
+    assert api._resolve_avault_uncached() == (str(previous.resolve()), "0.1.22")
 
-    out = api.install_avault(force=True)
+    out = api.refresh_avault_if_stale()
 
-    assert out["ok"] is True
+    assert out["ok"] and out["changed"] and out["version"] == "0.1.23"
+    assert api._resolve_avault_uncached() == (str(api._avault_managed_bin_path().resolve()), "0.1.23")
+    assert previous.read_bytes() == b"old"
     manager.reset.assert_called_once()
     assert quarantined == [manager.socket_path]
 
@@ -2670,7 +2699,7 @@ def test_refresh_and_ensure_avault_replace_unverified_managed_binary_even_with_v
         version=api.AVAULT_VERSION,
     )
 
-    managed = Path.home() / ".local" / "bin" / "avault-versions" / "0.1.22" / "avault"
+    managed = Path.home() / ".local" / "bin" / "avault-versions" / api.AVAULT_VERSION / "avault"
     managed.parent.mkdir(parents=True, exist_ok=True)
     managed.write_bytes(unlisted_bytes)
     managed.chmod(0o755)
