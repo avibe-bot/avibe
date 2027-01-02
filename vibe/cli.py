@@ -19080,7 +19080,7 @@ def build_parser(*, account_browser: bool = False):
             "  tool_results: full results in content_json (Member); search here, not agent_events.\n"
             "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
-            "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
+            "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') and text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
             "Schema:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
