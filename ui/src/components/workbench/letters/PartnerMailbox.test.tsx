@@ -513,17 +513,12 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(within(pairAgainDlg).getByText('先重新绑定这台电脑，才能用邮箱。')).toBeTruthy();
     expect(within(pairAgainDlg).getByRole('link', { name: '去绑定' })).toBeTruthy();
 
-    // `not_offered` hides both 「还没有名字」 and the Pair button.
     cleanup();
     const notOfferedServer = createFakePartnerMailboxServer({ available: false, reason: 'not_offered' });
     apiFetchMock.mockImplementation(async (path, init) => (await notOfferedServer.handleRequest(path, init))!);
     renderMailbox({ bot: 'main' });
-    await screen.findByRole('button', { name: '开通邮箱' });
-    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
-    const notOfferedDlg = await screen.findByRole('dialog');
-    expect(within(notOfferedDlg).queryByText('还没有名字')).toBeNull();
-    expect(within(notOfferedDlg).getByText('这台暂时不提供邮箱。')).toBeTruthy();
-    expect(within(notOfferedDlg).queryByRole('link', { name: '去绑定' })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('status', { busy: true })).toBeNull());
+    expect(screen.queryByRole('button', { name: '开通邮箱' })).toBeNull();
 
     // Not registered in time: the sheet stays, says so and what to do, offers it once more, and nowhere is there an address to take along.
     cleanup();
