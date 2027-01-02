@@ -652,3 +652,103 @@ def test_switch_off_disables_clearing_and_marker(home_b: V2Config, monkeypatch: 
     assert resp.status_code == 200
     assert "clear-site-data" not in resp.headers
     assert _marker_from_response(resp) is None
+
+
+def test_first_visit_expires_foreign_cookies_without_touching_valid_or_newly_issued(home_b: V2Config) -> None:
+    # Unknown browser carrying former-holder cookies (vibe_csrf_token, custom cookie, foreign session)
+    # on a nested Show Page path: every foreign cookie is expired across path prefixes,
+    # while our newly stamped marker cookie is preserved and never expired.
+    resp = _client().get(
+        "/p/old-share/sub",
+        headers={
+            **NAV_HEADERS,
+            "Cookie": (
+                "vibe_csrf_token=former-csrf; "
+                "former_planted=bigpayload; "
+                "__Host-vibe_remote_session=former-session; "
+                "__Host-avibe_device_proof=former-proof"
+            ),
+        },
+        follow_redirects=False,
+    )
+    assert resp.headers.get("clear-site-data") == '"cache", "storage"'
+    set_cookies = _extract_set_cookies(resp)
+    # Foreign planted cookie expired at root and directory prefixes.
+    assert any(c.startswith("former_planted=; Path=/; Max-Age=0") for c in set_cookies)
+    assert any(c.startswith("former_planted=; Path=/p; Max-Age=0") for c in set_cookies)
+    assert any(c.startswith("former_planted=; Path=/p/old-share; Max-Age=0") for c in set_cookies)
+    # Fixed Avibe cookies (including vibe_csrf_token, foreign session, device proof) expired.
+    assert any(c.startswith("vibe_csrf_token=; Path=/; Max-Age=0") for c in set_cookies)
+    assert any(c.startswith("__Host-vibe_remote_session=; Path=/; Max-Age=0") for c in set_cookies)
+    assert any(c.startswith("__Host-avibe_device_proof=; Path=/; Max-Age=0") for c in set_cookies)
+    # Never emits Domain= (cannot touch sibling *.avibe.bot cookies).
+    assert all("Domain=" not in c for c in set_cookies)
+    # Marker cookie is freshly stamped and NOT expired.
+    marker_headers = [c for c in set_cookies if c.startswith(f"{first_visit_clear.ORIGIN_MARKER_COOKIE}=")]
+    assert len(marker_headers) == 1
+    assert "Max-Age=0" not in marker_headers[0]
+
+    # On GET /auth/login, newly issued OAuth handshake & device cookies MUST NOT be expired.
+    login = _client().get(
+        "/auth/login",
+        headers={
+            **NAV_HEADERS,
+            "Cookie": (
+                "former_planted=old; "
+                f"{ui_server.REMOTE_OAUTH_COOKIE_NAME}=stale-oauth; "
+                f"{ui_server.REMOTE_OAUTH_DEVICE_COOKIE_NAME}=stale-dev"
+            ),
+        },
+        follow_redirects=False,
+    )
+    assert login.status_code in {302, 303}
+    login_cookies = _extract_set_cookies(login)
+    assert any(c.startswith("former_planted=; Path=/; Max-Age=0") for c in login_cookies)
+    oauth_headers = [c for c in login_cookies if c.startswith(f"{ui_server.REMOTE_OAUTH_COOKIE_NAME}=")]
+    dev_headers = [c for c in login_cookies if c.startswith(f"{ui_server.REMOTE_OAUTH_DEVICE_COOKIE_NAME}=")]
+    assert len(oauth_headers) == 1 and "Max-Age=0" not in oauth_headers[0]
+    assert len(dev_headers) == 1 and "Max-Age=0" not in dev_headers[0]
+
+    # Known browser with valid Home B session cookie: NEVER expires any cookie.
+    valid_session = remote_access.make_session_cookie(
+        home_b,
+        "owner@example.com",
+        "usr_owner",
+        session_claims=_session_claims(home_b),
+    )
+    known = _client().get(
+        "/",
+        headers={
+            **NAV_HEADERS,
+            "Cookie": f"{remote_access.SESSION_COOKIE_NAME}={valid_session}; vibe_csrf_token=live-csrf",
+        },
+        follow_redirects=False,
+    )
+    assert known.status_code == 200
+    assert "clear-site-data" not in known.headers
+    known_cookies = _extract_set_cookies(known)
+    assert not any("Max-Age=0" in c for c in known_cookies)
+
+
+def test_downstream_exception_on_skipped_request_is_never_retried(home_b: V2Config) -> None:
+    """Codex P1 regression: a failing POST / local / skipped request must execute self.app exactly once."""
+    calls = 0
+
+    async def failing_inner(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("downstream failure")
+
+    wrapped = first_visit_clear.FirstVisitOriginClearMiddleware(failing_inner)
+    raw_client = TestClient(wrapped, base_url=f"https://{HOST}", raise_server_exceptions=True)
+
+    with pytest.raises(RuntimeError, match="downstream failure"):
+        raw_client.post("/api/something", headers={"Host": HOST})
+    assert calls == 1
+
+    calls = 0
+    local_client = TestClient(wrapped, base_url="http://localhost", raise_server_exceptions=True)
+    with pytest.raises(RuntimeError, match="downstream failure"):
+        local_client.get("/", headers={"Host": "localhost", "Accept": "text/html"})
+    assert calls == 1
+

@@ -277,8 +277,25 @@ def evaluate_managed_request(raw_host: str, path: str, cookie_header: str) -> Ev
     return Evaluation("clear", expected)
 
 
-def _with_origin_headers(message: dict[str, Any], evaluation: Evaluation) -> dict[str, Any]:
-    """Attach Clear-Site-Data and/or marker Set-Cookie to an ``http.response.start`` message."""
+def _set_cookie_names(headers: list[tuple[bytes, bytes]]) -> set[str]:
+    names: set[str] = set()
+    for raw_key, raw_value in headers:
+        if raw_key.lower() != b"set-cookie":
+            continue
+        name = raw_value.decode("latin-1").split("=", 1)[0].strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def _with_origin_headers(
+    message: dict[str, Any],
+    evaluation: Evaluation,
+    *,
+    path: str = "/",
+    cookie_header: str = "",
+) -> dict[str, Any]:
+    """Attach Clear-Site-Data, foreign-cookie expirations, and/or marker Set-Cookie."""
     status = int(message.get("status", 200))
     if status >= 500 or not evaluation.marker:
         return message
@@ -287,8 +304,29 @@ def _with_origin_headers(message: dict[str, Any], evaluation: Evaluation) -> dic
 
     headers = list(message.get("headers") or ())
     if evaluation.action == "clear":
+        from vibe import instance_address_responses
+
+        protected = _set_cookie_names(headers)
+        protected.add(ORIGIN_MARKER_COOKIE)
         headers = [(k, v) for k, v in headers if k.lower() != b"clear-site-data"]
         headers.append((b"clear-site-data", CLEAR_SITE_DATA.encode("ascii")))
+        # Expire every fixed Avibe cookie and every cookie the request itself carried
+        # (reusing instance_address_responses.expiring_cookies), never touching any
+        # cookie freshly issued by this response or our marker cookie.
+        expiring = instance_address_responses.expiring_cookies(path, cookie_header)
+        expired_names: set[str] = set()
+        for expired in expiring:
+            name = expired.split("=", 1)[0].strip()
+            if name and name not in protected:
+                headers.append((b"set-cookie", expired.encode("ascii")))
+                expired_names.add(name)
+        if "__Host-avibe_device_proof" not in protected and "__Host-avibe_device_proof" not in expired_names:
+            headers.append(
+                (
+                    b"set-cookie",
+                    f"__Host-avibe_device_proof=; Path=/; {instance_address_responses._EXPIRED}".encode("ascii"),
+                )
+            )
     # Prevent any shared proxy/cache from storing a response carrying Set-Cookie or Clear-Site-Data.
     headers = [(k, v) for k, v in headers if k.lower() != b"cache-control"]
     headers.append((b"cache-control", b"no-store"))
@@ -309,49 +347,46 @@ class FirstVisitOriginClearMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Fail-open evaluation: ONLY this hook's own work runs inside ``try``.
+        # Never call ``self.app(...)`` inside this block so downstream exceptions
+        # propagate normally and a request is never executed twice.
+        path = "/"
+        cookie_header = ""
+        worker_check = False
+        evaluation: Evaluation = Evaluation("skip")
         try:
             method = scope.get("method") or ""
-            if method != "GET":
-                await self.app(scope, receive, send)
-                return
+            if method == "GET":
+                raw_headers = scope.get("headers") or ()
+                host = ""
+                headers_map: dict[bytes, str] = {}
+                cookie_parts: list[str] = []
+                for raw_key, raw_value in raw_headers:
+                    key = raw_key.lower()
+                    if key == b"host" and not host:
+                        host = raw_value.decode("latin-1")
+                    elif key == b"cookie":
+                        cookie_parts.append(raw_value.decode("latin-1"))
+                    elif key in {b"sec-fetch-mode", b"sec-fetch-dest", b"accept", b"service-worker"} and key not in headers_map:
+                        headers_map[key] = raw_value.decode("latin-1")
 
-            raw_headers = scope.get("headers") or ()
-            host = ""
-            headers_map: dict[bytes, str] = {}
-            cookie_parts: list[str] = []
-            for raw_key, raw_value in raw_headers:
-                key = raw_key.lower()
-                if key == b"host" and not host:
-                    host = raw_value.decode("latin-1")
-                elif key == b"cookie":
-                    cookie_parts.append(raw_value.decode("latin-1"))
-                elif key in {b"sec-fetch-mode", b"sec-fetch-dest", b"accept", b"service-worker"} and key not in headers_map:
-                    headers_map[key] = raw_value.decode("latin-1")
-
-            if not instance_address.is_managed_name(instance_address.normalize_host(host)):
-                await self.app(scope, receive, send)
-                return
-
-            path = scope.get("path") or "/"
-            worker_check = is_non_push_worker_script(method, path, headers_map)
-            nav_check = (not worker_check) and is_top_level_navigation(method, path, headers_map)
-            if not worker_check and not nav_check:
-                await self.app(scope, receive, send)
-                return
-
-            cookie_header = "; ".join(cookie_parts)
-            evaluation = await asyncio.to_thread(evaluate_managed_request, host, path, cookie_header)
+                if instance_address.is_managed_name(instance_address.normalize_host(host)):
+                    path = scope.get("path") or "/"
+                    worker_check = is_non_push_worker_script(method, path, headers_map)
+                    nav_check = (not worker_check) and is_top_level_navigation(method, path, headers_map)
+                    if worker_check or nav_check:
+                        cookie_header = "; ".join(cookie_parts)
+                        evaluation = await asyncio.to_thread(evaluate_managed_request, host, path, cookie_header)
         except Exception:
             logger.warning("first-visit origin clear check failed; serving response untouched", exc_info=True)
-            await self.app(scope, receive, send)
-            return
+            evaluation = Evaluation("skip")
 
         if evaluation.action == "skip":
             await self.app(scope, receive, send)
             return
 
         if worker_check:
-            await self._handle_worker_script(scope, receive, send, path, evaluation)
+            await self._handle_worker_script(scope, receive, send, path, cookie_header, evaluation)
             return
 
         if evaluation.action == "known_marked":
@@ -361,7 +396,12 @@ class FirstVisitOriginClearMiddleware:
         async def wrapped_send(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
                 try:
-                    message = _with_origin_headers(message, evaluation)
+                    message = _with_origin_headers(
+                        message,
+                        evaluation,
+                        path=path,
+                        cookie_header=cookie_header,
+                    )
                 except Exception:
                     logger.warning(
                         "first-visit origin clear header attachment failed; serving response untouched",
@@ -377,6 +417,7 @@ class FirstVisitOriginClearMiddleware:
         receive: Any,
         send: Any,
         path: str,
+        cookie_header: str,
         evaluation: Evaluation,
     ) -> None:
         """Replace only missing (404) or unauthenticated /show/ worker scripts; real Show Page workers pass untouched."""
@@ -411,6 +452,13 @@ class FirstVisitOriginClearMiddleware:
         ]
         if evaluation.action == "clear":
             headers.append((b"clear-site-data", CLEAR_SITE_DATA.encode("ascii")))
+            if cookie_header:
+                from vibe import instance_address_responses
+
+                for expired in instance_address_responses.expiring_cookies(path, cookie_header):
+                    name = expired.split("=", 1)[0].strip()
+                    if name and name != ORIGIN_MARKER_COOKIE:
+                        headers.append((b"set-cookie", expired.encode("ascii")))
         if evaluation.action in {"clear", "known_stamp"} and evaluation.marker:
             headers.append((b"set-cookie", marker_cookie_header(evaluation.marker)))
         await send({"type": "http.response.start", "status": 200, "headers": headers})

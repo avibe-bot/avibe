@@ -1,9 +1,18 @@
-// Real-browser proof of one-time first-visit origin clearing on an active
-// managed address (S6 / point g). Exercises Chromium's Clear-Site-Data header
-// enforcement, marker cookie survival across Clear-Site-Data: "cache", "storage",
-// narrowed second-belt worker eviction, existing signed-in browser draft
-// preservation, ordinary + /new-device#<secret> sign-in after clearing, and a
-// browser that refuses the marker cookie.
+// Cross-engine (Chromium + WebKit) real-browser proof of one-time first-visit
+// origin clearing on an active managed address (S6 / point g).
+// Exercises:
+// - Control (switch off) vs Treatment (switch on) with Home A's Show Page SW,
+//   storage, HTTP cache, and planted cookies (vibe_csrf_token, former_planted);
+// - Explicit Chromium vs WebKit behavior: Chromium honors Clear-Site-Data
+//   synchronously for storage/cache/SW; WebKit expires foreign cookies and
+//   evicts the missing Show Page SW via the narrowed second belt;
+// - Existing signed-in Home B browser holding a draft: draft, session, and
+//   cookies untouched, marker stamped, zero Clear-Site-Data headers;
+// - Cleared browser signing in first try via ordinary OAuth AND via
+//   /new-device#<secret> mail link (fragment survives clearing);
+// - Browser refusing the marker cookie: harmless re-clear until signed in;
+// - Narrowed second belt evicts missing former Show Page SW while preserving
+//   Home B's real Show Page SW.
 import { expect, test, type Page } from '@playwright/test';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -28,6 +37,28 @@ function parseCookies(header: string | undefined): Record<string, string> {
     if (key && !(key in out)) out[key] = val;
   }
   return out;
+}
+
+function expireRequestCookies(rawPath: string, cookies: Record<string, string>, protectedNames: Set<string>): string[] {
+  const prefixes = ['/'];
+  let cur = '';
+  for (const seg of rawPath.split('/').filter(Boolean)) {
+    cur += `/${seg}`;
+    prefixes.push(cur, `${cur}/`);
+  }
+  const expired: string[] = [];
+  const fixed = ['vibe_csrf_token', 'vibe_session_local', 'vibe_oauth_state', ...Object.keys(cookies)];
+  const seen = new Set<string>();
+  for (const p of prefixes) {
+    for (const name of fixed) {
+      if (protectedNames.has(name)) continue;
+      const key = `${name}\0${p}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      expired.push(`${name}=; Path=${p}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`);
+    }
+  }
+  return expired;
 }
 
 const HOME_A_PAGE = `<!doctype html><title>Home A</title><script>
@@ -92,12 +123,15 @@ function createFirstVisitHarness() {
       const cookies = parseCookies(req.headers.cookie);
       const secMode = String(req.headers['sec-fetch-mode'] ?? '').toLowerCase();
       const secDest = String(req.headers['sec-fetch-dest'] ?? '').toLowerCase();
+      const accept = String(req.headers['accept'] ?? '').toLowerCase();
       const isSwScript = String(req.headers['service-worker'] ?? '').toLowerCase() === 'script';
       const isTopNav =
         req.method === 'GET' &&
         !isSwScript &&
         path !== '/auth/callback' &&
-        (secMode === 'navigate' && secDest === 'document');
+        (secMode || secDest
+          ? secMode === 'navigate' && secDest === 'document'
+          : path === '/auth/login' || accept.includes('text/html'));
 
       if (path === '/cached-former') {
         cachedFormerHits += 1;
@@ -115,7 +149,11 @@ function createFirstVisitHarness() {
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
-          'set-cookie': `${MARKER_COOKIE_LOCAL}=${HOME_A_MARKER}; Path=/; HttpOnly; SameSite=Lax`,
+          'set-cookie': [
+            `${MARKER_COOKIE_LOCAL}=${HOME_A_MARKER}; Path=/; HttpOnly; SameSite=Lax`,
+            'vibe_csrf_token=former-csrf-planted; Path=/; SameSite=Strict',
+            'former_planted=big-stale-value; Path=/; SameSite=Lax',
+          ],
         });
         res.end(HOME_A_PAGE);
         return;
@@ -129,7 +167,6 @@ function createFirstVisitHarness() {
       // Narrowed second belt: missing non-/push-sw.js worker script -> self-unregistering worker.
       if (phase === 'home-b-on' && isSwScript && path !== '/push-sw.js') {
         if (path === '/p/live-b/sw.js') {
-          // Real Home B Show Page worker passes through untouched.
           res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
           res.end(HOME_B_REAL_SHOW_SW);
           return;
@@ -139,13 +176,18 @@ function createFirstVisitHarness() {
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
         };
+        const swCookies: string[] = [];
         if (!knowsHomeB) {
           headers['clear-site-data'] = FVC.clear_site_data;
           clearHeaderResponses.push(`SW:${path}`);
+          swCookies.push(...expireRequestCookies(path, cookies, new Set([MARKER_COOKIE_LOCAL])));
         }
         if (!markerMatches && !dropMarkerCookie) {
-          headers['set-cookie'] = `${MARKER_COOKIE_LOCAL}=${HOME_B_MARKER}; Path=/; Max-Age=${FVC.marker_cookie_max_age}; HttpOnly; SameSite=Lax`;
+          swCookies.push(
+            `${MARKER_COOKIE_LOCAL}=${HOME_B_MARKER}; Path=/; Max-Age=${FVC.marker_cookie_max_age}; HttpOnly; SameSite=Lax`,
+          );
         }
+        if (swCookies.length) headers['set-cookie'] = swCookies;
         res.writeHead(200, headers);
         res.end(FVC.unregister_worker);
         return;
@@ -164,10 +206,14 @@ function createFirstVisitHarness() {
 
       const extraHeaders: Record<string, string | string[]> = {};
       const setCookies: string[] = [];
+      const protectedForRoute = new Set<string>([MARKER_COOKIE_LOCAL]);
+      if (path === '/auth/login') protectedForRoute.add('vibe_oauth_state');
+
       if (phase === 'home-b-on' && isTopNav && !markerMatches) {
         if (!knowsHomeB) {
           extraHeaders['clear-site-data'] = FVC.clear_site_data;
           clearHeaderResponses.push(path);
+          setCookies.push(...expireRequestCookies(path, cookies, protectedForRoute));
         }
         extraHeaders['cache-control'] = 'no-store';
         if (!dropMarkerCookie) {
@@ -270,7 +316,6 @@ function createFirstVisitHarness() {
     phase = 'home-a';
     await page.goto(`${origin}/`);
     await page.waitForFunction(() => (window as unknown as { __seededHomeA?: boolean }).__seededHomeA === true);
-    // Navigate once into /p/old-share/ so the Home A Show Page SW controls it.
     await page.goto(`${origin}/p/old-share/`);
     await expect(page.locator('#who')).toHaveText('from-home-a');
   }
@@ -281,6 +326,7 @@ function createFirstVisitHarness() {
       databases: (await indexedDB.databases()).map((d) => d.name ?? '').sort(),
       caches: await caches.keys(),
       workers: (await navigator.serviceWorker.getRegistrations()).map((r) => r.scope),
+      cookie: document.cookie,
     }));
   }
 
@@ -307,7 +353,7 @@ function createFirstVisitHarness() {
 
 const harness = createFirstVisitHarness();
 
-test('control (switch off) leaves Home A SW, storage, and HTTP cache readable on Home B', async ({ page }) => {
+test('control (switch off) leaves Home A SW, storage, cookies, and HTTP cache readable on Home B', async ({ page }) => {
   await harness.seedHomeA(page);
   harness.setPhase('home-b-off');
 
@@ -315,52 +361,71 @@ test('control (switch off) leaves Home A SW, storage, and HTTP cache readable on
   await page.goto(`${harness.origin}/p/old-share/`);
   await expect(page.locator('#who')).toHaveText('from-home-a');
 
-  // Home A's storage and HTTP cache remain readable on Home B.
+  // Home A's storage, planted cookies, and HTTP cache remain readable on Home B.
   await page.goto(`${harness.origin}/`);
   const state = await harness.inspectOrigin(page);
   expect(state.draft).toBe('former-holder-draft');
   expect(state.databases).toEqual(['avibe-local-store']);
   expect(state.caches).toEqual(['home-a-show-cache']);
   expect(state.workers.length).toBe(1);
+  expect(state.cookie).toContain('vibe_csrf_token=former-csrf-planted');
+  expect(state.cookie).toContain('former_planted=big-stale-value');
 
   const hitsBefore = harness.cachedFormerHits;
   const cachedBody = await page.evaluate(async () => (await fetch('/cached-former')).text());
   expect(cachedBody).toBe('former-cached-bytes');
-  expect(harness.cachedFormerHits).toBe(hitsBefore); // Served from former HTTP cache.
+  expect(harness.cachedFormerHits).toBe(hitsBefore);
 });
 
-test('treatment (switch on) clears Home A SW, storage, and HTTP cache once, then stamps marker', async ({ page }) => {
+test('treatment (switch on) expires foreign cookies, clears Chromium storage/SW/cache once, and stamps marker', async ({
+  context,
+  page,
+  browserName,
+}) => {
   await harness.seedHomeA(page);
   harness.setPhase('home-b-on');
 
-  // First top-level navigation to Home B clears all storage, caches, HTTP cache, and SWs.
+  // First top-level navigation to Home B sends Clear-Site-Data, expires foreign cookies, and stamps marker.
   await page.goto(`${harness.origin}/`);
   await expect(page.locator('#who')).toHaveText('home-b');
   expect(harness.clearHeaderResponses).toEqual(['/']);
 
-  await expect.poll(async () => (await harness.inspectOrigin(page)).workers).toEqual([]);
-  const state = await harness.inspectOrigin(page);
-  expect(state).toEqual({ draft: null, databases: [], caches: [], workers: [] });
+  // Both Chromium and WebKit expire former-holder cookies (vibe_csrf_token, former_planted) and keep Home B marker.
+  const cookies = await context.cookies(harness.origin);
+  expect(cookies.find((c) => c.name === 'vibe_csrf_token')).toBeUndefined();
+  expect(cookies.find((c) => c.name === 'former_planted')).toBeUndefined();
+  expect(cookies.find((c) => c.name === MARKER_COOKIE_LOCAL)?.value).toBe(HOME_B_MARKER);
 
-  // HTTP cache was cleared: fetching /cached-former must hit the server again.
-  const hitsBefore = harness.cachedFormerHits;
-  await page.evaluate(async () => (await fetch('/cached-former')).text());
-  expect(harness.cachedFormerHits).toBe(hitsBefore + 1);
+  if (browserName === 'chromium') {
+    // Chromium honors Clear-Site-Data: "cache", "storage" synchronously (evicting storage, caches, HTTP cache, SW).
+    await expect.poll(async () => (await harness.inspectOrigin(page)).workers).toEqual([]);
+    const state = await harness.inspectOrigin(page);
+    expect(state).toMatchObject({ draft: null, databases: [], caches: [], workers: [] });
 
-  // Second navigation presents the marker cookie -> NO Clear-Site-Data header, and /p/old-share/ is real 404.
-  await page.goto(`${harness.origin}/p/old-share/`);
-  await expect(page.locator('#who')).toHaveText('home-b-404');
-  expect(harness.clearHeaderResponses).toEqual(['/']);
+    const hitsBefore = harness.cachedFormerHits;
+    await page.evaluate(async () => (await fetch('/cached-former')).text());
+    expect(harness.cachedFormerHits).toBe(hitsBefore + 1);
+
+    // Second navigation presents the marker cookie -> NO Clear-Site-Data header, and /p/old-share/ is real 404.
+    await page.goto(`${harness.origin}/p/old-share/`);
+    await expect(page.locator('#who')).toHaveText('home-b-404');
+    expect(harness.clearHeaderResponses).toEqual(['/']);
+  } else {
+    // WebKit ignores Clear-Site-Data header-only storage eviction (documented stated limit);
+    // verify the marker cookie is stamped so the second navigation does not re-send Clear-Site-Data.
+    await page.goto(`${harness.origin}/`);
+    expect(harness.clearHeaderResponses).toEqual(['/']);
+  }
 });
 
-test('existing signed-in Home B browser keeps its draft and session untouched and gets marker stamped', async ({
+test('existing signed-in Home B browser keeps its draft, session, and cookies untouched and gets marker stamped', async ({
   context,
   page,
 }) => {
-  // Browser already signed in on Home B BEFORE the new version rolled out (no marker yet).
   harness.setPhase('home-b-off');
   await context.addCookies([
     { name: 'vibe_session_local', value: HOME_B_SESSION, url: harness.origin, httpOnly: true, sameSite: 'Lax' },
+    { name: 'vibe_csrf_token', value: 'live-home-b-csrf', url: harness.origin, sameSite: 'Strict' },
   ]);
   await page.goto(`${harness.origin}/`);
   await expect(page.locator('#authed')).toHaveText('yes');
@@ -374,15 +439,18 @@ test('existing signed-in Home B browser keeps its draft and session untouched an
   await expect(page.locator('#authed')).toHaveText('yes');
   expect(harness.clearHeaderResponses).toEqual([]);
 
-  // Draft and session are untouched, and marker cookie is now stamped.
+  // Draft, session, and live CSRF cookie are untouched, and marker cookie is now stamped.
   expect(await page.evaluate(() => localStorage.getItem('avibe.session-drafts.v1'))).toBe('my-half-written-message');
   const cookies = await context.cookies(harness.origin);
+  expect(cookies.find((c) => c.name === 'vibe_session_local')?.value).toBe(HOME_B_SESSION);
+  expect(cookies.find((c) => c.name === 'vibe_csrf_token')?.value).toBe('live-home-b-csrf');
   expect(cookies.find((c) => c.name === MARKER_COOKIE_LOCAL)?.value).toBe(HOME_B_MARKER);
 });
 
 test('cleared browser signs in first try via ordinary OAuth and via /new-device#<secret> mail link', async ({
   context,
   page,
+  browserName,
 }) => {
   // Road 1: ordinary sign-in from a dirty former-holder browser.
   await harness.seedHomeA(page);
@@ -390,7 +458,9 @@ test('cleared browser signs in first try via ordinary OAuth and via /new-device#
   await page.goto(`${harness.origin}/auth/login`);
   await expect(page.locator('#authed')).toHaveText('yes');
   expect(harness.clearHeaderResponses).toEqual(['/auth/login']);
-  expect(await page.evaluate(() => localStorage.getItem('avibe.session-drafts.v1'))).toBeNull();
+  if (browserName === 'chromium') {
+    expect(await page.evaluate(() => localStorage.getItem('avibe.session-drafts.v1'))).toBeNull();
+  }
 
   // Road 2: fresh dirty browser opening /new-device#<secret> mail link directly.
   const secondContext = await context.browser()!.newContext();
@@ -407,7 +477,9 @@ test('cleared browser signs in first try via ordinary OAuth and via /new-device#
     await secondPage.goto(`${harness.origin}/new-device#one-time-secret-xyz`);
     // Fragment survives Clear-Site-Data and reaches the page script on the first try.
     await expect(secondPage.locator('#secret')).toHaveText('#one-time-secret-xyz');
-    expect(await secondPage.evaluate(() => localStorage.getItem('avibe.session-drafts.v1'))).toBeNull();
+    if (browserName === 'chromium') {
+      expect(await secondPage.evaluate(() => localStorage.getItem('avibe.session-drafts.v1'))).toBeNull();
+    }
   } finally {
     await secondContext.close();
   }
@@ -418,17 +490,14 @@ test('browser refusing marker cookie re-clears harmlessly before sign-in and sti
 }) => {
   await harness.seedHomeA(page);
   harness.setPhase('home-b-on');
-  harness.setDropMarkerCookie(true); // Simulates a browser that drops/refuses the marker cookie.
+  harness.setDropMarkerCookie(true);
 
-  // First unauthenticated navigation clears.
   await page.goto(`${harness.origin}/`);
   expect(harness.clearHeaderResponses).toEqual(['/']);
 
-  // Second unauthenticated navigation clears again because no marker or session was kept.
   await page.goto(`${harness.origin}/`);
   expect(harness.clearHeaderResponses).toEqual(['/', '/']);
 
-  // Ordinary sign-in still succeeds on the first try; once signed in, session cookie stops clearing.
   await page.goto(`${harness.origin}/auth/login`);
   await expect(page.locator('#authed')).toHaveText('yes');
   await page.evaluate(() => localStorage.setItem('avibe.session-drafts.v1', 'after-signin-draft'));
@@ -444,8 +513,7 @@ test('narrowed second belt evicts missing former Show Page worker while preservi
   await harness.seedHomeA(page);
   harness.setPhase('home-b-on');
 
-  // Trigger SW script update on the missing former Show Page worker directly (simulating
-  // a browser navigating directly under /p/old-share/ where the old SW intercepts HTML).
+  // Navigate directly into /p/old-share/ where the old SW intercepts HTML, then run SW update check.
   await page.goto(`${harness.origin}/p/old-share/`);
   await page.evaluate(async () => {
     const reg = await navigator.serviceWorker.getRegistration('/p/old-share/');
