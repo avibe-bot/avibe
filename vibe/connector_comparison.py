@@ -21,6 +21,7 @@ _REASONS = ('launcher', 'early_exit', 'registration', 'delivery')
 _CONFIG_GRACE = 5
 _POLL = .2
 _COOLDOWN = 600
+_PREFERENCE_SECONDS = 30 * 24 * 60 * 60
 
 
 def _boot() -> str | None:
@@ -41,65 +42,93 @@ def _claim_path():
     return paths.get_state_dir() / 'connector-comparison.json'
 
 
+def _valid_group(group) -> bool:
+    return (isinstance(group, dict) and set(group) == {'system', 'binary_version', 'policy_version'}
+            and all(isinstance(group[key], str) and group[key] for key in ('system', 'binary_version'))
+            and type(group['policy_version']) is int and group['policy_version'] > 0)
+
+
 def _valid(claim, boot: str) -> bool:
-    if not (isinstance(claim, dict) and isinstance(claim.get('boot'), str) and claim['boot']
-            and isinstance(claim.get('reservation'), str) and re.fullmatch('[0-9a-f]{32}', claim['reservation'])
-            and type(claim.get('started')) in (int, float) and 0 <= claim['started'] < float('inf')
-            and (claim['boot'] != boot or claim['started'] <= time.monotonic())):
+    if not isinstance(claim, dict) or not isinstance(claim.get('others'), list):
         return False
-    if claim.get('outcome') != 'passed':
-        return claim.get('outcome') in ('pending', 'interrupted', 'failed') and 'preference' not in claim
-    saved = claim.get('preference')
-    return (isinstance(saved, dict) and set(saved) == {'system', 'binary_version', 'policy_version', 'failed_at'}
-            and all(isinstance(saved[key], str) and saved[key] for key in ('system', 'binary_version'))
-            and all(type(saved[key]) is int and saved[key] > 0 for key in ('failed_at', 'policy_version')))
+    groups = set()
+    now = time.monotonic()
+    for record in (claim, *claim['others']):
+        if not (isinstance(record, dict) and isinstance(record.get('boot'), str) and record['boot']
+                and isinstance(record.get('reservation'), str) and re.fullmatch('[0-9a-f]{32}', record['reservation'])
+                and type(record.get('started')) in (int, float) and 0 <= record['started'] < float('inf')
+                and (record['boot'] != boot or record['started'] <= now) and _valid_group(record.get('group'))):
+            return False
+        key = tuple(sorted(record['group'].items()))
+        if key in groups or (record is not claim and 'others' in record):
+            return False
+        groups.add(key)
+        if record.get('outcome') == 'passed':
+            if type(record.get('passed_at')) is not int or record['passed_at'] <= 0:
+                return False
+        elif record.get('outcome') != 'failed' and not (record is claim and record.get('outcome') in ('pending', 'interrupted')):
+            return False
+    return True
 
 
-def preference() -> dict | None:
-    """The preference and this boot's successful verdict share one atomic write."""
-    claim = runtime.read_json(_claim_path())
-    boot = _boot()
-    if boot and _valid(claim, boot) and claim['outcome'] == 'passed':
-        return claim['preference']
-    return None
-
-
-def _eligible_boot(binary: str) -> str | None:
-    if not policy.first_use() or policy.tried_unreachable(binary):
-        return None
-    boot = _boot()
-    if not boot:
-        return None
+def _choice(binary: str) -> tuple[bool, dict | None]:
+    """One snapshot: prefer ordinary, offer a reservation, or neither."""
+    if not policy.first_use() or not (boot := _boot()):
+        return False, None
     try:
-        raw = _claim_path().read_bytes()
-    except FileNotFoundError:
-        return boot
-    except OSError:
-        return None  # Unreadable is not the same as positively malformed.
+        group = policy.comparison_group(binary)
+        if not _valid_group(group):
+            return False, None
+        try:
+            raw = _claim_path().read_bytes()
+        except FileNotFoundError:
+            raw = b''
+    except (OSError, ValueError, IndexError):
+        return False, None  # Unreadable is not the same as positively malformed.
     try:
         previous = json.loads(raw)
     except (ValueError, RecursionError):
-        return boot
-    if _valid(previous, boot) and previous['boot'] == boot:
-        if previous['outcome'] in ('passed', 'failed') or time.monotonic() < previous['started'] + _COOLDOWN:
-            return None
-    return boot
+        previous = None
+    offer = {'boot': boot, 'group': group, 'others': []}
+    if not _valid(previous, boot):
+        return False, offer
+
+    # The start interval spans groups. Verdicts do not. Retain only live
+    # answers for other shipped combinations so a rollback finds its own.
+    now = time.time()
+    others = previous.pop('others')
+    for record in (previous, *others):
+        passed = record['outcome'] == 'passed'
+        if passed:
+            if not record['passed_at'] <= now < record['passed_at'] + _PREFERENCE_SECONDS:
+                continue
+        elif record['outcome'] != 'failed' or record['boot'] != boot:
+            continue
+        if record['group'] == group:
+            return passed, None
+        offer['others'].append(record)
+    if previous['boot'] == boot and time.monotonic() < previous['started'] + _COOLDOWN:
+        return False, None
+    return False, offer
+
+
+def prefers_ordinary(binary: str) -> bool:
+    return _choice(binary)[0]
 
 
 def available(binary: str) -> bool:
-    return _eligible_boot(binary) is not None
+    return _choice(binary)[1] is not None
 
 
 @contextmanager
 def reservation(binary: str):
     """Under lifecycle exclusion, until the old line is signalled or the new child permitted."""
-    boot = _eligible_boot(binary)
-    if not boot:
+    _, offer = _choice(binary)
+    if not offer:
         raise policy.HandoverFailed()
     path = _claim_path()
-    # Even a killed launcher leaves the start of the cooldown on disk. An
-    # interruption needs no cleanup write; only a verdict lasts for the boot.
-    claim = {'boot': boot, 'reservation': secrets.token_hex(16), 'started': time.monotonic(), 'outcome': 'pending'}
+    # A killed launcher still leaves the monotonic start of the cooldown.
+    claim = {**offer, 'reservation': secrets.token_hex(16), 'started': time.monotonic(), 'outcome': 'pending'}
     spent = False
 
     def spend():
@@ -113,7 +142,11 @@ def reservation(binary: str):
         yield spend
     finally:
         if not spent and runtime.read_json(path) == claim:
-            path.unlink(missing_ok=True)
+            if offer['others']:
+                latest, *others = offer['others']
+                runtime.write_json(path, {**latest, 'others': others})
+            else:
+                path.unlink(missing_ok=True)
 
 
 def _current_claim() -> dict | None:
@@ -142,7 +175,9 @@ def _finish(active: dict, outcome: str) -> None:
         if outcome == 'passed':
             if _wanted() is not True:
                 return
-            claim['preference'] = policy.unreachable_preference(receipt['binary'], time.time())
+            if policy.comparison_group(receipt['binary']) != claim['group']:
+                return
+            claim['passed_at'] = int(time.time())
         runtime.write_json(_claim_path(), {**claim, 'outcome': outcome})
     except (OSError, ValueError, RecursionError):
         pass  # Keep the original cooldown even if the verdict cannot be saved.

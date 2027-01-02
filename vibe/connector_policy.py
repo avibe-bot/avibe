@@ -96,10 +96,9 @@ def first_use_status() -> bool | None:
 
 
 REASONS = ('launcher', 'early_exit', 'registration', 'delivery', 'tried_unreachable')
-_RETRY_AFTER = 30 * 24 * 60 * 60
 
 
-def _group(binary: str) -> dict:
+def comparison_group(binary: str) -> dict:
     history = _history()
     root = (paths.get_runtime_dir() / 'cloudflared' / 'versions').resolve()
     version = Path(binary).relative_to(root).parts[0]
@@ -110,21 +109,7 @@ def tried_unreachable(binary: str) -> bool:
     """An exception expires at the next start after 30 days, never on a running line."""
     from vibe import connector_comparison
 
-    if not first_use():
-        return False
-    try:
-        data = connector_comparison.preference()
-        if not isinstance(data, dict) or type(data.get('policy_version')) is not int:
-            return False
-        when = data.pop('failed_at', None)
-        return (type(when) is int and 0 < when <= time.time() < when + _RETRY_AFTER
-                and data == _group(binary))
-    except (OSError, ValueError, RecursionError, IndexError, OverflowError):
-        return False
-
-
-def unreachable_preference(binary: str, when: float) -> dict:
-    return {**_group(binary), 'failed_at': int(when)}
+    return connector_comparison.prefers_ordinary(binary)
 
 
 def request_key(binary: str) -> dict | None:
@@ -134,7 +119,7 @@ def request_key(binary: str) -> dict | None:
         return None
     try:
         request = remote._connector_requested_path().stat()
-        return {**_group(binary), 'boot': connector_comparison._boot(),
+        return {**comparison_group(binary), 'boot': connector_comparison._boot(),
                 'request': [request.st_dev, request.st_ino, request.st_mtime_ns]}
     except (OSError, ValueError, IndexError):
         return None

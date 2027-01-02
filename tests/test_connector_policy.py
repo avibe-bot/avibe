@@ -1082,7 +1082,7 @@ def test_failed_comparison_reclaims_only_its_launch_without_a_second_try(ordinar
         assert remote._read_pid() is None
     else:
         assert remote._read_pid() == 44 and remote._state_connector('active')['network_policy']['state'] == 'applied'
-    assert 'preference' not in runtime.read_json(paths.get_state_dir() / 'connector-comparison.json')
+    assert 'passed_at' not in runtime.read_json(paths.get_state_dir() / 'connector-comparison.json')
     assert not comparison.available(str(serving.binary)) and len(launch.comparisons) == 1
     elapsed = ctx.clock.now - ctx.begin_at
     if failure in ('wrong_port', 'changed_at_commit', 'no_config', 'not_ready', 'no_answer'):
@@ -1451,8 +1451,65 @@ def test_late_comparison_worker_cannot_reverse_a_decision(ordinary, serving, lau
     assert comparison.available(str(serving.binary)) is (later == 'new_reservation')
 
 
-@pytest.mark.parametrize('change', ['system', 'binary', 'policy', 'success', 'backwards', 'bad_date', 'unreadable',
-                                    'future', 'missing_group', 'reboot', 'valid'])
+@pytest.mark.parametrize('passed,change', [(True, 'expiry'), (True, 'system'), (True, 'binary'), (True, 'policy'),
+                                           (True, 'backwards'), (False, 'binary'), (False, 'policy'), (False, 'same')])
+def test_comparison_verdict_is_scoped_to_the_group_it_tested(ordinary, serving, launch, monkeypatch, passed, change):
+    ordinary.begin()
+    if not passed:
+        ordinary.config = _configured_origin('http_status:404')
+    comparison._run(*ordinary.args)
+    binary = str(serving.binary)
+    assert connector_policy.tried_unreachable(binary) is passed
+    claim = paths.get_state_dir() / 'connector-comparison.json'
+    started = runtime.read_json(claim)['started']
+    clock = ordinary.clock
+    wall = clock.time()
+    if change == 'expiry':
+        clock.time = lambda: wall + 30 * 86400 - 1
+        assert connector_policy.tried_unreachable(binary)
+        clock.time = lambda: wall + 30 * 86400
+    elif change == 'backwards':
+        clock.time = lambda: wall - 10
+    elif change == 'binary':
+        binary = binary.replace('2026.10.3', '2026.11.1')
+    elif change == 'system':
+        monkeypatch.setattr('platform.mac_ver', lambda: ('26.6.3', (), 'arm64'))
+    elif change == 'policy':
+        monkeypatch.setattr(connector_policy, 'VERSION', 2)
+    assert not connector_policy.tried_unreachable(binary)  # Never lend another group the 30 days.
+    clock.now = started + 599
+    assert not comparison.available(binary)
+    clock.now = started + 600
+    if change == 'same':
+        clock.sleep(60 * 86400)
+        assert not comparison.available(binary)
+        monkeypatch.setattr(comparison, '_boot', lambda: 'boot-b')
+    assert comparison.available(binary)
+    if change == 'policy':
+        with comparison.reservation(binary):
+            pass  # Cancel before permission. The other group's answer must survive.
+        with monkeypatch.context() as rollback:
+            rollback.setattr(connector_policy, 'VERSION', 1)
+            assert connector_policy.tried_unreachable(binary) is passed
+            assert not comparison.available(binary)
+    if change in ('expiry', 'policy'):
+        # The previous active line exits; protection still cannot start.
+        serving.live.pop(remote._read_pid())
+        launch.pid, launch.reply = 45, b'U'
+        ordinary.config = _configured_origin()
+        assert remote.start(serving.config)['ok'] and len(launch.comparisons) == 2
+        assert comparison.pending(remote._state_connector('active'))
+        comparison._run(*launch.comparisons[-1])
+        assert connector_policy.tried_unreachable(binary)
+        if change == 'policy':
+            monkeypatch.setattr(connector_policy, 'VERSION', 1)
+            clock.sleep(601)
+            assert connector_policy.tried_unreachable(binary) is passed
+            assert not comparison.available(binary)  # Switching back retains this group's own verdict.
+
+
+@pytest.mark.parametrize('change', ['success', 'bad_date', 'unreadable', 'read_error', 'future', 'missing_group',
+                                    'bad_other', 'reboot', 'valid'])
 def test_exception_is_only_a_start_preference_for_the_same_shipped_pair(ordinary, serving, monkeypatch, change):
     ctx = ordinary
     ctx.begin()
@@ -1460,37 +1517,40 @@ def test_exception_is_only_a_start_preference_for_the_same_shipped_pair(ordinary
     binary = str(serving.binary)
     assert connector_policy.tried_unreachable(binary)
     path = paths.get_state_dir() / 'connector-comparison.json'
-    if change == 'system':
-        monkeypatch.setattr('platform.mac_ver', lambda: ('26.6.3', (), 'arm64'))
-    elif change == 'binary':
-        binary = binary.replace('2026.10.3', '2026.11.1')
-    elif change == 'policy':
-        monkeypatch.setattr(connector_policy, 'VERSION', 2)
-    elif change == 'success':
+    if change == 'success':
         connector_policy.remember_delivery(serving.state['active'])
-    elif change == 'backwards':
-        ctx.clock.now -= 5
+    elif change == 'read_error':
+        read = Path.read_bytes
+
+        def missing(self):
+            if self == path:
+                raise OSError
+            return read(self)
+        monkeypatch.setattr(Path, 'read_bytes', missing)
     elif change == 'bad_date':
         saved = runtime.read_json(path)
-        saved['preference']['failed_at'] = True
+        saved['passed_at'] = True
         runtime.write_json(path, saved)
     elif change == 'unreadable':
         path.write_bytes(b'\xff')
     elif change == 'future':
         runtime.write_json(path, {**runtime.read_json(path), 'started': ctx.clock.now + 1})
     elif change == 'missing_group':
-        runtime.write_json(path, {**runtime.read_json(path), 'preference': {}})
+        runtime.write_json(path, {**runtime.read_json(path), 'group': {}})
+    elif change == 'bad_other':
+        runtime.write_json(path, {**runtime.read_json(path), 'others': [{}]})
     elif change == 'reboot':
         monkeypatch.setattr(comparison, '_boot', lambda: 'boot-b')
         ctx.clock.now = 1
         ctx.clock.time = lambda: 1_800_000_100
     assert connector_policy.tried_unreachable(binary) is (change in ('valid', 'reboot'))
-    if change in ('future', 'bad_date', 'unreadable', 'missing_group'):
-        assert comparison.available(binary)
+    if change in ('future', 'bad_date', 'unreadable', 'missing_group', 'bad_other', 'read_error'):
+        other = binary.replace('2026.10.3', '2026.11.1')
+        assert not connector_policy.tried_unreachable(other)
+        assert comparison.available(other) is (change != 'read_error')
     if change == 'valid':
         ctx.clock.now += 30 * 86400
-        assert not connector_policy.tried_unreachable(binary)
-        assert not comparison.available(binary)  # Expiry does not undo this boot's verdict.
+        assert not connector_policy.tried_unreachable(binary) and comparison.available(binary)
 
 
 @pytest.mark.parametrize('outcome', ['outside', 'no_return', 'gateway', 'dns_stalled', 'setup', 'short',

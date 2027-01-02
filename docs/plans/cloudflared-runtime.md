@@ -121,20 +121,22 @@ Only a delivery comparison also needs a public round trip, through that
 ordinary launch. It cannot earn a protected success. These are startup
 checks, not continuous monitoring.
 
-Allow one completed comparison per boot. A wrong destination, an expired
-check or the ordinary process exiting counts as a failure. Stop only the
-verified generation and resume confined starts. Switching access off, changing
-the pairing, pausing the binding, losing Avibe or failing to save the result
-can interrupt the check without a verdict. In that case another eligible
-comparison can start ten minutes after the previous one **started**. Reclaim
-an unfinished launch on restart; no independent supervisor remains if all of
-Avibe exits. A late worker cannot change another attempt or a saved verdict.
+A verdict belongs only to the macOS release, stock connector version and
+policy version tested. A wrong destination, an expired check or the ordinary
+process exiting counts as a failure. Stop only the verified generation and
+resume confined starts. Do not compare that combination again this boot.
+On success, prefer ordinary starts for that combination for 30 days. Report
+`tried_unreachable` and never extend the interval on reuse. Expiry takes
+effect on the next launch, not by cutting a serving connection.
 
-Save a successful verdict and the ordinary startup preference together.
-The preference applies to the same macOS release, stock version and policy for
-30 days. Report `tried_unreachable` and never extend the interval on reuse.
-Expiry takes effect on the next launch, not by cutting a serving connection.
-It does not reopen a completed comparison in the same boot.
+If the preference expires or the combination changes, start confined again
+unless that combination has its own preference. Switching access off, changing
+the pairing, pausing the binding, losing Avibe or failing to save the result
+can interrupt a comparison without a verdict. A new comparison always needs
+fresh qualifying evidence and, within one boot, at least ten minutes since
+the previous comparison **started**, even across combinations. Reclaim an
+unfinished launch on restart; no independent supervisor remains if all of
+Avibe exits. A late worker cannot change another attempt or a saved verdict.
 
 Before the next pin or policy change, ship the immediately preceding pair
 as well. After three unsuccessful attempts with the new pair, retry **only**
