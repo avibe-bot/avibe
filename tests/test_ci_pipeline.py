@@ -2176,6 +2176,16 @@ def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
     assert "scripts/ci_release_backstop.py" not in paths
 
 
+def test_iroh_android_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/iroh-android-gate.yml").read_text(encoding="utf-8")
+    )
+    paths = workflow[True]["pull_request"]["paths"]
+    assert "packaging/iroh-android/**" in paths
+    assert "scripts/cargo_notices.py" in paths
+    assert "scripts/ci_release_backstop.py" not in paths
+
+
 def _extract_cargo_invocations(script: str) -> list[list[str]]:
     """Parse executed `cargo` commands from bash/pwsh scripts, ignoring comments."""
     normalized = script.replace("\\\n", " ").replace("`\n", " ")
