@@ -12057,6 +12057,7 @@ def device_sign_out(device_id=None):
         return jsonify({'error': 'device_not_found'}), 404
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
+    _tell_devices_waiting()  # It may have stopped his passkey: an open page elsewhere shows that too.
     result = {'ok': True, 'revoked_sessions': count, 'sign_out_results': results}
     if deferred or (binding and not caller and ids):
         # Conditional local cleanup is unconfirmed; never reveal whether this scope had a Health pairing.
@@ -12154,6 +12155,7 @@ def new_device_link():
         return _new_device_link_answer({'error': 'try_again'}, 503)
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
+    _tell_devices_waiting()
     return _new_device_link_answer(said('done', row))
 
 

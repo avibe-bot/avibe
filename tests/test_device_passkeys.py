@@ -496,6 +496,8 @@ def test_a_device_of_his_that_is_signed_out_stops_it(install, monkeypatch, his, 
     elif how in ("from the list", "all others"):
         pytest.skip("let in and not come yet: it stands in no list")
     lost = next((each for each in listing(his)["mine"] if each["kind"] != "host" and not each["current"]), {"id": ""})["id"]
+    heard = []
+    monkeypatch.setattr("vibe.sse_broker.broker.publish", lambda event, _data: heard.append((event, rows(remote_device_passkeys)[0]["stopped"])))
     if how == "from the list":
         sign_out(his, lost + "/sign-out")
     elif how == "all others":
@@ -504,6 +506,7 @@ def test_a_device_of_his_that_is_signed_out_stops_it(install, monkeypatch, his, 
         assert answer(his, row["id"], False).get_json() == {"state": "no"}
     else:
         assert open_link(new_browser(), "/auth/new-device/end", link)["state"] == "done"
+    assert ("devices.waiting", "Safari · iOS") in heard, "a page of his that is open elsewhere asks again, and then it is stopped"
     assert not is_in(phone) and is_in(his)
     assert (stopped := read(his))["state"] == "stopped" and (stopped["stopped"], stopped["keeper"]) == ("Safari · iOS", "1password")
     assert "passkey" not in stands(knock(install, monkeypatch)), "nobody is offered this way"
