@@ -12,7 +12,7 @@ export default defineConfig({
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
     {
       name: 'webkit',
-      testIgnore: ['**/retired.chromium-headers.spec.ts'],
+      testIgnore: ['**/retired.chromium-headers.spec.ts', '**/first-visit-clear.chromium.spec.ts'],
       use: { ...devices['Desktop Safari'] },
     },
   ],

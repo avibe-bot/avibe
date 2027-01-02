@@ -9,9 +9,15 @@ import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 export type Fixed = { status: number; headers: [string, string][]; body: string };
+export type FirstVisitFixture = {
+  clear_site_data: string;
+  marker_cookie: string;
+  marker_cookie_max_age: number;
+  unregister_worker: string;
+};
 export const fixture = JSON.parse(
   readFileSync(fileURLToPath(new URL('./cleaning-response.json', import.meta.url)), 'utf8'),
-) as { receipt: string; document: Fixed; worker: Fixed; report: Fixed };
+) as { receipt: string; document: Fixed; worker: Fixed; report: Fixed; first_visit_clear: FirstVisitFixture };
 
 export type Mode = 'live' | 'retired' | 'script-only' | 'header-only' | 'worker-only' | 'probe';
 

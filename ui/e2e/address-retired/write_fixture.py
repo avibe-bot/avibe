@@ -19,6 +19,7 @@ RECEIPT = "R" * 43
 
 def build() -> dict:
     sys.path.insert(0, str(REPOSITORY))
+    from vibe import first_visit_clear
     from vibe import instance_address_responses as responses
 
     def fixed(status: int, content_type: str | None, body: bytes, clear: str = responses.CLEAR_SITE_DATA) -> dict:
@@ -38,6 +39,12 @@ def build() -> dict:
         ),
         "worker": fixed(200, "text/javascript; charset=utf-8", responses.REPLACEMENT_WORKER.encode("utf-8")),
         "report": fixed(204, None, b"", responses.CLEAR_HTTP_CACHE),
+        "first_visit_clear": {
+            "clear_site_data": first_visit_clear.CLEAR_SITE_DATA,
+            "marker_cookie": first_visit_clear.ORIGIN_MARKER_COOKIE,
+            "marker_cookie_max_age": first_visit_clear.ORIGIN_MARKER_MAX_AGE_SECONDS,
+            "unregister_worker": first_visit_clear.UNREGISTER_WORKER.decode("utf-8"),
+        },
     }
 
 

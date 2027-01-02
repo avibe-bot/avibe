@@ -169,5 +169,11 @@
       ]
     ],
     "body": ""
+  },
+  "first_visit_clear": {
+    "clear_site_data": "\"cache\", \"storage\"",
+    "marker_cookie": "__Host-avibe_origin",
+    "marker_cookie_max_age": 34560000,
+    "unregister_worker": "self.addEventListener('install',function(){self.skipWaiting()});self.addEventListener('activate',function(event){event.waitUntil(self.registration.unregister())});"
   }
 }

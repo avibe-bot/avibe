@@ -162,6 +162,7 @@ from vibe.service_logging import (
 )
 from vibe import (
     desktop_claim_admission,
+    first_visit_clear,
     instance_address,
     instance_address_responses,
     service_claim_binding,
@@ -4583,6 +4584,7 @@ class _MigrationWebSocketGuard:
 
 app.add_middleware(_MigrationWebSocketGuard)
 app.add_middleware(_SetupNetworkMiddleware)
+app.add_middleware(first_visit_clear.FirstVisitOriginClearMiddleware)
 app.add_middleware(_InstanceAddressRoleMiddleware)
 
 
