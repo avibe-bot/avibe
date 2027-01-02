@@ -21,6 +21,8 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
     var revoked = false
     var provider: JSONObject? = null
     var unavailable = false
+    var nextError: RelayResponse? = null
+    var lastReplacements: List<String> = emptyList()
     var calls = mutableListOf<String>()
     var token = "a".repeat(40)
     val active = mutableSetOf<String>()
@@ -56,6 +58,7 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
     override fun send(method: String, path: String, authorization: String, body: JSONObject?): RelayResponse {
         assertEquals(credential, authorization)
         calls.add(method)
+        nextError?.let { nextError = null; return it }
         val kid = path.substringAfterLast('/')
         val response = when (method) {
             "PATCH" -> {
@@ -74,7 +77,8 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
                 if (revoked || body!!.getLong("bind_generation") != generation) return error(409, "stale_generation")
                 assertTrue(registrationId.matches(kid))
                 val replaces = body.getJSONArray("replaces_registration_ids")
-                for (i in 0 until replaces.length()) active.remove(replaces.getString(i))
+                lastReplacements = (0 until replaces.length()).map(replaces::getString)
+                for (id in lastReplacements) active.remove(id)
                 active.add(kid)
                 ok().put("registration_id", kid).put("endpoint", "$RELAY/$kid").put("bind_generation", generation)
                     .put("vapid_key_sha256", body.getString("vapid_key_sha256")).response()
@@ -191,6 +195,70 @@ class PushCoordinatorTest {
         assertEquals(endpoint, coordinator.status(scope, vapid).getString("endpoint"))
         assertEquals(3L, relay.provider!!.getLong("provider_generation"))
         assertTrue("deleteToken" in relay.calls)
+    }
+
+    @Test fun aDisappearedRegistrationGetsANewIdInsteadOfRetryingARevokedOne() {
+        coordinator.consent(scope.account)
+        val old = subscribe()
+        coordinator.confirm(scope, old)
+        relay.active.clear()
+        coordinator.recheck(scope.account, relay)
+        assertFalse(coordinator.ownsDisplay(scope))
+        assertNotEquals(old, subscribe())
+        assertTrue(relay.lastReplacements.isEmpty())
+    }
+
+    @Test fun conflictingReplacementCannotRevokeTheOtherInstance() {
+        coordinator.consent(scope.account)
+        val old = subscribe()
+        val other = subscribe(scope.copy(instance = "two"), ReceiverKey.generate().publicKey.base64Url())
+        relay.nextError = RelayResponse(409, JSONObject().put("error", JSONObject().put("code", "replacement_set_changed"))
+            .put("active_registration_ids", JSONArray(relay.active)))
+        val freshKey = ReceiverKey.generate().publicKey.base64Url()
+        assertTrue(runCatching { subscribe(scope, freshKey) }.isFailure)
+        subscribe(scope, freshKey)
+        assertEquals(listOf(old.substringAfterLast('/')), relay.lastReplacements)
+        assertTrue(other.substringAfterLast('/') in relay.active)
+    }
+
+    @Test fun failedDeletesKeepTheExactEndpointUntilConfirmed() {
+        coordinator.consent(scope.account)
+        val old = subscribe()
+        relay.nextError = RelayResponse(503, JSONObject())
+        assertTrue(runCatching { coordinator.unsubscribe(scope) }.isFailure)
+        assertFalse(coordinator.ownsDisplay(scope))
+        assertEquals(old, coordinator.status(scope, vapid).getString("endpoint"))
+        assertEquals("pending", coordinator.status(scope, vapid).getString("revokeState"))
+        assertFalse(coordinator.status(scope.copy(account = "bob"), vapid).has("endpoint"))
+        coordinator.cleanup()
+        assertEquals("absent", coordinator.status(scope, vapid).getString("revokeState"))
+    }
+
+    @Test fun lostRotationResponseDoesNotStartASecondDisplayPath() {
+        coordinator.consent(scope.account)
+        coordinator.confirm(scope, subscribe())
+        relay.token = "b".repeat(40)
+        relay.afterSend = { if (it == "PATCH") error("lost reply") }
+        assertTrue(runCatching { coordinator.refreshToken() }.isFailure)
+        assertTrue(coordinator.ownsDisplay(scope))
+        relay.afterSend = {}
+        coordinator.recheck(scope.account, relay)
+        assertTrue(coordinator.ownsDisplay(scope))
+    }
+
+    @Test fun retryAfterSurvivesAProcessRestart() {
+        var clock = 1000L
+        val first = PushCoordinator(store, relay, relay) { clock }
+        first.consent(scope.account)
+        relay.nextError = RelayResponse(429, JSONObject(), 30)
+        assertTrue(runCatching { first.subscribe(scope, vapid, false, relay) }.isFailure)
+        val next = PushCoordinator(store, relay, relay) { clock }
+        clock += 29_000
+        assertTrue(runCatching { next.subscribe(scope, vapid, false, relay) }.isFailure)
+        assertEquals(1, relay.calls.count { it == "PATCH" })
+        clock += 1_000
+        next.subscribe(scope, vapid, false, relay)
+        assertEquals(2, relay.calls.count { it == "PATCH" })
     }
 
     @Test fun unavailableRelayFallsBackAndRetriesTheSameGenerationOnNextStart() {

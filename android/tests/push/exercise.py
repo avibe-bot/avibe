@@ -119,8 +119,10 @@ def main():
         wait(lambda: evaluate(page, "[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Disable' && !b.disabled)"),
              "Web finished confirming the instance subscription")
         adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        inject({**data["message"], "gcm.n.e": "1", "gcm.n.title": "Plaintext"})
+        time.sleep(0.3)
+        assert "tag=push:" not in tray()
         inject(data["message"])
-
         wait(lambda: "Hello from the fixture" in tray(), "decrypted message")
         inject(data["message"])
         assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1

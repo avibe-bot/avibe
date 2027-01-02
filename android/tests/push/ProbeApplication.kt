@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.google.android.gms.cloudmessaging.CloudMessage
 import bot.avibe.android.BuildConfig
 import java.util.UUID
 
@@ -29,7 +30,6 @@ internal class ProbeApplication : PushApplication() {
 
 internal class ProbeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val data = listOf("v", "kid", "ct").associateWith { intent.getStringExtra(it).orEmpty() }
-        context.push.delivery.receive(data)
+        EncryptedPushReceiver().onMessageReceive(context, CloudMessage(intent))
     }
 }

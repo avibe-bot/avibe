@@ -1,6 +1,9 @@
 package bot.avibe.android.push
 
 import android.app.Application
+import android.app.Activity
+import com.google.android.gms.cloudmessaging.CloudMessage
+import com.google.android.gms.cloudmessaging.CloudMessagingReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -12,7 +15,6 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
-import com.google.firebase.messaging.RemoteMessage
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -61,10 +63,10 @@ internal class PushRuntime(
         if (previous != null) retire(previous)
     }
 
-    fun retire(account: String? = null) {
+    fun retire(account: String? = null, schedule: Boolean = true) {
         coordinator.retire(account)
         delivery.clearRetired()
-        worker.execute { runCatching { coordinator.cleanup() } }
+        if (schedule) worker.execute { runCatching { coordinator.cleanup() } }
     }
 
     fun unsubscribe(scope: PushScope, reply: (Result<JSONObject>) -> Unit) {
@@ -83,14 +85,14 @@ internal class PushRuntime(
 }
 
 private class FirebaseToken(private val context: Context) : PushToken {
-    private val receiver = ComponentName(context, "com.google.firebase.iid.FirebaseInstanceIdReceiver")
+    private val receiver = ComponentName(context, EncryptedPushReceiver::class.java)
 
     override fun start() { initialize() }
 
-    @Synchronized private fun initialize(): FirebaseMessaging {
+    @Synchronized private fun initialize(enableReceiver: Boolean = true): FirebaseMessaging {
         val app = FirebaseApp.getApps(context).firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
             ?: FirebaseApp.initializeApp(context, options())
-        context.packageManager.setComponentEnabledSetting(receiver, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        if (enableReceiver) context.packageManager.setComponentEnabledSetting(receiver, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
             PackageManager.DONT_KILL_APP)
         return app.get(FirebaseMessaging::class.java)
     }
@@ -110,7 +112,7 @@ private class FirebaseToken(private val context: Context) : PushToken {
     override fun current(): String = Tasks.await(initialize().token, 15, TimeUnit.SECONDS)
 
     override fun delete() {
-        val messaging = initialize()
+        val messaging = initialize(enableReceiver = false)
         context.packageManager.setComponentEnabledSetting(receiver, PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
             PackageManager.DONT_KILL_APP)
         Tasks.await(messaging.deleteToken(), 15, TimeUnit.SECONDS)
@@ -123,7 +125,17 @@ internal class PushMessagingService : FirebaseMessagingService() {
         push.tokenChanged()
     }
 
-    override fun onMessageReceived(message: RemoteMessage) {
-        if (message.notification == null) push.delivery.receive(message.data)
+}
+
+/** Filter before FirebaseMessagingService can auto-display a notification in the background. */
+internal class EncryptedPushReceiver : CloudMessagingReceiver() {
+    public override fun onMessageReceive(context: Context, message: CloudMessage): Int {
+        val extras = message.intent.extras ?: return Activity.RESULT_CANCELED
+        if (extras.keySet().any { it.startsWith("gcm.n.") || it.startsWith("gcm.notification.") }) {
+            return Activity.RESULT_CANCELED
+        }
+        if (message.messageType != null && message.messageType != "gcm") return Activity.RESULT_CANCELED
+        context.push.delivery.receive(message.data)
+        return Activity.RESULT_OK
     }
 }

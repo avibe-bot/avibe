@@ -180,9 +180,7 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
             }
             "session.logout" -> {
                 attempt = null
-                push.retire(preferences.getString("account", null))
-                runCatching { transport.endSession() }
-                Answer(rotate())
+                Answer(rotate(transport))
             }
             else -> throw AccountError("unsupported")
         }
@@ -292,14 +290,16 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
         return discovered
     }
 
-    private fun rotate(): JSONObject {
+    private fun rotate(logout: MobileAccountTransport? = null): JSONObject {
         attempt = null
         challengeEmail = null
         val old = profileName
         val next = if (isolatedProcess) CompatibilityWebView.newGeneration() else newProfileName()
-        push.retire(preferences.getString("account", null))
+        push.retire(preferences.getString("account", null), schedule = false)
         commitAccountRotation(preferences, next)
         profileName = next
+        push.start()
+        if (logout != null) runCatching { logout.endSession() }
         if (isolatedProcess) CompatibilityWebView.retire() else {
             main.post { runCatching { ProfileStore.getInstance().deleteProfile(old) } }
         }

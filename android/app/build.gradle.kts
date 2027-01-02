@@ -44,6 +44,7 @@ android {
 kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 
 dependencies {
+    implementation("com.google.android.gms:play-services-cloud-messaging:17.2.0")
     implementation("com.google.firebase:firebase-messaging:24.1.2") {
         exclude(group = "com.google.firebase", module = "firebase-measurement-connector")
     }

@@ -32,23 +32,25 @@ internal class PushDelivery(private val store: PushStore, private val tray: Push
                 val identity = message?.takeIf { it.isNotBlank() } ?: (payload.opt("tag") as? String)?.takeIf { it.isNotBlank() }
                     ?: return@change
                 val tag = "push:$kid:${identity.toByteArray().digest()}"
+                // Test and device requests share a stable tray tag but have distinct encrypted deliveries.
+                val receipt = if (message.isNullOrBlank()) ciphertext.toByteArray().digest() else tag
                 val quiet = payload.opt("quiet") == true
                 val seen = state.optJSONObject("seen") ?: JSONObject().also { state.put("seen", it) }
                 val now = System.currentTimeMillis()
                 for (key in seen.keys().asSequence().toList()) if (seen.getLong(key) < now - 86_400_000L) seen.remove(key)
-                if (quiet && !tray.contains(tag) || !quiet && seen.has(tag)) return@change
+                if (quiet && !tray.contains(tag) || !quiet && seen.has(receipt)) return@change
                 val title = payload.getString("title").takeIf { it.isNotBlank() } ?: return@change
                 val body = payload.getString("body")
                 val route = route(payload) ?: return@change
                 val id = UUID.randomUUID().toString()
                 val taps = state.optJSONObject("taps") ?: JSONObject().also { state.put("taps", it) }
                 if (tray.show(tag, title, body, id, quiet)) {
-                    seen.put(tag, now)
+                    seen.put(receipt, now)
                     for (key in taps.keys().asSequence().toList()) {
                         val old = taps.getJSONObject(key)
-                        if (old.optString("tag") == tag || !seen.has(old.optString("tag"))) taps.remove(key)
+                        if (old.optString("tag") == tag || !seen.has(old.optString("receipt"))) taps.remove(key)
                     }
-                    taps.put(id, JSONObject().put("tag", tag).put("instance", instance).put("kid", kid).put("route", route))
+                    taps.put(id, JSONObject().put("tag", tag).put("receipt", receipt).put("instance", instance).put("kid", kid).put("route", route))
                 }
             }
         }
@@ -74,7 +76,8 @@ internal class PushDelivery(private val store: PushStore, private val tray: Push
         if (!path.startsWith('/') || path.startsWith("//") || uri.isAbsolute || uri.rawAuthority != null || uri.fragment != null) return null
         val session = payload.opt("session_id") as? String
         return when {
-            uri.rawPath == "/contacts" || uri.rawPath == "/harness" || uri.rawPath == "/" -> path
+            uri.rawPath in setOf("/contacts", "/harness", "/inbox", "/") -> path
+            uri.rawPath.matches(Regex("/mobile/health/[A-Za-z0-9_-]{1,200}")) && uri.rawQuery == null -> path
             session != null && session.matches(Regex("[A-Za-z0-9_-]{1,200}")) && uri.rawPath == "/chat/$session" -> {
                 val message = payload.opt("message_id") as? String
                 val anchor = if (message.isNullOrBlank()) "" else "msg=${URLEncoder.encode(message, "UTF-8")}&"

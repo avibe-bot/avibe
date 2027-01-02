@@ -427,6 +427,7 @@ open class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == COMPATIBILITY_ACTIVITY) {
+            push.start()
             waitingForCompatibility = false
             if (resultCode == RESULT_FIRST_USER) {
                 // The choice may have changed in the other process while this Activity stood behind it.
