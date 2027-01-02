@@ -2189,6 +2189,16 @@ pub fn caller_can_present(app: &AppHandle, label: &str, current: &Url) -> bool {
         .and_then(|origin| origin.clone())
         .is_some_and(|origin| origin.matches_url_origin(current))
 }
+/// The pages of this computer's Workbench that may ask for the claim dialog. A page left out here
+/// has a button that does nothing: every page with 「开启远程访问」 belongs in it.
+const CLAIM_ROUTES: [&str; 5] = [
+    "/",
+    "/setup",
+    "/setup/remote-access",
+    "/settings/devices",
+    "/settings/remote-access",
+];
+
 /// Source authority is independent of physical-window admission. A committed
 /// document can request presentation while the window serializer is occupied,
 /// but a hidden, not-yet-published candidate cannot acquire that authority.
@@ -2204,7 +2214,7 @@ fn claim_source_allowed(state: &Presentation, local: Option<&LoopbackOrigin>, so
         && source.username().is_empty()
         && source.password().is_none()
         // Enumerate the Workbench entry routes; never infer membership from a shared origin or a prefix.
-        && matches!(source.path(), "/" | "/setup" | "/settings/devices" | "/settings/remote-access")
+        && CLAIM_ROUTES.contains(&source.path())
 }
 
 fn presentation_source_allowed(
@@ -6116,11 +6126,23 @@ mod tests {
         let source = Url::parse("http://127.0.0.1:1984/settings/remote-access").unwrap();
         let allows = |p: &Presentation| claim_source_allowed(p, Some(&local), &source);
         assert!(allows(&p));
+        // The pages with the button, by the Workbench's own names for their paths.
+        let paths = include_str!("../../../ui/src/components/devices/paths.ts");
+        for name in ["DEVICES_PATH", "SETUP_REMOTE_ACCESS_PATH"] {
+            let path = paths
+                .split(&format!("export const {name} = '"))
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .expect(name);
+            let source = Url::parse(&format!("http://127.0.0.1:1984{path}")).unwrap();
+            assert!(claim_source_allowed(&p, Some(&local), &source), "{path}");
+        }
         assert!(!claim_source_allowed(&p, None, &source));
         for url in [
             "http://127.0.0.1:1985/",
             "https://fixture.avibe.bot/",
             "http://127.0.0.1:1984/show/fixture",
+            "http://127.0.0.1:1984/setup/remote-access/other",
             "http://127.0.0.1:1984/api/status",
             "http://user@127.0.0.1:1984/",
         ] {
