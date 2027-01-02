@@ -21,7 +21,7 @@ from tests.test_unread_counts_and_mark_read_perf import _seed_ui_session
 
 pytestmark = pytest.mark.no_sqlite_template
 
-_PARENT = "20261231_0165"
+_PARENT = "20270102_0168"
 _REVISION = "20270102_0167"
 _RETIRED = {
     "ix_messages_session_created": (

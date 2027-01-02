@@ -13,8 +13,8 @@
 from alembic import op
 
 revision = "20270102_0167"
-# 0166 is allocated by PR #7403 (device passkeys).
-down_revision = "20261231_0165"
+# Chains after 20270102_0168 (waiting_since); 0166 is reserved by PR #7403.
+down_revision = "20270102_0168"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"
