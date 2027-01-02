@@ -831,12 +831,6 @@ vibe remote allow
 
 It shows each device that waits, with its account, the time and where it came from, and asks for `yes` or `no`. It does not run from an Agent, a Task, a script or a pipe. `vibe remote status` says how many devices wait.
 
-```bash
-vibe remote new-key
-```
-
-Make a new key for this computer. A device that remembers the old key will no longer recognise this computer. The command asks you to type `NEW KEY` in capitals; anything else changes nothing. It does not run from an Agent, a Task, a script or a pipe.
-
 ### `vibe screenshot`
 
 Capture the local desktop as a PNG file.

@@ -70,15 +70,15 @@ def _tidy(store: SystemSecretStore, generation: str, binding: str | None) -> Non
     store.retire_signers(generation)
 
 
-def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig, *, automatic: bool = False) -> bool:
+def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig) -> None:
     """Prepare outside the lock, then recheck both settings and backup at publication."""
     binding = _binding(expected)
     previous = _record(store)
     restore = None
-    if automatic and previous is not None:
+    if previous is not None:
         candidate = _current(store, expected)
         if candidate is None:
-            return False
+            return
         restore = _backup(store, candidate, previous, binding)
 
     # Never put even a temporary plaintext or a mask on a config object.
@@ -86,17 +86,15 @@ def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig, *, 
     with binding_admission.admitted('credential_migration'), config_file_lock(store.config_path):
         live = _current(store, expected)
         if live is None or _record(store) != previous:
-            return False
+            return
         if restore:
             live.remote_access.vibe_cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
             live.remote_access.vibe_cloud.home_signing_key_generation = restore
             live.save(store.config_path)
             _tidy(store, restore, binding)
-            return True
-        if automatic:
-            # Nothing in settings or the backup names a usable key.
-            store.retire_signers()
-            previous = None
+            return
+        # Nothing in settings or the backup names a usable key.
+        store.retire_signers()
         with store.publishing(live, live, prepared):
             marker = {'binding': binding, 'generation': live.remote_access.vibe_cloud.home_signing_key_generation}
             try:
@@ -106,12 +104,8 @@ def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig, *, 
                 # A save can be interrupted after commit. Follow the same commit
                 # point as envelope cleanup rather than reverting a published key.
                 if not store._names_any(prepared):
-                    if previous is None:
-                        store.signer_record.unlink(missing_ok=True)
-                    else:
-                        write_atomic(store.signer_record, previous)
+                    store.signer_record.unlink(missing_ok=True)
                 raise
-    return True
 
 
 def _open_key(store: SystemSecretStore, config: V2Config) -> Ed25519PrivateKey:
@@ -138,7 +132,7 @@ def refresh(cloud: VibeCloudRemoteAccessConfig, statement: Statement | None) -> 
         if not _can_seal(store) or binding_admission.reset_in_progress():
             return None
         if cloud.home_signing_key_ref is None and cloud.home_signing_key_generation is None:
-            _create(store, cloud, automatic=True)
+            _create(store, cloud)
             return None  # The config observer will see the committed generation.
         config = _current(store, cloud)
         if config is None:
@@ -154,38 +148,3 @@ def refresh(cloud: VibeCloudRemoteAccessConfig, statement: Statement | None) -> 
     except Exception:
         pass  # Optional; never send credential or provider text to logs or an asyncio exception.
     return None
-
-
-def new_key() -> int:
-    from vibe.remote_allow import by_hand
-
-    if not by_hand('new-key'):
-        return 1
-    try:
-        store = SystemSecretStore()
-        if not _can_seal(store):
-            print('This computer cannot make a new key now. Nothing was changed.')
-            return 1
-        cloud = V2Config.load(store.config_path, recover=False).remote_access.vibe_cloud
-        answer = input("Your devices can use this computer's key to recognise it. This makes a new key. "
-                       "A device that remembers the old one will no longer recognise this computer. "
-                       "Type NEW KEY in capitals to go on, or press Enter to change nothing: ")
-    except (KeyboardInterrupt, EOFError):
-        print()
-        answer = ''
-    except Exception:
-        print('The key could not be replaced. Nothing was changed.')
-        return 1
-    if answer != 'NEW KEY':
-        print('Nothing was changed.')
-        return 1
-    try:
-        changed = _create(store, cloud)
-    except (Exception, KeyboardInterrupt):
-        print('It is not certain whether the key was replaced. To be sure, run vibe remote new-key again.')
-        return 1
-    if not changed:
-        print('The key could not be replaced. Nothing was changed.')
-        return 1
-    print('This computer has a new key.')
-    return 0

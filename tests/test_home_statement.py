@@ -9,11 +9,11 @@ from pathlib import Path
 import pytest
 
 from config.credential_fields import HOME_SIGNING_KEY
-from config.v2_config import V2Config
+from config.v2_config import V2Config, config_file_lock
 from tests.fixtures.make_home_statement_cases import cases
 from tests.test_direct_lifecycle import FakeCertificateClient, FakeSupervisor, _config, _owner, _permission, _ready, _wait, reports  # noqa: F401
 from tests.test_system_secrets import custody  # noqa: F401
-from vibe import api, direct_lifecycle, direct_rendezvous, home_signing, local_caller, remote_access, remote_rebind, system_secrets
+from vibe import api, direct_lifecycle, direct_rendezvous, home_signing, remote_access, remote_rebind, system_secrets
 from vibe.direct_rendezvous import DirectEndpoint, DirectRendezvous
 from vibe.home_statement import Statement, verify
 
@@ -130,7 +130,6 @@ def test_failed_signer_does_not_replace_key_or_pause_pairing(home, monkeypatch, 
     path = store.path(KEY, cloud.home_signing_key_generation)
     stray = store.path(KEY, 'ab' * 16)
     stray.write_text('sibling')
-    store.signer_record.write_text('unchanged')
     if damage == 'lost':
         path.unlink()
     elif damage == 'corrupt':
@@ -144,9 +143,14 @@ def test_failed_signer_does_not_replace_key_or_pause_pairing(home, monkeypatch, 
             return unseal(key, *args, **kwargs)
 
         monkeypatch.setattr(api, 'avault_system_unseal', deny)
+    settings = store.config_path.read_bytes()
+    record = store.signer_record.read_bytes()
+    envelopes = {p: p.read_bytes() for p in store.signer_envelopes()}
+    monkeypatch.setattr(api, 'avault_system_seal', lambda *a, **kw: pytest.fail('unexpected replacement'))
     assert home_signing.refresh(cloud, _statement()) is None
-    assert _cloud().home_signing_key_generation == cloud.home_signing_key_generation
-    assert stray.exists() and store.signer_record.read_text() == 'unchanged'
+    assert store.config_path.read_bytes() == settings
+    assert store.signer_record.read_bytes() == record
+    assert {p: p.read_bytes() for p in store.signer_envelopes()} == envelopes
     assert cloud.runtime_credentials()[-1] == 'test-instance_secret'
     assert 'private error' not in caplog.text
 
@@ -197,6 +201,18 @@ def test_interrupted_retirement_removes_the_record_last(home, monkeypatch):
     assert not envelope.exists() and store.signer_record.exists()
 
 
+def _publish_sibling(store):
+    # Reproduce a second generation at the storage boundary without a replacement command.
+    prepared = store.prepare({KEY: bytes(32).hex()})
+    with config_file_lock(store.config_path):
+        config = V2Config.load()
+        marker = json.loads(store.signer_record.read_bytes())
+        with store.publishing(config, config, prepared):
+            marker['generation'] = config.remote_access.vibe_cloud.home_signing_key_generation
+            store.signer_record.write_text(json.dumps(marker))
+            config.save(store.config_path)
+
+
 def test_config_wins_after_interruption_between_record_and_save(home, monkeypatch):
     store, _ = home
     home_signing.refresh(_cloud(), None)
@@ -211,7 +227,7 @@ def test_config_wins_after_interruption_between_record_and_save(home, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(V2Config, 'save', stop_before_save)
         with pytest.raises(KeyboardInterrupt):
-            home_signing._create(store, old)
+            _publish_sibling(store)
     # A process exit would have skipped both exception handlers. Replay that disk image.
     for path, data in snapshot.items():
         path.write_bytes(data)
@@ -323,42 +339,13 @@ def test_binding_replacement_drops_signer_and_stale_writer_cannot_bring_it_back(
     api.save_config({'remote_access': {'vibe_cloud': {'instance_secret': 'other-owner'}}})
     assert _cloud().home_signing_key_ref is None
     assert not store.path(KEY, old.home_signing_key_generation).exists()
-    assert not home_signing._create(store, old)
+    assert home_signing.refresh(old, _statement()) is None
+    assert not store.signer_record.exists() and not list(store.signer_envelopes())
     home_signing.refresh(_cloud(), None)
     assert home_signing.refresh(_cloud(), _statement())['public_key'] != old_wire['public_key']
 
 
-def test_only_the_person_at_the_terminal_can_replace_the_key(home, monkeypatch, capsys):
-    home_signing.refresh(_cloud(), None)
-    old = _cloud().home_signing_key_generation
-    monkeypatch.setattr('builtins.input', lambda _: pytest.fail('unexpected prompt'))
-    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
-    assert home_signing.new_key() == 1
-    assert capsys.readouterr().err.startswith('vibe remote new-key asks its question at the terminal,')
-    monkeypatch.setattr(remote_rebind, '_interactive', lambda: True)
-    monkeypatch.setattr(local_caller, 'agent_at_terminal', lambda: True)
-    assert home_signing.new_key() == 1
-
-    def gone():
-        raise local_caller.CallerGone()
-
-    monkeypatch.setattr(local_caller, 'agent_at_terminal', gone)
-    assert home_signing.new_key() == 1
-    monkeypatch.setattr(local_caller, 'agent_at_terminal', lambda: False)
-    monkeypatch.setattr('builtins.input', lambda _: 'new key')
-    assert home_signing.new_key() == 1 and _cloud().home_signing_key_generation == old
-    monkeypatch.setattr('builtins.input', lambda _: 'NEW KEY')
-    assert home_signing.new_key() == 0 and _cloud().home_signing_key_generation != old
-    assert 'This computer has a new key.' in capsys.readouterr().out
-
-
-def test_command_distinguishes_unavailable_custody_from_interruption_after_commit(home, monkeypatch, capsys):
-    monkeypatch.setattr(remote_rebind, '_interactive', lambda: True)
-    monkeypatch.setattr(local_caller, 'agent_at_terminal', lambda: False)
-    with monkeypatch.context() as off:
-        off.setattr(api, 'avault_supports_system_secrets', lambda: False)
-        assert home_signing.new_key() == 1
-        assert capsys.readouterr().out.strip() == 'This computer cannot make a new key now. Nothing was changed.'
+def test_refresh_retires_old_envelope_after_interruption_after_commit(home, monkeypatch):
     store, _ = home
     home_signing.refresh(_cloud(), None)
     old, = store.signer_envelopes()
@@ -368,11 +355,10 @@ def test_command_distinguishes_unavailable_custody_from_interruption_after_commi
         original(*args, **kwargs)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr('builtins.input', lambda _: 'NEW KEY')
-    monkeypatch.setattr(V2Config, 'save', interrupt)
-    assert home_signing.new_key() == 1
-    message = capsys.readouterr().out
-    assert 'not certain whether the key was replaced' in message and 'Nothing was changed.' not in message
+    with monkeypatch.context() as patch:
+        patch.setattr(V2Config, 'save', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _publish_sibling(store)
     current = _cloud().home_signing_key_generation
     assert old != store.path(KEY, current)
     assert set(store.signer_envelopes()) == {old, store.path(KEY, current)}
@@ -428,7 +414,7 @@ async def test_lifecycle_creates_while_off_and_refreshes_in_memory_on_every_inpu
         await current('f' * 64, (TLS, PENDING))
         await owner._accept_certificate(owner._generation, _ready(public_key_fingerprint=PENDING, reload_required=True))
         await current('f' * 64, (PENDING,))
-        assert home_signing._create(home[0], _cloud())
+        _publish_sibling(home[0])
         await _wait(lambda: rv.home_statement() and rv.home_statement()['public_key'] != pin)
         pin = rv.home_statement()['public_key']
         await current('f' * 64, (PENDING,))
