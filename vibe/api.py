@@ -6413,7 +6413,7 @@ def _validate_sign_parameters(payload: dict) -> None:
     allowed = {
         "name", "digest", "message_hex", "scheme", "request_id", "signature", "requester", "delivery",
         "signing_context", "signingContext", "session_id", "run_id", "skill", "command",
-        "egress", "mode", "request_ttl_seconds", "chain", "account", "address_type",
+        "egress", "mode", "reason", "request_ttl_seconds", "chain", "account", "address_type",
     }
     extra = set(payload) - allowed
     delivery = payload.get("delivery")
@@ -6421,7 +6421,7 @@ def _validate_sign_parameters(payload: dict) -> None:
         if not isinstance(delivery, dict):
             raise VaultApiError("signing delivery must be an object", code="invalid_request", status=409, message_key="vault.signing.invalidParameters")
         extra |= set(delivery) - {
-            "mode", "session_id", "skill", "command", "egress", "signing_context", "signingContext",
+            "mode", "session_id", "skill", "command", "egress", "reason", "signing_context", "signingContext",
         }
     if extra:
         raise VaultApiError(
