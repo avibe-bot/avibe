@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+import logging
 import secrets
 import sqlite3
 import zlib
@@ -101,6 +102,27 @@ class Rows:
         self.views[kind] = name
         return f'temp.{name}'
 
+    def _release_duplicate_keys(self, kind):
+        """A retry admitted during an outage owns the receipt, not the older words."""
+        if kind == 'messages':
+            column = 'native_message_id'
+            # Separate seeks imply the two partial UNIQUE indexes; a single
+            # null-safe comparison can otherwise walk all hot messages.
+            matches = ('h.platform=c.platform AND h.scope_id=c.scope_id AND h.native_message_id=c.native_message_id',
+                       'h.platform=c.platform AND h.scope_id IS NULL AND c.scope_id IS NULL AND h.native_message_id=c.native_message_id')
+        elif kind == 'message_deliveries':
+            column = 'dedupe_key'
+            matches = ('h.dedupe_key=c.dedupe_key',)
+        else:
+            return
+        table = self.table(kind)
+        conflicts = self.db.execute(' UNION ALL '.join(f'''SELECT c.id,h.id FROM {table} c CROSS JOIN main.{kind} h ON {match}
+            WHERE c.{column} IS NOT NULL AND h.session_id IS NOT c.session_id AND h.id<>c.id''' for match in matches)).fetchall()
+        for restored, current in conflicts:
+            logging.getLogger(__name__).warning('Restoring %s %s without %s; hot row %s owns it',
+                                                kind, restored, column, current)
+            self.db.execute(f'UPDATE {table} SET {column}=NULL WHERE id=?', (restored,))
+
     def replay(self):
         # Deferred, bidirectional Turn/Delivery FKs are checked at the outer
         # commit. Only the matching PK may be skipped, never a UNIQUE collision.
@@ -109,6 +131,7 @@ class Rows:
             if kind not in self.columns:
                 continue
             names = ','.join('"' + c.replace('"', '""') + '"' for c in self.columns[kind])
+            self._release_duplicate_keys(kind)
             keys = ','.join(self.keys[kind])
             self.db.execute(f'''INSERT INTO main.{kind} ({names}) SELECT {names} FROM {self.table(kind)}
                 WHERE true ORDER BY rowid ASC ON CONFLICT ({keys}) DO NOTHING''')

@@ -70,7 +70,10 @@ def collect(db):
     before discarding the copy backing an earlier NORMAL commit. Keep the
     queued proof through the cold commit. No new generation can reuse a key.
     """
+    from storage.archive_backup import _recover_journal
+
     path = archive.archive_path(registry(db))
+    _recover_journal(path)
     if not archive.present(path) or path.stat().st_nlink != 1:
         return
     sync = db.execute('PRAGMA synchronous').fetchone()[0]

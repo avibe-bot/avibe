@@ -997,6 +997,10 @@ def enqueue_run_in_connection(conn: Any, values: dict[str, Any]) -> None:
     """
     require_runnable_session(values.get("session_id"))
     require_runnable_session(values.get("callback_session_id"))
+    from storage.archive_writes import rehydrate
+
+    # Restore before the upsert decision: _overtakes compares physical rowids.
+    rehydrate(conn, values.get('session_id'))
     bg = _background()
 
     existing = conn.execute(

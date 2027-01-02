@@ -26,8 +26,11 @@ def freeze(path, sid=SID, kinds=('messages',)):
     """Independently encode rows in insertion order. One row per chunk to test pruning."""
     cold = path.with_name('archive.sqlite')
     manifest = []
+    existing = cold.exists()
+    generation = 'next-' + sid if existing else 'first'
     with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(cold)) as store, db:
-        store.executescript(session_archive.SCHEMA)
+        if not existing:
+            store.executescript(session_archive.SCHEMA)
         with store:
             for kind in sorted(kinds):
                 owner = 'author_session_id' if kind == 'message_revisions' else 'session_id'
@@ -35,7 +38,7 @@ def freeze(path, sid=SID, kinds=('messages',)):
                 names = [info[0] for info in cursor.description][1:]
                 for idx, (rowid, *cells) in enumerate(cursor):
                     values = dict(zip(names, cells))
-                    doc = dict(v=1, sid=sid, generation='first', kind=kind, idx=idx, rowids=[rowid], columns=names,
+                    doc = dict(v=1, sid=sid, generation=generation, kind=kind, idx=idx, rowids=[rowid], columns=names,
                                rows=[cells], refs={})
                     if kind == 'agent_events' and (ref := json.loads(values['content_json']).get('content_blob_ref')):
                         codec, size, data, at = db.execute('SELECT codec,raw_bytes,data,created_at FROM payload_blobs WHERE sha256=?', (ref,)).fetchone()
@@ -51,11 +54,13 @@ def freeze(path, sid=SID, kinds=('messages',)):
                         if values['native_message_id'] is not None:
                             key = json.dumps([values['platform'], values['scope_id'], values['native_message_id']], separators=(',', ':'))
                             store.execute("INSERT INTO archived_key_loc VALUES ('msg_native',?,?,?,?)", (key, sid, kind, idx))
+                    if kind == 'message_deliveries':
+                        store.execute("INSERT INTO archived_key_loc VALUES ('delivery_id',?,?,?,?)", (values['id'], sid, kind, idx))
                     if kind == 'message_deliveries' and values['dedupe_key'] is not None:
                         store.execute("INSERT INTO archived_key_loc VALUES ('delivery_dedupe',?,?,?,?)",
                                       (values['dedupe_key'], sid, kind, idx))
-            bundle = sha256(json.dumps([1, sid, 'first', manifest], separators=(',', ':')).encode()).hexdigest()
-            store.execute('INSERT INTO archived_sessions VALUES (?,?,?,1,?)', (sid, 'first', AT, bundle))
+            bundle = sha256(json.dumps([1, sid, generation, manifest], separators=(',', ':')).encode()).hexdigest()
+            store.execute('INSERT INTO archived_sessions VALUES (?,?,?,1,?)', (sid, generation, AT, bundle))
         words = db.execute('SELECT id,content_text FROM messages WHERE session_id=? AND content_text!=\'\'', (sid,)).fetchall()
         for kind in kinds:
             owner = 'author_session_id' if kind == 'message_revisions' else 'session_id'
@@ -63,7 +68,7 @@ def freeze(path, sid=SID, kinds=('messages',)):
         db.executemany('INSERT OR REPLACE INTO message_search_words(message_id,text) VALUES(?,?)', words)
         db.execute('INSERT OR REPLACE INTO message_search_words_state(id,ready) VALUES(1,1)')
         db.execute('INSERT INTO state_meta VALUES(?,?,?)', ('archive.live:' + sid,
-                   json.dumps(dict(generation='first', bundle_sha256=bundle)), AT))
+                   json.dumps(dict(generation=generation, bundle_sha256=bundle)), AT))
     assert session_archive.verify_pair(path, cold, deep=True)
     return cold
 
@@ -244,8 +249,9 @@ def test_excluded_inbox_owners_cannot_break_or_identify_themselves_to_reader(his
                                        ({'only_session': 'active'}, ['active'])]:
             data = messages_service.list_inbox_sessions(conn, **restrictions)
             assert [s['session_id'] for s in data['sessions']] == expected
+        assert messages_service.list_inbox_sessions(conn)['archive_unavailable']['affected_session_ids'] == [SID]
         with pytest.raises(session_archive.ArchiveUnavailable) as exc:
-            messages_service.list_inbox_sessions(conn)
+            messages_service.get_inbox_session(conn, SID)
         assert exc.value.affected_session_ids == [SID]
     engine.dispose()
 
@@ -382,10 +388,12 @@ def test_missing_locator_does_not_hide_a_live_message(history, damage):
     engine = create_sqlite_engine(history)
     with engine.connect() as conn:
         assert messages_service.get_message(conn, 'now')['text'] == 'Hot words'
-        for read in (lambda: messages_service.get_message(conn, 'z'), lambda: messages_service.search_messages(conn, query='needle')):
-            with pytest.raises(session_archive.ArchiveUnavailable) as error:
-                read()
-            assert error.value.session_id == SID
+        with pytest.raises(session_archive.ArchiveUnavailable) as error:
+            messages_service.get_message(conn, 'z')
+        assert error.value.session_id == SID
+        data = messages_service.search_messages(conn, query='needle')
+        assert data['archive_unavailable']['affected_session_ids'] == [SID]
+        assert data['sessions'][0]['archive_unavailable'] and not data['total']
     engine.dispose()
 
 

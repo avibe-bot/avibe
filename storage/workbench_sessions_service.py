@@ -818,13 +818,19 @@ def list_sessions_page(
     )
     rows = [dict(row) for row in conn.execute(query).mappings().all()]
     payloads = _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
-    ids = [str(row["id"]) for row in rows]
-    with archive_reads.projection(conn, ids, kinds={"messages"}):
+    from dataclasses import replace
+
+    ids = [str(row['id']) for row in rows]
+    failed = set()
+    with archive_reads.list_projection(conn, ids[:request.limit], failed, kinds={'messages'}):
         statuses = _session_statuses(conn, ids)
     for payload in payloads:
-        status = statuses.get(str(payload["id"]))
-        payload["status_line"] = status
-    return page_result_from_limit_plus_one(payloads, request)
+        sid = str(payload['id'])
+        payload['status_line'] = statuses.get(sid)
+        if sid in failed:
+            payload['archive_unavailable'] = True
+    result = page_result_from_limit_plus_one(payloads, request)
+    return replace(result, archive_unavailable=archive_reads.summary(failed)) if failed else result
 
 
 # A pre-topic CLI resolves this name before enqueue, even without --agent.

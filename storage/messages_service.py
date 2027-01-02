@@ -27,6 +27,7 @@ from config.json_time import utc_now_iso_z
 from core.read_attribution import outside_read_family
 from storage import archive_reads
 from storage.archive_writes import rehydrate
+from storage.session_archive import ArchiveUnavailable
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
     INBOX_SESSION_VISIBILITIES,
@@ -1015,9 +1016,10 @@ def search_messages(
     # non-searchable types (e.g. assistant/notify) bypass FTS5 for exactness.
     allow_fts_index = set(type_list).issubset(types_with("searchable"))
 
+    failed = set()
     try:
         with archive_reads.eligible(conn, select(eligible.c.id), pattern=None if _mask else like_pattern,
-                                    kinds={'messages', 'agent_events'}) as projected:
+                                    kinds={'messages', 'agent_events'}, failed=failed) as projected:
             if projected:
                 with context_visibility.scope(conn) as projected_mask:
                     _mask = projected_mask
@@ -1093,8 +1095,29 @@ def search_messages(
         total += 1
 
     sessions = list(grouped.values())
-    message_quotes.saved(conn, ((sid, hit) for sid, b in grouped.items() for hit in b['matches']), authorization_context)
-    return {"sessions": sessions, "total": total, "session_count": len(sessions)}
+    # Quote expansion can need a different frame (or an older revision).
+    # A failure there must not invalidate the other sessions' search hits.
+    pending = set(grouped) - failed
+    while pending:
+        try:
+            message_quotes.saved(conn, ((sid, hit) for sid, b in grouped.items() if sid in pending for hit in b['matches']),
+                                 authorization_context)
+            break
+        except ArchiveUnavailable as exc:
+            affected = pending.intersection(exc.affected_session_ids)
+            if not affected:
+                raise
+            failed.update(affected)
+            pending -= affected
+    if failed:
+        for sid, title, status in conn.execute(select(agent_sessions.c.id, agent_sessions.c.title, agent_sessions.c.status)
+                                              .where(agent_sessions.c.id.in_(failed)).order_by(agent_sessions.c.id)):
+            if sid in grouped:
+                grouped[sid]['archive_unavailable'] = True
+            else:
+                sessions.append(dict(session_id=sid, title=title, archived=status == 'archived', project_id=None,
+                                     project_name=None, matches=[], archive_unavailable=True))
+    return archive_reads.report({'sessions': sessions, 'total': total, 'session_count': len(grouped)}, failed)
 
 
 _FIND_BATCH_SIZE = 256
@@ -3378,8 +3401,37 @@ def list_inbox_sessions(
     # Reuse Stage 1 itself: scope, visibility, category, hidden and explicit
     # targets must all be enforced before opening a generation or naming it.
     owners = candidates_stmt.with_only_columns(agent_sessions.c.id)
-    with archive_reads.eligible(conn, owners, kinds={'messages', 'message_deliveries', 'agent_runs', 'agent_events'}):
-        return _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence)
+    failed = set()
+    with archive_reads.inbox_page(conn, owners, ranked_stmt, effective_limit + 1, only_session, failed):
+        result = _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence)
+        if failed:
+            _inbox_unavailable(conn, result, failed, effective_limit, (cursor_at, cursor_session) if has_cursor else None,
+                               unread_by_session, unread_only, include_sentence)
+        return result
+
+
+def _inbox_unavailable(conn, result, failed, limit, before, unread, unread_only, include_sentence):
+    """A missing preview never removes the authorized room from pagination."""
+    s = agent_sessions.c
+    missing = select(s.id, s.title, s.scope_id, s.agent_backend, s.last_active_at, s.marked_unread_at,
+                     category_expression(s.id), scopes.c.native_id, scopes.c.display_name).select_from(
+                         agent_sessions.outerjoin(scopes, scopes.c.id == s.scope_id)).where(s.id.in_(failed))
+    cards = [card for card in result['sessions'] if card['session_id'] not in failed]
+    for sid, title, scope, backend, stamp, marked, category, project, name in conn.execute(missing):
+        count = unread.get(sid, 0) if unread is not None else int(bool(marked))
+        if (before and (stamp, sid) >= before) or (unread_only and not count):
+            continue
+        cards.append(dict(session_id=sid, title=title, scope_id=scope, project_id=project, project_name=name,
+                          agent_backend=backend, category=category, last_activity_at=stamp, last_message_author=None,
+                          partner=None, preview_message_id=None, preview_text=None, preview_at=None,
+                          unread_count=count, unread=bool(count), archive_unavailable=True,
+                          **({'sentence': None} if include_sentence else {})))
+    cards.sort(key=lambda card: (card['last_activity_at'], card['session_id']), reverse=True)
+    result['sessions'] = cards[:limit]
+    if len(cards) > limit or (result['next_cursor'] and cards):
+        tail = result['sessions'][-1]
+        result['next_cursor'] = f"{tail['last_activity_at']}|{tail['session_id']}"
+    archive_reads.report(result, {r['session_id'] for r in result['sessions'] if r.get('archive_unavailable')})
 
 
 def _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence):

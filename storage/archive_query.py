@@ -107,7 +107,7 @@ class QueryRows(Rows):
             self.needed.update(('agent_events', 'messages'))
         with affected(live):
             path = archive.archive_path(registry(db))
-            archive._require(archive.present(path))
+            archive.readable(path)
             db.execute('ATTACH DATABASE ? AS archive', (path.as_uri() + '?mode=ro',))
             archive.check_schema(db, attached=True)
             frames = None

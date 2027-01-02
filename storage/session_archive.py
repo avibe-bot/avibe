@@ -87,13 +87,9 @@ def pair_lock(registry: Path) -> MigrationFileLock:
     return MigrationFileLock(path, timeout_seconds=60, _handle_validator=valid)
 
 
-def present(path: Path) -> bool:
-    """A cold file is always a standalone DELETE-mode database between writes.
-
-    Never copy the main file of an interrupted transaction as a good snapshot.
-    Do not try to recover (or create) anything on a reader's behalf.
-    """
-    for suffix in ('-journal', '-wal', '-shm'):
+def present(path: Path, *, reading=False) -> bool:
+    """Raw copies require a standalone image. SQLite reads may see a journal."""
+    for suffix in (('-wal', '-shm') if reading else ('-journal', '-wal', '-shm')):
         _require(not os.path.lexists(str(path) + suffix))
     try:
         info = path.lstat()
@@ -102,6 +98,38 @@ def present(path: Path) -> bool:
     _require(stat.S_ISREG(info.st_mode) and info.st_size > 0 and not (
         getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
     return True
+
+
+def readable(path: Path) -> None:
+    """Recover a killed writer, never copy an in-flight family or create a DB.
+
+    A caller may already own a registry writer. Never wait indefinitely for
+    the pair lock. While a live collector owns it, SQLite can still read the
+    previous committed image via its normal DELETE-mode locking protocol.
+    """
+    _require(present(path, reading=True))
+    journal = path.with_name(path.name + '-journal')
+    if not os.path.lexists(journal):
+        return
+    from storage.archive_backup import _recover_journal
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        info = journal.lstat()
+    except FileNotFoundError:
+        return
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.lstat().st_nlink == 1 and not (
+        getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+    lock = pair_lock(path)
+    lock.timeout_seconds = 0.15
+    try:
+        with lock:
+            _recover_journal(path)
+    except MigrationLockTimeout:
+        pass  # A live writer: let SQLite acquire a bounded shared read lock.
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, 'sqlite_errorcode', None) not in (5, 6) and 'locked' not in str(exc):  # BUSY / LOCKED, incl. Python 3.10
+            raise
 
 
 def check_schema(db: sqlite3.Connection, *, attached=False) -> None:
@@ -115,8 +143,8 @@ def check_schema(db: sqlite3.Connection, *, attached=False) -> None:
 def reader(path: Path) -> Iterator[sqlite3.Connection]:
     """Fresh connection, including for verification immediately after a cold commit."""
     try:
-        _require(present(path))
-        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+        readable(path)
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=0.5)) as db:
             db.execute('PRAGMA trusted_schema = OFF')
             db.execute('BEGIN')
             check_schema(db)
@@ -204,12 +232,15 @@ def lookup_key(kind, row):
     return None
 
 
-def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False) -> Iterator[tuple[str, list[dict], dict]]:
-    """Authenticate the entire manifest before trusting any pruning bounds.
+def lookup_keys(kind, row):
+    if key := lookup_key(kind, row):
+        yield key
+    if kind == 'message_deliveries':
+        yield 'delivery_id', row['id']
 
-    A projection may omit frames. Publication, restore and rehydration never
-    supply a selector and check row order across every frame.
-    """
+
+def manifest_for(db, sid, pointer, *, attached=False):
+    """Authenticate counts and bounds even for a negative locator probe."""
     live = json.loads(pointer)
     generation, digest = live['generation'], live['bundle_sha256']
     _require(isinstance(generation, str) and generation and isinstance(digest, str))
@@ -221,8 +252,8 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
         FROM {schema}.archived_chunks WHERE session_id=? ORDER BY kind,chunk_idx''', (sid,)).fetchall()
     encoded = json.dumps([1, sid, generation, list(map(tuple, manifest))], separators=(',', ':')).encode()
     _require(manifest and hashlib.sha256(encoded).hexdigest() == digest)
-    indices, last = {}, {}
-    messages = keys = 0
+    indices = {}
+    messages = 0
     for kind, idx, low, high, count, size, codec, sha in manifest:
         _require(kind in _TIMES and idx == indices.get(kind, 0) and codec == 'zlib')
         _require(type(count) is int and 1 <= count <= 100)
@@ -230,6 +261,17 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
         _require(isinstance(low, str) and isinstance(high, str) and low <= high)
         if kind == 'messages':
             messages += count
+    _require(db.execute(f'SELECT count(*) FROM {schema}.archived_message_loc WHERE session_id=?', (sid,)).fetchone()[0] == messages)
+    return generation, manifest
+
+
+def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False) -> Iterator[tuple[str, list[dict], dict]]:
+    """Publication, restore and rehydration check row order across every frame."""
+    generation, manifest = manifest_for(db, sid, pointer, attached=attached)
+    schema = 'archive' if attached else 'main'
+    last = {}
+    keys = 0
+    for kind, idx, low, high, count, size, codec, sha in manifest:
         if select_chunk is not None and not select_chunk(kind, idx, low, high):
             continue
         data, = db.execute(f'''SELECT CASE WHEN length(data) <= ? THEN data END FROM {schema}.archived_chunks
@@ -241,13 +283,12 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
                                  (sid, idx)).fetchall()
             _require(len(located) == count and {mid for mid, in located} == {r['id'] for r in rows})
         if kind in ('messages', 'message_deliveries'):
-            expected = [key for row in rows if (key := lookup_key(kind, row)) is not None]
+            expected = [key for row in rows for key in lookup_keys(kind, row)]
             located = db.execute(f'''SELECT namespace,key FROM {schema}.archived_key_loc
                 WHERE session_id=? AND kind=? AND chunk_idx=?''', (sid, kind, idx)).fetchall()
             _require(len(expected) == len(located) and set(expected) == set(map(tuple, located)))
             keys += len(expected)
         yield kind, rows, refs
-    _require(db.execute(f'SELECT count(*) FROM {schema}.archived_message_loc WHERE session_id=?', (sid,)).fetchone()[0] == messages)
     if select_chunk is None:
         _require(db.execute(f'SELECT count(*) FROM {schema}.archived_key_loc WHERE session_id=?', (sid,)).fetchone()[0] == keys)
 

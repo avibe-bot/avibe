@@ -1,7 +1,7 @@
 """Scoped cold sources for trusted storage reads, below the normal visibility filters."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 import re
 
@@ -34,14 +34,13 @@ def _owners(cold, ids, live):
     for mid in ids:
         row = cold.execute('SELECT session_id FROM archived_message_loc WHERE message_id=?', (mid,)).fetchone()
         if not row or row[0] not in live:
-            # A negative location isn't a proof. Verify the live message
-            # frames themselves, including their exact locator membership.
+            # A missing locator is a clean miss only if every authorized
+            # manifest accounts for exactly the number of indexed messages.
+            # A deficit is damage, never evidence that the message vanished.
             for sid, pointer in live.items():
                 if sid not in owners:
                     with affected([sid]):
-                        for _, rows, _ in archive.chunks(cold, sid, pointer, select_chunk=lambda kind, *_: kind == 'messages'):
-                            if any(row['id'] in ids for row in rows):
-                                owners.add(sid)
+                        archive.manifest_for(cold, sid, pointer)
             break
         owners.add(row[0])
     return owners
@@ -75,7 +74,7 @@ def native_row(db, namespace, key, *, target=None):
     """
     if db is None or not db.execute("SELECT 1 FROM main.state_meta WHERE key GLOB 'archive.live:*' LIMIT 1").fetchone():
         return None
-    kind = {'msg_native': 'messages', 'delivery_dedupe': 'message_deliveries'}[namespace]
+    kind = {'msg_native': 'messages', 'delivery_dedupe': 'message_deliveries', 'delivery_id': 'message_deliveries'}[namespace]
     required = archive.pointers(db, [target])
     try:
         with archive.reader(archive.archive_path(registry(db))) as cold:
@@ -91,7 +90,7 @@ def native_row(db, namespace, key, *, target=None):
                         return k == kind and i == index
 
                     matches = [row for _, rows, _ in archive.chunks(cold, sid, pointer, select_chunk=select)
-                               for row in rows if archive.lookup_key(kind, row) == (namespace, key)]
+                               for row in rows if (namespace, key) in archive.lookup_keys(kind, row)]
                     archive._require(len(matches) == 1)
                     row = matches[0]
                     if not db.execute(f'SELECT 1 FROM main.{kind} WHERE id=?', (row['id'],)).fetchone():
@@ -148,7 +147,7 @@ class _Projection(Rows):
 
 
 @contextmanager
-def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None, readable=None):
+def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None):
     """Pin pointer, rows, and visibility. Roll back TEMP DDL before pool reuse."""
     with snapshot(conn) as db:
         if db is None:
@@ -161,9 +160,6 @@ def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None, read
                 yield
                 return
         live = archive.pointers(db, sessions)
-        if live and readable is not None:
-            allowed = readable(set(live))
-            live = {sid: p for sid, p in live.items() if sid in allowed}
         if active is not None and sessions is not None:
             live = {sid: p for sid, p in live.items() if any((sid, k) not in active.complete for k in kinds)}
         if not live:
@@ -190,9 +186,13 @@ def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None, read
                 db.archive_inputs = {**previous, **{kind: 'temp.' + name for kind, name in rows.views.items()}}
             if active is None:
                 event.listen(conn, 'before_cursor_execute', _unhint, retval=True)
+            if not query_only:
+                db.execute('PRAGMA query_only=ON')
             try:
                 yield
             finally:
+                if not query_only:
+                    db.execute('PRAGMA query_only=OFF')
                 if hasattr(db, '__dict__'):
                     db.archive_inputs = previous
                 if active is not None:
@@ -224,16 +224,103 @@ def by_id(read):
     return wrapped
 
 
+def summary(failed):
+    if failed:
+        return dict(code=archive.ArchiveUnavailable.code, affected_session_ids=sorted(failed),
+                    recovery_action=archive.ArchiveUnavailable.recovery_action)
+    return None
+
+
+def report(result, failed):
+    if failed:
+        result['archive_unavailable'] = summary(failed)
+    return result
+
+
 @contextmanager
-def eligible(conn, statement, *, kinds, pattern=None):
+def list_projection(conn, owners, failed, *, kinds, pattern=None):
+    """Isolate only failed owners. Never catch an exception from the caller.
+
+    A bad last frame rolls back its entire staging savepoint. Don't show a
+    prefix of that chat. Retry with the remaining authorized owners only.
+    """
+    pending = set(owners) - failed
+    with ExitStack() as stack:
+        while pending:
+            try:
+                stack.enter_context(projection(conn, pending, kinds=kinds, pattern=pattern))
+                break
+            except archive.ArchiveUnavailable as exc:
+                excluded = pending.intersection(exc.affected_session_ids)
+                if not excluded:
+                    raise
+                failed.update(excluded)
+                pending -= excluded
+        yield pending
+
+
+@contextmanager
+def eligible(conn, statement, *, kinds, failed, pattern=None):
     """Only an owner selected by the caller's own access predicates can raise."""
     with snapshot(conn) as db:
         if db is None or not (live := archive.pointers(db)):
             yield False
             return
         owners = set(conn.execute(statement).scalars()).intersection(live)
-        with projection(conn, owners, kinds=kinds, pattern=pattern):
-            yield bool(owners)
+        with list_projection(conn, owners, failed, kinds=kinds, pattern=pattern) as available:
+            yield bool(available)
+
+
+def _upper_bounds(db, live, failed):
+    bounds = []
+    try:
+        with archive.reader(archive.archive_path(registry(db))) as cold:
+            for sid, pointer in live.items():
+                try:
+                    with affected([sid]):
+                        _, meta = archive.manifest_for(cold, sid, pointer)
+                        high = max((row[3] for row in meta if row[0] == 'messages'), default=None)
+                        if high:
+                            bounds.append((high, sid))
+                except archive.ArchiveUnavailable:
+                    failed.add(sid)
+    except archive.ArchiveUnavailable:
+        failed.update(live)
+        return []
+    return sorted(bounds, reverse=True)
+
+
+@contextmanager
+def inbox_page(conn, owners, ranking, size, target, failed):
+    """Use the exact hot ranking and authenticated clock bounds to prune.
+
+    Only messages can affect the ranking. Load potential winners in bounded
+    windows, stopping once even the next upper bound loses to the lookahead.
+    Hidden types, cursor and platform can make a bound loose; never use it as
+    a replacement for the real rank. Expand other kinds only for winners.
+    """
+    kinds = {'messages', 'message_deliveries', 'agent_runs', 'agent_events', 'message_revisions'}
+    with snapshot(conn) as db, ExitStack() as stack:
+        if db is None or not (live := archive.pointers(db, [target] if target else None)):
+            yield
+            return
+        allowed = set(conn.execute(owners).scalars()).intersection(live)
+        if target or not allowed:
+            with projection(conn, allowed, kinds=kinds):
+                yield
+            return
+        bounds = _upper_bounds(db, {sid: live[sid] for sid in allowed}, failed)
+        winners = conn.execute(ranking).all()
+        for start in range(0, len(bounds), size):
+            cutoff = (winners[-1].last_activity_at, winners[-1].session_id) if len(winners) == size else None
+            batch = [sid for high, sid in bounds[start:start + size] if not cutoff or (high, sid) >= cutoff]
+            if not batch:
+                break
+            stack.enter_context(list_projection(conn, batch, failed, kinds={'messages'}))
+            winners = conn.execute(ranking).all()
+        page = {row.session_id for row in winners}.intersection(allowed)
+        with list_projection(conn, page, failed, kinds=kinds):
+            yield
 
 
 def by_scope(read):
