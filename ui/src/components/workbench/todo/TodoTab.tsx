@@ -801,9 +801,12 @@ export function TodoTab({ finePointer, onLeave }: { finePointer: boolean; onLeav
       {todosRefreshFailed ? <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} /> : null}
       <ArchiveUnavailableNotice summary={todosArchiveUnavailable} />
       {rows.length === 0 && !single && pale.length === 0 ? (
-        <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
-          {t('todo.empty')}
-        </p>
+        // Not beside the line that it could not be read: then nobody knows that all is done.
+        todosRefreshFailed ? null : (
+          <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
+            {t('todo.empty')}
+          </p>
+        )
       ) : (
         <div className={PANEL_CLASS}>
           <FlipList ids={flipIds} group="todo" className="flex flex-col gap-0.5 px-2 py-2">
