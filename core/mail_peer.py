@@ -960,6 +960,21 @@ class PeerMailStore:
                 return datetime.fromisoformat(expiry)
         return datetime.fromisoformat(row.accepted_at) + timedelta(days=21) if row.accepted_at else None
 
+    def unconfirmed_at(self) -> list[str]:
+        """The Avibes that have not said yet that they have a letter of ours. One of a minute ago is no reason to ask. Of strangers nothing more is ever told."""
+        c = outbox.c
+        with self.store._connection() as conn:
+            return list(conn.scalars(select(c.target_id).filter_by(**asdict(self.binding), state="accepted", stranger=None).where(
+                c.accepted_at <= (mail._now() - timedelta(minutes=10)).isoformat(), c.target_id.is_not(None)).distinct().order_by(c.target_id).limit(256)))
+
+    def addressee_gone(self, instance_id: str) -> None:
+        """Its Avibe is deleted at avibe.bot, and with it what waited there, and the word that something had been taken: no confirmation can come any more."""
+        c = outbox.c
+        with self.store._connection() as conn:
+            ids = conn.scalars(select(c.letter_id).filter_by(**asdict(self.binding), state="accepted", stranger=None, target_id=instance_id)).all()
+        for letter_id in ids:
+            self.finish(letter_id, reason="avibe_gone")
+
     def expire_acceptances(self) -> None:
         """An empty relay queue does not establish delivery. Leave a week for late news."""
         c = outbox.c

@@ -11645,6 +11645,7 @@
         "keyReplaced": "没送到：对方换了钥匙。",
         "keyChanged": "没寄出：对方换了钥匙。",
         "expired": "14 天没有确认。",
+        "avibeGone": "没有确认：对方那台 Avibe 已经删掉了。",
         "notSent": "没寄出。",
         "unknown": "不知道有没有寄到。"
       },

@@ -57,7 +57,7 @@ export interface FriendDealing {
 /** One letter between a friend and a partner, as the owner reads it (`GET /api/mail/friends/read`). */
 export type ExchangedLetterState =
   | 'left' | 'notAdded' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
-  | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
+  | 'keyReplaced' | 'keyChanged' | 'expired' | 'avibeGone' | 'notSent' | 'unknown';
 
 /** What the newest letter from an ordinary address proved: its domain, that the domain offers no proof, or no letter yet. */
 export type OutsideProof = 'domain' | 'no_rule' | null;
@@ -510,6 +510,7 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
   key_changed: 'keyChanged',
   blocked: 'keyChanged',
   expired: 'expired',
+  avibe_gone: 'avibeGone',
   given_up: 'notSent',
   withdrawn: 'notSent',
   taken_back: 'notSent',
