@@ -424,7 +424,7 @@ open class MainActivity : Activity() {
         webViewStorePage()?.let { page ->
             content.addView(
                 primaryButton(R.string.update_webview) { runCatching { startActivity(page) } },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
             )
         }
     }
@@ -432,7 +432,7 @@ open class MainActivity : Activity() {
     /** The store page of the component that is this phone's WebView, often Chrome. Null without a store. */
     private fun webViewStorePage(): Intent? {
         val provider = WebViewCompat.getCurrentWebViewPackage(this)?.packageName ?: return null
-        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider"))
+        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .takeIf { it.resolveActivity(packageManager) != null }
     }
 
@@ -804,6 +804,7 @@ open class MainActivity : Activity() {
     private fun primaryButton(label: Int, action: () -> Unit) = button(label, action).apply {
         textSize = 16f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        minHeight = dp(48)
         setTextColor(getColor(R.color.primary_foreground))
         stateListAnimator = null
         val shape = GradientDrawable().apply {
