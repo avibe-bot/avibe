@@ -1,7 +1,7 @@
 name: 3.3.1rc8 UI walk, c and h red on purpose
 on:
   push:
-    branches: [scratch/rc3108-ui-walk]
+    branches: [scratch/rc3109-ui-walk]
 permissions:
   contents: read
 env:
