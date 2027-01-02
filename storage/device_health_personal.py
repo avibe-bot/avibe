@@ -67,25 +67,31 @@ def order(reg, owner, account, source, *, caller, session=None):
 def _mine(g, intent):
     if intent['account'] is None:
         return g.account == g.owner and (not intent['scope'] or g.owner == intent['scope'][1])
-    return [g.instance, g.owner] == intent['scope'] and g.account == intent['account']
+    # A same-owner rebind changes the instance, not custody of retained days.
+    return g.owner == intent['scope'][1] and g.account == intent['account']
 
 
 def _purge(db, store, intent):
     account, scope = intent['account'], intent['scope']
     if intent['queue']:
         queue.require_incarnation(db, intent['queue'])
-    mobiles, protected, grants, requests = set(), set(), [], []
-    for g, proposal in partition.proposals(db, applied_only=False):
+    mobiles, protected, grants = set(), set(), []
+    subjects = {(scope[0], account or scope[1])} if scope else set()
+    for g, proposal in partition.receipts(db, applied_only=False):
+        if g is None:
+            if not account:  # only the owner's clear includes unattributed records
+                grants.append(proposal['id'])
+            continue
         if _mine(g, intent):
+            subjects.add((g.instance, g.account))
             grants.append(g.id)
-            if proposal['request_id']:
-                requests.append(proposal['request_id'])
-            if proposal['applied']:
+            if proposal['applied'] and (not account or proposal['mode'] == 'new'):
                 mobiles.add(g.mobile)
         elif proposal['applied']:
             protected.add(g.mobile)
     if not account:
-        mobiles.update(mid for mid, in db.execute('SELECT id FROM devices') if mid not in protected)
+        mobiles.update(mid for mid, in db.execute('SELECT id FROM devices'))
+    mobiles -= protected
     targets = (data.encode(sorted(mobiles)),)
     selected = '(SELECT value FROM json_each(?))'
     for table in ('health_days', 'metric_sync', 'health_history_gaps', 'health_history', 'accesses'):
@@ -101,12 +107,15 @@ def _purge(db, store, intent):
         db.execute(f'UPDATE devices SET revoked_at=coalesce(revoked_at,?),polling_until=NULL,device_seq=0 '
                    f'WHERE id IN {selected}', (intent['at'], *targets))
     if intent['queue']:
-        if scope:
+        # An owed callback carries no readings. Only the queue collector may
+        # dispose of it after the originating session has received its answer.
+        for instance, subject in subjects:
+            retire._cancel_health(db, time.time(), instance=instance, account=subject)
             db.execute("DELETE FROM channel_requests WHERE instance_id=? AND subject=? "
-                       "AND operation IN ('health.connect','health.refresh')", (scope[0], account or scope[1]))
-        if requests:
-            db.execute(f"DELETE FROM channel_requests WHERE id IN {selected} "
-                       "AND operation IN ('health.connect','health.refresh')", (data.encode(requests),))
+                       "AND operation IN ('health.connect','health.refresh') AND ended IS NOT NULL "
+                       "AND continuation IN ('sent','consumed','none')", (instance, subject))
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_health_attempts'").fetchone():
+                db.execute('DELETE FROM channel_health_attempts WHERE instance=? AND account=?', (instance, subject))
         if grants:
             ids = (data.encode(grants),)
             db.execute(f'DELETE FROM channel_health_recent WHERE grant_id IN {selected}', ids)

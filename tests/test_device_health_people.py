@@ -133,6 +133,28 @@ def test_viewer_http_stop_then_clear_can_touch_only_the_callers_phone(phones, in
     assert not retained(store, 'member') and retained(store, 'owner') == before
 
 
+@pytest.mark.parametrize('clear_owner', [True, False])
+def test_clear_survives_a_damaged_receipt_without_assigning_it_to_a_member(phones, clear_owner):
+    # Damage in the private store is different from a malformed registry slot.
+    # Prove both custody of an unnamed phone and protection of the sound sibling.
+    store, add = phones
+    owner, member, other = (add(sub, sub).enroll() for sub in ('owner', 'member', 'other'))
+    ids = {}
+    for subject, phone in [('owner', owner), ('member', member), ('other', other)]:
+        grant = phone.setup(['steps'])[2]
+        send_count(phone, grant, 123)
+        with store.transaction() as db:
+            ids[subject] = db.execute('SELECT id FROM devices WHERE credential_hash=?', ('channel:' + grant,)).fetchone()[0]
+    with store.transaction() as db:
+        db.execute("UPDATE channel_health_proposals SET identity='{' WHERE id=?", (grant,))
+    assert devices.erase_health(invocation() if clear_owner else _asks(member)) == {'purged': True}
+    with store.transaction(read_only=True) as db:
+        keep = {ids['member']} if clear_owner else {ids['owner'], ids['other']}
+        assert {r[0] for r in db.execute('SELECT device_id FROM health_days')} == keep
+        assert {r[0] for r in db.execute('SELECT id FROM devices')} == keep
+        assert bool(db.execute('SELECT 1 FROM channel_health_proposals WHERE id=?', (grant,)).fetchone()) != clear_owner
+
+
 def retained(store, account):
     with store.transaction(read_only=True) as db:
         grants = [tuple(r) for r in db.execute('SELECT * FROM channel_health_proposals ORDER BY id')
