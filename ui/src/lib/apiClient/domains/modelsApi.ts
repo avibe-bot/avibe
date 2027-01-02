@@ -198,6 +198,8 @@ export function createModelsApi(transport: ApiTransport) {
     ): Promise<OAuthWebStatus> =>
       getJson<OAuthWebStatus>(
         `/api/backend/${encodeURIComponent(backend)}/auth/oauth/status/${encodeURIComponent(flowId)}`,
+        // A poll with its own pauses and its own end.
+        { unanswered: 'fail' },
       ),
     submitOAuthWebCode: (
       backend: WebOAuthBackend,

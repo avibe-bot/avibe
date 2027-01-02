@@ -170,10 +170,39 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
     await expect(popup.getByText('Related record')).toHaveCount(2);
 
+    // Another Agent is waiting already. Its button must not be pressable in the moment in which the window changes.
+    await popup.evaluate(() => {
+      const seen: { ended: boolean; disabled: boolean; at: number }[] = [];
+      Object.assign(window, { seen });
+      new MutationObserver(() => {
+        const button = [...document.querySelectorAll('button')].find((each) => each.textContent === 'Hand over this tab');
+        if (button) seen.push({ ended: document.body.innerText.includes('Taken back'), disabled: button.disabled, at: performance.now() });
+      }).observe(document.body, { subtree: true, childList: true, attributes: true });
+    });
     await popup.getByRole('button', { name: 'Take back' }).click();
     await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
     await expect(popup.getByText('Tabs the Agent has')).toHaveCount(0);
+    await expect(popup.getByText('Review the notes')).toBeVisible();
+    await expect(popup.getByRole('button', { name: 'Hand over this tab' })).toBeEnabled();
+    const after = (await popup.evaluate(() => (window as unknown as { seen: { ended: boolean; disabled: boolean; at: number }[] }).seen)).filter((each) => each.ended);
+    expect(after[0]?.disabled).toBe(true);
+    expect(after.find((each) => !each.disabled)!.at - after[0]!.at).toBeGreaterThan(600);
     await evidence(popup, '06-taken-back');
+
+    // A request that arrives while the window is open stands below the notice; "Done" stays where it is.
+    const done = popup.getByRole('button', { name: 'Done' });
+    const ask = (offers: Offer[]) => popup.evaluate(async ({ key, instances, offers }) => {
+      await chrome.storage.session.set({ [key]: { instances, offers } });
+    }, { key: fixtureKey, instances: [home, studio, newInstance], offers });
+    await ask([]);
+    await expect(popup.getByText('Review the notes')).toHaveCount(0);
+    const before = (await done.boundingBox())!;
+    await ask([offer('second', home, 'Check the second page')]);
+    await expect(popup.getByText('Check the second page')).toBeVisible();
+    await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
+    expect((await done.boundingBox())!.y).toBe(before.y);
+    expect((await popup.getByRole('button', { name: 'Hand over this tab' }).boundingBox())!.y).toBeGreaterThan(before.y + before.height);
+    await evidence(popup, '07-new-request-below');
     await expect(invoice.locator('h1')).toHaveText('Example invoice');
     await expect(child.locator('h1')).toHaveText('Related record');
     await expect(sibling.locator('h1')).toHaveText('Related record');

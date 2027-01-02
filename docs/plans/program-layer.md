@@ -21,8 +21,9 @@ the pre-release channel brings between two release candidates; it is not a
 channel of its own, and stable installations never receive one.
 
 A layer cannot carry a change to the native shell, to Python, Node or a
-dependency, or to the form of the database. Those wait for the next release
-candidate, and so does every layer after them.
+dependency, or a change of the database that an older program could not live
+with. Those wait for the next release candidate, and so does every layer after
+them.
 
 ## Who may publish
 
@@ -31,9 +32,12 @@ commit: `master` contains it, every merge since the last release candidate or
 layer came through a pull request, and the full master run of that commit is
 green. No person, Agent or Session signs or uploads a layer by hand.
 
-- **A change to the form of the database never travels in a layer** (the owner's
-  question and Product's answer, 1 January 2027), neither by itself nor by a
-  press. Whoever goes back finds the database as he left it.
+- **The database may only gain something, and only by a press** (the owner,
+  31 December 2026; Product, 2 January 2027): new tables, columns and indexes, by
+  migrations that are proven to add and to rewrite no row. Whoever goes back
+  finds every row he had; the older program does not see what is new. The
+  database is copied first, without the copy nothing changes, and the update
+  panel says that Avibe stops for longer. Every other change of its form waits.
 - **The Vault, and remote access, sign-in and unlocking.** Every later layer
   carries such a merge too, so it cannot simply be left out. A layer with one
   never installs itself. A person may install it when the written consent the
@@ -78,7 +82,7 @@ a file outside Avibe's packages, or one that Git does not hold ends the run.
 
 **Which app can carry it.** A layer lies over the newest released app alone, and
 only if that app knows the root key and has the same `uv.lock`, dependencies,
-Runtime sources and Show Runtime; if the database has the same form in both; and
+Runtime sources and Show Runtime; if the database has the same form in both, or only gained something; and
 if no merge since then changed the native shell and the program together. Else
 layers pause until the next release candidate. Whoever runs an older app installs
 the newest first: what came into it without a yes must not reach him by a layer.
@@ -99,6 +103,20 @@ migration stamp with it. What this does not see: a statement put together from
 pieces in another file, one that breaks between its first two words in a file
 that holds no other, rows that are rewritten anywhere else without a change of
 form, and a table that another file begins to build without a statement.
+
+It only gained something (`database_fits`) when the sole difference is new
+migration files beside untouched old ones, each declared
+`MIGRATION_COMPATIBILITY = "additive"`, and the models that go with them. An
+older program opens such a database by its epoch; every release candidate is
+walked there and back that way. `check` proves the declaration with the
+released app's own `storage/migration_policy.py`, never with the layer's, which
+could have been loosened by the same merges: it accepts literal operations
+alone and no SQL of an author. What only a newer policy can prove waits for the
+next release candidate. It then compares a real database (`gone`), goes
+back, and lets the older program answer once more with the newer database. The
+layer's list names the kind `database`. An app whose `TOUCHES` does not hold
+that word is offered no such layer: it would neither say so nor insist on the
+copy.
 
 **What needs a person's yes.** `KINDS` in the script names, by path, what counts
 as Vault and sign-in; the settings file is asked about too. For each
@@ -268,8 +286,8 @@ The previous layer stays installed, and the sealed program is always there: a
 layer that is gone or damaged gives way to it. When it vanishes while a change
 runs, the restart job cannot start it again, and starts Avibe from a new
 interpreter instead. Going back selects a program
-only, never a database, whose form is the same in both. A settings file in a
-new form does not travel by layer.
+only, never a database: it has the same form for both, or the newer program only
+added to it. A settings file in a new form does not travel by layer.
 
 Whoever pressed on his phone could not get in any more if the new program shut
 him out. So when the public address led to the sign-in page right before the change,

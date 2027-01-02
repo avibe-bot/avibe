@@ -373,7 +373,9 @@ def test_complete_registered_api_management_inventory():
     # + 4 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
     # + 1 Owner-only self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
     # + 3 Owner-only source lifecycle methods and 2 Member Vault metadata methods.
-    assert len(endpoints) == 562
+    # + 1 signed key statement for admitted peers on the direct ingress.
+    assert len(endpoints) == 563
+    assert ('GET', '/api/direct/home-statement') in endpoints
     for operation in ("sync", "item"):
         path = f"/api/vault/sources/{operation}"
         assert ("POST", path) in endpoints and http_authorization_policy("POST", path).minimum_role == "member"

@@ -178,11 +178,7 @@ def scoped_rows(conn, instance, owner, owner_subject=None, *, registry=None, bin
         if isinstance(row, WaitingForPhone):
             yield row.mobile, {'kind':'health', 'on':True, 'diagnostic':{'code':APPROVED_WAITING_FOR_PHONE}}, None
         elif row is not None:
-            selected = conn.execute("""SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
-                d.last_seen,max(s.synced_at) AS latest,group_concat(CASE WHEN s.synced_at IS NOT NULL THEN s.metric END) AS synced
-                FROM devices d LEFT JOIN metric_sync s ON s.device_id=d.id WHERE d.id=? AND d.instance_id=? GROUP BY d.id""",
-                (row['id'],instance))
-            yield from _project_rows(selected)
+            yield from paired_rows(conn, row['id'], instance)
         return
     rows = conn.execute(
         """SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
@@ -192,6 +188,14 @@ def scoped_rows(conn, instance, owner, owner_subject=None, *, registry=None, bin
         (instance, owner_subject, owner),
     )
     yield from _project_rows(rows)
+
+
+def paired_rows(conn, mid, private_scope):
+    selected = conn.execute("""SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
+        d.last_seen,max(s.synced_at) AS latest,group_concat(CASE WHEN s.synced_at IS NOT NULL THEN s.metric END) AS synced
+        FROM devices d LEFT JOIN metric_sync s ON s.device_id=d.id WHERE d.id=? AND d.instance_id=? GROUP BY d.id""",
+        (mid, private_scope))
+    yield from _project_rows(selected)
 
 
 def _project_rows(rows):

@@ -41,6 +41,7 @@ import {
   isLayerVersion,
   isProgramLayerOffered,
   keepCheckedOffer,
+  keepFailedCheck,
   normalizeVersion,
   pythonRequirementFromUpgradeResult,
   relayAppOfferState,
@@ -162,9 +163,11 @@ export const VersionBadge: React.FC<{
   React.useEffect(() => {
     checkedOfferRef.current = checkedOffer;
   }, [checkedOffer]);
+  // What was known when the user's own check failed; null once one succeeds.
+  const [failedCheck, setFailedCheck] = React.useState<VersionInfo | null>(null);
   const versionInfo = React.useMemo(
-    () => versionRead && keepCheckedOffer(versionRead, checkedOffer),
-    [versionRead, checkedOffer],
+    () => versionRead && keepFailedCheck(keepCheckedOffer(versionRead, checkedOffer), failedCheck),
+    [versionRead, checkedOffer, failedCheck],
   );
   const isRemoteInDesktopClient = client?.connection.committed.kind === 'remote';
   // Before `/api/version` answers inside the desktop shell, keep ownership
@@ -287,8 +290,9 @@ export const VersionBadge: React.FC<{
       } else if (standaloneManager) {
         await api.mutateConfig([setConfigField(['update', 'prereleases'], enabled)]);
         setPrereleases(enabled);
+        setVersionInfo((previous) => previous && { ...previous, prereleases: enabled });
         setUpgradeResult(null);
-        void checkVersion(true);
+        void checkVersion(true, enabled);
       }
     } catch (e) {
       if (isDesktopShellReconnectingError(e)) {
@@ -600,7 +604,7 @@ export const VersionBadge: React.FC<{
   // An explicit refresh skips the shared read cache, so a check the desktop app
   // just finished shows at once.
   const checkingRef = React.useRef(false);
-  const checkVersion = async (fresh = false): Promise<boolean> => {
+  const checkVersion = async (fresh = false, channel = versionInfo?.prereleases): Promise<boolean> => {
     checkingRef.current = true;
     setChecking(true);
     const nativeActions = fresh && desktopShellOwnsUpdater ? desktopActions : null;
@@ -618,9 +622,19 @@ export const VersionBadge: React.FC<{
         }
       }
       // A manager's check on a standalone Runtime is the user's own: it also finds a silent release.
-      const checked = fresh && !nativeActions && standaloneManager
-        ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
-        : undefined;
+      let checked: VersionInfo | undefined;
+      if (fresh && !nativeActions && standaloneManager) {
+        const asked = versionInfo && { ...versionInfo, prereleases: channel };
+        try {
+          const result = await api.requestUpdateControl('check');
+          checked = result.ok ? result.snapshot : undefined;
+          setFailedCheck(result.ok ? null : asked);
+        } catch (e) {
+          // It did not get there, or its answer was lost on the way through the tunnel.
+          setFailedCheck(asked);
+          throw e;
+        }
+      }
       if (checked) {
         checkedOfferRef.current = checked;
         setCheckedOffer(checked);
@@ -755,6 +769,16 @@ export const VersionBadge: React.FC<{
     return () => window.clearTimeout(timer);
   }, [capabilities.can_manage_instance, isDesktopManaged, isRemoteInDesktopClient, loadAutoUpdateSetting]);
 
+  const answeringVersion = async () => {
+    try {
+      return normalizeVersion((await api.getVersion({ cache: false, background: true })).current);
+    } catch (error) {
+      // A refusal is an answer too: this page may have been signed out by the restart.
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) return null;
+      throw error;
+    }
+  };
+
   const handleUpgrade = async () => {
     if (desktopShellOwnsUpdater && desktopActions) {
       setUpgrading(true);
@@ -826,7 +850,7 @@ export const VersionBadge: React.FC<{
               window.location.reload();
             },
             undefined,
-            { isMigrating: isServiceMigratingNow },
+            { isMigrating: isServiceMigratingNow, answering: answeringVersion, from: normalizeVersion(startedFrom) },
           );
         } else if (result.ok) {
           void checkVersion(true);
@@ -965,7 +989,7 @@ export const VersionBadge: React.FC<{
           window.location.reload();
         },
         undefined,
-        { isMigrating: isServiceMigratingNow },
+        { isMigrating: isServiceMigratingNow, answering: answeringVersion, from: versionInfo && normalizeVersion(versionInfo.current) },
       );
     } catch (error) {
       console.error('Failed to restart Avibe:', error);

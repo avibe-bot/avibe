@@ -89,6 +89,7 @@ function useSlowInstallNotice(enabled: boolean, startedAt?: string | null): bool
 const TOUCH_KEY = {
   vault: 'update.layerTouch.vault',
   'sign-in': 'update.layerTouch.signIn',
+  database: 'update.layerTouch.database',
 } as const;
 
 function formatTouchesList(
@@ -140,7 +141,10 @@ function useStatusCopy(
     case 'available': {
       // Good news, not a warning: orange and red are for failures only.
       if (status.layer) {
-        const detail = t('update.status.layerAvailableDetail', { count: status.layer.changes });
+        // Changing the database takes longer than a restart does.
+        const detail = status.layer.touches.includes('database')
+          ? t('update.status.layerAvailableDatabase', { count: status.layer.changes })
+          : t('update.status.layerAvailableDetail', { count: status.layer.changes });
         const what = formatTouchesList(status.layer.touches, t, i18n.resolvedLanguage ?? i18n.language ?? 'en');
         return {
           tone: 'info',

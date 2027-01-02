@@ -3412,7 +3412,10 @@ def test_snapshot_command_round_trips_through_the_protected_channel(account_sock
             assert call.result(timeout=4) == (0 if code == "ok" else 1)
         output = capsys.readouterr()
         if code == "ok":
-            assert json.loads(output.out) == {
+            shown = json.loads(output.out)
+            assert list(shown).index("source") < list(shown).index("snapshot"), "whose words they are is read before them"
+            assert "not the user" in shown.pop("source")
+            assert shown == {
                 "schema_version": 1, "ok": True, "kind": "browser_snapshot", "hold_id": hold_id,
                 "code": "ok", "snapshot": snapshot,
             }

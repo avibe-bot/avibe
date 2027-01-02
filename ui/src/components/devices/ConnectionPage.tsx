@@ -261,6 +261,7 @@ export function ConnectionPage() {
         // Pressed, and the instance reports nothing: nothing began. Said, never silent.
         if (!snapshot.unbind && pressedAt !== null) {
           followingUnbind.current = false;
+          setFollowed(0);
           setUnbindFailed('failed');
         }
       }
@@ -306,7 +307,7 @@ export function ConnectionPage() {
 
   const readAddress = useCallback(async (): Promise<AddressState | null> => {
     try {
-      const next = await api.address();
+      const next = await api.address(true);
       if (alive.current) setAddress((prev) => keepIfEqual(prev, next));
       return next;
     } catch {
@@ -872,11 +873,18 @@ export function ConnectionPage() {
   }, [addressHostname, statusPublicUrl]);
 
   // ── 「解除绑定」 ──
-  // A running unbinding is followed until it settles.
-  const unbindRunning = unbindPressed || unbindReport?.state === 'unbinding';
   // An unbinding this page started has ended at avibe.bot and here: on to the Devices page, which
   // says so and offers 「开启远程访问」 (binding as a new computer continues from there too).
   const unbound = unbindReport?.state === 'unbound';
+  // A running unbinding is followed until it settles. One this page started is running for the eye
+  // until the Devices page is there: the router keeps this page on the screen meanwhile, and what
+  // was read of the binding during the unbinding no longer holds.
+  const unbindRunning = unbindPressed || unbindReport?.state === 'unbinding' || (unbound && followed > 0);
+  // The instance clears its address before it reports the end: until then the last one read stays,
+  // for the line about the unbinding stands under it.
+  const [lastHost, setLastHost] = useState<string | undefined>();
+  if (host && host !== lastHost) setLastHost(host);
+  const hostShown = host ?? (unbindRunning ? lastHost : undefined);
   useEffect(() => {
     if (!unbound || !followingUnbind.current) return;
     followingUnbind.current = false;
@@ -890,13 +898,15 @@ export function ConnectionPage() {
       state: { ...(location.state as Record<string, unknown> | null), [NAME_WITH_ORIGINAL_ACCOUNT]: originalAccount },
     });
   }, [followed, location.state, navigate, unbound]);
+  // One it did not start (the page was loaded meanwhile) ends here: what the binding is now, at once.
+  useEffect(() => { if (unbound && followed === 0) void readRebind(); }, [followed, readRebind, unbound]);
   useEffect(() => {
     if (!unbindRunning) return undefined;
     const timer = window.setInterval(() => { void readDevices(); void readStatus(); void readAddress(); }, FOLLOW_UNBIND_MS);
     return () => window.clearInterval(timer);
   }, [readAddress, readDevices, readStatus, unbindRunning]);
   const unbind = useMemo<UnbindState | undefined>(() => {
-    if (!owner || !host) return undefined;
+    if (!owner || !hostShown) return undefined;
     if (unbindRunning) return { state: 'unbinding' };
     if (unbindReport?.state === 'repair') return { state: 'needsRepair' };
     if (unbindReport?.state === 'notUnbound') {
@@ -906,7 +916,7 @@ export function ConnectionPage() {
     return unbindFailed
       ? { state: 'failed', ...(unbindOpening && { busy: true }), ...(unbindFailed === 'agentOpened' && { agentOpened: true }) }
       : (unbindOpening ? { state: 'ready', busy: true } : { state: 'ready' });
-  }, [host, owner, unbindFailed, unbindOpening, unbindReport, unbindRunning]);
+  }, [hostShown, owner, unbindFailed, unbindOpening, unbindReport, unbindRunning]);
   const unbindConfirmRef = useLatestRef(unbindConfirm);
   const remoteRef = useLatestRef(remote);
   const openUnbind = useCallback(() => {
@@ -1059,7 +1069,7 @@ export function ConnectionPage() {
       sending={sending ?? connection?.switching?.setting}
       optimize={stableOptimize}
       diagnostics={diagnosticsProp}
-      host={owner ? host : undefined}
+      host={owner ? hostShown : undefined}
       unbind={unbind}
       unbindConfirm={unbindConfirm}
       onUnbind={openUnbind}

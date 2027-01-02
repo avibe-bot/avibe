@@ -564,6 +564,9 @@ def test_rotation_keeps_active_pair_until_new_pair_commits_then_deletes_old(setu
     env.client = DirectCertificateClient()
     new = due(env, queued)
     assert new.ready and new.reload_required and new.key_file != old.key_file
+    assert queued.public_key_fingerprint == old.public_key_fingerprint
+    assert queued.pending_key_fingerprint == new.public_key_fingerprint != old.public_key_fingerprint
+    assert new.pending_key_fingerprint is None
     assert not Path(old.key_file).exists() and not Path(old.certificate_file).exists()
     assert len(list(Path(new.key_file).parent.glob("key-*.pem"))) == 1
 

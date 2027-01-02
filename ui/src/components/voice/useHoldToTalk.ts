@@ -1477,10 +1477,15 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         end('too-short');
         return;
       }
-      if (current.streamingCleanup && mounted.current) {
-        // Flip the final stretch to normal ink before sending (the server stops one
-        // character shy of the end when streaming, so non-composer cards would
-        // otherwise keep the last words muted during the POST).
+      if (
+        current.streamingCleanup
+        && mounted.current
+        && current.dictation.cleanupOutcome?.() !== 'fallback'
+      ) {
+        // Flip the final stretch to normal ink before sending when cleanup succeeded
+        // (the server stops one character shy of the end when streaming). When cleanup
+        // fell back mid-stream, keep the untidied rest muted and the card still until
+        // the message lands so untidied words never flash as finished.
         updateText(finalWords);
         updateStash('');
       }

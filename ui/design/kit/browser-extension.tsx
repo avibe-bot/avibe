@@ -266,7 +266,7 @@ function ConnectedRow({ instance, status = 'online', holder, reveal = false, con
       )}
       {asking && (
         <div className="mt-2 flex flex-col gap-2">
-          <p className="text-2xs leading-4 text-foreground">{t('断开会同时收回浏览器。', 'Disconnecting also takes the browser back.')}</p>
+          <p className="text-2xs leading-4 text-foreground">{t('断开会同时收回标签页。', 'Disconnecting also takes back your tabs.')}</p>
           <div className="flex gap-2">
             <Button size="xs" variant="outline" onClick={disconnect}>{t('断开并收回', 'Disconnect and take back')}</Button>
             <Button size="xs" variant="ghost" onClick={() => setAsking(false)}>{t('取消', 'Cancel')}</Button>
@@ -435,11 +435,11 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
     case 'signed-out':
       return (
         <Popup signedIn={false}>
-          <Title sub={t('Agent 在会话里请求，你在要交出的标签页上点一下，它才开始用这个浏览器。', 'An Agent asks in its chat. It uses this browser only after you click on the tab you hand over.')}>
-            {t('让你的 Agent 使用这个浏览器', 'Let your Agents use this browser')}
+          <Title sub={t('Agent 在会话里请求，你在要交出的标签页上点一下，它才读得到。', 'An Agent asks in its chat. It can read a tab only after you hand it over.')}>
+            {t('让你的 Agent 读你选的标签页', 'Let your Agents read a tab you choose')}
           </Title>
           <ul className="flex flex-col gap-2 text-xs leading-5 text-muted">
-            <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-mint-ink" />{t('只操作你交出的标签页，随时收回', 'It works only in the tabs you hand over, and you can take them back any time')}</li>
+            <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-mint-ink" />{t('只读得到你交出的标签页，随时收回', 'It can read only the tabs you hand over, and you can take them back any time')}</li>
             <li className="flex gap-2"><Lock className="mt-0.5 size-3.5 shrink-0 text-mint-ink" />{t('你在各网站的登录状态只留在这台电脑上', 'Your sign-ins to websites stay on this computer')}</li>
             <li className="flex gap-2"><MousePointerClick className="mt-0.5 size-3.5 shrink-0 text-mint-ink" />{t('每一步都写进会话记录', 'Every step is written into the chat')}</li>
           </ul>
@@ -788,7 +788,7 @@ function SecurityLine() {
   return (
     <div className="flex items-start gap-2 text-2xs leading-4 text-muted">
       <Lock className="mt-px size-3 shrink-0" />
-      <span>{t('页面内容加密传输，只有这个浏览器和你交出标签页的那个实例能看到。', 'Page content is encrypted so that only this browser and the instance you hand a tab to can see it.')}</span>
+      <span>{t('页面内容会加密传到你交出标签页的那个实例。Agent 读到的内容，可能会发给它用的 AI 模型服务。', 'Page content is encrypted on its way to the instance. What the Agent reads there can go to the AI model service it uses.')}</span>
     </div>
   );
 }

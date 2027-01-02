@@ -1210,7 +1210,7 @@ export const StorageSlimmingCard: React.FC = () => {
 
     const tick = async () => {
       try {
-        const next = await api.getStorageSlimStatus();
+        const next = await api.getStorageSlimStatus({ unanswered: 'fail' });
         if (cancelled || !aliveRef.current) return;
         const stillRunning =
           next.state === 'running-online' ||
@@ -1222,7 +1222,7 @@ export const StorageSlimmingCard: React.FC = () => {
           // Stopping the poll effect flips `cancelled = true` on cleanup; keep the
           // post-completion rescan alive while mounted unless a newer job takes over.
           try {
-            const refreshed = await api.getStorageSlimStatus({ refresh: true });
+            const refreshed = await api.getStorageSlimStatus({ refresh: true, unanswered: 'fail' });
             if (aliveRef.current && !trackedOnlineJobRef.current && !pendingCompactRef.current) {
               applyStatusUpdate(refreshed);
             }
@@ -1290,7 +1290,7 @@ export const StorageSlimmingCard: React.FC = () => {
       const controller = new AbortController();
       activeController = controller;
       try {
-        const next = await api.getStorageSlimStatus({ refresh: true, signal: controller.signal });
+        const next = await api.getStorageSlimStatus({ refresh: true, signal: controller.signal, unanswered: 'fail' });
         if (cancelled || !aliveRef.current) return;
         const stillCompacting =
           next.state === 'compacting' ||
@@ -1344,7 +1344,7 @@ export const StorageSlimmingCard: React.FC = () => {
 
   const refreshStatusQuietly = useCallback(async () => {
     try {
-      const refreshed = await api.getStorageSlimStatus({ refresh: true });
+      const refreshed = await api.getStorageSlimStatus({ refresh: true, unanswered: 'fail' });
       if (aliveRef.current) applyStatusUpdate(refreshed);
     } catch {
       // Best-effort refresh after conflict errors or terminal actions.
@@ -1560,7 +1560,7 @@ export const StorageSlimmingCard: React.FC = () => {
     actionInFlightRef.current = true;
     setBusyAction('rescan');
     try {
-      const refreshed = await api.getStorageSlimStatus({ refresh: true });
+      const refreshed = await api.getStorageSlimStatus({ refresh: true, unanswered: 'fail' });
       if (!aliveRef.current) return;
       applyStatusUpdate(refreshed);
     } catch (err: unknown) {
@@ -1598,7 +1598,7 @@ export const StorageSlimmingCard: React.FC = () => {
     writePendingCompactRecord(null);
     setReconnectingCompact(false);
     try {
-      const refreshed = await api.getStorageSlimStatus({ refresh: true });
+      const refreshed = await api.getStorageSlimStatus({ refresh: true, unanswered: 'fail' });
       if (!aliveRef.current) return;
       setCompactTimedOut(false);
       applyStatusUpdate(refreshed);

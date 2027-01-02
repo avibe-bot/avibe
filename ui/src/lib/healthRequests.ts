@@ -46,7 +46,7 @@ const HEALTH_HTTP_DEADLINE_MS = 10_000;
 
 export async function getHealthRequest(id: string, signal?: AbortSignal): Promise<HealthRequest> {
   return withApiDeadline(HEALTH_HTTP_DEADLINE_MS, signal, async (requestSignal) => {
-    const response = await apiFetch(`/api/mobile/requests/${encodeURIComponent(id)}`, { signal: requestSignal, cache: 'no-store' });
+    const response = await apiFetch(`/api/mobile/requests/${encodeURIComponent(id)}`, { signal: requestSignal, cache: 'no-store', unanswered: 'fail' });
     if (!response.ok) throw new Error('health_status_unavailable');
     const request = readHealthRequest(await response.json());
     requestSignal.throwIfAborted();

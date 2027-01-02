@@ -46,6 +46,9 @@ def order(reg, owner, account, source, *, caller, session=None):
     sources._set_meta(reg, key, intent, time.time())
     stop = sources.person_key(sources.WITHDRAW_PERSON, owner, account)
     reg.execute(state_meta.delete().where(state_meta.c.key == stop))
+    if account:
+        from storage import device_health_access as access
+        reg.execute(state_meta.delete().where(state_meta.c.key == access.key(owner, account)))
     # Keep the shared link alive. Its revision fences every in-flight consent
     # or upload for this account, even before the private file is available.
     if owner:

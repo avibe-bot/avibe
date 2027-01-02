@@ -178,6 +178,62 @@ class _Program:
         return str(self._program)
 
 
+@pytest.mark.parametrize('damage', ['none', 'torn', 'removed', 'rewritten'])
+def test_speed_drain_is_remote_to_a_fresh_listener_and_caller(bound, monkeypatch, damage):
+    # Use no real connector and no executable fallback: the OS denies exe().
+    from types import SimpleNamespace
+
+    client = ('127.0.0.1', 32901)
+    server = ('127.0.0.1', 32902)
+    programs = {}
+    for pid in (11, 12, 13):
+        program = _Program(pid, float(pid), psutil.AccessDenied(pid))
+        program.net_connections = lambda kind: [SimpleNamespace(laddr=client, raddr=server)]
+        program.is_running = lambda: True
+        programs[pid] = program
+    monkeypatch.setattr(local_origin, '_process', programs.__getitem__)
+    monkeypatch.setattr(psutil, 'pids', lambda: [])
+    monkeypatch.setattr(runtime, 'process_create_time', lambda pid: programs[pid].create_time())
+    slots = {k: {'pid': pid, 'started_at': float(pid)} for k, pid in [('active', 11), ('candidate', 12), ('draining', 13)]}
+    slots['draining']['speed_drain'] = True
+    remote_access._publish_handoff(slots)
+    path = remote_access._state_path()
+    if damage == 'torn':
+        path.write_bytes(b'{')
+    elif damage == 'removed':
+        path.unlink()
+    elif damage == 'rewritten':
+        runtime.write_json(path, {'active': slots['active']})
+    table = local_origin._Connectors()
+    candidates, _ = table._refresh()
+    for pid in ((11, 12, 13) if damage == 'none' else (13,)):
+        peer = programs[pid]
+        assert peer in candidates
+        assert table.local(None, client, server) is local_origin._Origin.CONNECTOR
+        assert local_caller._is_connector([peer])
+    assert not local_origin._Origin.CONNECTOR.permits
+
+
+@pytest.mark.parametrize('damage', [b'{', b'[]', b'{}', b'null', b'{"speed_drain":true,"pid":"bad"}', b''])
+def test_damaged_drain_known_by_program_not_a_local_owner(bound, monkeypatch, damage):
+    """Even without either PID record a managed peer is remote, not the browser."""
+    from types import SimpleNamespace
+    client, server = ('127.0.0.1', 32901), ('127.0.0.1', 32902)
+    peer = _Program(4242, 1000., paths.get_runtime_dir() / 'cloudflared' / 'pin' / 'cloudflared')
+    peer._proc = peer
+    peer.net_connections = lambda kind: [SimpleNamespace(laddr=client, raddr=server)]
+    peer.is_running = lambda: True
+    monkeypatch.setattr(local_origin, '_process', lambda pid: peer)
+    monkeypatch.setattr(psutil, 'pids', lambda: [peer.pid])
+    remote_access._speed_owner_path().write_bytes(damage)
+    table = local_origin._Connectors()
+    table._refresh()
+    table._scan()
+    assert table.local(None, client, server) is local_origin._Origin.CONNECTOR
+    assert local_caller._is_connector([peer])
+    assert not local_caller._is_connector([_Program(123, 20., paths.get_runtime_dir() / 'browser')])
+
+
 def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkeypatch):
     state, browser = remote_access._state_path(), tmp_path / 'Applications' / 'Safari'
     managed = paths.get_runtime_dir() / 'cloudflared' / '2026.12.0' / 'cloudflared'

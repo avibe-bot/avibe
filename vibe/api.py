@@ -1420,6 +1420,9 @@ def save_config(
         previous_cloud = base_config.remote_access.vibe_cloud if base_config is not None else type(cloud)()
         # Only pairing publication can issue an order. Never take it from a settings payload.
         cloud._health_handover = _pairing_handover or previous_cloud._health_handover
+        # Only the local signer publishes its reference; a settings save cannot select one.
+        cloud.home_signing_key_ref = previous_cloud.home_signing_key_ref
+        cloud.home_signing_key_generation = previous_cloud.home_signing_key_generation
         for key, marker in (("direct", "direct_choice"), ("public_relay_trial", "public_relay_choice")):
             if getattr(cloud, key) == getattr(previous_cloud, key):
                 setattr(cloud, marker, getattr(previous_cloud, marker))
@@ -1488,6 +1491,14 @@ def save_config(
                 "This computer's binding is not changed by saving settings. "
                 "Bind it again from Devices, or run 'vibe remote rebind' on this computer."
             )
+
+        # Cut over with the binding, including a new credential for the same instance.
+        # Toggling access or renewing a session/tunnel credential is not a handover.
+        if (_pairing_handover is not None or cloud.backend_url != previous_cloud.backend_url
+                or cloud.instance_id != previous_cloud.instance_id or cloud.instance_secret != previous_cloud.instance_secret
+                or cloud.instance_secret_ref != previous_cloud.instance_secret_ref):
+            from config.credential_fields import HOME_SIGNING_KEY
+            prepared[HOME_SIGNING_KEY.key] = None
 
         # Admit the pairing clear before publishing the separate settings
         # store: an unreadable journal or failed fence must reject this
@@ -1562,6 +1573,8 @@ def _vibe_cloud_payload(config: V2Config, include_secrets: bool) -> dict:
     """Project remote-access pairing state while redacting credentials."""
     vibe_cloud = config.remote_access.vibe_cloud
     payload = {key: value for key, value in vibe_cloud.__dict__.items() if not key.startswith("_")}
+    payload.pop("home_signing_key_ref", None)
+    payload.pop("home_signing_key_generation", None)
     payload.pop("direct_choice", None)
     payload.pop("public_relay_choice", None)
     payload["paired"] = vibe_cloud.is_runtime_paired()

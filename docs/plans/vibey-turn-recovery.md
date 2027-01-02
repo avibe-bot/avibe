@@ -10,4 +10,10 @@ An accepted steer can still be waiting for the Turn writer to materialize its Me
 
 ## Verification
 
-Drive a real adapter through a delayed materialization across a tool boundary and a final. Race a late receipt with recovery, Stop and restart. Check the next model request, exact owners and queue order, including a mixed batch of read and unread letters. Check that a previously read group still has a single successor. Later changes cover recovery of a person's work and reporting a terminal local fault.
+Drive a real adapter through a delayed materialization across a tool boundary and a final. Race a late receipt with recovery, Stop and restart. Check the next model request, exact owners and queue order, including a mixed batch of read and unread letters. Check that a previously read group still has a single successor. Reporting a terminal local fault is separate.
+
+## A person's work after a local fault
+
+* A failed Turn used to discard the envelope for a person's follow-up even when its Message never reached a model request. T3 can put the words in history but it cannot start a Turn. Use the same terminal writer and carry projection as Stop for unread personal steers, including late receipts; don't replay read words or override archive, quota or outage ownership.
+* Continue a person's accepted Turn from the committed transcript before emitting a failure, not by dispatching the original prompt again. Spend one allowance on the logical Turn under the writer, so a restart cannot renew it. Keep Stop, cancellation and committed finals authoritative. Source errors and explicit model limits retain their existing policies.
+* Exercise an injected local fault before input consumption and after a tool, repeated faults, restart, competing recovery, Stop and late receipts. Assert actual requests, results and notices, not just a retry counter.

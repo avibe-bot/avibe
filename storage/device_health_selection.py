@@ -63,7 +63,10 @@ def catalog_device(reg, db, source, instance, binding, subject, now):
     owner = registry.Owner(binding,instance,subject,scope[2])
     slot = sources.slot(reg,owner)
     if not slot or slot['kind'] == 'legacy':
-        return incumbent(db,instance,now,subject=subject)
+        row = incumbent(db,instance,now,subject=subject)
+        # Before partition a member may still occupy the shared TEXT scope.
+        # A channel phone is never an unlinked legacy enrollment of the owner.
+        return row if row is not None and sources.valid_digest(row['credential_hash']) else None
     current = sources.current(reg,owner,now)
     if current.grant is None:
         return None

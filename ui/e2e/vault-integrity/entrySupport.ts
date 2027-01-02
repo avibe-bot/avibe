@@ -199,6 +199,10 @@ export async function harness(context: BrowserContext, page: Page, origin: strin
       };
       if (req.method() === 'GET' && url.pathname in read) return route.fulfill({ json: read[url.pathname] });
       if (req.method() === 'GET' && url.pathname.includes('/events')) return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': offline fixture\n\n' });
+      if (key === 'POST /api/vault/sources/sync') {
+        const body = req.postDataJSON() as { force?: unknown } | null;
+        if (body?.force === false) return route.fulfill({ json: { ok: true, sources: [] } });
+      }
       if (key === `POST /api/vault/requests/${request.id}/deny` || key === 'POST /api/vault/sign') {
         writes.push(key); return route.fulfill({ json: { ok: true } });
       }

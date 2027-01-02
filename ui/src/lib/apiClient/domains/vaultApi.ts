@@ -49,6 +49,13 @@ import type {
   VaultSecret,
   VaultSettingsResult,
   VaultSettingsUpdatePayload,
+  VaultSourceChallengeResult,
+  VaultSourceConnectPayload,
+  VaultSourceConnectResult,
+  VaultSourceDisconnectResult,
+  VaultSourceItemResult,
+  VaultSourceSummary,
+  VaultSourceSyncResult,
   VaultTotpCodeResult,
   VaultVmkResult,
   VaultWebAuthnAuthz,
@@ -56,6 +63,9 @@ import type {
   VaultWebAuthnRegistrationPayload,
   VaultWebAuthnSerializedCredential,
 } from '../types';
+
+/** What a passkey or a sealing waits for: with no answer it ends and says so, the tap does not hang. */
+const CEREMONY_READ = { unanswered: 'fail' } as const;
 
 export function createVaultApi(transport: ApiTransport) {
   const {
@@ -70,15 +80,35 @@ export function createVaultApi(transport: ApiTransport) {
   return {
     ...createInitialVaultApi(transport),
     getVaultVmk: (opts?: { cache?: boolean }): Promise<VaultVmkResult> =>
-      getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts }),
+      getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts, ...CEREMONY_READ }),
     listVaultSecrets: (
       opts?: { cache?: boolean; quiet?: boolean },
-    ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }> =>
+    ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities; sources?: VaultSourceSummary[] }> =>
       getCachedJson('/api/vault/secrets', 1500, opts),
+    createVaultSourceChallenge: (
+      payload: { source_id: string; replace_source_id?: string },
+    ): Promise<VaultSourceChallengeResult> =>
+      postJson<VaultSourceChallengeResult>('/api/vault/sources/challenge', payload, { handleError: false }),
+    connectVaultSource: (
+      payload: VaultSourceConnectPayload,
+    ): Promise<VaultSourceConnectResult> =>
+      postJson<VaultSourceConnectResult>('/api/vault/sources/connect', payload, { handleError: false }),
+    disconnectVaultSource: (
+      sourceId: string,
+    ): Promise<VaultSourceDisconnectResult> =>
+      deleteJson<VaultSourceDisconnectResult>(`/api/vault/sources/${encodeURIComponent(sourceId)}`, undefined, { handleError: false }),
+    syncVaultSources: (
+      payload: { force: boolean },
+    ): Promise<VaultSourceSyncResult> =>
+      postJson<VaultSourceSyncResult>('/api/vault/sources/sync', payload, { handleError: false }),
+    openVaultSourceItem: (
+      payload: { name: string },
+    ): Promise<VaultSourceItemResult> =>
+      postJson<VaultSourceItemResult>('/api/vault/sources/item', payload, { handleError: false }),
     getVaultPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
-      getCachedJson('/api/vault/pubkey', 1500),
+      getCachedJson('/api/vault/pubkey', 1500, CEREMONY_READ),
     getVaultAgentPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
-      getCachedJson('/api/vault/agent/pubkey', 1500),
+      getCachedJson('/api/vault/agent/pubkey', 1500, CEREMONY_READ),
     getAvaultAuthorization: async (): Promise<AvaultAuthorizationStatus> => {
       // Polled while an attempt runs: a failed read rejects quietly, so the caller keeps
       // its last status and keeps polling instead of taking an error body for a status.
@@ -112,7 +142,7 @@ export function createVaultApi(transport: ApiTransport) {
       getCachedJson<VaultSandboxRootMetadataResult>(
         '/api/vault/sandbox/root-metadata',
         1500,
-        { handleError: false },
+        { handleError: false, ...CEREMONY_READ },
       ),
     createVaultAgentBindingsBatch: (payload: {
       request_id: string;
@@ -124,7 +154,7 @@ export function createVaultApi(transport: ApiTransport) {
         { handleError: false },
       ),
     getVaultSettings: (): Promise<VaultSettingsResult> =>
-      getJson<VaultSettingsResult>('/api/vault/settings', { handleError: false }),
+      getJson<VaultSettingsResult>('/api/vault/settings', { handleError: false, ...CEREMONY_READ }),
     saveVaultSettings: (payload: VaultSettingsUpdatePayload): Promise<VaultSettingsResult> =>
       patchJson<VaultSettingsResult>('/api/vault/settings', payload, { handleError: false }),
     resetVaultPasskey: (): Promise<VaultPasskeyResetResult> =>

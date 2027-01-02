@@ -2254,3 +2254,18 @@ def test_restart_supervisor_joins_prewarm_on_early_stop_failure(monkeypatch, tmp
 
     assert code == 2
     assert prewarm_finished.is_set()
+
+
+def test_without_its_database_copy_no_other_program_is_started(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda *_args, **_kwargs: calls.append("start_runtime"))
+    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
+    switch = SimpleNamespace(program="6735-aaaaaaaaaaaa", prepare=lambda log: None, stopping=lambda: None, stopped=lambda: "no database copy: disk full")
+
+    assert restart_supervisor._run_restart_job(job_id="copy", delay_seconds=0, vibe_path="/bin/vibe", trigger="program", switch=switch) == 2
+
+    status = runtime.read_json(runtime.get_restart_status_path())
+    assert calls == ["stop_runtime"] and "no database copy" in json.dumps(status)
+    assert "database_copy_seconds" in status["stage_durations"]
