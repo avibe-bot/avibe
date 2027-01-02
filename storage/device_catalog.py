@@ -168,6 +168,7 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
 def _history_for_list(reg, private, instance, subject, account, email):
     """Existence and custody only. Never open a metric or authorize a read."""
     import json
+    from storage.device_health_data import enrollment_key
     from storage.device_health_partition import receipts
     from storage.device_health_history_owner import HistoryOwner
     mobiles, own = set(), False
@@ -175,11 +176,16 @@ def _history_for_list(reg, private, instance, subject, account, email):
         if not g or (g.owner, g.account) != (subject, account):
             continue
         if proposal['applied'] and (account == subject or proposal['mode'] == 'new'):
-            mobiles.add(g.mobile)
-            own = True
-    if mobiles and private.execute('SELECT 1 FROM health_days WHERE device_id IN '
-                                   '(SELECT value FROM json_each(?)) LIMIT 1', (json.dumps(sorted(mobiles)),)).fetchone():
-        return True, True
+            own = True  # Self-clear follows custody across a same-owner rebind.
+            if g.instance == instance:
+                mobiles.add(g.mobile)
+    if mobiles:
+        # Count only this instance's days, before or after the private split.
+        params = (json.dumps(sorted(mobiles)), instance, enrollment_key(instance, subject, account))
+        if private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
+                           'WHERE d.id IN (SELECT value FROM json_each(?)) AND d.instance_id IN (?,?) LIMIT 1',
+                           params).fetchone():
+            return True, True
     if account != subject:
         return False, own
     # The owner's existing predicate also knows the pre-channel enrollments.

@@ -91,6 +91,35 @@ def test_pre_partition_phone_is_never_an_unlinked_owner_phone(phones, install, m
         assert db.execute('SELECT instance_id FROM devices WHERE id=?', (g.mobile,)).fetchone()[0] == g.instance
 
 
+def test_former_days_are_not_current_history_but_the_member_can_still_clear_them(phones, install, monkeypatch):
+    # The owner always gets the clear action, so an owner repair cannot catch
+    # incorrectly filtering a member's custody by the new instance as well.
+    from core.handlers import devices
+    from storage.remote_access_authorization_service import reconcile_instance_binding
+    from tests.test_device_health_clear import clear
+    from tests.test_device_health_service import values
+    store, add = phones
+    member = add('member', 'before').enroll()
+    send_count(member, member.setup(['steps'])[2], 222)
+    before = values(store)
+    assert before
+    cloud = install.remote_access.vibe_cloud
+    previous = cloud.instance_id
+    cloud.instance_id = 'inst_repaired'
+    install.save()
+    assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind='personal',
+                                      previous_instance_id=previous)['ready']
+    devices._live_observation()
+    mock_device_access(monkeypatch, {'member': ('viewer', 'email')})
+    browser = client(login(install, 'member', 'viewer'))
+    with serving_paired_origin(monkeypatch, install):
+        page = listing(browser)
+        assert page['health_history'] is False and values(store) == before
+        assert page['device_clear_action'] == {'method': 'POST', 'path': '/api/devices/health/clear'}
+        assert clear(browser).status_code == 200 and not values(store)
+        assert not listing(browser)['device_clear_action']
+
+
 def test_self_clear_is_not_another_persons_history_or_a_read_permission(phones, install, monkeypatch):
     # An empty, pending or closed phone can have a grant to clear before a
     # single day arrives. A member with neither consent nor days has nothing.
