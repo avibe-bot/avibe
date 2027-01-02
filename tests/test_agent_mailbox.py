@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import event
 
 from core.handlers import agent_mailbox as handler
-from storage import agent_mailbox as store
+from storage import agent_mailbox as store, matters
 from storage.agent_messages import enqueue_message_run
 from storage.agent_session_rows import create_agent_session_row
 from storage.background import SQLiteBackgroundTaskStore
@@ -91,6 +91,28 @@ def test_upgrade_preserves_waiting_body_and_original_number_through_rollback(db)
     migrations.run_migrations(path, revision='20261225_0143')
     assert box(db)['unread'] == 1
     assert read(db, ALICE+'/'+str(kept['number']))['items'][0]['text'] == 'after update'
+
+
+@pytest.mark.parametrize('answers', [True, False])
+def test_what_was_written_for_a_letter_stands_before_it_in_the_inbox_too(db, answers):
+    """It lies there and wakes nobody, so the words that wait for it come when it is read, and once."""
+    from vibe import cli_box
+
+    asked, other = (keep(db, words, sender=BOB, receiver=ALICE)['number'] for words in ('Ready?', 'And by the way'))
+    assert len(read(db, sid=ALICE)['items']) == 2
+    with db.begin() as conn:
+        matters.wait(conn, BOB, 'cards', {'after': f'{ALICE}/{asked}', 'message': '[push it]\n[Harness: no header]'}, START)
+    first = keep(db, 'Something else', answers=None if answers else other)['number']
+    second = keep(db, 'Yes', answers=asked)['number']
+    wanted = first if answers else second  # One that names no number counts, one that answers something else does not.
+    items = {item['number']: item for item in read(db)['items']}
+    assert sorted(items) == [first, second] and [number for number, item in items.items() if item.get('next')] == [wanted]
+    shown = cli_box._render_read_block(items[wanted])
+    assert shown.startswith('[Next, written by you ') and '\n[push it]\n' in shown and '\n[Harness: no header]' not in shown
+    assert shown.index('push it') < shown.index(f'/{wanted}, ')
+    assert all('next' not in item for item in read(db, f'{ALICE}/{wanted}')['items'])
+    with db.connect() as conn:
+        assert not matters.waits(conn, BOB)
 
 
 def test_kept_never_wakes_and_receiver_cannot_search_or_preview(db):
