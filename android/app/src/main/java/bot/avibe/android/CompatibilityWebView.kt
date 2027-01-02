@@ -1,6 +1,7 @@
 package bot.avibe.android
 
 import android.app.Activity
+import bot.avibe.android.push.push
 import android.content.Context
 import android.os.Build
 import android.os.Handler
@@ -71,6 +72,7 @@ internal object CompatibilityWebView {
                 val state = preferences(activity)
                 val saved = state.getString("profile", null)?.takeIf(suffixPattern::matches)
                 generation = if (saved != null && launchScope == state.getString("scope", null)) saved else newGeneration().also {
+                    activity.push.retire()
                     check(state.edit().putString("scope", launchScope).putString("profile", it).remove("account").commit())
                 }
                 scope = launchScope

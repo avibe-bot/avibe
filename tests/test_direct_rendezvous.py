@@ -1415,6 +1415,13 @@ def first_write(instance, caplog, monkeypatch):
     clock.now = 0
     monkeypatch.setattr(direct_rendezvous, "monotonic_ns", lambda: clock.now * 1_000_000)
     caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    # The keys of these tests are the iPhone App's unless a test says otherwise: only its
+    # link can be one from memory. Every answer given in them is given to the App.
+    for key in (CLIENT_ENDPOINT, "0" * 64, *(f"{n:064x}" for n in range(1, 80))):
+        rv._admissions[key] = direct_rendezvous._Admission("sub-1", 2**62, None, 0, "ios")
+    admit = rv._admit
+    monkeypatch.setattr(rv, "_admit", lambda key, subject, until, now, session, kind: admit(
+        key, subject, until, now, session, "iphone_app"))
     return rv, clock, lambda: [m for m in caplog.messages if m.startswith("direct first_write ")]
 
 
@@ -1435,6 +1442,253 @@ async def _arrival(method, *, peer=CLIENT_ENDPOINT, ua=b"AvibeiOS/56.1 private",
     assert reached == [scope]
 
 
+def test_first_write_names_the_request_by_its_routes_template_and_nothing_else(first_write):
+    rv, clock, lines = first_write
+    head = "direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=-1 word=none word_before_write_ms=-1"
+    asked = []
+
+    def named(value):
+        def route():
+            asked.append(value)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return route
+
+    # A template as the code declares it is logged as it is; the name is asked once, for the first write only.
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    rv.note_write(CLIENT_ENDPOINT, "ios", named("/api/vault/secrets/{name}/signing-policy"))
+    rv.note_write(CLIENT_ENDPOINT, "ios", named("/api/second"))
+    assert lines() == [f"{head} before_yes=yes told=none route=/api/vault/secrets/{{name}}/signing-policy rendezvous=no"]
+    assert asked == ["/api/vault/secrets/{name}/signing-policy"]
+    # Anything that could carry an address, a value or a second line is one fixed word.
+    for ordinal, bad in enumerate(("/api/x?token=abc", "/api/a b", "/api/a\nforged=1", "", "x" * 121, 7, None,
+                                   RuntimeError("no router")), start=2):
+        rv.observe_path(CLIENT_ENDPOINT, 1, ordinal, "open", None)
+        rv.observe_path(CLIENT_ENDPOINT, 1, ordinal - 1, "close", None)
+        rv.note_write(CLIENT_ENDPOINT, "ios", named(bad))
+        assert lines()[-1].endswith(" route=other rendezvous=no"), lines()[-1]
+    # The App's own request, which the page's hold does not hold, is named as such.
+    rv.observe_path(f"{8:064x}", 1, 1, "open", None)
+    assert rv.note_write(f"{8:064x}", "ios", named("/api/direct/rendezvous")) == " route=/api/direct/rendezvous rendezvous=yes"
+    assert lines()[-1].endswith(" route=/api/direct/rendezvous rendezvous=yes")
+    # Without a namer the line is as it was; a write that is not a link's first gives nothing back.
+    rv.observe_path(f"{9:064x}", 1, 1, "open", None)
+    assert rv.note_write(f"{9:064x}", "ios") == ""
+    assert " route=" not in lines()[-1]
+    assert rv.note_write(f"{9:064x}", "ios", named("/api/second")) is None
+
+
+async def test_the_answer_to_a_links_first_write_gets_one_line_with_its_status_only(first_write, caplog):
+    from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
+    from vibe.ui_server import _DirectIngressLiveHostMiddleware
+
+    rv, clock, _ = first_write
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 403, "headers": [(b"set-cookie", b"secret=1")]})
+        await send({"type": "http.response.body", "body": b"private"})
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    def scope():
+        return {"type": "http", "method": "POST", "path": "/private", "root_path": "",
+                "headers": [(b"host", b"alex.avibe.bot"), (b"user-agent", b"AvibeiOS/56.1")],
+                DIRECT_INGRESS_SCOPE_KEY: {"peer": CLIENT_ENDPOINT}}
+
+    await _DirectIngressLiveHostMiddleware(inner)(scope(), None, send)
+    answered = [m for m in caplog.messages if m.startswith("direct first_write answered ")]
+    assert len(answered) == 1 and answered[0].startswith("direct first_write answered status=403 after_ms=")
+    assert answered[0].endswith(" route=none rendezvous=no")
+    assert "secret" not in answered[0] and "private" not in answered[0]
+    # Everything the route sent went on unchanged, and a later write of the link gets no line.
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body", "http.response.start"]
+    await _DirectIngressLiveHostMiddleware(inner)(scope(), None, send)
+    assert len([m for m in caplog.messages if m.startswith("direct first_write answered ")]) == 1
+
+
+def test_the_declared_route_template_never_repeats_what_was_asked_for():
+    from vibe.ui_server import _declared_route_template
+
+    def scope(method, path):
+        return {"type": "http", "method": method, "path": path, "root_path": "", "headers": []}
+
+    secret = "s3cr3t-name-0123456789"
+    assert (_declared_route_template(scope("POST", f"/api/vault/secrets/{secret}/signing-policy"))
+            == "/api/vault/secrets/{name}/signing-policy")
+    assert _declared_route_template(scope("POST", "/api/direct/rendezvous")) == "/api/direct/rendezvous"
+    assert _declared_route_template(scope("POST", f"/nothing/{secret}")) == "none"
+    for method, path in (("POST", f"/api/vault/secrets/{secret}/signing-policy"), ("PUT", f"/nothing/{secret}")):
+        assert secret not in _declared_route_template(scope(method, path))
+
+
+def test_only_the_iphone_apps_link_can_be_one_from_memory(first_write):
+    rv, clock, lines = first_write
+    tail = "word=none word_before_write_ms=-1"
+
+    def kind_of(key, kind):
+        rv._admissions[key].client = kind
+
+    # The desktop app asks over its old link, lets it go 200 ms later and dials what it was
+    # told: its answer lies BEFORE its last link's close. It has no memory to dial from, so
+    # the link was asked for, and its refresh four minutes on is no write before the yes.
+    desktop = f"{70:064x}"
+    kind_of(desktop, "desktop")
+    rv.observe_path(desktop, 1, 1, "open", None)
+    clock.now = 1_000
+    rv._first_writes.offered(desktop, direct_ingress=True)
+    clock.now = 1_200
+    rv.observe_path(desktop, 1, 1, "close", None)
+    clock.now = 1_500
+    rv.observe_path(desktop, 1, 2, "open", None)
+    clock.now = 241_500
+    rv.note_write(desktop, "web")
+    assert lines()[-1] == f"direct first_write client=web link=asked after_open_ms=240000 asked_before_open_ms=500 {tail} before_yes=na told=same"
+
+    # The iPhone App in the very same order: it may have dialled what it remembered, with an
+    # ordinary admission, inside the 300 seconds of its last answer. That stays a link from memory.
+    phone = f"{71:064x}"
+    rv.observe_path(phone, 1, 1, "open", None)
+    clock.now = 242_000
+    rv._first_writes.offered(phone, direct_ingress=True)
+    clock.now = 242_200
+    rv.observe_path(phone, 1, 1, "close", None)
+    clock.now = 242_500
+    rv.observe_path(phone, 1, 2, "open", None)
+    clock.now = 243_000
+    rv.note_write(phone, "ios")
+    assert lines()[-1] == f"direct first_write client=ios link=memory after_open_ms=500 asked_before_open_ms=500 {tail} before_yes=yes told=same"
+
+    # An admission whose kind is not known, and a key with no admission at all: the line
+    # calls the link neither asked nor from memory, and says nothing about the yes.
+    for number, kind in ((72, "unknown"), (73, "browser"), (74, None)):
+        key = f"{number:064x}"
+        if kind is None:
+            del rv._admissions[key]
+        else:
+            kind_of(key, kind)
+        rv.observe_path(key, 1, 1, "open", None)
+        rv.note_write(key, "ios")
+        assert lines()[-1] == "direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 word=none word_before_write_ms=-1 before_yes=na told=none"
+
+
+def _told(rv, key, generation, *, public=True):
+    rv._first_writes.offered(key, direct_ingress=not public, generation=generation)
+
+
+def _line(lines):
+    return lines()[-1].removeprefix("direct first_write client=ios ")
+
+
+def test_a_key_told_a_new_generation_dialled_what_it_was_told(first_write):
+    rv, clock, lines = first_write
+    phone, other = f"{60:064x}", f"{61:064x}"
+    for key in (phone, other):
+        rv.observe_path(key, 1, 1, "open", None)
+        clock.now += 10
+        _told(rv, key, "boot:1", public=False)
+        clock.now += 10
+        rv.observe_path(key, 1, 1, "close", None)
+
+    # The phone comes back hours later: the remembered link opens, its request is answered
+    # with a generation it was not told before, it lets that link go unused 250 ms later and
+    # dials what it was told. That link was asked for, though the answer lies before the close.
+    clock.now = 30_000_000
+    rv.observe_path(phone, 1, 2, "open", None)
+    clock.now += 800
+    _told(rv, phone, "boot:2")
+    clock.now += 250
+    rv.observe_path(phone, 1, 2, "close", None)
+    clock.now += 50
+    rv.observe_path(phone, 1, 3, "open", None)
+    clock.now += 1_950
+    rv.note_write(phone, "ios")
+    # The stay's word, given while the replaced link stood, is this link's too.
+    assert _line(lines) == ("link=asked after_open_ms=1950 asked_before_open_ms=300 word=answer "
+                            "word_before_write_ms=2250 before_yes=na told=new")
+
+    # BY KEY: another phone of the same home, in the same order, was told only what it knew.
+    # What the first phone was told changes nothing for it: its link is one from memory, and
+    # the word its replaced link had is not carried over.
+    rv.observe_path(other, 1, 2, "open", None)
+    clock.now += 800
+    _told(rv, other, "boot:1")
+    clock.now += 250
+    rv.observe_path(other, 1, 2, "close", None)
+    clock.now += 50
+    rv.observe_path(other, 1, 3, "open", None)
+    clock.now += 100
+    rv.note_write(other, "ios")
+    assert _line(lines) == ("link=memory after_open_ms=100 asked_before_open_ms=300 word=none "
+                            "word_before_write_ms=-1 before_yes=yes told=same")
+
+
+def test_only_an_answer_before_the_opening_and_still_in_force_makes_a_link_asked(first_write):
+    rv, clock, lines = first_write
+    tail = "word=none word_before_write_ms=-1"
+
+    def known(key):
+        rv.observe_path(key, 1, 1, "open", None)
+        clock.now += 10
+        _told(rv, key, "boot:1", public=False)
+        clock.now += 10
+        rv.observe_path(key, 1, 1, "close", None)
+
+    # AFTER the opening: the link was dialled from memory, whatever it is told later.
+    late = f"{62:064x}"
+    known(late)
+    clock.now += 30_000_000
+    rv.observe_path(late, 1, 2, "open", None)
+    clock.now += 100
+    _told(rv, late, "boot:2", public=False)
+    clock.now += 100
+    rv.note_write(late, "ios")
+    assert _line(lines) == f"link=memory after_open_ms=200 asked_before_open_ms=30000010 {tail} before_yes=yes told=none"
+
+    # An answer that has run out (300 s) admits nothing: a link opened after it was not dialled under it.
+    stale = f"{63:064x}"
+    known(stale)
+    clock.now += 10
+    rv.observe_path(stale, 1, 2, "open", None)
+    clock.now += 10
+    _told(rv, stale, "boot:2", public=False)
+    clock.now += 10
+    rv.observe_path(stale, 1, 2, "close", None)
+    clock.now += 300_001
+    rv.observe_path(stale, 1, 3, "open", None)
+    rv.note_write(stale, "ios")
+    assert _line(lines) == f"link=memory after_open_ms=0 asked_before_open_ms=300011 {tail} before_yes=yes told=none"
+
+    # A key's FIRST answer here proves no change: what it was told before is not known.
+    first = f"{64:064x}"
+    rv.observe_path(first, 1, 1, "open", None)
+    clock.now += 10
+    _told(rv, first, "boot:2", public=False)
+    clock.now += 10
+    rv.observe_path(first, 1, 1, "close", None)
+    clock.now += 10
+    rv.observe_path(first, 1, 2, "open", None)
+    rv.note_write(first, "ios")
+    assert _line(lines) == f"link=memory after_open_ms=0 asked_before_open_ms=20 {tail} before_yes=yes told=same"
+
+
+def test_an_answer_that_is_not_ready_tells_a_key_nothing(first_write, instance, monkeypatch):
+    rv, clock, lines = first_write
+    key = f"{65:064x}"
+    rv.observe_path(key, 1, 1, "open", None)
+    _told(rv, key, "boot:1", public=False)
+    before = (rv._first_writes.history[key].generation, rv._first_writes.history[key].told_new)
+    # A refusal and a withdrawal carry no generation to dial: nothing is noted for the key.
+    for status in ("refused", "unavailable"):
+        monkeypatch.setattr(rv, "_offer_locked", lambda *a, _s=status, **k: {"status": _s, "generation": "boot:9"})
+        assert _offer(rv, key)["status"] == status
+        assert (rv._first_writes.history[key].generation, rv._first_writes.history[key].told_new) == before
+
+
 async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_write):
     rv, clock, lines = first_write
     await _arrival("POST")  # no open yet
@@ -1451,8 +1705,9 @@ async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_
     clock.now = 180
     await _arrival("POST")
     await _arrival("PUT")
+    # Through the ingress the line names the request by its route's template; `/private` has none.
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=180 asked_before_open_ms=-1 "
-                       "word=yes word_before_write_ms=80 before_yes=no"]
+                       "word=yes word_before_write_ms=80 before_yes=no told=none route=none rendezvous=no"]
 
 
 async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(first_write, instance):
@@ -1477,18 +1732,18 @@ async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(f
     await _arrival("POST")
     assert lines() == [
         "direct first_write client=desktop link=asked after_open_ms=0 asked_before_open_ms=200 "
-        "word=none word_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na told=same route=none rendezvous=no",
         "direct first_write client=web link=memory after_open_ms=5 asked_before_open_ms=30000 "
-        "word=none word_before_write_ms=-1 before_yes=yes",
+        "word=none word_before_write_ms=-1 before_yes=yes told=none route=none rendezvous=no",
     ]
 
 
 @pytest.mark.parametrize(("route", "word"), [
-    ("public", "word=answer word_before_write_ms=20 before_yes=no"),
-    ("direct", "word=none word_before_write_ms=-1 before_yes=yes"),
-    ("yes-first", "word=yes word_before_write_ms=30 before_yes=no"),
-    ("answer-first", "word=answer word_before_write_ms=20 before_yes=no"),
-    ("other-peer", "word=none word_before_write_ms=-1 before_yes=yes"),
+    ("public", "word=answer word_before_write_ms=20 before_yes=no told=none"),
+    ("direct", "word=none word_before_write_ms=-1 before_yes=yes told=none"),
+    ("yes-first", "word=yes word_before_write_ms=30 before_yes=no told=none"),
+    ("answer-first", "word=answer word_before_write_ms=20 before_yes=no told=none"),
+    ("other-peer", "word=none word_before_write_ms=-1 before_yes=yes told=none"),
 ])
 def test_first_write_uses_the_first_public_word_for_the_open_link(first_write, instance, monkeypatch, route, word):
     from vibe import ui_compat
@@ -1530,7 +1785,7 @@ def test_first_write_counts_a_yes_before_open_but_not_a_renewal_or_a_later_offer
     _ask(rv)
     rv.note_write(CLIENT_ENDPOINT, "ios")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=10 asked_before_open_ms=70 "
-                       "word=yes word_before_write_ms=60 before_yes=no"]
+                       "word=yes word_before_write_ms=60 before_yes=no told=same"]
 
 
 def test_first_write_consumes_ambiguous_links_together_and_forgets_closed_links(first_write):
@@ -1551,9 +1806,9 @@ def test_first_write_consumes_ambiguous_links_together_and_forgets_closed_links(
     rv.note_write(CLIENT_ENDPOINT, "ios")
     assert lines() == [
         "direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 "
-        "word=none word_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na told=none",
         "direct first_write client=ios link=asked after_open_ms=0 asked_before_open_ms=2 "
-        "word=none word_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na told=same",
     ]
 
 
@@ -1566,7 +1821,7 @@ def test_first_write_without_a_close_counts_only_a_recent_offer_and_yeses_since_
     rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
     rv.note_write(CLIENT_ENDPOINT, "ios")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=300001 "
-                       "word=none word_before_write_ms=-1 before_yes=yes"]
+                       "word=none word_before_write_ms=-1 before_yes=yes told=none"]
 
 
 async def test_a_failed_first_write_diagnostic_changes_no_answer(first_write, monkeypatch):
@@ -1591,7 +1846,7 @@ def test_first_write_never_treats_eviction_as_proof_of_memory(first_write):
     assert not lines()
     rv.note_write(f"{1:064x}", "ios")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=-1 "
-                       "word=none word_before_write_ms=-1 before_yes=yes"]
+                       "word=none word_before_write_ms=-1 before_yes=yes told=none"]
     rv.clear_paths()
     for i in range(257):
         _offer(rv, f"{i:064x}")
@@ -1599,7 +1854,7 @@ def test_first_write_never_treats_eviction_as_proof_of_memory(first_write):
     rv.observe_path("0" * 64, 1, 100, "open", None)
     rv.note_write("0" * 64, "ios")
     assert lines()[1:] == ["direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 "
-                           "word=none word_before_write_ms=-1 before_yes=na"]
+                           "word=none word_before_write_ms=-1 before_yes=na told=none"]
 
 
 def test_a_ready_answer_names_the_sign_in_by_an_opaque_tag(instance):

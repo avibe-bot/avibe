@@ -55,6 +55,8 @@ _FACTS = ("assumed", "unsupported")
 _SEARCH_KEYS = {"assumed": {"native", "replay", "declaration", "include"}, "unsupported": {"native", "replay"}}
 #: A key an ``unsupported`` entry may carry: the hop's own Source refused the tool (C-6 ``refused``).
 _REFUSED_KEY = "refused"
+#: A key an ``assumed`` entry may carry: the hop's own Source refused to search apart (C-6 ``searches_itself``).
+_ITSELF_KEY = "searches_itself"
 
 
 def _hosted_routes(raw: Any) -> dict[str, HostedToolRoute]:
@@ -86,7 +88,10 @@ def _hosted_route(tool: Any, entry: Any) -> HostedToolRoute:
     refused = _REFUSED_KEY in entry
     if refused and (native != "unsupported" or entry[_REFUSED_KEY] is not True):
         raise ValueError("refused is true, and only on an unsupported entry")
-    if set(entry) - {_REFUSED_KEY} != _SEARCH_KEYS[native]:
+    itself = _ITSELF_KEY in entry
+    if itself and (native != "assumed" or entry[_ITSELF_KEY] is not True):
+        raise ValueError("searches_itself is true, and only on an assumed entry")
+    if set(entry) - {_REFUSED_KEY, _ITSELF_KEY} != _SEARCH_KEYS[native]:
         raise ValueError(f"a {native} entry has exactly {', '.join(sorted(_SEARCH_KEYS[native]))}")
     include = entry.get("include", [])
     if not isinstance(include, list):
@@ -97,6 +102,7 @@ def _hosted_route(tool: Any, entry: Any) -> HostedToolRoute:
         declaration=entry.get("declaration"),
         include=tuple(include),
         refused=refused,
+        searches_itself=itself,
     )
 
 

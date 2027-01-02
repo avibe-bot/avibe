@@ -168,14 +168,15 @@ def classify_error(
     if effective_code == _MODEL_HUB_RECOVERY_EXHAUSTED:
         # Model Hub already retried the same request within its recovery window. Do not replay that request again,
         # but permit Vibey's bounded transcript-only continuation for a pre-output server/network failure: it resumes
-        # from committed context without rerunning committed tools or resending the original input.
-        recovery_cause = _recovery_cause(body)
+        # from committed context without rerunning committed tools or resending the original input. Where the chat itself
+        # waits for the provider, that is its continuation.
+        recovery_cause, waits = _recovery_ending(body)
         kind = _RECOVERY_CAUSE_KINDS.get(recovery_cause or "", "server")
         return ProviderError(
             kind=kind,
             message=message,
             retryable=False,
-            continuable=partial is None and recovery_cause in {"server_error", "network"},
+            continuable=partial is None and not waits and recovery_cause in {"server_error", "network"},
             retry_after_s=retry_after,
             status=status,
             partial=partial,
@@ -279,14 +280,16 @@ _RECOVERY_CAUSE_KINDS = {
 # quota exhaustion, missing causes, and future causes terminal.
 
 
-def _recovery_cause(body: str) -> str | None:
+def _recovery_ending(body: str) -> tuple[str | None, bool]:
+    """What recovery waited out, and whether the chat goes on waiting for it by itself."""
     try:
         value = json.loads(body)
     except (TypeError, ValueError):
-        return None
+        return None, False
     error = value.get("error") if isinstance(value, Mapping) else None
-    cause = error.get("cause") if isinstance(error, Mapping) else None
-    return cause if isinstance(cause, str) else None
+    error = error if isinstance(error, Mapping) else {}
+    cause = error.get("cause")
+    return cause if isinstance(cause, str) else None, error.get("waits") is True
 
 
 def _classify_kind(

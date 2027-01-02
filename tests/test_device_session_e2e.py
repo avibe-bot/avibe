@@ -48,7 +48,7 @@ ANSWER = "检查完成，测试文件包含三个字。"
 
 
 @pytest.fixture
-async def device_home(tmp_path, monkeypatch):
+def device_home(tmp_path, monkeypatch):
     """Keep the whole child environment test-owned and Unix paths below 104 bytes."""
     with tempfile.TemporaryDirectory(prefix="dvse-", dir="/tmp") as directory:
         home = Path(directory).resolve()
@@ -72,8 +72,15 @@ async def device_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def device_codec(device_home, voice_codec):  # noqa: F811
-    return voice_codec
+def device_codec(request):
+    from tests.fixtures.voice_codec import system_opus
+
+    # Keep this wrapper synchronous so pytest-asyncio resolves the async
+    # device_home fixture outside a running event loop on hosts with libopus,
+    # while hosts without libopus skip immediately before initializing SQLite.
+    system_opus()
+    request.getfixturevalue("device_home")
+    return request.getfixturevalue("voice_codec")
 
 
 async def _until(predicate, description, *, timeout=8):
@@ -83,6 +90,66 @@ async def _until(predicate, description, *, timeout=8):
                 await asyncio.sleep(.01)
     except TimeoutError:
         pytest.fail(description)
+
+
+async def _require_device_restore(controller, server, monkeypatch):
+    import threading
+    from avibe_device import listener_log
+    from core.device_listener import ManagedListeners
+
+    target = voicebox_settings.DEFAULT_MODEL
+    root = voicebox_settings.state_dir(target).absolute()
+    ensure, event = ManagedListeners.ensure_async, listener_log.event
+    evidence = []
+    spawned, exited = threading.Event(), threading.Event()
+
+    async def observe(manager, model, *, startup=False):
+        try:
+            return await ensure(manager, model, startup=startup)
+        except Exception as error:
+            if startup and model == target:
+                # The host logs only a refusal code. Preserve its origin, never exception text.
+                tb = error.__traceback__
+                while tb.tb_next:
+                    tb = tb.tb_next
+                code = error.code if isinstance(error, voicebox_settings.VoiceboxError) else None
+                reason = code if code in voicebox_settings.ERROR_STATUS else type(error).__name__
+                site = tb.tb_frame.f_code
+                evidence.append(f"{reason} at {Path(site.co_filename).name}:{tb.tb_lineno} ({site.co_name})")
+                cause = error.__cause__ or error.__context__
+                if cause is not None:
+                    evidence.append(type(cause).__name__)
+                if isinstance(cause, OSError):
+                    evidence.append(f"errno={cause.errno}")
+            raise
+
+    def record(path, action, origin, **fields):
+        event(path, action, origin, **fields)
+        if path == root and action == "spawn":
+            spawned.set()
+        if path == root and action == "exit":
+            labels = sorted(listener_log.DIAGNOSTICS.intersection(fields["stderr"]))
+            evidence.append(f"exit={fields['exit_code']} diagnostics={labels}")
+            exited.set()
+
+    with monkeypatch.context() as probe:
+        probe.setattr(ManagedListeners, "ensure_async", observe)
+        probe.setattr(listener_log, "event", record)
+        await _until(lambda: controller._internal_server_listening.is_set() or server.done(), "UDS readiness")
+        if server.done():
+            server.result()
+        # Optional restore completes even on failure. These tests require its actual child.
+        await asyncio.wait_for(asyncio.shield(controller._device_listener_restore_task), 12)
+        listeners = controller.device_listeners
+        owned = listeners._launches.get(target)
+        if owned is not None:
+            if await asyncio.to_thread(listeners._live, *owned):
+                return
+            evidence.append("registered launch no longer live")
+        # Already failed. Collect only the reaper's diagnostic, never retry startup or readiness.
+        if spawned.is_set() and not await asyncio.to_thread(exited.wait, 1):
+            evidence.append("exit not recorded")
+        pytest.fail("No live managed listener after restore: " + ("; ".join(evidence) or "no launch recorded"))
 
 
 @pytest.fixture
@@ -221,12 +288,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
     monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(socket_path))
     server = asyncio.create_task(internal_server.serve(controller, socket_path=socket_path))
     try:
-        await _until(lambda: controller._internal_server_listening.is_set() or server.done(), "UDS readiness")
-        if server.done():
-            server.result()
-        # IPC readiness intentionally precedes optional hardware restoration.
-        # This fixture's tests need the managed child, so await that distinct task.
-        await asyncio.wait_for(asyncio.shield(controller._device_listener_restore_task), 12)
+        await _require_device_restore(controller, server, monkeypatch)
         yield SimpleNamespace(controller=controller, harness=harness, engine=engine, entered=entered,
                               release=release, finished=finished, effect=effect, tool=tool, calls=calls, speech_texts=speech_texts,
                               published=published, home=device_home, session_id=bot.session_id, speech_receipts=speech_receipts)

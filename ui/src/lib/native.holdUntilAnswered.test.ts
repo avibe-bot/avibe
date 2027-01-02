@@ -21,6 +21,8 @@ const open = async (direct = 4) => {
   }) as typeof window.fetch;
   (await import('./pageConnections')).installPageFetchCounting();
   const native = await import('./native');
+  // The page ships without its word; this is what the word stands on.
+  native.directWriteHold.ships = true;
   native.nativeDirectBaselineState();
   calls[0].resolve({ preferred: 'tunnel', sequence: 1, closure: 0 });
   await settle();

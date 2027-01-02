@@ -4,6 +4,7 @@
 // overwrites a newer act (mirroring lib/reactions.ts), and quietly reverts on server refusal.
 import type {
   AnswerEndTopicResult,
+  ArchiveUnavailableSummary,
   KeepItem,
   KeepsResult,
   PutKeepRequest,
@@ -31,10 +32,12 @@ export interface TodoStoreSnapshot {
   todosStatus: TodosStatus;
   todosLoadedOnce: boolean;
   todosRefreshFailed: boolean;
+  todosArchiveUnavailable?: ArchiveUnavailableSummary | null;
   keeps: readonly KeepItem[];
   keepsStatus: ListStatus;
   keepsLoadedOnce: boolean;
   keepsRefreshFailed: boolean;
+  keepsArchiveUnavailable?: ArchiveUnavailableSummary | null;
 }
 
 export interface TodoStoreApi {
@@ -224,10 +227,12 @@ const EMPTY_SNAPSHOT: TodoStoreSnapshot = {
   todosStatus: 'idle',
   todosLoadedOnce: false,
   todosRefreshFailed: false,
+  todosArchiveUnavailable: null,
   keeps: [],
   keepsStatus: 'idle',
   keepsLoadedOnce: false,
   keepsRefreshFailed: false,
+  keepsArchiveUnavailable: null,
 };
 
 const INERT_API: TodoStoreApi = {
@@ -247,6 +252,7 @@ export class TodoStore {
   private todosStatus: TodosStatus = 'idle';
   private todosLoadedOnce = false;
   private todosRefreshFailed = false;
+  private todosArchiveUnavailable: ArchiveUnavailableSummary | null = null;
   private todosReadSeq = 0;
   private todosMutationEpoch = 0;
   private todosInFlight = false;
@@ -257,6 +263,7 @@ export class TodoStore {
   private keepsStatus: ListStatus = 'idle';
   private keepsLoadedOnce = false;
   private keepsRefreshFailed = false;
+  private keepsArchiveUnavailable: ArchiveUnavailableSummary | null = null;
   private keepsReadSeq = 0;
   private keepsMutationEpoch = 0;
   private keepsInFlight = false;
@@ -316,20 +323,24 @@ export class TodoStore {
     todosStatus: TodosStatus;
     todosLoadedOnce: boolean;
     todosRefreshFailed: boolean;
+    todosArchiveUnavailable: ArchiveUnavailableSummary | null;
     keeps: KeepItem[];
     keepsStatus: ListStatus;
     keepsLoadedOnce: boolean;
     keepsRefreshFailed: boolean;
+    keepsArchiveUnavailable: ArchiveUnavailableSummary | null;
   }>): void {
     if (next.todos !== undefined) this.serverTodos = next.todos;
     if (next.struckToday !== undefined) this.serverStruckToday = next.struckToday;
     if (next.todosStatus !== undefined) this.todosStatus = next.todosStatus;
     if (next.todosLoadedOnce !== undefined) this.todosLoadedOnce = next.todosLoadedOnce;
     if (next.todosRefreshFailed !== undefined) this.todosRefreshFailed = next.todosRefreshFailed;
+    if (next.todosArchiveUnavailable !== undefined) this.todosArchiveUnavailable = next.todosArchiveUnavailable;
     if (next.keeps !== undefined) this.serverKeeps = next.keeps;
     if (next.keepsStatus !== undefined) this.keepsStatus = next.keepsStatus;
     if (next.keepsLoadedOnce !== undefined) this.keepsLoadedOnce = next.keepsLoadedOnce;
     if (next.keepsRefreshFailed !== undefined) this.keepsRefreshFailed = next.keepsRefreshFailed;
+    if (next.keepsArchiveUnavailable !== undefined) this.keepsArchiveUnavailable = next.keepsArchiveUnavailable;
     this.recompute();
   }
 
@@ -478,6 +489,7 @@ export class TodoStore {
       this.todosReadDiscarded = false;
       this.serverTodos = result.todos;
       this.serverStruckToday = result.struck_today;
+      this.todosArchiveUnavailable = result.archive_unavailable ?? null;
       this.todosStatus = 'loaded';
       this.todosLoadedOnce = true;
       this.todosRefreshFailed = false;
@@ -524,6 +536,7 @@ export class TodoStore {
       }
       this.keepsReadDiscarded = false;
       this.serverKeeps = result.keeps;
+      this.keepsArchiveUnavailable = result.archive_unavailable ?? null;
       this.keepsStatus = 'loaded';
       this.keepsLoadedOnce = true;
       this.keepsRefreshFailed = false;
@@ -1052,10 +1065,12 @@ export class TodoStore {
       todosStatus: this.todosStatus,
       todosLoadedOnce: this.todosLoadedOnce,
       todosRefreshFailed: this.todosRefreshFailed,
+      todosArchiveUnavailable: this.todosArchiveUnavailable,
       keeps,
       keepsStatus: this.keepsStatus,
       keepsLoadedOnce: this.keepsLoadedOnce,
       keepsRefreshFailed: this.keepsRefreshFailed,
+      keepsArchiveUnavailable: this.keepsArchiveUnavailable,
     };
 
     for (const listener of [...this.listeners]) listener();

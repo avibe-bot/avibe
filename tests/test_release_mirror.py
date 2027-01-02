@@ -1018,7 +1018,7 @@ def test_the_mirror_never_writes_or_deletes_the_signed_engine_channel_index(monk
     from scripts import model_hub_engine_channel
 
     channel_key = model_hub_engine_channel.INDEX_KEY
-    assert mirror.RESERVED_KEYS == {channel_key}
+    assert mirror.RESERVED_KEYS == {channel_key, "index/releases.signed.json"}
     (release,) = releases(github_release("v1.0.0", published_at="2026-01-01T00:00:00Z", assets=("a.tgz",)))
     objects = {channel_key: 4096, "releases/gh-v0.9.0rc1/old.tgz": 1}
 

@@ -65,10 +65,12 @@ def _keys(db: sqlite3.Connection, table: str, name: str) -> tuple[str, ...]:
     return tuple(column for column, _, _ in keys)
 
 
-def _assert_0126_indexes(db: sqlite3.Connection) -> None:
+def _assert_0126_indexes(db: sqlite3.Connection, *, check_session_created: bool = True) -> None:
     indexes = _indexes(db)
     assert (_LEGACY.keys() | _MODERN).isdisjoint(indexes)
-    assert "ix_messages_session_created" in indexes
+    if check_session_created:
+        assert "ix_messages_session_created" in indexes
+    assert "ix_messages_session_created_id" in indexes
     assert {name: _keys(db, indexes[name][0], name) for name in _KEEP} == _KEEP
 
 
@@ -170,7 +172,7 @@ def test_model_created_background_indexes_match_upgrade(tmp_path: Path) -> None:
     finally:
         engine.dispose()
     with closing(sqlite3.connect(path)) as db:
-        _assert_0126_indexes(db)
+        _assert_0126_indexes(db, check_session_created=False)
 
 
 def test_surviving_background_indexes_seek_before_and_after_analyze(tmp_path: Path) -> None:

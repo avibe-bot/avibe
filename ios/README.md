@@ -1182,19 +1182,17 @@ passkey, and remains manual.
 
 ### The passkey that lets in a new device
 
-It is the passkey of the avibe.bot account (`docs/plans/new-device-sign-in.md`),
-so `webcredentials:avibe.bot` covers it. The page that asks for it is another
-one: an instance's page for a device that still waits, and its settings, send the
-view to `https://confirm.avibe.bot`, which goes back to the instance by itself.
-`NavigationPolicy` keeps that one origin in the main view as
-`.deviceConfirmation`: neither a sign-in of avibe.bot nor a page of the instance,
-without the bridge. A redirect through it counts toward no live document; its own
-way back is a new navigation of the instance and counts like any. When it cannot
-be reached, the page that sent there stays, with the person's other ways in, and
-says so itself. Both offer this way only where the shell says
-`capabilities.newDevicePasskey >= 1`.
-Whether WKWebView offers the passkey on that page is shown only by a signed build
-on a device with a passkey on the account; that remains manual.
+It is made and judged by the Avibe itself, and its relying party is the Avibe's
+own address (`<name>-app.avibe.bot`). `webcredentials:*.avibe.bot` associates the
+App with all of these. Apple's "Supporting associated domains" allows the
+wildcard for every service but App Clips, and TN3155 places the file of a
+wildcard at the parent domain, here the one avibe.bot already serves; that this
+holds for `webcredentials` as it does for `applinks` is inferred. The page calls
+`navigator.credentials` in the main view; the shell adds only
+`capabilities.homePasskey`, and a page offers the passkey in the App only where
+that is at least 1. An Avibe at an address outside `avibe.bot` has no such
+passkey in the App. Whether the system shows the passkey sheet needs a signed
+build on a device and remains manual.
 
 ### Protected Vault passkeys
 
@@ -1217,7 +1215,7 @@ code never receives the assertion or the PRF output, and
 
 The protected tier needs the PRF extension, which iOS provides from 18.0; the
 deployment target does not change. `ios/scripts/testflight.py` requires the
-archived app to carry exactly the two domains. The device check is manual and
+archived app to carry exactly the listed domains. The device check is manual and
 listed in the plan: passkey creation and assertion in the top-level sandbox
 window, the window's result reaching the requesting iframe, and a PRF
 assertion inside the sandbox iframe.

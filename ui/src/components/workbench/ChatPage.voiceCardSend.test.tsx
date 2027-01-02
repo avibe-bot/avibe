@@ -161,7 +161,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
+  // As i18next does with a code nobody has put into words.
+  useTranslation: () => ({
+    t: (key: string, options?: { defaultValue?: string }) => (key === 'errors.service_unavailable' ? options?.defaultValue ?? key : key),
+    i18n: { language: 'en' },
+  }),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
@@ -489,7 +493,7 @@ const clickCardSend = (text: string) => {
   fireEvent.click(btn!);
 };
 
-const holdAndSpeak = async (spoken: string, pointerId = 1) => {
+const holdAndRelease = async (pointerId = 1) => {
   const beforeCount = pipeline.takes.length;
   const box = document.querySelector<HTMLElement>('[data-hold-to-talk="ready"]');
   expect(box).toBeTruthy();
@@ -523,6 +527,11 @@ const holdAndSpeak = async (spoken: string, pointerId = 1) => {
       clientY: 730,
     }));
   });
+  return fake;
+};
+
+const holdAndSpeak = async (spoken: string, pointerId = 1) => {
+  const fake = await holdAndRelease(pointerId);
   await act(async () => {
     fake.resolve(spoken);
     await Promise.resolve();
@@ -632,6 +641,47 @@ describeInRooms(
     return view;
   };
 
+  // The card of the hold itself, while it finishes or after it was cut.
+  const holdCard = () => document.querySelector('[role="dialog"]');
+
+  it('takes the card away when the bubble is drawn, and brings it back with the words when the send fails', async () => {
+    await openChat();
+    await holdAndSpeak('only once please', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(ownBubblesWith('only once please')).toHaveLength(1);
+    expect(holdCard()).toBeNull();
+
+    await act(async () => posts[0]!.reply.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 })));
+    await waitFor(() => expect(holdCard()?.textContent).toContain('only once please'));
+    expect(ownBubblesWith('only once please')).toHaveLength(0);
+  });
+
+  it('keeps the card away when the server\'s own row comes before the answer', async () => {
+    await openChat();
+    await holdAndSpeak('the row comes first', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const row = serverRow(posts[0]!, 'm-row-first');
+    serverMessages.push(row);
+    act(() => mocks.events!.onMessageNew!(row as never));
+    await waitFor(() => expect(ownBubblesWith('the row comes first')[0]!.closest('[data-message-id]')?.getAttribute('data-message-id')).toBe('m-row-first'));
+    expect(holdCard()).toBeNull();
+    await act(async () => posts[0]!.reply.resolve(Response.json(row, { status: 201 })));
+    expect(holdCard()).toBeNull();
+  });
+
+  it('shows the card of the next one while its words are still being found', async () => {
+    await openChat();
+    await holdAndSpeak('the first went', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const row = serverRow(posts[0]!, 'm-first-went');
+    serverMessages.push(row);
+    await act(async () => posts[0]!.reply.resolve(Response.json(row, { status: 201 })));
+    await waitFor(() => expect(ownBubblesWith('the first went')).toHaveLength(1));
+
+    await holdAndRelease();
+    expect(holdCard()).not.toBeNull();
+  });
+
   it('after an uncertain 503 while a second hold runs, keeps the words once, sends from the card with the SAME client id, and settles once', async () => {
     await openChat();
 
@@ -644,6 +694,7 @@ describeInRooms(
     expect(ownBubblesWith('first spoken take')).toHaveLength(1);
     expect(keptCardsWith('first spoken take')).toHaveLength(0);
     expect(visibleCopiesOf('first spoken take')).toBe(1);
+    expect(holdCard()).toBeNull();
 
     // Hold #2 detaches Hold #1 and finishes while POST #1 is still waiting.
     await holdAndSpeak('second spoken take', 2);
@@ -715,12 +766,18 @@ describeInRooms(
     });
     // Bubble is withdrawn immediately after the failure.
     await waitFor(() => expect(ownBubblesWith('survive reload words')).toHaveLength(0));
+    // Its card says that it was not sent. Nothing says it a second time, least of all in the program's own word.
+    for (const words of [/service_unavailable/, /Failed to fetch/, /sendFailed$/]) {
+      expect(screen.queryAllByText(words).filter((each) => each.closest('main, [role="alert"]') && !each.closest('[role="dialog"], [role="status"]'))).toEqual([]);
+    }
 
     // Full page reload: unmount detaches the take and clears all in-memory refs.
     view.unmount();
     await openChat();
 
     await waitFor(() => expect(keptCardsWith('survive reload words')).toHaveLength(1));
+    // The band of the page says nothing of a spoken message, so what is kept of it does.
+    expect(document.querySelector('[data-voice-unsent]')?.textContent).toBe('voice.interrupted.sendFailed');
     expect(ownBubblesWith('survive reload words')).toHaveLength(0);
     expect(visibleCopiesOf('survive reload words')).toBe(1);
 

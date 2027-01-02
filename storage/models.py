@@ -331,6 +331,7 @@ session_waits = Table(
     Column("stranger", Integer, nullable=False, server_default="0"),
     Column("came_with", String),
     Column("heard", String),
+    Column("waiting_since", String),
     Index("ix_waits_matter", "on_session", "on_key"),
     Index("ix_waits_number", "on_number"),
 )
@@ -1494,10 +1495,8 @@ messages = Table(
         sqlite_where=text(VIBEY_RECOVERY_INPUT_PREDICATE),
     ),
     Index("ix_who_messages_legacy", "author", "session_id", "type", "delivered_at", "created_at", "id"),
-    Index("ix_messages_session_created", "session_id", "created_at"),
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),
-    Index("ix_messages_platform_session_created_id", "platform", "session_id", "created_at", "id"),
     Index("ix_messages_unread_session", "platform", "type", "author", "read_at", "session_id"),
     Index("ix_messages_unread_scope", "platform", "type", "author", "read_at", "scope_id", "session_id"),
     Index(
@@ -2451,6 +2450,36 @@ remote_new_device_mails = Table(
     Column("attempts", Integer, nullable=False),
     Column("created_at", Integer, nullable=False),
     Column("next_at", Integer, nullable=False, index=True),
+)
+
+# The owner's passkey for letting in a new device, the public half only: made on this Avibe's own page and judged here.
+remote_device_passkeys = Table(
+    "remote_device_passkeys", metadata,
+    Column("key", String, primary_key=True),
+    Column("binding", String, nullable=False, index=True),
+    Column("subject", String, nullable=False),  # The owner whose it is: it lets in devices of this account only.
+    Column("address", String, nullable=False),  # The name it was made for. At another address it counts for nothing.
+    Column("credential_id", String, nullable=False),
+    Column("public_key", String, nullable=False),
+    Column("alg", Integer, nullable=False),
+    Column("sign_count", Integer, nullable=False),
+    Column("keeper", String, nullable=False),  # Where it is kept, as far as the key says so (`passkey_provider`).
+    Column("made_at", Integer, nullable=False),
+    Column("used_at", Integer),
+    Column("stopped", String),  # The device whose sign-out stopped it. Null: it counts.
+)
+
+# One row for each question, so that two open pages do not take it from each other. ``about``: the key of a waiting request, or what it is for in
+# the settings. ``challenge``: what the touch has to sign, null once a wrong answer came; such a row stays as long as the request.
+remote_device_passkey_asks = Table(
+    "remote_device_passkey_asks", metadata,
+    Column("key", String, primary_key=True),
+    Column("about", String, nullable=False),
+    Column("binding", String, nullable=False),
+    Column("challenge", String),
+    Column("browser", String, nullable=False),
+    Column("until", Integer, nullable=False),
+    Column("wrong", Integer, nullable=False),
 )
 
 remote_account_revocations = Table(

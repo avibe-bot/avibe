@@ -69,6 +69,7 @@ class Outcome(str, Enum):
     UNVERIFIED_SENDER = "unverified_sender"
     KEY_REPLACED = "key_replaced"
     EXPIRED = "expired"
+    AVIBE_GONE = "avibe_gone"
     MAILBOX_FULL = "mailbox_full"
     RATE_LIMITED = "rate_limited"
     NO_MAILBOX = "no_mailbox"
@@ -241,6 +242,10 @@ class _Delay:
     network: bool = False
 
 
+class _HandoverPending(Exception):
+    """A local key check in progress, not a relay failure or a user decision."""
+
+
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
@@ -404,6 +409,8 @@ class _Round:
             # consent to lose unreadable holds at the previous binding.
             old = PeerMailStore(self.store.store, Binding(exc.backend_origin, exc.instance_id), self.label)
             if self.commit(old.has_held, exc.key_id):
+                if identity.handover_pending(self.config, exc):
+                    raise _HandoverPending
                 raise _Pause(State.OWNER)
             self.check()
             return identity.retire_foreign_slot(config=self.config)
@@ -889,6 +896,24 @@ class _Round:
         if result and result.arrival:
             mail_notice.notify_arrival(self.engine, result.arrival.to_bot)
 
+    def ask_gone(self) -> None:
+        """Once an hour: nobody tells us that an Avibe was deleted while a letter of ours waited for it."""
+        service = self.exchange
+        if _future(service.gone_at):
+            return
+        ids, service.gone_after = self.store.unconfirmed_at(service.gone_after)
+        if ids or service.gone_after:
+            service.gone_at = _now() + 3600
+        for at in range(0, len(ids), 64):
+            try:
+                gone = self.relay.gone(ids[at:at + 64])
+            except RelayError as exc:
+                if exc.code == Failure.ABSENT:
+                    return  # An avibe.bot from before this question. That is no word about the mail itself.
+                raise
+            for instance_id in sorted(gone):
+                self.commit(self.store.addressee_gone, instance_id)
+
     def expire(self) -> None:
         self.commit(self.store.expire_acceptances)
         self.commit(self.store.expire_waiting)
@@ -979,6 +1004,8 @@ class _Round:
             self.work("strangers", self.strangers.run)
         if not self.network_failed and not service.submitting.is_set():
             self.work("key list", self.key_list.run)
+        if not self.network_failed and not service.submitting.is_set():
+            self.work("gone", self.ask_gone)
         if not self.network_failed:
             self.work("expiry", self.expire)
         return None
@@ -1011,7 +1038,8 @@ class MailExchange:
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.faces_at = self.owner_at = 0.0
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.faces_at = self.owner_at = self.gone_at = 0.0
+        self.gone_after = ""  # Where the next page of unconfirmed letters begins.
         self.list_at = 0.0
         self.list_pages = 0
         self.list_lied: str | None = None  # The list whose last page was a lie.
@@ -1129,6 +1157,13 @@ class MailExchange:
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
             self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why or exc.code.value)
+        except _HandoverPending:
+            # No owner prompt and no failure backoff. Completion wakes this
+            # lane; ordinary polling also recovers a missed wake.
+            self.state = State.RETRY
+            self.active = None
+            self.next_pull = _now() + 30
+            return None
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:

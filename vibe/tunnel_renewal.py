@@ -621,7 +621,11 @@ def _trial(config, active, record):
     from vibe import remote_access as remote
     end = time.monotonic() + remote.RECOVERY_READY_TIMEOUT_SECONDS
     while time.monotonic() < end:
-        if not remote._is_cloudflared_pid(record['pid']) or remote._state_connector('candidate') != record:
+        # One unreadable look is not evidence of a lost child; _ready() keeps asking.
+        state, slot = remote._cloudflared_pid_state(record['pid']), remote._state_connector('candidate')
+        if state in ('dead', 'other') or slot != record:
+            logging.getLogger(__name__).info('Tunnel renewal trial ended early: process=%s slot=%s',
+                                             state, 'same' if slot == record else 'changed' if slot else 'missing')
             raise _Retry
         lost = _down(active)
         try:

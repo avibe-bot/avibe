@@ -102,6 +102,16 @@ impl BindingSlot {
                     .any(|base| selected(inner, account, base))
         })
     }
+    /// avibe.bot signs the session anew with every answer. The jar a binding published is renewed by
+    /// its own review in just that way, and whoever takes that jar over, under the account lock and
+    /// after `published_for`, moves the witness along. Any other change of the jar still ends it.
+    pub(super) fn renewed(&mut self, id: BindingId, jar: FactorCookies) {
+        if let Some((current, witness)) = &mut self.committed {
+            if *current == id {
+                *witness = jar;
+            }
+        }
+    }
     pub(super) fn rejected(&self, id: BindingId) -> bool {
         self.rejected == Some(id)
     }

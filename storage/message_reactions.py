@@ -104,6 +104,12 @@ def owed(conn: Connection, chat: str | None = None) -> Iterator[tuple[str, str, 
                 yield key.partition("/")[0], mid.removeprefix(_KEY), who, entry
 
 
+def of_people(conn: Connection, message_id: str) -> list[tuple[str, dict]]:
+    """The entries of people who have an emoji on this message or on some of its words now, the first one first."""
+    return sorted(((who, each) for who, each in _read(conn, message_id)[0].items() if who != AGENT and each.get("emoji")),
+                  key=lambda one: one[1].get("at") or "")
+
+
 def of_a_person(conn: Connection, message_id: str) -> str | None:
     """An emoji a person has put on this message or on some of its words: his answer to it as it stands."""
     return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and each.get("emoji")), None)

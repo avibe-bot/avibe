@@ -9,10 +9,13 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RouteSurfaceActivityBoundary } from '../RouteSurfaceActivityBoundary';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
-import type { VaultRequest } from '../../context/ApiContext';
+import type { TodoItem, VaultRequest } from '../../context/ApiContext';
 import { PendingVaultRequestsContext } from '../../context/PendingVaultRequestsContext';
+import { INERT_TODOS_CONTEXT, TodosContext } from './todo/TodosContext';
+import { TodoStore } from './todo/todoStore';
 
 const inbox = vi.hoisted(() => ({
+  unreadLoaded: true,
   totalUnread: 0,
   badgeTotal: 0,
   unreadSessions: 0,
@@ -37,6 +40,7 @@ const capabilities = vi.hoisted(() => ({
   can_use_agents: true,
   can_use_skills: true,
   can_use_vault_secrets: true,
+  can_manage_instance: true,
 }));
 
 vi.mock('../../context/WorkbenchInboxContext', () => ({
@@ -152,6 +156,7 @@ const inboxIcon = () => screen.getByRole('link', { name: (name) => name.startsWi
 beforeEach(() => {
   // Section open state is remembered per browser; every case starts from a fresh one.
   window.localStorage.clear();
+  inbox.unreadLoaded = true;
   inbox.totalUnread = 0;
   inbox.badgeTotal = 0;
   inbox.unreadSessions = 0;
@@ -168,6 +173,7 @@ beforeEach(() => {
     can_use_agents: true,
     can_use_skills: true,
     can_use_vault_secrets: true,
+    can_manage_instance: true,
   });
 });
 
@@ -282,6 +288,77 @@ describe('Workbench sidebar inbox counter', () => {
 
     expect(hookCalls.inbox).toHaveBeenCalledWith({ feed: false });
     expect(hookCalls.tree).toHaveBeenCalledWith({ active: false });
+  });
+});
+
+// ui/design: inbox/todo-count/*
+describe('Workbench sidebar count of urgent to-dos', () => {
+  const todo = (id: string, over: Partial<TodoItem> = {}) => ({ id, message_id: id, session_id: 'ses_main', kind: 'message', at: '2027-01-02T01:00:00Z', hurry: null, answered_at: null, words: null, line: id, ...over }) as unknown as TodoItem;
+  const some = (n: number) => Array.from({ length: n }, (_, i) => todo(`m${i}`, { hurry: 'urgent' }));
+  const loaded = (todos: TodoItem[]) => {
+    const store = new TodoStore();
+    store.seed({ todos, todosStatus: 'loaded', todosLoadedOnce: true });
+    return store;
+  };
+  const withTodos = (store: TodoStore) => render(
+    <TodosContext.Provider value={{ ...INERT_TODOS_CONTEXT, store }}>{sidebarElement(true)}</TodosContext.Provider>,
+  );
+  const quiet = () => document.querySelector('[data-inbox-todo-count]')?.textContent ?? null;
+
+  it('shows their number without colour once nothing is unread, and follows each change', () => {
+    const store = loaded(some(6));
+    withTodos(store);
+    expect(screen.getByRole('link', { name: 'Inbox, 6 urgent to-dos' }).textContent).toBe('6');
+    expect(quiet()).toBe('6');
+    expect(inboxIcon().getAttribute('class')).toMatch(/(^| )text-muted( |$)/);
+
+    // Struck elsewhere: the next answer of the server holds one.
+    act(() => store.seed({ todos: some(1) }));
+    expect(screen.getByRole('link', { name: 'Inbox, 1 urgent to-do' }).textContent).toBe('1');
+    act(() => store.seed({ todos: [] }));
+    expect(screen.getByRole('link', { name: 'Inbox' }).textContent).toBe('');
+  });
+
+  it('leaves out what is not urgent or is answered, and says all of them in the hover panel', async () => {
+    const store = loaded([todo('a'), todo('b', { hurry: 'later' }), todo('e', { kind: 'ending' })]);
+    withTodos(store);
+    expect(quiet()).toBeNull();
+    expect(screen.getByRole('link', { name: 'Inbox' }).textContent).toBe('');
+    act(() => store.seed({ todos: [todo('u', { hurry: 'urgent' }), todo('said', { hurry: 'urgent', answered_at: '2027-01-02T02:00:00Z' }), todo('a'), todo('b', { hurry: 'later' })] }));
+    expect(quiet()).toBe('1');
+    await userEvent.hover(screen.getByRole('link', { name: 'Inbox, 1 urgent to-do' }));
+    expect(await screen.findByText('0 unread · 0 total · 3 to-dos')).toBeTruthy();
+  });
+
+  it('stops at 99+', () => {
+    withTodos(loaded(some(100)));
+    expect(quiet()).toBe('99+');
+  });
+
+  it.each([
+    ['something is unread', () => { inbox.totalUnread = 3; inbox.badgeTotal = 3; }, '3'],
+    ['something is unread with its notifications off', () => { inbox.totalUnread = 3; }, ''],
+    ['the unread counts have not answered', () => { inbox.unreadLoaded = false; }, ''],
+    ['the reader has no to-do tab', () => { capabilities.can_manage_instance = false; }, ''],
+  ])('keeps the to-dos off the icon while %s', (_why, set, text) => {
+    set();
+    withTodos(loaded(some(6)));
+    expect(quiet()).toBeNull();
+    expect(screen.getByRole('link', { name: (name) => name.startsWith('Inbox') }).textContent).toBe(text);
+  });
+
+  it('shows nothing before the to-dos have answered, and the requests that wait before the to-dos', () => {
+    const store = new TodoStore();
+    store.seed({ todos: some(6), todosStatus: 'loading', todosLoadedOnce: false });
+    withTodos(store);
+    expect(quiet()).toBeNull();
+    cleanup();
+    render(
+      <PendingVaultRequestsContext.Provider value={{ requests: [{ id: 'vrq_a' }] as VaultRequest[], refresh: vi.fn(), forget: vi.fn() }}>
+        <TodosContext.Provider value={{ ...INERT_TODOS_CONTEXT, store: loaded(some(6)) }}>{sidebarElement(true)}</TodosContext.Provider>
+      </PendingVaultRequestsContext.Provider>,
+    );
+    expect(quiet()).toBeNull();
   });
 });
 

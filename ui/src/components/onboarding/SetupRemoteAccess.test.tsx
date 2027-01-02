@@ -80,6 +80,22 @@ describe('Setup · remote access', () => {
     }
   });
 
+  it('in the Desktop App, asks again when the one read after the claim dialog fails', async () => {
+    vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+    try {
+      const status = vi.spyOn(devicesApi, 'status').mockResolvedValue({ ok: true, enabled: false, paired: false, running: false } as never);
+      mount();
+      await waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+      status.mockRejectedValueOnce(new Error('fixture'));
+      status.mockResolvedValue({ ok: true, enabled: true, paired: true, running: true } as never);
+      for (const listener of reactivation.listeners) listener();
+      expect(await screen.findByText('devices', undefined, { timeout: 4000 })).toBeTruthy();
+      expect(status).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('turns on with the same claim as the Devices page, and skipping is a link to the workbench', async () => {
     const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => undefined);
     vi.spyOn(devicesApi, 'startClaim').mockResolvedValue({ claimId: 'claim-1', action: 'https://avibe.bot/api/v1/claims/redirect-entry', method: 'POST', fields: { user_code: 'CODE', redirect_state: 'STATE' }, referrerPolicy: 'strict-origin' });

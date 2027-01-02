@@ -58,14 +58,14 @@ transaction, as an input snapshot is registered: the media sweep keeps exactly
 the files some row registers (``vibey-hosted-tools.md`` §7.3).
 
 Contention. A write whose transaction meets another writer holding SQLite
-(``SQLITE_BUSY``) rolls back and runs again whole, a bounded number of times
-(``retry_sqlite_write``), still under the Session's lock: each attempt allocates
+(``SQLITE_BUSY``) rolls back and runs again whole. During a Vibey Turn, wait
+up to two minutes on the loop, still under the Session's lock: each attempt allocates
 and re-reads afresh, and its rows are exposed only by its commit. A write that
 never gets the writer raises, so no uncommitted entry is taken as written.
 
 Cancellation. A worker thread cannot be interrupted, so a cancelled write keeps
-the Session's lock until its transaction settles, retries included, and only
-then raises: when a write call returns or raises, the rows already show whether
+the Session's lock until its transaction settles. A Turn can stop between
+attempts: when a write call returns or raises, the rows already show whether
 it committed.
 """
 
@@ -74,10 +74,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
+from time import monotonic
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
 from sqlalchemy import and_, bindparam, func, literal, literal_column, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -108,8 +110,11 @@ from core.agent_core.messages import (
 )
 from storage import agent_events_service, media_service, message_deliveries as delivery_store, messages_service, session_cache
 from storage.agent_session_rows import reserve_write_lock
+from storage.archive_reads import projection
+from storage.archive_writes import rehydrate
 from storage.context_boundary import latest as latest_return
-from storage.db import retry_sqlite_write, try_read_index
+from storage.db import _is_sqlite_busy, retry_sqlite_write, try_read_index
+from storage.message_search_index import _capped_busy_timeout
 from storage.delivery_states import CLAIMABLE_QUEUE_STATES, FENCE_STATES
 from storage.message_deliveries import TURN_OWNER_STATES
 from storage.models import (
@@ -118,12 +123,13 @@ from storage.models import (
     agent_sessions,
     message_deliveries,
     messages,
+    payload_blobs,
     scopes,
     session_digests,
     session_turns,
     state_meta,
 )
-from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
+from storage.payload_blobs import BLOB_REF_KEY, hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
@@ -389,6 +395,16 @@ class SQLiteTranscriptStore:
         self._engine = engine
         self._render = render
         self._locks: dict[str, asyncio.Lock] = {}
+        self._turn_waits: dict[str, Callable[[float], Awaitable[None]]] = {}
+
+    @asynccontextmanager
+    async def turn_writes(self, session_id: str, wait: Callable[[float], Awaitable[None]]) -> AsyncIterator[None]:
+        """The adapter holds this Session exclusively, including while settling its Turn."""
+        self._turn_waits[session_id] = wait
+        try:
+            yield
+        finally:
+            del self._turn_waits[session_id]
 
     def forget(self, session_id: str) -> None:
         """Drop an idle Session's write lock; the next write creates it again."""
@@ -438,23 +454,21 @@ class SQLiteTranscriptStore:
         self,
         session_id: str,
     ) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
-        with self._engine.connect() as conn:
+        with self._engine.connect() as conn, _history(conn, session_id):
             return load_tail_open_tool_calls(conn, session_id)
 
     async def load_for_preview(self, session_id: str, *, context_seq: int | None = None) -> RunTranscript:
         """Project a current or historical snapshot without publishing checkpoint metadata."""
         if context_seq is not None:
             return await asyncio.to_thread(self._preview_cut, session_id, context_seq)
-        runtime, _ = await asyncio.to_thread(self._load_runtime, session_id)
+        runtime, _ = await asyncio.to_thread(self._load_runtime, session_id, resume=False)
         return runtime
 
     def _preview_cut(self, session_id: str, seq: int) -> RunTranscript:
         from core.agent_core.harness.runtime import compact_runtime
         from storage.carry_projection import read_projection
 
-        with self._engine.begin() as conn:
-            if not conn.connection.dbapi_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN")
+        with self._engine.begin() as conn, _history(conn, session_id):
             rows = _context_entries(conn, session_id)
             if seq > (rows[-1].context_seq if rows else 0):
                 raise ValueError("context_seq is beyond the committed context")
@@ -463,12 +477,10 @@ class SQLiteTranscriptStore:
                 raise ValueError("context_seq precedes the active version")
             return compact_runtime(list(mask.apply(row for row in rows if row.context_seq <= seq)))
 
-    def _load_runtime(self, session_id: str):
+    def _load_runtime(self, session_id: str, *, resume=True):
         from storage.agent_runtime_transcript import read_runtime
 
-        with self._engine.begin() as conn:
-            if not conn.connection.dbapi_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN")
+        with self._engine.begin() as conn, _history(conn, session_id, resume=resume):
             try:
                 runtime, publications = read_runtime(conn, session_id)
             except TranscriptError as exc:
@@ -509,7 +521,7 @@ class SQLiteTranscriptStore:
                 "AND context_seq IS NOT NULL AND type IN :response_types ORDER BY context_seq"
             ).bindparams(bindparam("response_types", expanding=True))
             result = []
-            with self._engine.connect() as conn:
+            with self._engine.connect() as conn, projection(conn, [session_id]):
                 rows = conn.execute(query, {
                     "session_id": session_id, "turn_id": turn_id, "response_types": RESPONSE_TYPES,
                 }).mappings()
@@ -670,8 +682,7 @@ class SQLiteTranscriptStore:
 
         def read():
             tracker = CacheTracker()
-            with self._engine.connect() as conn:
-                conn.exec_driver_sql("BEGIN")
+            with self._engine.connect() as conn, projection(conn, [session_id]):
                 boundary = latest_return(conn, [(session_id, None)])
                 for event_type in ("model_attempt", "fork_turn"):
                     row = conn.execute(text(CACHE_ATTEMPTS_SQL), {
@@ -1206,7 +1217,31 @@ class SQLiteTranscriptStore:
         async def land():
             if images is not None:
                 await _prepare_images(*images)
-            return await asyncio.to_thread(self._commit, work)
+
+            def commit(conn):
+                reserve_write_lock(conn)
+                rehydrate(conn, session_id, ancestry=True, reserved=True)
+                return work(conn)
+
+            wait = self._turn_waits.get(session_id)
+            if wait is None:
+                return await asyncio.to_thread(self._commit, commit)
+
+            deadline = monotonic() + 120
+            delay = 0.05
+            while True:
+                result, busy = await asyncio.to_thread(self._try_commit, commit)
+                if busy is None:
+                    return result
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise busy
+                # No connection or worker is held here. Only the Session's
+                # own next write queues behind us, never a different Session.
+                await wait(min(delay, remaining))
+                if monotonic() >= deadline:
+                    raise busy
+                delay = min(delay * 2, 0.5)
 
         return await self._serialized(session_id, land)
 
@@ -1220,10 +1255,21 @@ class SQLiteTranscriptStore:
                 await _settle(commit)
                 raise
 
+    def _try_commit(self, work: Callable[[Connection], _T]) -> tuple[_T | None, Exception | None]:
+        # Restore the pooled connection *outside* the retry boundary. A failure
+        # there must never replay a transaction that already committed.
+        with track_read_op("transcript_mutate"), self._engine.connect() as conn, _capped_busy_timeout(conn, 0):
+            try:
+                with conn.begin():
+                    return work(conn), None
+            except Exception as exc:
+                if not _is_sqlite_busy(exc):
+                    raise
+                return None, exc
+
     def _commit(self, work: Callable[[Connection], _T]) -> _T:
         def attempt() -> _T:
             with track_read_op("transcript_mutate"), self._engine.begin() as conn:
-                reserve_write_lock(conn)
                 return work(conn)
 
         return retry_sqlite_write(attempt)
@@ -1270,10 +1316,7 @@ class SQLiteTranscriptStore:
         )
 
     def _load(self, session_id: str, *, turn_id: Optional[str] = None) -> list[ContextEntry]:
-        with self._engine.begin() as conn:
-            # One read snapshot across both tables and every ancestor (or just the requested Turn).
-            if not conn.connection.dbapi_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN")
+        with self._engine.begin() as conn, _history(conn, session_id, local=turn_id is not None):
             if turn_id is not None:
                 return _turn_context_entries(conn, session_id, turn_id)
             return _context_entries(conn, session_id)
@@ -1755,9 +1798,30 @@ def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: st
 def has_call_instance_result(
     conn: Connection, owner_session_id: str, response_seq: int, tool_call_id: str
 ) -> bool:
-    """J5 needs a committed result row, not its potentially archived payload."""
-    stmt = _call_result_query(owner_session_id, response_seq, tool_call_id).with_only_columns(literal(1))
-    return conn.execute(stmt).first() is not None
+    """J5 fail-closed check: require a valid version-1 result row and existing archive blob without hydrating data."""
+    stmt = _call_result_query(owner_session_id, response_seq, tool_call_id).with_only_columns(
+        func.json_type(agent_events.c.content_json, "$.version"),
+        func.json_extract(agent_events.c.content_json, "$.version"),
+        func.json_extract(agent_events.c.content_json, "$.message.role"),
+        func.json_type(agent_events.c.content_json, f"$.{BLOB_REF_KEY}"),
+        func.json_extract(agent_events.c.content_json, f"$.{BLOB_REF_KEY}"),
+    )
+    row = conn.execute(stmt).first()
+    if row is None:
+        return False
+    version_type, version, role, ref_type, blob_ref = row
+    if version_type != "integer" or version != 1 or role != "tool_result":
+        return False
+    if ref_type is None:
+        return True
+    if ref_type != "text" or not isinstance(blob_ref, str) or not blob_ref:
+        return False
+    return (
+        conn.execute(
+            select(literal(1)).select_from(payload_blobs).where(payload_blobs.c.sha256 == blob_ref).limit(1)
+        ).first()
+        is not None
+    )
 
 
 def call_instance_result(
@@ -2101,6 +2165,17 @@ def load_tail_open_tool_calls(
         if call.id not in settled_ids
     )
     return unmatched if unmatched else None
+
+
+def _history(conn, session_id, *, resume=False, local=False):
+    # A preview has no right to bring anything back. Pin the parent links
+    # before selecting the generations; a resume owns the writer instead.
+    if resume:
+        rehydrate(conn, session_id, ancestry=True)
+    if not conn.connection.dbapi_connection.in_transaction:
+        conn.exec_driver_sql('BEGIN')
+    sessions = [session_id] if local or resume else [sid for sid, _ in _ancestry(conn, session_id)]
+    return projection(conn, sessions)
 
 
 def _ancestry(conn: Connection, session_id: str) -> list[tuple[str, Optional[int]]]:

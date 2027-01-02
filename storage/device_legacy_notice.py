@@ -15,15 +15,11 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-
 from core.mobile_health_contract import MobileError
 
 from storage import device_legacy_schedule_evidence as evidence
 from storage.device_cut_notice_text import LANGUAGES, REASONS, render
 from storage.device_legacy_cut import ATTEMPTS, OPS, readonly, require
-from storage.models import agent_sessions, messages, state_meta
 from vibe.message_identity import NOTIFY_TYPE
 
 
@@ -124,7 +120,9 @@ class _LanguageRequired(Exception):
 
 
 def _settle(reg, frozen, private_history, n, source, now, language):
+    from sqlalchemy import select
     from storage import device_evidence_read as history
+    from storage.models import agent_sessions, messages, state_meta
     digest = hashlib.sha256((source.cut+':'+n.request).encode()).hexdigest()
     key, mid = 'device.legacy.notice.v1:'+digest, 'msg_'+digest
     if n.kind == 'health':
@@ -237,6 +235,8 @@ def retry_pending():
 
 def reconcile(source: SealedSource, engine):
     """The caller only invokes this for staged debt; failure or uncertainty is retryable, not a readiness gate."""
+    from sqlalchemy.exc import SQLAlchemyError
+
     store = source.mobile_store()
     cursor = ''
     complete = True

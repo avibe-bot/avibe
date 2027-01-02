@@ -1085,6 +1085,7 @@ def _seed_sqlite_state_template(
     tmp_path: Path,
     _isolate_vibe_remote_home,
     _sqlite_state_template_factory,
+    _sqlite_schema_template_factory,
     monkeypatch,
 ):
     """Clone a migrated empty DB before ordinary tests touch default state.
@@ -1140,7 +1141,9 @@ def _seed_sqlite_state_template(
         )
         migrations_mod = sys.modules.get("storage.migrations")
         migrations_callables = (
-            _callable_snapshot(migrations_mod) if migrations_mod is not None else None
+            _callable_snapshot(migrations_mod, exclude=frozenset({"_build_first_database"}))
+            if migrations_mod is not None
+            else None
         )
 
         @wraps(raw_ensure)
@@ -1203,7 +1206,74 @@ def _seed_sqlite_state_template(
             except Exception:
                 continue
 
-    with _stubbed_for_this_test("storage.importer", stub_importer):
+    def stub_migrations(migrations) -> None:
+        import json as _json
+        import uuid as _uuid
+
+        raw_build = getattr(migrations._build_first_database, "_avibe_raw_build_first_db", migrations._build_first_database)
+        migrations_callables = _callable_snapshot(
+            migrations,
+            exclude=frozenset({"_build_first_database"}),
+        )
+
+        @wraps(raw_build)
+        def seeded_build_first_database(target: Path, binding):
+            from core import device_channel_release
+
+            if (
+                active
+                and device_channel_release.SHIPS_V1
+                and "precut_registry" not in request.fixturenames
+                and _callables_unchanged(migrations, migrations_callables)
+                and target.expanduser().resolve().is_relative_to(allowed_root)
+                and not _path_present(target)
+                and not _has_sqlite_sidecars(target)
+            ):
+                template = _sqlite_schema_template_factory()
+                prefix = f".{target.name}.building-"
+                stage = target.with_name(prefix + _uuid.uuid4().hex)
+                try:
+                    shutil.copyfile(template, stage)
+                    os.chmod(stage, 0o600)
+                    # Stamp a distinct cut UUID per fresh home while keeping the exact
+                    # head-migrated schema and state_meta emitted by real migrations.
+                    with closing(sqlite3.connect(stage)) as conn:
+                        row = conn.execute(
+                            "SELECT value_json FROM state_meta WHERE key = 'device.storage.cut.v1'"
+                        ).fetchone()
+                        if row is not None:
+                            rec = _json.loads(row[0])
+                            if isinstance(rec, dict) and "cut" in rec:
+                                rec["cut"] = _uuid.uuid4().hex
+                                conn.execute(
+                                    "UPDATE state_meta SET value_json = ? WHERE key = 'device.storage.cut.v1'",
+                                    (_json.dumps(rec),),
+                                )
+                                conn.commit()
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    if binding is not None:
+                        binding.check()
+                    if any(os.path.lexists(f"{p}{s}") for p in (stage, target) for s in migrations._DB_FILES[1:]):
+                        raise migrations.IncompatibleDatabaseRevisionError(
+                            "SQLite recovery files present before publication"
+                        )
+                    migrations._publish_database(stage, target)
+                    return migrations.MigrationPreflight(
+                        fresh_registry=True,
+                        compatibility_epoch=migrations.HEAD_EPOCH,
+                    )
+                finally:
+                    for suffix in migrations._DB_FILES:
+                        migrations._discard_build_file(Path(f"{stage}{suffix}"))
+            return raw_build(target, binding)
+
+        seeded_build_first_database._avibe_raw_build_first_db = raw_build  # type: ignore[attr-defined]
+        monkeypatch.setattr(migrations, "_build_first_database", seeded_build_first_database)
+
+    with (
+        _stubbed_for_this_test("storage.migrations", stub_migrations),
+        _stubbed_for_this_test("storage.importer", stub_importer),
+    ):
         try:
             yield
         finally:

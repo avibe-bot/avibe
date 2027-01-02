@@ -3524,7 +3524,6 @@ def test_gateway_cooldown_uses_one_cancellable_recovery_window(
                                         "type": "model_hub_recovery_exhausted",
                                         "code": "model_hub_recovery_exhausted",
                                         "message": "Automatic recovery has ended. Try again or choose another model.",
-                                        "cause": "server_error",
                                     },
                                 }
                             assert "Retry-After" not in response.headers
@@ -10518,7 +10517,8 @@ def test_shared_source_cooldown_emits_only_on_state_transition(
         )
         return first_persisted, repeated_persisted
 
-    assert asyncio.run(cool_twice()) == (True, True)
+    # Refused while it rests, and for no longer: there is nothing new to save.
+    assert asyncio.run(cool_twice()) == (True, False)
 
     events = service.list_events(limit=20)
     assert len(events) == 1

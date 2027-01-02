@@ -213,13 +213,19 @@
     "signedIn": "一台新设备登录了",
     "line": "{device}，{country}，{time}",
     "linePlain": "{device}，{time}",
-    "unknown": "未知设备"
+    "unknown": "未知设备",
+    "passkeyMade": "创建了一把确认新设备的通行密钥",
+    "host": "运行 Avibe 的电脑"
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
   },
   "storage": {
+    "archiveUnavailable": {
+      "one": "这段旧对话现在读不到：存放它的文件不见了或者坏了。可以请伙伴从备份里找回来。",
+      "many": "有 {count} 段旧对话现在读不到：存放它们的文件不见了或者坏了。可以请伙伴从备份里找回来。"
+    },
     "update": {
       "serviceUpdatePending": "Avibe 服务还在运行旧版本，这条命令没有执行；服务重启后即可使用。如果你是 Agent，不要自行重启 Avibe：稍后再试，或告诉用户。",
       "insufficientSpaceUnchanged": "磁盘空间不够，更新没有开始，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
@@ -1041,6 +1047,7 @@
     "checkFailed": "检查更新失败，请稍后重试。",
     "infoUnavailable": "更新信息不可用，请稍后重试。",
     "upgradeFailed": "更新失败，请检查日志。",
+    "wrongFile": "下载到的文件和这个版本公布的不一样，所以没有安装。现在的版本照常能用。请稍后再试，或者换个网络再试。",
     "downloadHelp": "如果无法访问 PyPI 或下载其依赖（包括在中国大陆），请在终端设置 HTTPS 代理后重试：{proxyCommand}\n也可以明确选择你信任的索引：{indexCommand}\n请把示例地址换成实际代理或可信索引地址。这些变量必须设置在执行更新的终端中，仅在浏览器中设置无效。固定版本不等于验证依赖文件的真实性。",
     "upgradeFailedShort": "更新失败",
     "upgradeFailedSlack": "❌ *更新失败*\n\n请检查日志获取详情。",
@@ -1278,7 +1285,7 @@
     "stop": {
       "noActiveSession": "此频道没有要停止的活动会话。",
       "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
-      "waitCanceled": "已停止，额度恢复后不会自动继续。",
+      "waitCanceled": "已停止，不会再自己接着做。",
       "partnerIdle": "我手上没有在做的事。",
       "partnerAdminOnly": "只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。",
       "partnerStopped": "我停下了。"
@@ -1459,8 +1466,8 @@
         "desktopModeDisabled": "实例所有者可以在「设置 → 电脑操作」中允许操作整个桌面。",
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",
         "desktopTargetUnverified": "Avibe 无法确认桌面操作将发往哪个窗口。请重新观察桌面。",
-        "desktopUnavailable": "Windows 桌面已锁定或不可用。请让用户解锁或重新连接后再试。",
-        "desktopSceneUnavailable": "Avibe 无法观察桌面。请让用户在 Avibe 设置中查看“电脑操作”的状态，然后重新观察。",
+        "desktopUnavailable": "桌面已锁定或不可用。请让用户解锁或重新连接后再试。",
+        "desktopSceneUnavailable": "Avibe 暂时无法观察或操作桌面。请运行 `vibe computer observe session` 查看缺少什么；如果什么都不缺，请重新观察。",
         "protectedWindow": "Avibe 无法操作这个受 Windows 保护的窗口。",
         "unverifiedWindow": "Avibe 无法确认这个 Windows 窗口属于哪个应用。请重新观察后再操作。",
         "administratorRuntimeRefused": "Avibe 正以管理员身份运行，电脑操作已关闭。请正常重新打开 Avibe。",
@@ -1772,6 +1779,8 @@
       "quota_reset": "{source} 额度已用完，{duration}恢复。",
       "quota_continue": "{source} 额度已用完，恢复后自动继续。",
       "quota_continue_reset": "{source} 额度已用完，{duration}恢复，届时自动继续。",
+      "away": "连不上 {source}。",
+      "away_continue": "连不上 {source}，恢复以后自己接着做。",
       "quota_duration_few_minutes": "几分钟后",
       "quota_duration_minutes": "约 {count} 分钟后",
       "quota_duration_hour": "约 1 小时后",
@@ -1850,6 +1859,8 @@
       "ownerWaiting": "重启前的活可能还在跑，后面的消息先等着。它结束了会自动接上；想现在就停，点「停止」。",
       "ownerAbandoned": "这个对话可以接着聊了。重启前的活可能还在跑，所以 OpenCode 重新开了头，不记得前面聊过什么。聊天记录都还在。",
       "serviceRestart": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。如需继续，请点击“重试”（如有显示），或发送“继续”。",
+      "databaseBusy": "Avibe 刚才太忙，这一步停下了。",
+      "databaseBusyKept": "Avibe 刚才太忙，这一步停下了。你的内容都在。",
       "browserWait": "Avibe 已重启。你交出的标签页还在 Agent 那里。准备好后，在这里回复即可继续。",
       "serviceRestartWatch": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watch} 继续执行，结果会发到这里。",
       "serviceRestartWatches": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watches} 继续执行，结果会发到这里。"

@@ -1659,6 +1659,40 @@ def test_pending_pairing_keeps_remote_organization_session_current(tmp_path, mon
     assert remote_access._pending_pairing_path().read_text() == '{'
 
 
+def test_an_unbinding_is_asked_about_steadily_while_the_connector_goes_then_less_often(monkeypatch):
+    from vibe import binding_admission, binding_reset
+    clock, asked, workers = [1000.], [], []
+    class Enough(Exception):
+        pass
+    def sleep(seconds):
+        clock[0] += seconds
+        if clock[0] > 1600:
+            raise Enough
+    def resume():
+        asked.append(clock[0] - 1000)
+        return {'state': 'unbinding'}
+    class Worker:
+        def __init__(self, *, target, **_):
+            workers.append(target)
+        def start(self):
+            pass
+    monkeypatch.setattr(binding_admission, 'reset_in_progress', lambda: True)
+    monkeypatch.setattr(binding_reset, 'resume', resume)
+    monkeypatch.setattr(remote_access, '_RESET_WAIT_NOTED', None)
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_access, '_AUTHORIZATION_REVISION_POLL_STARTED', False)
+        patch.setattr(remote_access.threading, 'Thread', Worker)
+        remote_access.start_authorization_revision_polling()
+    monkeypatch.setattr(remote_access.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(remote_access.time, 'sleep', sleep)
+    with pytest.raises(Enough):
+        workers[0]()
+    gaps = [(at, after - at) for at, after in zip(asked, asked[1:])]
+    assert all(gap <= 5 for at, gap in gaps if at < 180)
+    later = [gap for at, gap in gaps if at >= 200]
+    assert later == sorted(later) and later[-1] == 60  # avibe.bot out of reach for long is not asked every 5 seconds
+
+
 @pytest.mark.parametrize('boundary', ['logout', 'retire-binding', 'reset-fence'])
 def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path, boundary):
     config = _paired_config(tmp_path)

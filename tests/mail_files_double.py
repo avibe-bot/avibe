@@ -40,7 +40,7 @@ class Files:
         monkeypatch.setattr(identity, "seal_piece", self._seal)
         monkeypatch.setattr(mail_store, "get", self._get)
         monkeypatch.setattr(identity, "open_piece", self._open)
-        self.gets, self.gives, self.over = [], [], False  # Gives: the store's next answers to who fetches. Over: seven days are past.
+        self.patience, self.gets, self.gives, self.over = [], [], [], False  # Gives: the store's next answers to who fetches. Over: seven days are past.
 
     # avault
 
@@ -63,7 +63,8 @@ class Files:
 
     # The store
 
-    def _get(self, address, length, stop, moving):
+    def _get(self, address, length, stop, moving, patience=None):
+        self.patience.append(patience)
         key = re.fullmatch(rf"https://{re.escape(_HOST)}/files/(\S+)\?get", address).group(1)
         self.gets.append(key)
         said = self.gives.pop(0) if self.gives else None

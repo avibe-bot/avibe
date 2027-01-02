@@ -187,6 +187,7 @@ def _login_phone(config: V2Config, subject: str, role: str, *, installation: str
         subject=subject,
         instance_id=INSTANCE_ID,
         instance_role=role,
+        instance_access_source="owner" if role == "owner" else "email",
         instance_kind="personal",
     )
     return SimpleNamespace(
@@ -765,7 +766,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
 
             # Second phone (Phone B): connect claim includes replaces_device_name.
             phone_b = _login_phone(
-                config, "member", "viewer", installation="iphone-secondary", display_name="Backup iPhone"
+                # The owner's role: only he connects Health for now (require_health_owner).
+                config, "member", "owner", installation="iphone-secondary", display_name="Backup iPhone"
             )
             bearer_b = secrets.token_urlsafe(32)
             code_b = issue_link_code(phone_b, bearer_b)

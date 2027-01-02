@@ -14343,7 +14343,7 @@ def _stop_expected_desktop_runtime(runtime_id: str) -> int:
     if result.outcome is runtime.DesktopRuntimeStopOutcome.NOT_OURS:
         _print_stop_json({"reason": result.refusal})
         return 3
-    runtime.desktop_service_lock_presence(while_absent=_stop_model_hub_engine)
+    runtime.desktop_service_lock_presence(while_absent=_stop_engine_and_avault_agent)
     if result.opencode_stopped:
         _report_opencode_stopped()
     # Unlike a full stop, an OpenCode server of this Runtime that survives
@@ -14451,9 +14451,29 @@ def _stop_model_hub_engine() -> None:
         logger.warning("Could not stop a Model Hub engine its service left running", exc_info=True)
 
 
+def _stop_avault_agent() -> None:
+    """End the resident avault agent, and with it the approved Protected windows it holds.
+
+    It outlives its service so that a restart or an update keeps them, neither of which comes here.
+    Called only while holding the free service lock; what is left ends with a later start.
+    """
+
+    try:
+        from vibe.avault_agent import AvaultAgentManager
+
+        AvaultAgentManager().end_with_the_home()
+    except Exception:
+        logger.warning("Could not end the resident avault agent", exc_info=True)
+
+
+def _stop_engine_and_avault_agent() -> None:
+    _stop_model_hub_engine()
+    _stop_avault_agent()
+
+
 def _stop_what_the_service_left() -> None:
     _stop_jobs()
-    _stop_model_hub_engine()
+    _stop_engine_and_avault_agent()
 
 
 def _desktop_managed_stop_refusal_message() -> str:
@@ -14767,6 +14787,17 @@ _OPEN_LATER = {
 _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudflare", None: "running"}
 
 
+def _reconnects_by_off_and_on(result: dict) -> bool:
+    """Whether that is the one thing to do: not beside an error, a binding or an Avibe that needs something else."""
+    return (
+        result.get("local_reconnect_available") is True
+        and bool(result.get("ok") and result.get("enabled") and result.get("paired"))
+        and result.get("pid_state") != "unknown"
+        and result.get("binding_state") not in _REMOTE_BINDING_STATUS_LINES
+        and result.get("avibe") not in _AVIBE_BEHIND
+    )
+
+
 def _print_remote_status(result: dict) -> None:
     refused = _is_refused_and_stopped(result)
     print("Remote access:")
@@ -14788,6 +14819,8 @@ def _print_remote_status(result: dict) -> None:
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
+        elif _reconnects_by_off_and_on(result):
+            print("  Remote access isn't connected. Turn it off and on again on this computer.")
         elif result.get("connector_requested") and result.get("enabled") and result.get("paired"):
             stage = "waiting to start" if result.get("binary_found") else "waiting for cloudflared"
             print(f"  Tunnel: {stage}")
@@ -15819,6 +15852,11 @@ def cmd_version(args=None):
     return 0
 
 
+_PREVIEWS_UNREAD_MESSAGE = (
+    "\033[33mThere is no newer stable version. The list of previews could not be read; try again later.\033[0m"
+)
+
+
 def get_latest_version() -> dict:
     """Fetch latest version info from PyPI.
 
@@ -15902,6 +15940,9 @@ def cmd_check_update(args=None):
             print(f"\n{block['message']}")
         else:
             print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+    elif info.get("previews_unread"):
+        print(_PREVIEWS_UNREAD_MESSAGE)
+        return 1
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 
@@ -15975,6 +16016,7 @@ def cmd_upgrade():
         self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
+        upgrade_failure_help,
         verify_upgrade_candidate,
     )
 
@@ -15997,6 +16039,9 @@ def cmd_upgrade():
 
     if info["error"]:
         print(f"\033[33mFailed to check for updates: {info['error']}\033[0m")
+    elif info.get("previews_unread"):
+        print(_PREVIEWS_UNREAD_MESSAGE)
+        return 1
     elif not info["has_update"]:
         print("\033[32mYou are already using the latest version.\033[0m")
         return 0
@@ -16197,7 +16242,7 @@ def cmd_upgrade():
             )
             return 0
         print(f"\033[31mUpdate failed: {e}\033[0m")
-        print(upgrade_download_help(plan.method))
+        print(upgrade_failure_help(e, plan.method))
         return 1
 
 
@@ -17000,6 +17045,8 @@ def _add_message_args(group, description: str) -> None:
 
 def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
+    # What people type at any program to see that it is there; `vibe version` is the command in the help.
+    parser.add_argument("--version", action="version", version=f"avibe-os {__version__}", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser

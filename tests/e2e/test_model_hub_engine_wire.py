@@ -28,6 +28,8 @@ from core.agent_core.ai.provider import Done, ModelRequest
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import TextBlock, ToolCallBlock, ToolResultMessage, UserMessage
 from core.agent_core.tools.base import ToolSpec
+from core.handlers.model_hub.classification import classify_outcome
+from core.handlers.model_hub.retry import quota_reset_evidence
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter
@@ -194,7 +196,8 @@ async def _through_engine(
                 body = await request.json()
             except Exception:  # noqa: BLE001 - the fixture records whatever arrived
                 body = None
-            requests[index].append({"path": request.path, "body": body, "at": time.monotonic()})
+            requests[index].append({"path": request.path, "body": body, "at": time.monotonic(),
+                                    "encoding": request.headers.get("Content-Encoding")})
             return await handler(request, body)
 
         return respond
@@ -289,7 +292,8 @@ def _upstream_error(status: int, body_kind: str):
     return handler
 
 
-async def _healthy(protocol: str):
+async def _healthy(protocol: str, *, read: int = 3):
+    """One that answers, and reports that it ``read`` so many tokens."""
     async def handler(request, body):
         frames = list(_partial_frames(protocol))
         if protocol == "openai_chat":
@@ -309,6 +313,8 @@ async def _healthy(protocol: str):
                                                 "finishReason": "STOP"}], "modelVersion": MODEL,
                                 "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1,
                                                   "totalTokenCount": 4}}))
+        for name in (b"input_tokens", b"prompt_tokens", b"promptTokenCount"):
+            frames = [frame.replace(b'"%s": 3' % name, b'"%s": %d' % (name, read)) for frame in frames]
         return await _stream(request, frames)
 
     return handler
@@ -689,3 +695,122 @@ async def test_budget_thinking_reaches_a_claude_model_as_the_kind_it_takes(tmp_p
     (sent,) = harness.requests[0]
     assert sent["body"]["thinking"] == thinking
     assert ("output_config" in sent["body"]) is (thinking["type"] == "adaptive")
+
+
+_LONG = "what was said before, and some of it again. " * 3000
+
+
+def _long(protocol: str) -> dict:
+    """The one message of ``_frontend_request``, as long as a conversation that goes whole."""
+    if protocol == "google":
+        return {"contents": [{"role": "user", "parts": [{"text": _LONG}]}]}
+    return {"input": _LONG} if protocol == "openai_responses" else {"messages": [{"role": "user", "content": _LONG}]}
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_a_large_request_to_a_relay_goes_compressed_and_arrives_whole(tmp_path, monkeypatch, protocol) -> None:
+    """MH-GZIP-001: and a small one stays as it is."""
+    async with _through_engine(tmp_path, monkeypatch, protocol, await _healthy(protocol, read=30_000)) as harness:
+        seen = []
+        for extra in (_long(protocol), {}, _long(protocol)):
+            url, body = _frontend_request(protocol, harness.hop, stream=True, extra=extra)
+            seen.append(await _post(url, harness.hop, body))
+    calls = harness.requests[0]
+    _record(tmp_path, {"protocol": protocol, "encodings": [call["encoding"] for call in calls]})
+    assert [observed["status"] for observed in seen] == [200, 200, 200], seen
+    assert [call["encoding"] for call in calls] == ["gzip", None, "gzip"]
+    assert _LONG in json.dumps(calls[0]["body"]) and _LONG in json.dumps(calls[2]["body"])
+
+
+@pytest.mark.parametrize("refusal", [400, 415])
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_a_relay_that_takes_no_compressed_request_serves_as_before(tmp_path, monkeypatch, protocol, refusal) -> None:
+    """MH-GZIP-002: nobody notices, and it is not asked again."""
+    healthy = await _healthy(protocol, read=30_000)
+
+    async def handler(request, body):
+        if request.headers.get("Content-Encoding"):
+            return web.json_response({"error": {"message": "invalid character", "type": "invalid_request_error"}}, status=refusal)
+        return await healthy(request, body)
+
+    async with _through_engine(tmp_path, monkeypatch, protocol, handler) as harness:
+        seen = []
+        for _ in range(3):
+            url, body = _frontend_request(protocol, harness.hop, stream=True, extra=_long(protocol))
+            seen.append(await _post(url, harness.hop, body))
+        outcome = await harness.outcome()
+    calls = harness.requests[0]
+    _record(tmp_path, {"protocol": protocol, "encodings": [call["encoding"] for call in calls], "outcome": outcome})
+    assert [observed["status"] for observed in seen] == [200, 200, 200], seen
+    assert [call["encoding"] for call in calls] == ["gzip", None, None, None]
+    assert outcome["failed_attempts"] == []
+
+
+def _in_one_piece(protocol: str, read: int) -> dict:
+    """The answer of ``_healthy`` to a request that asks for no stream."""
+    return {
+        "anthropic": {"id": "msg_fixture", "type": "message", "role": "assistant", "model": MODEL,
+                      "content": [{"type": "text", "text": "."}], "stop_reason": "end_turn",
+                      "usage": {"input_tokens": read, "output_tokens": 1}},
+        "openai_chat": {"id": "chatcmpl-fixture", "object": "chat.completion", "created": 1700000000, "model": MODEL,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": read, "completion_tokens": 1, "total_tokens": read + 1}},
+        "openai_responses": {"id": "resp_fixture", "object": "response", "status": "completed", "model": MODEL,
+                             "output": [{"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
+                                         "content": [{"type": "output_text", "text": ".", "annotations": []}]}],
+                             "usage": {"input_tokens": read, "output_tokens": 1, "total_tokens": read + 1}},
+        "google": {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "."}]},
+                                   "finishReason": "STOP"}], "modelVersion": MODEL,
+                   "usageMetadata": {"promptTokenCount": read, "candidatesTokenCount": 1, "totalTokenCount": read + 1}},
+    }[protocol]
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_a_relay_that_answers_without_having_read_gets_plain_ones_from_the_next_request_on(
+    tmp_path, monkeypatch, protocol, stream,
+) -> None:
+    """MH-GZIP-003: its answer looks like any other; only the tokens it reports tell."""
+
+    async def handler(request, body):
+        read = 12 if request.headers.get("Content-Encoding") else 30_000
+        if body.get("stream") or "stream" in request.path:
+            return await (await _healthy(protocol, read=read))(request, body)
+        return web.json_response(_in_one_piece(protocol, read))
+
+    async with _through_engine(tmp_path, monkeypatch, protocol, handler) as harness:
+        seen = []
+        for _ in range(3):
+            url, body = _frontend_request(protocol, harness.hop, stream=stream, extra=_long(protocol))
+            seen.append(await _post(url, harness.hop, body))
+        outcome = await harness.outcome()
+    calls = harness.requests[0]
+    _record(tmp_path, {"protocol": protocol, "stream": stream, "encodings": [call["encoding"] for call in calls],
+                       "outcome": outcome, "seconds": [observed["seconds"] for observed in seen]})
+    assert [observed["status"] for observed in seen] == [200, 200, 200], seen
+    assert [call["encoding"] for call in calls] == ["gzip", None, None]
+    assert _LONG in json.dumps(calls[1]["body"]) and _LONG in json.dumps(calls[2]["body"])
+    assert outcome["failed_attempts"] == []
+
+
+@pytest.mark.parametrize("frontend", ["anthropic", "openai_responses"])
+async def test_every_program_hears_when_a_used_up_subscription_returns(tmp_path, monkeypatch, frontend) -> None:
+    """MH-RETRY-ADVICE-008: Claude Code on an OpenAI-type Source too, whose error the engine rewrites."""
+
+    async def handler(request, body):
+        return web.json_response({"error": {
+            "type": "usage_limit_reached", "message": "The usage limit has been reached", "plan_type": "plus",
+            "resets_at": int(time.time()) + 5400, "resets_in_seconds": 5400}}, status=429)
+
+    async with _through_engine(tmp_path, monkeypatch, "openai_responses", handler) as harness:
+        client = harness.adapter.supervisor.client()
+        source = harness.adapter.state_store.get_source("src_wire0000")
+        words = {"anthropic": {"max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]},
+                 "openai_responses": {"input": "hello"}}[frontend]
+        handle = await client.invoke(source, MODEL, words, stream=True, request_protocol=frontend)
+        outcome = await handle.outcome()
+        await handle.close_stream()
+    decision = classify_outcome(outcome)
+    reset = quota_reset_evidence(decision, outcome)
+    assert decision.reason == "quota_exhausted" and reset is not None, outcome
+    assert (reset - outcome.response_received_at).total_seconds() == pytest.approx(5400, abs=5)

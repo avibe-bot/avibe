@@ -1,6 +1,7 @@
 """Contract checks for shared device test timing, R6 budget-exhaustion, reaping, and lock diagnostics."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -428,11 +429,37 @@ def test_browser_main_flow_harness_reaps_listeners_on_keyboard_interrupt(tmp_pat
             _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM reentrancy")
-def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
+def _reap_probe_descendants(worker: subprocess.Popen, info: dict[str, object]) -> None:
+    """Keep the worker alive so the signal guard can still verify ancestry."""
+    import psutil
+    from tests.fixtures.device_test_helpers import reap_psutil_process
+
+    try:
+        descendants = psutil.Process(worker.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        return
+    # Reap the listener before its launcher can detach it. Before readiness
+    # only the live tree is available; afterwards require both identities too.
+    by_pid = {p.pid: p for p in descendants}
+    targets = (
+        [(info["grandchild_pid"], info["grandchild_created"]), (info["child_pid"], info["child_created"])]
+        if info else [(p.pid, p.create_time()) for p in reversed(descendants)]
+    )
+    for pid, created in targets:
+        proc = by_pid.get(pid)
+        if proc is None:
+            continue
+        try:
+            if proc.create_time() == created and proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                reap_psutil_process(proc, grace=0.5, kill_wait=5, allow_zombie=True)
+        except psutil.NoSuchProcess:
+            pass
+
+
+@contextmanager
+def _worker_holding_registry_lock():
     import json
     import select
-    import signal
 
     ready_r, ready_w = os.pipe()
     probe_code = (
@@ -445,7 +472,10 @@ def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
         "    with h._OWNED_GROUPS_LOCK:\n"
         "        os.write(fd, line.encode('utf-8'))\n"
         "        os.close(fd)\n"
-        "        time.sleep(30)\n"
+        # A TERM delivered just before the kernel sleep can leave the Python
+        # callback pending. Revisit Python without ever releasing the lock.
+        "        for _ in range(30):\n"
+        "            time.sleep(1)\n"
     )
     info: dict[str, object] = {}
     worker = subprocess.Popen(
@@ -460,10 +490,29 @@ def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
     os.close(ready_w)
     try:
         ready, _, _ = select.select([ready_r], [], [], 30.0)
-        assert ready, f"probe never signaled lock held: {worker.stderr.read() if worker.stderr else ''}"
+        assert ready, "probe never signaled lock held"
         info = json.loads(os.read(ready_r, 4096).decode("utf-8").strip())
         assert _port_accepts_connection(int(info["port"]))
+        yield worker, info
+    finally:
+        os.close(ready_r)
+        try:
+            if worker.poll() is None:
+                _reap_probe_descendants(worker, info)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+            for stream in (worker.stdout, worker.stderr):
+                if stream is not None:
+                    stream.close()
 
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM reentrancy")
+def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
+    import signal
+
+    with _worker_holding_registry_lock() as (worker, info):
         worker.send_signal(signal.SIGTERM)
         code = worker.wait(timeout=10)
         assert code == -signal.SIGTERM
@@ -471,17 +520,18 @@ def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
         assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
         assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
         assert not _port_accepts_connection(int(info["port"]))
-    finally:
-        os.close(ready_r)
-        if worker.poll() is None:
-            worker.kill()
-            worker.wait(timeout=5)
-        for stream in (worker.stdout, worker.stderr):
-            if stream is not None and not stream.closed:
-                stream.close()
-        if info:
-            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
-            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX worker teardown")
+def test_registry_lock_probe_timeout_reaps_listener_before_worker():
+    # Force the timeout path with the real listener still alive, without a ten-second delay.
+    with pytest.raises(subprocess.TimeoutExpired) as failure:
+        with _worker_holding_registry_lock() as (worker, info):
+            worker.wait(timeout=0)
+    assert failure.value.timeout == 0 and worker.returncode is not None
+    assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+    assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+    assert not _port_accepts_connection(int(info["port"]))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")

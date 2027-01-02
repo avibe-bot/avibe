@@ -469,9 +469,17 @@ export class NativePcmCapture implements VoicePcmCapture {
   private handleEvent(event: NativeVoiceCaptureEvent): void {
     if (event.take !== this.take || this.stopped) return;
     if (event.pcm) {
+      const arrivedAt = Date.now();
       const samples = decodePcm(event.pcm);
-      for (let from = 0; samples && from < samples.length; from += MAX_SAMPLES_AT_ONCE) {
-        this.deliver(samples.slice(from, from + MAX_SAMPLES_AT_ONCE));
+      if (samples) {
+        const totalSamples = samples.length;
+        for (let from = 0; from < totalSamples; from += MAX_SAMPLES_AT_ONCE) {
+          const slice = samples.slice(from, from + MAX_SAMPLES_AT_ONCE);
+          // Backdate earlier slices of a multi-chunk native burst (e.g. early adopted hold
+          // audio) onto the audio timeline so speech onset reflects capture, not flush time.
+          const sliceEndAt = arrivedAt - ((totalSamples - (from + slice.length)) * 1_000) / NATIVE_CAPTURE_SAMPLE_RATE;
+          this.deliver(slice, sliceEndAt);
+        }
       }
     }
     if (event.ended) {
@@ -488,7 +496,7 @@ export class NativePcmCapture implements VoicePcmCapture {
     }
   }
 
-  private deliver(samples: Int16Array<ArrayBuffer>): void {
+  private deliver(samples: Int16Array<ArrayBuffer>, endAtMs?: number): void {
     if (this.attempt) this.trace?.frames(this.attempt);
     if (!this.audioLive && !this.stopping && !this.stopped) {
       if (samples.some((sample) => sample !== 0)) {
@@ -502,7 +510,7 @@ export class NativePcmCapture implements VoicePcmCapture {
         }
       }
     }
-    this.handlers.onSamples(samples);
+    this.handlers.onSamples(samples, endAtMs);
     if (!this.handlers.onLevel) return;
     for (const sample of samples) {
       const value = sample / 0x8000;

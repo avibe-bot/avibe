@@ -1,6 +1,6 @@
 // 「解除绑定」 on 连接方式 (ui/design: settings/devices-unbind/*): one confirmation that says what is
 // lost, then the instance does it by itself. The way back is 「开启远程访问」. A view: props only.
-import { Check, LoaderCircle, Minus } from 'lucide-react';
+import { Check, LoaderCircle, Minus, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '../ui/button';
@@ -51,12 +51,13 @@ export function UnbindConsequences({
   nameLine?: string;
   lostHealthText?: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const healthLine = lostHealthText
     ?? (computer ? withComputer(t, 'devices.unbind.lostHealthNamed', { computer }) : t('devices.unbind.lostHealth'));
+  const accessJoin = i18n.language.toLowerCase().startsWith('zh') ? '' : ' ';
   const lost = [
     t('devices.unbind.lostRemote'),
-    t('devices.unbind.lostAccess'),
+    `${t('devices.unbind.lostAccess')}${accessJoin}${t('devices.unbind.chatAppsUnaffected')}`,
     ...(healthConnected ? [healthLine] : []),
     ...(hasOpenMailbox ? [computer ? withComputer(t, 'devices.unbind.lostLettersNamed', { computer }) : t('devices.unbind.lostLetters')] : []),
   ];
@@ -109,8 +110,14 @@ export function UnbindConfirm({ host, confirm, onConfirm, onCancel }: {
           healthConnected={confirm.healthConnected}
           hasOpenMailbox={confirm.hasOpenMailbox}
           computer={computer}
-          nameLine={unbindNameKeptText(t, host, date, confirm.holdDays, computer)}
+          nameLine={unbindNameKeptText(t, host, date)}
         />
+        <div role="note" className="flex gap-2.5 rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2.5">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+          <p className="text-[12px] leading-relaxed text-foreground">
+            <KeptTail fill text={t('devices.unbind.browserChats')} />
+          </p>
+        </div>
         <p className={`rounded-lg px-3.5 py-2.5 text-[12px] leading-relaxed ${confirm.remote ? 'border border-gold/40 bg-gold/10 text-foreground' : 'bg-field/60 text-muted'}`}>
           <KeptTail
             fill

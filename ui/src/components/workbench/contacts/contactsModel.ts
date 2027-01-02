@@ -517,7 +517,11 @@ export function resolvePartnerCardModel({
       : wait.who?.title?.trim() || t('workbench.untitledSession');
     return {
       name: normalizeSingleLine(wait.name),
-      line: wait.answer ? t('contacts.card.nextHis') : t('contacts.card.nextOn', { who, matter: wait.of }),
+      line: wait.answer
+        ? t('contacts.card.nextHis')
+        : wait.of
+          ? t('contacts.card.nextOn', { who, matter: wait.of })
+          : t('contacts.card.nextHears', { who }),
       message: normalizeMultilinePlainText(wait.message),
       answerHref: wait.answer
         ? `/chat/${encodeURIComponent(wait.answer.session_id)}?msg=${encodeURIComponent(wait.answer.message_id)}`

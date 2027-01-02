@@ -296,6 +296,8 @@ def reserve_forked_session(
             source_backend = str(row["agent_backend"] or "").strip()
             if source_backend not in AGENT_BACKENDS:
                 raise SessionForkError(f"session backend cannot be forked: {source_backend or 'unknown'}")
+            from storage.archive_writes import rehydrate
+            rehydrate(conn, source_session_id, ancestry=True)
             source_native = str(row["native_session_id"] or "").strip()
             if not source_native:
                 raise SessionForkError(

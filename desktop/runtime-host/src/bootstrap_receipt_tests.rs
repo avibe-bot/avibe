@@ -344,6 +344,7 @@ async fn cmd_start_receipt_timeout_override() {
     );
     let trace = fixture.finish();
     eprintln!("budget trace={trace}");
+    let stderr_tail = diagnostic_tail(&fixture.scratch.join("stderr.log"));
     assert_eq!(trace["ready_timeout"], 1.0);
     assert_eq!(
         trace["result"], 1,
@@ -353,7 +354,7 @@ async fn cmd_start_receipt_timeout_override() {
     assert_eq!(trace["ui_starts"], 1);
     assert!(
         trace["python_ready_probes"].as_u64().unwrap_or(0) >= 1,
-        "the producer must actively probe readiness within its 1s budget; trace: {trace}"
+        "the producer must actively probe readiness within its 1s budget; trace: {trace}\n{stderr_tail}"
     );
     // The producer's budget begins immediately before start_service, not while
     // parsing arguments or loading pre-launch dependencies. Measure the wait
@@ -366,7 +367,6 @@ async fn cmd_start_receipt_timeout_override() {
     let helper_work_ms = trace["helper_work_ms"].as_f64().unwrap();
     let wait_ms = wait_return_ms - service_start_ms;
     let post_wait_ms = helper_work_ms - wait_return_ms;
-    let stderr_tail = diagnostic_tail(&fixture.scratch.join("stderr.log"));
     assert!(
         (900.0..1800.0).contains(&wait_ms),
         "the producer readiness wait must exhaust its 1s budget: {wait_ms:.0}ms; trace: {trace}\n{stderr_tail}"

@@ -1,6 +1,6 @@
 import { fileURLToPath, URL } from 'node:url'
 import react from '@vitejs/plugin-react'
-import type { ProxyOptions, Rolldown } from 'vite'
+import type { Plugin, ProxyOptions, Rolldown } from 'vite'
 import { configDefaults, defineConfig } from 'vitest/config'
 
 import { emojiCatalog } from './scripts/emojiCatalog.ts'
@@ -93,13 +93,15 @@ function getChatClosure(ctx: Rolldown.ChunkingContext): ChatClosure {
   return closure
 }
 
-// Point the dev proxy at any running Avibe instance — e.g. the Incus regression
-// environment — with VIBE_UI_BACKEND=http://127.0.0.1:15130 npm run dev, so UI
-// work can be driven against real data without restarting the local service.
-const backendTarget = process.env.VIBE_UI_BACKEND ?? 'http://localhost:5100'
+// Never proxy by default: an unconfigured dev server must not forward requests
+// to a live Avibe running on this machine. Point the dev proxy at a chosen
+// Avibe instance (for example an Incus regression environment or local test
+// server) with VIBE_UI_BACKEND=http://127.0.0.1:15130 npm run dev.
+const DEV_PROXY_OFF_NOTICE =
+  'Dev proxy is off: set VIBE_UI_BACKEND=http://127.0.0.1:5100 (or another Avibe URL) to forward API requests.'
 
-const backendProxy = (): ProxyOptions => ({
-  target: backendTarget,
+const backendProxy = (target: string): ProxyOptions => ({
+  target,
   changeOrigin: true,
   ws: true,
   configure(proxy) {
@@ -107,31 +109,64 @@ const backendProxy = (): ProxyOptions => ({
     // origin. Rewrite the development proxy headers so Avibe's same-origin
     // CSRF validation sees the isolated backend origin, while production keeps
     // using the normal browser origin unchanged.
+    const origin = new URL(target).origin
     const rewriteOrigin = (proxyReq: { setHeader: (name: string, value: string) => void }) => {
-      proxyReq.setHeader('origin', new URL(backendTarget).origin)
-      proxyReq.setHeader('referer', `${backendTarget}/`)
+      proxyReq.setHeader('origin', origin)
+      proxyReq.setHeader('referer', `${origin}/`)
     }
     proxy.on('proxyReq', rewriteOrigin)
     proxy.on('proxyReqWs', rewriteOrigin)
   },
 })
 
-// https://vite.dev/config/
-export default defineConfig({
-  // Vitest's default `include` is `**/*.{test,spec}.?(c|m)[jt]s?(x)`, which
-  // matches `e2e/*.spec.ts` as readily as `src/*.test.tsx`. Those files are
-  // Playwright's, and calling `test.describe()` under Vitest throws
-  // ("Playwright Test did not expect test.describe() to be called here"), so
-  // without this the unit suite fails on files it was never meant to collect.
-  // Excluding the directory — rather than renaming the specs — keeps the trap
-  // disarmed for every Playwright file added later.
-  test: {
-    exclude: [...configDefaults.exclude, 'e2e/**'],
-    // Leave browser storage to jsdom, not Node's process-wide Web Storage.
-    execArgv: process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
-      ? ['--no-experimental-webstorage'] : [],
+const backendProxies = (target: string): Record<string, ProxyOptions> => ({
+  '/config': backendProxy(target),
+  '/session': backendProxy(target),
+  '/status': backendProxy(target),
+  '/settings': backendProxy(target),
+  '/logs': backendProxy(target),
+  '/doctor': backendProxy(target),
+  '/remote-access': backendProxy(target),
+  '/control': backendProxy(target),
+  '/upgrade': backendProxy(target),
+  '/api': backendProxy(target),
+})
+
+const devProxyOffNotice = (): Plugin => ({
+  name: 'avibe-dev-proxy-off-notice',
+  apply: 'serve',
+  configureServer(server) {
+    server.httpServer?.once('listening', () => {
+      server.config.logger.info(DEV_PROXY_OFF_NOTICE)
+    })
   },
-  plugins: [react(), emojiCatalog(), localeSurfaces(), firstScreenPreload(), precompressAssets()],
+})
+
+// https://vite.dev/config/
+export default defineConfig(() => {
+  const backendTarget = process.env.VIBE_UI_BACKEND?.trim() || undefined
+  return {
+    // Vitest's default `include` is `**/*.{test,spec}.?(c|m)[jt]s?(x)`, which
+    // matches `e2e/*.spec.ts` as readily as `src/*.test.tsx`. Those files are
+    // Playwright's, and calling `test.describe()` under Vitest throws
+    // ("Playwright Test did not expect test.describe() to be called here"), so
+    // without this the unit suite fails on files it was never meant to collect.
+    // Excluding the directory — rather than renaming the specs — keeps the trap
+    // disarmed for every Playwright file added later.
+    test: {
+      exclude: [...configDefaults.exclude, 'e2e/**'],
+      // Leave browser storage to jsdom, not Node's process-wide Web Storage.
+      execArgv: process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
+        ? ['--no-experimental-webstorage'] : [],
+    },
+    plugins: [
+      react(),
+      emojiCatalog(),
+      localeSurfaces(),
+      firstScreenPreload(),
+      precompressAssets(),
+      ...(backendTarget ? [] : [devProxyOffNotice()]),
+    ],
   build: {
     rolldownOptions: {
       output: {
@@ -244,17 +279,7 @@ export default defineConfig({
         fileURLToPath(new URL('../vibe/data/vault_sandbox_release.json', import.meta.url)),
       ],
     },
-    proxy: {
-      '/config': backendProxy(),
-      '/session': backendProxy(),
-      '/status': backendProxy(),
-      '/settings': backendProxy(),
-      '/logs': backendProxy(),
-      '/doctor': backendProxy(),
-      '/remote-access': backendProxy(),
-      '/control': backendProxy(),
-      '/upgrade': backendProxy(),
-      '/api': backendProxy(),
-    },
+    ...(backendTarget ? { proxy: backendProxies(backendTarget) } : {}),
   },
+  }
 })

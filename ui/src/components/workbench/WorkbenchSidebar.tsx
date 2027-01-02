@@ -19,6 +19,7 @@ import { Popover, PopoverAnchor } from '../ui/popover';
 import { BotStrip } from './bots/BotStrip';
 import { InboxHoverPopover } from './InboxHoverPopover';
 import { useChatPrefetch } from './useChatPrefetch';
+import { useQuietTodoCount } from './todo/useQuietTodoCount';
 import { SidebarTopics } from './topics/SidebarTopics';
 import logoImg from '../../assets/logo.png';
 
@@ -53,6 +54,8 @@ const SidebarNavRow: React.FC<{
 ));
 SidebarNavRow.displayName = 'SidebarNavRow';
 
+const countLabel = (count: number) => (count > 99 ? '99+' : String(count));
+
 // Isolated Inbox trigger + hover popover so hovering the Inbox icon or receiving
 // pending request updates never re-renders the topic list below it.
 const SidebarInboxControl: React.FC<{
@@ -64,6 +67,7 @@ const SidebarInboxControl: React.FC<{
   const {
     totalUnread,
     badgeTotal,
+    unreadLoaded,
     unreadSessions,
     inboxSessions,
     firstLetters,
@@ -129,9 +133,10 @@ const SidebarInboxControl: React.FC<{
   const badgeCount = badgeTotal + waitingRequests;
   const badge = useMemo(() => {
     if (badgeCount <= 0) return null;
-    return badgeCount > 99 ? '99+' : String(badgeCount);
+    return countLabel(badgeCount);
   }, [badgeCount]);
   const quietUnread = !badge && totalUnread > 0;
+  const { urgent, open: openTodos } = useQuietTodoCount({ badge: badgeCount, totalUnread, unreadLoaded });
 
   return (
     <Popover open={popoverOpen} onOpenChange={(open) => { if (!open) setPopoverOpen(false); }}>
@@ -151,7 +156,9 @@ const SidebarInboxControl: React.FC<{
                 ? t('workbench.inbox.navUnread', { count: badgeTotal })
                 : quietUnread
                   ? t('workbench.inbox.navQuiet')
-                  : t('workbench.nav.inbox')
+                  : urgent > 0
+                    ? t('workbench.inbox.navTodos', { count: urgent })
+                    : t('workbench.nav.inbox')
             }
             title={t('workbench.nav.inbox')}
             className={({ isActive }) =>
@@ -182,6 +189,15 @@ const SidebarInboxControl: React.FC<{
                     aria-hidden="true"
                     className="absolute right-0.5 top-0.5 size-[7px] rounded-full bg-muted ring-2 ring-[var(--sidebar-background)]"
                   />
+                ) : urgent > 0 ? (
+                  // The unread pill's shape, place and figures without its colour (filled is new, empty is waiting): the
+                  // icon keeps its resting ink. ui/design: inbox/todo-count/desk-todos
+                  <span
+                    data-inbox-todo-count=""
+                    className="absolute -right-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-muted/60 bg-[var(--sidebar-background)] px-1 font-mono text-[9px] font-bold text-foreground"
+                  >
+                    {countLabel(urgent)}
+                  </span>
                 ) : null}
               </>
             )}
@@ -198,6 +214,7 @@ const SidebarInboxControl: React.FC<{
           unreadSessions={unreadSessions}
           totalUnread={totalUnread}
           pendingRequests={waitingRequests}
+          todoCount={openTodos}
           canMarkRead={canChat}
           feedStatus={inboxFeedStatus}
           onRetry={() => void refreshInbox()}

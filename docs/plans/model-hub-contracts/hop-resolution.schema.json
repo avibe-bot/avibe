@@ -59,7 +59,7 @@
     },
     "hosted_tools": {
       "type": "object",
-      "description": "One entry per hosted tool the turn declares (vibey-hosted-tools.md §3.4). A search tool's entry is the primary hop's facts: `native` is `assumed` when the tool runs on the hop (`runs_on`) and no current negative `call` evidence exists, else `unsupported`; `refused` is `true` exactly when that negative `call` evidence, not `runs_on`, is why; `declaration` and `include` (the overlay's wire declaration and Responses include values) are present exactly when `native` is `assumed`; `replay` is `assumed` when `native` is, the protocol replays natively and no current negative `replay` evidence exists. The turn's first resolution freezes the tool set; later hops change only `native`, `replay` and `refused`. A request carrying native content is pinned with x-avibe-pin-source: source_id.",
+      "description": "One entry per hosted tool the turn declares (vibey-hosted-tools.md §3.4). A search tool's entry is the primary hop's facts: `native` is `assumed` when the tool runs on the hop (`runs_on`) and no current negative `call` evidence exists, else `unsupported`; `refused` is `true` exactly when that negative `call` evidence, not `runs_on`, is why; `declaration` and `include` (the overlay's wire declaration and Responses include values) are present exactly when `native` is `assumed`; `replay` is `assumed` when `native` is, the protocol replays natively and no current negative `replay` evidence exists. The turn's first resolution freezes the tool set; later hops change only `native`, `replay`, `refused` and `searches_itself`. A request carrying native content is pinned with x-avibe-pin-source: source_id.",
       "additionalProperties": false,
       "properties": {
         "web_fetch": {
@@ -109,6 +109,10 @@
             "refused": {
               "const": true,
               "description": "Present exactly when the tool runs on the hop but current negative `call` evidence for the hop's (Source, model) makes `native` `unsupported`: this Source refused it, so a proxied call is a fallback from it."
+            },
+            "searches_itself": {
+              "const": true,
+              "description": "Present exactly when `native` is `assumed` because this Source refused to search apart (vibey-hosted-tools.md). A chat whose kept prompt declares the function declares the tool natively at once."
             }
           },
           "if": {
@@ -140,6 +144,11 @@
                 {
                   "required": [
                     "include"
+                  ]
+                },
+                {
+                  "required": [
+                    "searches_itself"
                   ]
                 }
               ]

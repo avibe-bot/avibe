@@ -58,6 +58,7 @@ from core.agent_core.agent.events import (
     ToolStarted,
 )
 from core.agent_core.agent.hooks import AgentInput
+from core.agent_core.agent.lifecycle import RunAborted
 from core.agent_core.agent.loop import Agent
 from core.agent_core.agent.preview import RequestPreview
 from core.agent_core.agent.models import ModelSelection, RetryPolicy
@@ -395,7 +396,7 @@ class VibeyAgent(BaseAgent):
         self.store = AdapterTranscriptStore(
             self._transcript,
             self._engine,
-            environment=self._environment,
+            environment=self._input_environment,
             on_response=self._on_response,
             response_metadata=self._response_metadata,
             file_write=self._record_instruction_write,
@@ -446,12 +447,51 @@ class VibeyAgent(BaseAgent):
             await self._fail(request, None, f"{display_name_for_backend(BACKEND)} turn has no Session, Turn, or input identity.")
             return
         turn = _Run(request, session_id, turn_id, self._instance)
-        async with self._held(session_id, run=turn) as runtime:
+
+        cancelled = False
+        cleanup_retry = True
+
+        def interrupted() -> bool:
+            return cancelled or getattr(self.controller, "shutdown_requested", False) is True
+
+        async def wait_for_writer(delay: float) -> None:
+            nonlocal cleanup_retry
+            # After the run ended, recording interrupted tools and returned
+            # inputs can race the Stop receipt writer. Allow one short retry
+            # across all cleanup, never extend an active run's wait on Stop.
+            if cleanup_retry and turn.stop_requested and (turn.reason == "aborted" or turn.settled) and not interrupted():
+                cleanup_retry = False
+                await asyncio.sleep(0.05)
+                if not interrupted():
+                    return
+            # Stop has an event; service shutdown has a flag. Check the latter
+            # without making another SQLite attempt on each check.
+            loop = asyncio.get_running_loop()
+            until = loop.time() + delay
+            while not turn.stop_event.is_set() and not interrupted():
+                remaining = until - loop.time()
+                if remaining <= 0:
+                    return
+                try:
+                    await asyncio.wait_for(turn.stop_event.wait(), min(remaining, 0.05))
+                except asyncio.TimeoutError:
+                    pass
+            raise RunAborted()
+
+        async def execute(runtime: _SessionRuntime) -> None:
             try:
                 with capture_model_requests(
                     self.request_artifacts, session_id=session_id, turn_id=turn_id, version=self._version
                 ):
                     await self._run_turn(runtime, turn, input_id)
+            except RunAborted:
+                if cancelled:
+                    raise asyncio.CancelledError
+                # Resume can write before Agent.run owns the abort. Shutdown
+                # leaves this Turn open for the restart, like a cut model call.
+                if self._service_stopping(turn):
+                    await asyncio.Event().wait()
+                await self._settle_stopped(turn)
             except Exception as error:
                 if turn.settled:
                     # Raised during or after settlement (its emits, or a failure notice): the
@@ -481,6 +521,22 @@ class VibeyAgent(BaseAgent):
                 if turn.router is not None:
                     await turn.router.aclose()
                 self._prune_jobs_soon()
+
+        async with self._held(session_id, run=turn) as runtime, self._transcript.turn_writes(session_id, wait_for_writer):
+            # RunScope joins admitted writes even on cancellation. Signal their
+            # backoff *before* cancelling the run, then join through any second
+            # cancellation without releasing the Session under a transaction.
+            task = asyncio.create_task(execute(runtime))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+                task.cancel()
+                joined = asyncio.gather(task, return_exceptions=True)
+                while not joined.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(joined)
+                raise
 
     async def _run_turn(self, runtime: _SessionRuntime, turn: _Run, input_id: str) -> None:
         request, session_id = turn.request, turn.session_id
@@ -941,16 +997,24 @@ class VibeyAgent(BaseAgent):
         return unsettled
 
     async def _recovery_candidates_async(self) -> list[str]:
+        def timed(query):
+            before = time.monotonic()
+            sessions = query()
+            return sessions, round((time.monotonic() - before) * 1000)
+
         started = time.monotonic()
-        tails, inputs = await asyncio.gather(
-            asyncio.to_thread(self._sessions_with_open_tail),
-            asyncio.to_thread(self._sessions_with_unconsumed_inputs),
+        (tails, tail_ms), (inputs, input_ms) = await asyncio.gather(
+            asyncio.to_thread(timed, self._sessions_with_open_tail),
+            asyncio.to_thread(timed, self._sessions_with_unconsumed_inputs),
         )
         logger.info(
-            "Vibey recovery queries parallel_ms=%d open_tails=%d unconsumed_inputs=%d",
+            "Vibey recovery queries parallel_ms=%d open_tails=%d unconsumed_inputs=%d "
+            "open_tail_ms=%d unconsumed_inputs_ms=%d",
             round((time.monotonic() - started) * 1000),
             len(tails),
             len(inputs),
+            tail_ms,
+            input_ms,
         )
         return sorted({*tails, *inputs})
 
@@ -3053,21 +3117,35 @@ class VibeyAgent(BaseAgent):
         ):
             self.prompt_snapshots.record_write(session_id, path, revision)
 
-    def _environment(self, session_id: str) -> dict[str, EnvironmentValue]:
+    def _environment_snapshot(self, session_id: str) -> tuple[str, str, bool, dict[str, EnvironmentValue]]:
         runtime = self._runtimes.get(session_id)
-        cwd = ((runtime.run.cwd if runtime.run is not None else "") or runtime.cwd) if runtime is not None else ""
-        fields = {"session": session_id, **current_environment(cwd, self._watch_lines(session_id), shell=self._tools().shell)}
+        run = runtime.run if runtime is not None else None
+        cwd = (run.cwd if run else "") or (runtime.cwd if runtime else "")
+        fields: dict[str, EnvironmentValue] = {"session": session_id}
         # The model this Session's next request uses: a rule that depends on the model (a GPT model asks first, say) can
         # only work if the Session is told. It is a field of the per-input block, not of the cached prefix; the block
         # carries it on the first input and again only when the Session is switched.
-        route = runtime.run.route if runtime is not None and runtime.run is not None else None
-        if route is not None and route.model:
-            fields["model"] = route.model
-        if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
-            fields["instructions"] = runtime.run.instructions_notice
-        if runtime is not None and runtime.run is not None and runtime.run.slip:
-            fields["matters"], fields["waits"] = self._matters(session_id)
-        return fields
+        if run is not None and run.route is not None and run.route.model:
+            fields["model"] = run.route.model
+        if run is not None and run.instructions_notice is not None:
+            fields["instructions"] = run.instructions_notice
+        return cwd, self._tools().shell, run is not None and run.slip, fields
+
+    def _environment(self, session_id: str) -> dict[str, EnvironmentValue]:
+        # Checkpoints omit all lists.
+        cwd, shell, _, fields = self._environment_snapshot(session_id)
+        return {**fields, **current_environment(cwd, (), shell=shell)}
+
+    async def _input_environment(self, session_id: str) -> dict[str, EnvironmentValue]:
+        cwd, shell, slip, fields = self._environment_snapshot(session_id)
+
+        def read() -> dict[str, EnvironmentValue]:
+            current = current_environment(cwd, self._watch_lines(session_id), shell=shell)
+            if slip:
+                current["matters"], current["waits"] = self._matters(session_id)
+            return current
+
+        return {**fields, **await asyncio.to_thread(read)}
 
     def _matters(self, session_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Names only, as for the Watches: after a checkpoint it must still know what it can change or end."""
@@ -3913,28 +3991,41 @@ class VibeyAgent(BaseAgent):
                         -- Both Delivery indexes carry the same rowid within this
                         -- statement. Intersect them without loading wide Delivery
                         -- and Turn rows for inputs accepted by other backends.
-                        with owned as materialized (
+                        with owned as not materialized (
                             select d.rowid as delivery_row from states s
                             cross join session_turns t indexed by ix_session_turns_recovery_owner
                               on t.backend = :backend and t.state = s.state and t.session_id = v.session_id
                             left join message_deliveries d indexed by ix_message_deliveries_recovery_owner
                               on d.state = 'accepted' and d.session_id = t.session_id and d.turn_id = t.id
-                            limit 129
                         )
-                        -- For just a few inputs (or none), skip the owner walk.
-                        -- Also fall back to input-first if one page of owners
-                        -- overflows, counting even Turns without Deliveries.
-                        -- Neither bound limits what we recover.
+                        -- A long mixed Session can have thousands of inputs from
+                        -- another backend. Don't fall back to fetching all those
+                        -- rows just because we reached the 129th owner. Grow the
+                        -- probe from 128 keys to four per input. Stream until
+                        -- the first overflow, counting Turns without Deliveries.
+                        -- The budget chooses a plan, never a recovery limit.
                         select case when not exists (
                             select 1 from messages indexed by ix_messages_vibey_recovery_input
                             where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id = v.session_id
                             limit 1 offset 3
-                        ) or exists (select 1 from owned limit 1 offset 128) then exists (
+                        ) or exists (
+                            select 1 from (
+                                select row_number() over () as n, budget from (
+                                    select max(128, 4 * count(*)) as budget
+                                    from messages indexed by ix_messages_vibey_recovery_input
+                                    where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id = v.session_id
+                                ) cross join owned
+                            ) where n > budget
+                        ) then exists (
                             select 1 from messages indexed by ix_messages_vibey_recovery_input
                             cross join message_deliveries on message_deliveries.message_id = messages.id
-                            cross join session_turns on session_turns.id = message_deliveries.turn_id
+                            cross join states s
+                            cross join session_turns indexed by ix_session_turns_recovery_owner
+                              on session_turns.backend = :backend and session_turns.state = s.state
+                              and session_turns.session_id = message_deliveries.session_id
+                              and session_turns.id = message_deliveries.turn_id
                             where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id
-                              and message_deliveries.state = 'accepted' and session_turns.backend = :backend
+                              and message_deliveries.state = 'accepted'
                         ) else exists (
                             select delivery_row from owned
                             intersect

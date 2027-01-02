@@ -8,12 +8,16 @@ React plugins and two core-rule compatibility implementations still require
 ESLint 10, so the Node support range has not changed.
 
 ```sh
-npm run dev
+VIBE_UI_BACKEND=http://127.0.0.1:5100 npm run dev
 npm run build
 npm run typecheck:tests
 npm run typecheck:design
 npm run lint
 ```
+
+`npm run dev` configures no backend proxy unless `VIBE_UI_BACKEND` is set (for
+example to a local or Incus regression Avibe URL), so an unconfigured dev server
+cannot accidentally forward requests to a live Avibe on this machine.
 
 `npm run build` validates out-of-tree imports, runs `tsc -b`, and builds with
 Vite. TypeScript's native compiler is a development tool, not a browser runtime

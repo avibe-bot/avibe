@@ -213,13 +213,19 @@
     "signedIn": "A new device signed in",
     "line": "{device}, {country}, {time}",
     "linePlain": "{device}, {time}",
-    "unknown": "Unknown device"
+    "unknown": "Unknown device",
+    "passkeyMade": "A passkey for confirming new devices was created",
+    "host": "the computer that runs Avibe"
   },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
   },
   "storage": {
+    "archiveUnavailable": {
+      "one": "This older conversation can't be read right now: the file that holds it is missing or damaged. A Bot can help you bring it back from a backup.",
+      "many": "{count} older conversations can't be read right now: the file that holds them is missing or damaged. A Bot can help you bring them back from a backup."
+    },
     "update": {
       "serviceUpdatePending": "The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.",
       "insufficientSpaceUnchanged": "Not enough free disk space, so the update didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
@@ -1041,6 +1047,7 @@
     "checkFailed": "Update check failed. Please try again later.",
     "infoUnavailable": "Update information unavailable. Please try again later.",
     "upgradeFailed": "Update failed. Please check logs.",
+    "wrongFile": "The downloaded file is not the one this release names, so it was not installed. Your current version still works. Try again later, or on another network.",
     "downloadHelp": "If PyPI or its dependency downloads are unreachable (including in mainland China), retry from a terminal with an HTTPS proxy: {proxyCommand}\nOr explicitly choose an index you trust: {indexCommand}\nReplace the example addresses with your actual proxy or trusted index. These variables must be set in the terminal running the update, not only in a browser. Exact version pins do not authenticate dependency bytes.",
     "upgradeFailedShort": "Update failed",
     "upgradeFailedSlack": "❌ *Update Failed*\n\nPlease check the logs for details.",
@@ -1278,7 +1285,7 @@
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "waitCanceled": "Stopped. It won't go on by itself.",
       "partnerIdle": "I'm not working on anything right now.",
       "partnerAdminOnly": "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages.",
       "partnerStopped": "I've stopped."
@@ -1459,8 +1466,8 @@
         "desktopModeDisabled": "The instance owner can enable full desktop control in Settings → Computer Use.",
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
-        "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
+        "desktopUnavailable": "The desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
+        "desktopSceneUnavailable": "Avibe could not observe or operate the desktop right now. Run `vibe computer observe session` to see what is missing. If nothing is missing, observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",
@@ -1772,6 +1779,8 @@
       "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
       "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "away": "Can't reach {source}.",
+      "away_continue": "Can't reach {source}. This goes on by itself when it's back.",
       "quota_duration_few_minutes": "in a few minutes",
       "quota_duration_minutes": "in about {count} minutes",
       "quota_duration_hour": "in about an hour",
@@ -1850,6 +1859,8 @@
       "ownerWaiting": "Work from before the restart may still be running, so later messages are waiting. They continue by themselves once it ends. To end it now, press Stop.",
       "ownerAbandoned": "You can go on in this chat. Work from before the restart may still be running, so OpenCode has started afresh and no longer remembers what was said before. Your messages are still here.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
+      "databaseBusy": "Avibe was too busy just now, so this stopped.",
+      "databaseBusyKept": "Avibe was too busy just now, so this stopped. Nothing of yours is lost.",
       "browserWait": "Avibe restarted. The tab you handed over is still with the Agent. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."

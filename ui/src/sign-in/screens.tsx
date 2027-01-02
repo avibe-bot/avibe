@@ -16,7 +16,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 
 import mailMascot from '@/assets/pet/vibey-message.png';
 import { Button } from '@/components/ui/button';
@@ -38,9 +38,22 @@ export type SignInBusy = string | null;
 type SecondFactorSession = Extract<SignInStep, { status: 'secondFactor' }>;
 
 /**
+ * How the sign-in screen opens avibe.bot's Terms of Use and Privacy Policy: Desktop uses
+ * external links opened in the system browser; mobile apps open native pages over the flow.
+ * Omitted when a platform has not enabled the links yet, so no dead link is ever drawn.
+ */
+export type SignInLegalLinks =
+  | { kind: 'external'; termsUrl: string; privacyUrl: string }
+  | { kind: 'actions'; onTerms: () => void; onPrivacy: () => void };
+
+const legalLink =
+  'inline cursor-pointer underline underline-offset-2 transition-colors hover:text-foreground disabled:cursor-default disabled:opacity-60';
+
+/**
  * The first step's ways in: email is the one primary action; Google, GitHub and Apple follow
  * below avibe.bot's 「或」 as one row of marks (ui/design: mobile-app/welcome/providers-row), then
- * passkey sign-in as a quiet link. A sign-in that failed says so above them.
+ * passkey sign-in as a quiet link, followed by the Terms of Use and Privacy Policy line when the
+ * host supplies how to open them. A sign-in that failed says so above them.
  */
 export function SignInStart({
   locked,
@@ -49,6 +62,7 @@ export function SignInStart({
   onContinue,
   onProvider,
   onPasskey,
+  legal,
   waiting = null,
 }: {
   locked: boolean;
@@ -57,6 +71,7 @@ export function SignInStart({
   onContinue: () => void;
   onProvider?: (provider: SignInProvider) => void;
   onPasskey?: () => void;
+  legal?: SignInLegalLinks;
   /** A provider sign-in waiting in the default browser, which this page can end. */
   waiting?: { onCancel: () => void } | null;
 }) {
@@ -97,6 +112,20 @@ export function SignInStart({
           <KeyRound className="size-4" />
           {t('signIn.passkey.use')}
         </Button>
+      ) : null}
+      {legal ? (
+        <p className="text-center text-xs leading-relaxed text-muted">
+          <Trans
+            i18nKey="signIn.legal"
+            components={legal.kind === 'external' ? {
+              terms: <a href={legal.termsUrl} target="_blank" rel="noopener noreferrer" className={legalLink} />,
+              privacy: <a href={legal.privacyUrl} target="_blank" rel="noopener noreferrer" className={legalLink} />,
+            } : {
+              terms: <button type="button" disabled={locked} onClick={legal.onTerms} className={legalLink} />,
+              privacy: <button type="button" disabled={locked} onClick={legal.onPrivacy} className={legalLink} />,
+            }}
+          />
+        </p>
       ) : null}
     </>
   );

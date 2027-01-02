@@ -4,11 +4,12 @@
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
-  activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
+  activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, passkeyFromWire, rebindFromWire, rebindUnavailable,
   signedOutFromWire, signInAttemptFromWire, waitingFromWire, type DevicesSnapshot,
 } from './wire';
+import type { Question } from './passkeyWay';
 import type {
-  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
+  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, PasskeyWay, RebindState,
   SignedOutDevice, SignInAttempt,
 } from './types';
 
@@ -184,7 +185,6 @@ export type RenamePreview = {
   holdDays?: number;
   releaseAt?: string;
   healthConnected: boolean;
-  devices: RenameDevice[];
 };
 
 export const devicesApi = {
@@ -227,6 +227,17 @@ export const devicesApi = {
   setGuard: async (on: boolean): Promise<number> => {
     const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
     return typeof body.known === 'number' ? body.known : 0;
+  },
+  /** The owner's passkey for letting in a new device. `askPasskey`: what the browser signs, or at the computer itself where the
+   *  browser beside this page is to go for it. `answerPasskey`: whether it counts now. */
+  passkey: async (): Promise<PasskeyWay | null> => passkeyFromWire(
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { signal }))).body),
+  askPasskey: async (what: Question['do']): Promise<{ question?: Question; go?: string }> =>
+    await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', { do: what }, signal)) as { question?: Question; go?: string },
+  answerPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>
+    ['made', 'counts'].includes(String((await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal))).state)),
+  removePasskey: async (): Promise<void> => {
+    await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { method: 'DELETE', body: {}, signal }));
   },
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),
   signOutOthers: async () => signOutAnswer(await post('/api/devices/sign-out-others')),
@@ -273,7 +284,7 @@ export const devicesApi = {
   diagnose: () => post<TunnelConnectivityDiagnostics>('/api/remote-access/diagnostics'),
 
   address: async (): Promise<AddressState | null> => addressFromWire(await get('/api/instance-address')),
-  previewRename: async (prefix: string, selfId?: string): Promise<RenamePreview> => {
+  previewRename: async (prefix: string): Promise<RenamePreview> => {
     const body = await post('/api/instance-address/preview', { prefix });
     if (typeof body.confirmation_id !== 'string' || typeof body.hostname !== 'string') throw new LostAnswer();
     return {
@@ -283,8 +294,6 @@ export const devicesApi = {
       holdDays: typeof body.hold_days === 'number' ? body.hold_days : undefined,
       releaseAt: typeof body.release_at_if_changed_now === 'string' ? body.release_at_if_changed_now : undefined,
       healthConnected: body.health_connected === true,
-      devices: (Array.isArray(body.devices) ? body.devices : []).map((each) => renameDeviceFromWire(each, selfId))
-        .filter((each): each is RenameDevice => each !== null),
     };
   },
   /** `applied` with the new address, or `pending`: the page then polls the address state. */

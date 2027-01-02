@@ -82,6 +82,10 @@ mod macos_title_bar;
 mod macos_vault_window;
 #[cfg(acceptance_web_inspector)]
 mod macos_web_inspector;
+#[cfg(target_os = "macos")]
+mod store_routes;
+#[cfg(target_os = "macos")]
+mod vault_page;
 
 use avibe_runtime_host::deep_link::{DeepLinkNavigation, DeepLinks};
 #[cfg(not(feature = "bundled-runtime"))]
@@ -2711,7 +2715,8 @@ async fn run_passive_reconnect_loop<ProbeFn, ProbeFut, ReattachFn, ReattachFut>(
         }
         match probe().await {
             ReconnectProbe::NotReady => {
-                if escalate_at.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                // The clock the pauses above run on, which a test can hold still.
+                if escalate_at.is_some_and(|deadline| tokio::time::Instant::now().into_std() >= deadline) {
                     if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
                         break;
                     }
@@ -6016,7 +6021,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn passive_reconnect_loop_reattaches_once_origin_becomes_ready() {
         let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
         let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
@@ -6070,7 +6075,7 @@ mod tests {
         assert_eq!(statuses[0].origin, origin.as_str());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn explicit_stop_cancels_active_reconnect_wait_even_when_origin_later_becomes_ready() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker_path = dir
@@ -6148,7 +6153,7 @@ mod tests {
         assert!(!marker_path.exists());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_bootstrap_arms_reconnecting_before_releasing_activity_so_stop_cannot_be_overwritten() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker_path = dir
@@ -6247,7 +6252,7 @@ mod tests {
         assert!(!marker_path.exists());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn explicit_stop_during_inflight_probe_and_runtime_removal_cancel_reconnect_wait() {
         // Case 1: Stop runs while a reconnect `/ready` probe is already in flight
         // and finishes back to IDLE before the probe returns Ready.
@@ -6386,7 +6391,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn passive_reconnect_loop_escalates_to_replacement_after_deadline_and_respects_stop() {
         // Case 1: unanswered past deadline escalates once, claiming ACTIVITY_BOOTSTRAP.
         let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
@@ -6396,7 +6401,7 @@ mod tests {
 
         let probes_c = probes.clone();
         let escalations_c = escalations.clone();
-        let deadline = std::time::Instant::now() + Duration::from_millis(25);
+        let deadline = tokio::time::Instant::now().into_std() + Duration::from_millis(25);
         run_passive_reconnect_loop(
             Duration::from_millis(5),
             activity.clone(),
@@ -6419,7 +6424,8 @@ mod tests {
         )
         .await;
 
-        assert!(probes.load(Ordering::SeqCst) >= 2);
+        // Every 5 ms, and the fifth finds the deadline reached.
+        assert_eq!(probes.load(Ordering::SeqCst), 5);
         assert_eq!(escalations.load(Ordering::SeqCst), 1);
         assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
 
@@ -6439,7 +6445,7 @@ mod tests {
             stop_activity.clone(),
             stop_generation.clone(),
             41,
-            Some(std::time::Instant::now()),
+            Some(tokio::time::Instant::now().into_std()),
             || false,
             || true,
             move || {
@@ -6558,7 +6564,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_marker_removal_during_stop_retries_independently_of_cancelled_watchers() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker_path = dir

@@ -6,6 +6,7 @@ import re
 from sqlalchemy import select
 
 from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, room_numbers, rooms
+from storage import archive_reads, session_archive
 from storage import message_deliveries as deliveries, project_access_service as access, sender_identity
 from storage.models import agent_sessions, message_todos, message_keeps, scope_settings
 
@@ -187,19 +188,68 @@ def _answer(conn, row, body, source, decided_by):
             return pressed, (decided_by or 'other') if body.get('end_topic') else reactions.OWNER
     if not row.n and not ids and body.get('quick_reply_chosen') is not None:
         return pressed or source['created_at'], reactions.OWNER
+    if row.ends_topic and body.get('end_topic'):
+        return None, None  # Its two buttons decide it, and until then it stands.
+    return _by_emoji(conn, row, source)
+
+
+def _by_emoji(conn, row, source):
+    """The first emoji a person has there now and put there after this to-do: on the whole message, or on some of its words.
+    Where the to-do is only some words, on words that reach into them. Nothing is kept of it: taken back, it waits again."""
+    standing = quotes.places(quotes.shown(source)) if (there := reactions.of_people(conn, row.message_id)) else None
+    mine = reactions.place(standing, json.loads(row.words_json)) if there and row.words_json else None
+    for key, each in there:
+        if deliveries._utc_instant(each['at']) <= deliveries._utc_instant(row.put_at):
+            continue
+        if reactions.is_on_words(key):
+            words = reactions.place(standing, each)
+            if not words or row.words_json and not (mine and words[0] < mine[1] and mine[0] < words[1]):
+                continue
+        return each['at'], reactions.whose(key)
     return None, None
 
 
-def _rows(conn, marks, context=None):
+def _rows(conn, marks, context=None, *, failed=None, cutoff=None):
     marks = list(marks)
-    targets = {(r.session_id, r.message_id) for r in marks}
-    if not targets:
+    if not marks:
         return
-    sources = quotes._sources(conn, targets, gone=True)
+    chats = _rooms(conn, {r.session_id for r in marks}, context, todo=True)
+    with archive_reads.snapshot(conn) as db:
+        if db is not None and cutoff is not None:
+            # The SQL anti-join already removed old hot answers. Seek just the
+            # answering Delivery before loading any cold question or transcript.
+            live = session_archive.pointers(db, chats)
+            kept = []
+            for r in marks:
+                if r.session_id in live and r.answered_delivery_id and not r.struck_at and r.session_id not in failed:
+                    try:
+                        answer = deliveries.get_delivery(conn, r.answered_delivery_id) or archive_reads.native_row(
+                            db, 'delivery_id', r.answered_delivery_id, target=r.session_id)
+                        if answer and answer['state'] != 'retired' and deliveries._utc_instant(answer['submitted_at']) < cutoff:
+                            continue
+                    except session_archive.ArchiveUnavailable:
+                        failed.add(r.session_id)
+                kept.append(r)
+            marks = kept
+        owners = {r.session_id for r in marks if r.session_id in chats}
+        kinds = {'messages', 'agent_events', 'message_revisions', 'message_deliveries'}
+        scope = (archive_reads.projection(conn, owners, kinds=kinds) if failed is None else
+                 archive_reads.list_projection(conn, owners, failed, kinds=kinds))
+        with scope:
+            targets = {(r.session_id, r.message_id) for r in marks if r.session_id in chats and not (failed and r.session_id in failed)}
+            with quotes._sources(conn, targets, gone=True) as sources:
+                yield from _render_rows(conn, marks, context, chats, sources, failed)
+
+
+def _render_rows(conn, marks, context, chats, sources, failed):
     decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
-    chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:
         chat, source = chats.get(r.session_id), sources.get((r.session_id, r.message_id))
+        if chat and failed and r.session_id in failed:
+            if r.struck_by != 'moved':
+                yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, session_id=r.session_id,
+                           title=chat['title'], at=r.put_at, line=None, archive_unavailable=True)
+            continue
         if not chat or not source or (body := json.loads(source['content_json'] or '{}')).get('withdrawn'):
             continue
         words = _words(source, r.words_json)
@@ -216,6 +266,12 @@ def _rows(conn, marks, context=None):
 def of(conn, message_id, n, context=None) -> dict | None:
     rows = conn.execute(select(message_todos).where(_key(message_id, n)))
     return next(_rows(conn, rows, context), None)
+
+
+def open_on(conn, message_id) -> bool:
+    """Whether something of this message stands on the list, so that an emoji on it can change a row. Also one answered so
+    long ago that no page shows it, and none would know that it waits again."""
+    return conn.execute(select(message_todos.c.n).where(message_todos.c.message_id == message_id, message_todos.c.struck_at.is_(None))).first() is not None
 
 
 def open_in(conn, rooms) -> list[dict]:
@@ -261,11 +317,14 @@ def listed(conn, context) -> dict:
             AND d.state!='retired' AND julianday(d.submitted_at)<julianday(?))
         UNION ALL SELECT * FROM message_todos WHERE struck_at>=?''',
         ((now - timedelta(days=3)).isoformat(), (now - timedelta(days=2)).isoformat()))
-    waiting, pale, struck = [], [], []
-    rows = list(_rows(conn, marks, context))
+    waiting, pale, struck, unavailable = [], [], [], []
+    failed = set()
+    rows = list(_rows(conn, marks, context, failed=failed, cutoff=now - timedelta(days=3)))
     speakers = _speakers(conn, rows, context)
     for row in rows:
-        if row['state'] in ('struck', 'gone'):
+        if row.get('archive_unavailable'):
+            unavailable.append(row)
+        elif row['state'] in ('struck', 'gone'):
             if row['struck_by'] != 'moved' and row['struck_at'] and deliveries._utc_instant(row['struck_at']).astimezone().date() == today:
                 struck.append(_public(conn, row, context, speakers))
         elif not row['answered_at']:
@@ -275,27 +334,59 @@ def listed(conn, context) -> dict:
     waiting.sort(key=lambda r: (('urgent', None, 'later').index(r['hurry']), r['at'], r['id']))
     pale.sort(key=lambda r: r['answered_at'], reverse=True)
     struck.sort(key=lambda r: r['struck_at'], reverse=True)
-    return dict(todos=waiting+pale, struck_today=struck, server_time=now.isoformat())
+    return archive_reads.report(dict(todos=waiting+pale+unavailable, struck_today=struck, server_time=now.isoformat()), failed)
 
 
 def keeps(conn, context) -> dict:
+    # Only a keep has a hot owner witness. It is not authority to read the
+    # message: recheck the reader's access, live pointer and actual row.
+    who = reactions.person(context)
     result = []
-    rows = conn.exec_driver_sql('''SELECT k.*,m.session_id FROM message_keeps k CROSS JOIN messages m
-        ON m.id=k.message_id WHERE k.person=? ORDER BY k.kept_at DESC''', (reactions.person(context),))
-    for batch in rows.partitions(500):
-        chats = _rooms(conn, {r.session_id for r in batch}, context, todo=False)
-        for r in batch:
-            chat = chats.get(r.session_id)
-            if not chat or not (source := quotes.source(conn, r.session_id, r.message_id, gone=True)):
-                continue
-            if json.loads(source['content_json'] or '{}').get('withdrawn'):
-                continue
-            words = _words(source, r.words_json)
-            result.append(dict(id=r.message_id+r.place, message_id=r.message_id, session_id=r.session_id, title=chat['title'],
-                               partner=chat['partner'], topic=chat['topic'], agent_backend=chat['agent_backend'], line=_line(conn, source, words, context), words=words, at=r.kept_at))
-            if len(result) == 500:
-                return {'keeps': result}
-    return {'keeps': result}
+    failed = set()
+    with archive_reads.snapshot(conn) as db:
+        rows = conn.exec_driver_sql('''SELECT k.*, coalesce(m.session_id, json_extract(w.value_json, '$'),
+            (SELECT t.session_id FROM message_todos t WHERE t.message_id=k.message_id LIMIT 1),
+            (SELECT n.receiver_session_id FROM agent_messages n WHERE n.room_message_id=k.message_id LIMIT 1)) AS session_id
+            FROM message_keeps k LEFT JOIN main.messages m ON m.id=k.message_id
+            LEFT JOIN state_meta w ON w.key='archive.keep:'||k.message_id
+            WHERE k.person=? ORDER BY k.kept_at DESC''', (who,)).mappings().all()
+        unplaced = {r['message_id'] for r in rows if not r['session_id']}
+        resolved = {}
+        if unplaced and db is not None:
+            from storage.archive_rows import registry
+            try:
+                with session_archive.reader(session_archive.archive_path(registry(db))) as cold:
+                    for mid in unplaced:
+                        loc = cold.execute('SELECT session_id FROM archived_message_loc WHERE message_id=?', (mid,)).fetchone()
+                        if loc and session_archive.pointers(db, [loc[0]]):
+                            resolved[mid] = loc[0]
+            except session_archive.ArchiveUnavailable:
+                pass  # An orphaned keep names no owner. Never blame all live rooms.
+        ids = {r['session_id'] or resolved.get(r['message_id']) for r in rows} - {None}
+        chats = _rooms(conn, ids, context, todo=False) if ids else {}
+        archived = session_archive.pointers(db, chats) if db is not None else {}
+        with archive_reads.list_projection(conn, chats, failed, kinds={'messages', 'agent_events', 'message_revisions'}):
+            for r in rows:
+                mid = r['message_id']
+                sid = r['session_id'] or resolved.get(mid)
+                item = dict(id=mid+r['place'], message_id=mid, at=r['kept_at'])
+                if sid and sid not in chats:
+                    continue
+                if sid in failed:
+                    result.append(dict(item, session_id=sid, title=chats[sid]['title'], line=None, archive_unavailable=True))
+                elif not sid or not (source := quotes.source(conn, sid, mid, gone=True)):
+                    # Only an archived chat can have lost sight of its message. Anywhere else it was deleted
+                    # with its chat, and such a keep stays as silent as it always was.
+                    if sid in archived:
+                        result.append(dict(item, not_found=True))
+                elif not json.loads(source['content_json'] or '{}').get('withdrawn'):
+                    words = _words(source, r['words_json'])
+                    chat = chats[sid]
+                    result.append(dict(item, session_id=sid, title=chat['title'], partner=chat['partner'], topic=chat['topic'],
+                                       agent_backend=chat['agent_backend'], line=_line(conn, source, words, context), words=words))
+                if len(result) == 500:
+                    break
+    return archive_reads.report({'keeps': result}, {r['session_id'] for r in result if r.get('archive_unavailable')})
 
 
 def _keep_time(at) -> str:
@@ -346,7 +437,15 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         else:
             k = message_keeps.c
             stmt = message_keeps.delete().where(k.person == who, k.message_id == mid, k.place == place)
-        return {'kept': data['kept']}, bool(conn.execute(stmt).rowcount)
+        changed = bool(conn.execute(stmt).rowcount)
+        if data['kept']:
+            conn.exec_driver_sql('''INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at''',
+                ('archive.keep:' + mid, json.dumps(room)))
+        else:
+            conn.exec_driver_sql('''DELETE FROM state_meta WHERE key=? AND NOT EXISTS (
+                SELECT 1 FROM message_keeps WHERE message_id=?)''', ('archive.keep:' + mid, mid))
+        return {'kept': data['kept']}, changed
     if ('waits' in data) == ('hurry' in data) or type(data.get('waits', True)) is not bool or data.get('hurry') not in (None, 'urgent', 'later'):
         raise ValueError('invalid_request')
     if 'n' in data:

@@ -35,6 +35,7 @@ if __package__ in {None, ""}:
 
 from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import (
+    _COMPUTER_REASON_I18N_KEYS,
     FILE_SELECTION_SETTLEMENT_QUERY,
     dialog_identity,
     session_cli_arguments_allowed,
@@ -44,9 +45,12 @@ from vibe.i18n import t as i18n_t
 from core.computer_desktop import (
     DESKTOP_INPUT,
     DESKTOP_TOOLS,
+    desktop_control_disabled_reason,
     desktop_control_enabled,
+    macos_console_state,
     publish_desktop_policy,
     republish_desktop_policy_revision,
+    windows_console_state,
 )
 from core.computer_file_selection import (
     SELECT_FILE,
@@ -1445,6 +1449,119 @@ def _validate_input(tool_name: str, arguments: Mapping[str, Any]) -> None:
             )
 
 
+_OBSERVE_SESSION_MISSING_LABELS: Mapping[str, str] = {
+    "computer_use_switch": "Computer Use is turned off in Avibe Settings -> Computer Use",
+    "full_desktop_switch": "Allow full desktop control is off in Avibe Settings -> Computer Use",
+    "config_recovery": "Avibe config is in recovery mode",
+    "config_unreadable": "Avibe config cannot be read",
+    "accessibility": "macOS Accessibility permission",
+    "screen_recording": "macOS Screen & System Audio Recording permission",
+    "screen_locked": "the screen is locked",
+    "desktop_unavailable": "the interactive desktop is unavailable",
+    "administrator_runtime_refused": "Avibe is running as administrator (relaunch as a standard user)",
+    "desktop_app_not_running": "Avibe Desktop is not running",
+    "desktop_app_update_required": "Avibe Desktop needs an update for whole-desktop control",
+    "daemon_unreachable": "the Computer Use driver is not reachable",
+    "driver_health_unavailable": "the Computer Use driver did not return permission status",
+    "needs_runtime": "the Avibe service needs a restart or update for Computer Use",
+    "runtime_unavailable": "the Avibe service is restarting or unavailable (not a missing permission)",
+    "desktop_runtime_unavailable": "Avibe Desktop is not running on this host",
+    "runtime_too_old": "the Avibe service does not support this Computer Use contract",
+    "starting": "Computer Use is still starting",
+    "error": "Computer Use reported a startup or runtime error (not a missing permission)",
+    "platform_unsupported": "Computer Use is not supported on this platform",
+    "ax_capability": "Computer Use driver Accessibility check failed (ax_capability); this is not a missing permission",
+    "capture_failed": "Computer Use driver screen capture check failed (capture_failed); this is not a missing permission",
+    "state_unverified": "the Computer Use state file could not be verified",
+    "lock_unverified": "the Avibe Desktop lock file could not be verified",
+    "pipe_unverified": "the Windows Computer Use pipe could not be verified",
+}
+_WHOLE_DESKTOP_ONLY_BLOCKERS = frozenset({
+    "full_desktop_switch",
+    "config_recovery",
+    "config_unreadable",
+    "desktop_app_update_required",
+})
+
+
+def _observe_session_missing_label(code: str) -> str:
+    """Return a plain-English label for every blocker code, never a bare internal code."""
+    label = _OBSERVE_SESSION_MISSING_LABELS.get(code)
+    if label:
+        return label
+    reason_key = _COMPUTER_REASON_I18N_KEYS.get(code)
+    if reason_key:
+        translated = i18n_t(reason_key, "en")
+        if translated and translated != reason_key:
+            return translated
+    return f"Computer Use driver fault ({code}); this is not a permission finding"
+
+
+def _parse_health_report_tcc(result: Mapping[str, Any]) -> tuple[bool | None, bool | None]:
+    """Extract live macOS TCC booleans from cua-driver's read-only health_report."""
+    if result.get("isError") is True:
+        return None, None
+    raw_payload = result.get("structuredContent")
+    payload: Mapping[str, Any] | None = raw_payload if isinstance(raw_payload, Mapping) else None
+    if payload is None:
+        content = result.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    try:
+                        parsed = json.loads(item["text"])
+                    except ValueError:
+                        continue
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                        break
+    checks = payload.get("checks") if isinstance(payload, dict) else None
+    if not isinstance(checks, list):
+        return None, None
+    accessibility: bool | None = None
+    screen_recording: bool | None = None
+    for entry in checks:
+        if not isinstance(entry, dict):
+            continue
+        check_name = entry.get("name")
+        check_status = entry.get("status")
+        if check_name == "tcc_accessibility":
+            if check_status == "pass":
+                accessibility = True
+            elif check_status == "fail":
+                accessibility = False
+        elif check_name == "tcc_screen_recording":
+            if check_status == "pass":
+                screen_recording = True
+            elif check_status == "fail":
+                screen_recording = False
+    return accessibility, screen_recording
+
+
+def _format_observe_session_summary(
+    *,
+    window_control_available: bool,
+    whole_desktop_available: bool,
+    whole_desktop_observe_available: bool,
+    missing: list[str],
+) -> str:
+    if whole_desktop_available:
+        return "Whole desktop observation and input are available now."
+    phrases = [_observe_session_missing_label(item) for item in missing]
+    missing_text = "; ".join(phrases) if phrases else "unknown condition"
+    if whole_desktop_observe_available:
+        return (
+            "Whole desktop observation is available, but desktop input is not available. "
+            f"Blocked by: {missing_text}."
+        )
+    if window_control_available:
+        return (
+            "Window control is available; whole desktop observation and input are not available. "
+            f"Blocked by: {missing_text}."
+        )
+    return f"Whole desktop and window control are not available. Blocked by: {missing_text}."
+
+
 class ComputerUseServer:
     def __init__(
         self,
@@ -2074,6 +2191,208 @@ class ComputerUseServer:
             for token in self._element_tokens(structured):
                 session_state.element_token_windows[token] = exact_key
 
+    async def _probe_macos_driver_permissions(
+        self,
+        state: ComputerUseState,
+    ) -> tuple[bool, bool | None, bool | None]:
+        """Ask the live macOS cua-driver for its own TCC grants via health_report.
+
+        Returns `(reachable, accessibility, screen_recording)`. Never triggers a
+        macOS permission prompt and never mutates driver session state.
+        """
+        for attempt in range(2):
+            upstream: Upstream | None = None
+            try:
+                upstream = await self._ensure_upstream(state)
+                result = await self._upstream_call(
+                    upstream,
+                    "health_report",
+                    {"include": ["tcc_accessibility", "tcc_screen_recording"]},
+                )
+            except (UpstreamUnavailable, RuntimeError, OSError):
+                if upstream is not None:
+                    await self._discard_upstream(upstream)
+                if attempt == 0:
+                    continue
+                return False, None, None
+            accessibility, screen_recording = _parse_health_report_tcc(result)
+            return True, accessibility, screen_recording
+        return False, None, None
+
+    async def _observe_session(self, session: str) -> dict[str, Any]:
+        """Answer whether whole-desktop and window control are available now and what is missing.
+
+        Uses the same admission gates as real observation and input calls (never
+        the driver's deprecated legacy session-escalation fields).
+        """
+        is_windows = _windows_host()
+        platform_name = "windows" if is_windows else "macos"
+        status = await asyncio.to_thread(self._status_reader)
+        computer_use = status.status
+        switch_on = await asyncio.to_thread(desktop_control_enabled)
+        if switch_on:
+            whole_desktop_switch = "on"
+            switch_blocker: str | None = None
+        else:
+            switch_blocker = await asyncio.to_thread(desktop_control_disabled_reason)
+            if switch_blocker == "platform_unsupported":
+                # Portable unit tests on Linux stub _windows_host() without changing sys.platform.
+                switch_blocker = "full_desktop_switch"
+            whole_desktop_switch = "config_recovery" if switch_blocker == "config_recovery" else "off"
+
+        missing: list[str] = []
+
+        def add_missing(code: str) -> None:
+            if code and code not in missing:
+                missing.append(code)
+
+        screen_unlocked: bool | None = None
+        accessibility: bool | None = None
+        screen_recording: bool | None = None
+        desktop_tools_present = False
+
+        if is_windows:
+            if status.status == "ready":
+                # effective_computer_use_status() already verified WindowsAdmission.interactive_session().
+                screen_unlocked = True
+            elif status.reason == "session_locked":
+                screen_unlocked = False
+                add_missing("screen_locked")
+            elif status.reason == "session_unavailable":
+                screen_unlocked = False
+                add_missing("desktop_unavailable")
+            elif status.reason == "elevated_runtime":
+                add_missing("administrator_runtime_refused")
+            else:
+                win_console = await asyncio.to_thread(windows_console_state)
+                if win_console == "unlocked":
+                    screen_unlocked = True
+                elif win_console == "locked":
+                    screen_unlocked = False
+                    add_missing("screen_locked")
+                elif win_console == "unavailable":
+                    screen_unlocked = False
+                    add_missing("desktop_unavailable")
+        else:
+            mac_console = await asyncio.to_thread(macos_console_state)
+            if mac_console == "unlocked":
+                screen_unlocked = True
+            elif mac_console == "locked":
+                screen_unlocked = False
+                add_missing("screen_locked")
+            elif mac_console == "unavailable":
+                screen_unlocked = False
+                add_missing("desktop_unavailable")
+
+        if status.status == "ready" and status.state is not None:
+            try:
+                surface = await asyncio.to_thread(self._surface_for, status.state)
+            except RuntimeError:
+                computer_use = "unavailable"
+                add_missing("snapshot_invalid")
+            else:
+                desktop_tools_present = DESKTOP_TOOLS <= surface.names
+                if not desktop_tools_present:
+                    add_missing("desktop_app_update_required")
+                if not is_windows:
+                    reachable, accessibility, screen_recording = await self._probe_macos_driver_permissions(
+                        status.state
+                    )
+                    if not reachable:
+                        computer_use = "unavailable"
+                        add_missing("daemon_unreachable")
+                    else:
+                        if accessibility is False:
+                            add_missing("accessibility")
+                        if screen_recording is False:
+                            add_missing("screen_recording")
+                        if accessibility is None or screen_recording is None:
+                            add_missing("driver_health_unavailable")
+        elif status.status == "off":
+            add_missing("computer_use_switch")
+        elif status.status == "needs_permission":
+            if status.reason == "accessibility":
+                accessibility = False
+                add_missing("accessibility")
+            elif status.reason == "screen_recording":
+                accessibility = True
+                screen_recording = False
+                add_missing("screen_recording")
+            else:
+                add_missing(status.reason or "permissions")
+        elif status.status == "unavailable":
+            reason = status.reason
+            if reason == "shell_not_running":
+                add_missing("desktop_app_not_running")
+            elif reason in {"session_locked", "session_unavailable", "elevated_runtime"}:
+                pass
+            elif reason in {"platform_unsupported", "unsupported_architecture"}:
+                add_missing("platform_unsupported")
+            else:
+                add_missing(reason or "computer_use_unavailable")
+        elif status.status == "starting":
+            add_missing("starting")
+            if status.reason and status.reason not in {"session_locked", "session_unavailable", "elevated_runtime"}:
+                add_missing(status.reason)
+        else:
+            if status.reason in {"session_locked", "session_unavailable", "elevated_runtime"}:
+                if not is_windows:
+                    add_missing(status.reason)
+            else:
+                add_missing(status.reason or status.status)
+
+        if not switch_on:
+            add_missing(switch_blocker or "full_desktop_switch")
+
+        window_blockers = [item for item in missing if item not in _WHOLE_DESKTOP_ONLY_BLOCKERS]
+        window_control_available = computer_use == "ready" and not window_blockers
+        # On macOS, if the driver is running, switch is on, console is unlocked,
+        # and Screen Recording is granted while only Accessibility is missing,
+        # viewing the desktop still works even though desktop input does not.
+        observe_only_blockers = [item for item in missing if item != "accessibility"]
+        whole_desktop_observe_available = (
+            computer_use == "ready"
+            and switch_on
+            and desktop_tools_present
+            and not observe_only_blockers
+            and (is_windows or screen_recording is True)
+        )
+        whole_desktop_input_available = (
+            window_control_available
+            and switch_on
+            and desktop_tools_present
+            and not missing
+        )
+        whole_desktop_available = whole_desktop_observe_available and whole_desktop_input_available
+
+        payload: dict[str, Any] = {
+            "session": session,
+            "platform": platform_name,
+            "computer_use": computer_use,
+            "window_control_available": window_control_available,
+            "whole_desktop_available": whole_desktop_available,
+            "whole_desktop_observe_available": whole_desktop_observe_available,
+            "whole_desktop_input_available": whole_desktop_input_available,
+            "whole_desktop_switch": whole_desktop_switch,
+            "screen_unlocked": screen_unlocked,
+            "missing": missing,
+        }
+        if not is_windows:
+            payload["permissions"] = {
+                "accessibility": accessibility,
+                "screen_recording": screen_recording,
+            }
+        summary = _format_observe_session_summary(
+            window_control_available=window_control_available,
+            whole_desktop_available=whole_desktop_available,
+            whole_desktop_observe_available=whole_desktop_observe_available,
+            missing=missing,
+        )
+        return {
+            "content": [{"type": "text", "text": summary}],
+            "structuredContent": payload,
+        }
+
     async def call_tool(
         self,
         name: str,
@@ -2100,6 +2419,10 @@ class ComputerUseServer:
         is_desktop = name in DESKTOP_TOOLS
         if is_desktop and not await asyncio.to_thread(desktop_control_enabled):
             return _error_result("desktop_mode_disabled", dispatched=False)
+        if is_desktop and not _windows_host():
+            mac_console = await asyncio.to_thread(macos_console_state)
+            if mac_console in {"locked", "unavailable"}:
+                return _error_result("desktop_unavailable", dispatched=False)
         if not isinstance(arguments, dict):
             return _error_result(
                 "invalid_arguments",
@@ -2152,6 +2475,9 @@ class ComputerUseServer:
                 _validate_input(name, arguments)
             except ComputerServerError as exc:
                 return _error_result(exc.code, str(exc), dispatched=False)
+
+            if name == "get_session_state":
+                return await self._observe_session(session)
 
             admission_attempt = 0
             # Revive a driver-retired session at most once per call. A second

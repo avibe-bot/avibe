@@ -111,11 +111,13 @@ export function TodosProvider({ children }: { children: ReactNode }) {
       onConnected: () => {
         if (!sawFirstConnect) {
           sawFirstConnect = true;
-          // Initial mount already triggered a read; only catch up if neither is still in flight.
-          if (canManageRef.current && !store.isTodosReadInFlight() && store.getSnapshot().todosLoadedOnce) {
+          // Initial mount already triggered a read; only catch up if neither is still in flight. One that failed
+          // (started without a net) is made up for here, or nothing would read it again.
+          const { todosStatus, todosLoadedOnce, keepsStatus, keepsLoadedOnce } = store.getSnapshot();
+          if (canManageRef.current && !store.isTodosReadInFlight() && (todosLoadedOnce || todosStatus === 'failed')) {
             void store.refreshTodos();
           }
-          if (canReadRef.current && !store.isKeepsReadInFlight() && store.getSnapshot().keepsLoadedOnce) {
+          if (canReadRef.current && !store.isKeepsReadInFlight() && (keepsLoadedOnce || keepsStatus === 'failed')) {
             void store.refreshKeeps();
           }
           return;
@@ -230,18 +232,20 @@ export function TodosProvider({ children }: { children: ReactNode }) {
   }, [store]);
 
   const unkeepWithUndo = useCallback((keep: KeepItem) => {
+    const sessionId = keep.session_id;
+    if (!sessionId) return;
     const words = keep.words ? { text: keep.words.text, nth: keep.words.nth } : null;
     const optimistic = {
       id: keep.id,
-      partner: keep.partner,
-      topic: keep.topic,
-      title: keep.title,
-      agent_backend: keep.agent_backend,
-      line: keep.line,
+      partner: keep.partner ?? null,
+      topic: keep.topic ?? null,
+      title: keep.title ?? null,
+      agent_backend: keep.agent_backend ?? null,
+      line: keep.line ?? '',
       at: keep.at,
     };
     store.setKeep({
-      sessionId: keep.session_id,
+      sessionId,
       messageId: keep.message_id,
       words,
       kept: false,
@@ -255,7 +259,7 @@ export function TodosProvider({ children }: { children: ReactNode }) {
         onClick: () => {
           // Put the row back at its original saved timestamp and position right away.
           store.setKeep({
-            sessionId: keep.session_id,
+            sessionId,
             messageId: keep.message_id,
             words,
             kept: true,

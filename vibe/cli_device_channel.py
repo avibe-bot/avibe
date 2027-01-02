@@ -681,13 +681,21 @@ _UNAVAILABLE = (
     "Try once more; if it fails again, tell the user."
 )
 
-#: The Health gate (#4559) refuses only an invalid or unbound remote identity (owner, 11-30: a
-#: member's Agent uses Health exactly as the owner's). Raised with no details; the answer does not
-#: differ by whether Health is connected. Sentence from Product (11-30, final).
+#: The Health gate (#4559) refuses only an invalid or unbound remote identity: a member's Agent reads
+#: Health exactly as the owner's. Raised with no details; the answer does not differ by whether Health
+#: is connected. Sentence from Product (11-30, final).
 HEALTH_REFUSED = "health_sign_in_required"
 
 #: Codes whose output also carries a fixed ``error`` sentence for the user, and nothing else.
-ERROR_SENTENCE = {HEALTH_REFUSED: "Sign in to this Avibe again to use Health."}
+ERROR_SENTENCE = {
+    HEALTH_REFUSED: "Sign in to this Avibe again to use Health.",
+    # core.mobile_health_authority.require_health_owner
+    "health_connect_owner_only": "For now, only the owner of this Avibe can connect Apple Health.",
+    "health_stop_owner_only": "For now, only the owner of this Avibe can stop Health syncing.",
+    "health_clear_owner_only": "For now, only the owner of this Avibe can clear Health data.",
+}
+
+_OWNER_ONLY_NEXT = "Nothing was done. Tell the user this; do not try another way."
 
 ERROR_NEXT = {
     **LINK_NEXT,
@@ -707,6 +715,9 @@ ERROR_NEXT = {
     "device_channel_not_ready:windows_unavailable": _t("device.storageWindowsUnavailable", "en"),
     "device_channel_not_ready:no_restart": _UNAVAILABLE,
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
+    "health_connect_owner_only": _OWNER_ONLY_NEXT,
+    "health_stop_owner_only": _OWNER_ONLY_NEXT,
+    "health_clear_owner_only": _OWNER_ONLY_NEXT,
     "device_required": (
         "Several devices can do this: {candidates}. Ask the user which one, then rerun with --device ID."
     ),

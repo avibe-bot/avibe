@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { createVoiceActivity, VOICE_SILENCE_RMS, voiceSilenceGateEvent } from './voiceActivity';
+import { createVoiceActivity, VOICE_SILENCE_RMS, VOICE_SPEECH_RMS, voiceSilenceGateEvent } from './voiceActivity';
 // The loudness a take reports every 32 ms (RMS of the 48 kHz input), for one Chinese and one
 // English sentence (macOS speech synthesis), each normalized so the whole take's RMS is 1.
 import speech from './voiceActivity.test-levels.json' with { type: 'json' };
@@ -77,6 +77,54 @@ describe('a dropped take in the reliability log', () => {
       voicedReadings: 1,
       peakDbfs: -36,
     });
+  });
+
+  it('records firstSpeechAt on the first reading of two consecutive speech readings and ignores single-frame clicks', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-01-02T00:00:00.000Z'));
+      const activity = createVoiceActivity();
+      expect(activity.firstSpeechAt()).toBeUndefined();
+
+      // Single loud click followed by silence does not trigger firstSpeechAt.
+      activity.observe(VOICE_SPEECH_RMS + 0.05);
+      vi.advanceTimersByTime(32);
+      activity.observe(0.001);
+      expect(activity.firstSpeechAt()).toBeUndefined();
+
+      // Two consecutive readings at or above VOICE_SPEECH_RMS lock firstSpeechAt to the first reading.
+      vi.advanceTimersByTime(100);
+      const speechStartedAt = Date.now();
+      activity.observe(VOICE_SPEECH_RMS);
+      expect(activity.firstSpeechAt()).toBeUndefined();
+      vi.advanceTimersByTime(32);
+      activity.observe(VOICE_SPEECH_RMS + 0.01);
+      expect(activity.firstSpeechAt()).toBe(speechStartedAt);
+
+      // Later speech never overwrites firstSpeechAt.
+      vi.advanceTimersByTime(500);
+      activity.observe(VOICE_SPEECH_RMS + 0.1);
+      expect(activity.firstSpeechAt()).toBe(speechStartedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('backdates firstSpeechAt onto the audio timeline for buffered PCM and omits it for untimed fallback audio', () => {
+    // 320 ms chunk (128 ms silence + 192 ms speech) delivered at t = 10_000 ms:
+    // speech began 192 ms before chunk end, i.e. t = 9_808 ms.
+    const buffered = new Int16Array(16 * 320);
+    buffered.fill(Math.round(0.05 * 32_767), 16 * 128);
+    const liveActivity = createVoiceActivity();
+    liveActivity.observePcm(buffered, 10_000);
+    expect(liveActivity.firstSpeechAt()).toBe(10_000 - 192);
+
+    // Post-stop decoded recorder fallback passes endAtMs = null -> silence gate still sees speech,
+    // but firstSpeechAt is omitted because capture wall-clock time is unknown.
+    const fallbackActivity = createVoiceActivity();
+    fallbackActivity.observePcm(buffered, null);
+    expect(fallbackActivity.silent()).toBe(false);
+    expect(fallbackActivity.firstSpeechAt()).toBeUndefined();
   });
 });
 

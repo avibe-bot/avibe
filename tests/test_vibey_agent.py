@@ -1387,6 +1387,91 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
         assert (tmp_path / 'note').read_text() == 'saved'
 
 
+@pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize("outcome", ["answer", "stop", "shutdown", "cancel"])
+async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
+    engine, session, tmp_path, published, monkeypatch, outcome,
+) -> None:
+    import sqlite3
+    from sqlalchemy import event
+    from storage import agent_transcript
+
+    # The provider has already done its work when the response meets another writer.
+    holder = sqlite3.connect(engine.url.database, isolation_level=None)
+    busy = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    elapsed = 0
+    monkeypatch.setattr(agent_transcript, "monotonic", lambda: elapsed, raising=False)
+    # The model continuation clock stands still between provider calls
+    # (as in native search recovery). Writer waits must still expire.
+    monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
+
+    def on_busy(context):
+        nonlocal elapsed
+        if str(context.original_exception) == "database is locked":
+            elapsed += 5
+            if elapsed >= 20 or outcome != "answer":
+                loop.call_soon_threadsafe(busy.set)
+
+    harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("the only answer"))]])
+    request = harness.request("question")
+    append = harness.agent.store.append_response
+
+    async def contend(*args, **kwargs):
+        holder.execute("BEGIN IMMEDIATE")
+        return await append(*args, **kwargs)
+
+    monkeypatch.setattr(harness.agent.store, "append_response", contend)
+
+    def no_wait(dbapi, *_):
+        dbapi.execute("PRAGMA busy_timeout = 0")
+
+    event.listen(engine, "checkout", no_wait)
+    event.listen(engine, "handle_error", on_busy)
+
+    class LegacyTask(asyncio.Task):
+        # Backend disable cancels the owner, without Stop or shutdown. Python
+        # 3.10 has no cancellation count for a shielded writer to inspect.
+        @property
+        def cancelling(self):
+            raise AttributeError("cancelling")
+
+    running = LegacyTask(harness.agent.handle_message(request)) if outcome == "cancel" else asyncio.create_task(
+        harness.agent.handle_message(request)
+    )
+    try:
+        await asyncio.wait_for(busy.wait(), 5)
+        assert not running.done()
+        if outcome == "answer":
+            holder.rollback()
+            await asyncio.wait_for(running, 3)
+            assert elapsed >= 20
+            assert [entry.kind for entry in await harness.context_rows()] == ["input", "response"]
+            assert [row["content_text"] for row in harness.rows("result")] == ["the only answer"]
+            assert harness.controller.terminals == [
+                {"turn": _turn(request.context), "is_error": False, "settled_by": "terminal_result"}
+            ]
+        elif outcome == "stop":
+            assert await harness.agent.handle_stop(request)
+            await asyncio.wait_for(running, 1)
+            assert harness.controller.terminals == [{"turn": _turn(request.context), "is_error": False, "settled_by": "stopped"}]
+            assert not harness.rows("result")
+        else:
+            harness.controller.shutdown_requested = outcome == "shutdown"
+            running.cancel()
+            done, _ = await asyncio.wait({running}, timeout=1)
+            assert running in done and running.cancelled()
+            assert not harness.controller.terminals and not harness.rows("result")
+            assert [entry.kind for entry in await harness.context_rows()] == ["input"]
+        assert len(harness.provider.requests) == 1
+    finally:
+        holder.close()
+        event.remove(engine, "handle_error", on_busy)
+        event.remove(engine, "checkout", no_wait)
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()
@@ -1512,6 +1597,45 @@ async def test_committed_rows_keep_the_agent_that_ran_the_turn(engine, session, 
             select(agent_events.c.backend).where(agent_events.c.session_id == SESSION, agent_events.c.context_seq.is_not(None))
         ).scalars())
     assert backends == {"vibey"}
+
+
+async def test_input_reads_its_lists_off_the_controller_loop(engine, session, tmp_path, published, monkeypatch) -> None:
+    # A correct block can still stall every other Session. Observe the real reads, not their duration.
+    from core.watches import ManagedWatchStore
+    from storage import matters
+
+    loop = threading.get_ident()
+    reads = []
+
+    def observe(owner, name):
+        read = getattr(owner, name)
+
+        def observed(*args, **kwargs):
+            reads.append((name, threading.get_ident() == loop))
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, observed)
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("{}"))]])
+    store = ManagedWatchStore()
+    harness.controller.watch_service = SimpleNamespace(store=store)
+    request = harness.request("status?")
+    request.context.platform_specific["speaks_by_send"] = True
+    # The test controller also accepts the delivery synchronously; measure transcript consumption only.
+    consume = harness.agent.store.consume_input
+
+    async def measured(*args, **kwargs):
+        observe(store, "list_watches")
+        observe(matters, "in_hand")
+        observe(matters, "waits")
+        return await consume(*args, **kwargs)
+
+    monkeypatch.setattr(harness.agent.store, "consume_input", measured)
+    await harness.agent.handle_message(request)
+
+    block = (await harness.context_rows())[0].message.content[0].text
+    assert all(f"\n{name}: none\n" in block for name in ("watches", "matters", "waits"))
+    assert set(reads) == {("in_hand", False), ("waits", False), ("list_watches", False)}
 
 
 async def test_the_environment_names_at_most_twenty_watches_without_their_commands(
@@ -4815,6 +4939,29 @@ async def test_revoking_a_native_hosted_route_refreshes_before_the_next_model_re
 
 
 @pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize("itself", [True, False])
+async def test_an_open_chat_whose_source_refused_to_search_apart_searches_itself_at_once(
+    engine, session, tmp_path, published, itself,
+) -> None:
+    """Who asks again after a failed search asks in the same chat (the trial lead's row of 2027-01-02). Any other new
+    native route waits for the prompt, whose cache it would cost."""
+    function = {"web_search": {"native": "unsupported", "replay": "unsupported"}}
+    native = {"web_search": {
+        "native": "assumed", "replay": "assumed", "declaration": {"type": "web_search_20250305", "name": "web_search"},
+        "include": [], **({"searches_itself": True} if itself else {}),
+    }}
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))] for _ in range(4)])
+    for hop, text in ((function, "one"), (native, "two"), (native, "three"), (function, "after a restart")):
+        harness.controller.hub_hosted_tools = hop
+        harness.new_agent()
+        await harness.agent.handle_message(harness.request(text))
+    sent = harness.provider.requests
+    then = "native" if itself else "proxy"
+    assert [request.endpoint.hosted_tools["web_search"].mode for request in sent] == ["proxy", then, then, "proxy"]
+    assert all(request.system == sent[0].system and request.tools == sent[0].tools for request in sent)
+
+
+@pytest.mark.usefixtures("the_old_way")
 async def test_removed_function_tool_keeps_its_declaration_but_cannot_execute(
     engine, session, tmp_path, published,
 ) -> None:
@@ -6902,12 +7049,14 @@ def _without(entry: dict, key: str) -> dict:
         {"web_search": {**_PROXY_SEARCH, "executor": None}},
         {"web_search": {**_PROXY_SEARCH, "refused": False}},
         {"web_search": {**_NATIVE_SEARCH, "refused": True}},
+        {"web_search": {**_NATIVE_SEARCH, "searches_itself": False}},
+        {"web_search": {**_PROXY_SEARCH, "searches_itself": True}},
         {"image_generate": {"models": [], "default": {}}},
     ],
     ids=[
         "absent", "unknown-tool", "native-fetch", "refused-fetch", "assumed-without-declaration", "unsupported-with-include", "extra-field",
         "no-replay", "unknown-fact", "unhashable-fact", "include-not-a-list", "v1-executor", "refused-not-true",
-        "refused-on-a-native-tool", "retired-image-tool",
+        "refused-on-a-native-tool", "itself-not-true", "itself-on-a-function", "retired-image-tool",
     ],
 )
 def test_a_hop_with_an_invalid_hosted_tool_entry_is_refused(hosted_tools) -> None:

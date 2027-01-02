@@ -1,0 +1,12 @@
+{
+  "asset_url": "https://github.com/avibe-bot/avibe/releases/download/iroh-android-v1.2.0-1/iroh-android-1.2.0-1.aar",
+  "assets": {},
+  "android_min_sdk": 26,
+  "android_ndk_version": "27.2.12479018",
+  "iroh_core_version": "1.4.1",
+  "release_state": "pending",
+  "release_tag": "iroh-android-v1.2.0-1",
+  "schema_version": 1,
+  "sha256": null,
+  "upstream_commit": "66a8d619a4d791d458d582f312df6e0ab42bc541"
+}

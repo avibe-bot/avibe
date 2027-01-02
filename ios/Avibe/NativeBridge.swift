@@ -68,14 +68,14 @@ struct NativeShellMetadata: Equatable {
         "device": 1,
         "haptics": 1,
         "health": 2,
+        // A page of an Avibe under `avibe.bot` may ask for a passkey whose
+        // relying party is its own host: the App is associated with
+        // `*.avibe.bot` (`Avibe.entitlements`).
+        "homePasskey": 1,
         "instancePresentation": 1,
         "keyboardResizesViewport": 1,
         "lockScreenProgress": 2,
         "network": 1,
-        // The page may send the view to https://confirm.avibe.bot, whose
-        // passkey, the one of the avibe.bot account, lets in a new device:
-        // `NavigationPolicy` keeps the page in the view.
-        "newDevicePasskey": 1,
         "notifications": 1,
         "push": 1,
         "systemSchedule": 1,

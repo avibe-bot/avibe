@@ -1521,7 +1521,12 @@ final class AppModel: ObservableObject {
         guard let account = sessionCoordinator.currentAccount,
               let instance = sessionCoordinator.selectedInstance,
               let origin = WebOrigin(url: instance.url) else { return nil }
-        return .init(accountID: account.id, instanceOrigin: origin.serialized, storeID: websiteDataStore.identifier)
+        return .init(
+            accountID: account.id,
+            instanceOrigin: origin.serialized,
+            storeID: websiteDataStore.identifier,
+            instanceID: instance.id
+        )
     }
 
     func handleLiveActivity(_ request: NativeBridgeRequest, origin: WebOrigin) async throws -> [String: Any] {
@@ -3655,7 +3660,7 @@ final class AppModel: ObservableObject {
             if attempt.phase == .documentLoaded {
                 setRuntimeOpenPhase(.failed, attemptID: attemptID)
             } else {
-                let revertible = !isAwayFromInstance(event.destination)
+                let revertible = !isAuthenticationDestination(event.destination)
                     && attempt.phase != .authenticating
                     && attempt.phase != .awaitingUser
                 if attempt.isDatabaseMigrating, revertible {
@@ -4069,7 +4074,7 @@ final class AppModel: ObservableObject {
         guard directOnlyWatch?.runtime == runtime, runtimeIdentity == attemptID else {
             return
         }
-        if event.stage == .committed, isAwayFromInstance(event.destination) {
+        if event.stage == .committed, isAuthenticationDestination(event.destination) {
             directOnlyWatch?.awayFromInstance = true
             directOnlyWatch?.rules.noteLeftInstancePage()
             checkDirectOnly()
@@ -4262,18 +4267,9 @@ final class AppModel: ObservableObject {
         switch destination {
         case .authentication, .thirdPartySignIn:
             return true
-        case .instance, .deviceConfirmation, .external, .browserInternal, nil:
+        case .instance, .external, .browserInternal, nil:
             return false
         }
-    }
-
-    /// Another page of ours is in front of the person, and the instance's own
-    /// comes back from there by itself: nothing replaces it meanwhile, and
-    /// that it does not load says nothing of the way to the instance. The
-    /// device confirmation starts from a page that has loaded, so the open
-    /// stays settled: no budget runs, and no banner speaks of a sign-in.
-    private func isAwayFromInstance(_ destination: NavigationDestination?) -> Bool {
-        destination == .deviceConfirmation || isAuthenticationDestination(destination)
     }
 
     /// WebKit is suspended in the background, so a slow open there is

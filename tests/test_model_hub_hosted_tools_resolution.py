@@ -308,6 +308,7 @@ async def test_search_admission_uses_worker_snapshot_during_catalog_refresh(tmp_
     from vibe import models_dev_catalog
 
     monkeypatch.undo()
+    monkeypatch.setattr("core.handlers.model_hub.hosted_tools._forgets_its_search", lambda *_a, **_kw: False)
     source = _source("src_next0001", "openai", "openai_responses", "gpt-10-mini")
     evidence = _evidence(tmp_path)
     stamp = 1

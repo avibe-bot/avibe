@@ -75,6 +75,30 @@ def run_batch(engine: Engine) -> str:
                 raise
 
 
+def can_filter(db, pattern, escape=''):
+    return (db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='message_search_words_state'").fetchone() is not None
+            and db.execute(READY_SQL).fetchone() is not None
+            and not db.execute("SELECT '' LIKE ?" + escape, (pattern,)).fetchone()[0])
+
+
+def matching_frames(db, cold, pattern, *, escaped=False):
+    """A necessary condition only. Keep the original LIKE on the real rows.
+
+    An empty string has no words row. An incomplete index or a predicate
+    admitting that string cannot prove that a frame has no match.
+    """
+    escape = " ESCAPE '\\'" if escaped else ''
+    if not can_filter(db, pattern, escape):
+        return None
+    if db is cold:
+        matches = db.execute('''SELECT DISTINCT l.session_id,l.chunk_idx FROM main.message_search_words w
+            CROSS JOIN archive.archived_message_loc l ON l.message_id=w.message_id WHERE w.text LIKE ?''' + escape, (pattern,))
+        return set(map(tuple, matches))
+    hits = db.execute('SELECT message_id FROM main.message_search_words WHERE text LIKE ?' + escape, (pattern,))
+    return {tuple(loc) for mid, in hits if (loc := cold.execute(
+        'SELECT session_id,chunk_idx FROM archived_message_loc WHERE message_id=?', (mid,)).fetchone())}
+
+
 def messages_with(conn: Connection, like_pattern: str) -> Subquery | None:
     """The messages that have a word, found in the copy; None while it is not full. Who may see them is the caller's part."""
     from storage.models import messages

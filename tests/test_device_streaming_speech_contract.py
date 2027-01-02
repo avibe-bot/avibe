@@ -653,6 +653,16 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
             await response.write(event("done", total_samples=720001))
         return response
 
+    async def read_until_close(ws):
+        while True:
+            message = await ws.receive(timeout=4)
+            if message.type == aiohttp.WSMsgType.BINARY:
+                continue
+            if message.type == aiohttp.WSMsgType.TEXT and message.json()["type"] == "link":
+                continue
+            assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+            return
+
     handlers.append(respond)
     try:
         async with aiohttp.ClientSession(trust_env=False) as client:
@@ -682,6 +692,9 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                     sqlalchemy_event.listen(writer, "handle_error", saw_busy)
                     try:
                         finish.set()
+                        # The remaining PCM must be measured before the writer can run.
+                        # Keep the lock held and latch contention while the board disconnects.
+                        await read_until_close(ws)
                         await asyncio.wait_for(writer_busy.wait(), 5)
                         if proof != "overage_reconnect_busy":
                             # Keep the lock across the next wire admission.
@@ -697,14 +710,7 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                     if not actual_overage:
                         await _until(lambda: any(args["action"] == "speech_stream" and not payload["ok"]
                                                  for _, args, _, payload in observed["calls"]), "stream failure checked")
-                while True:
-                    message = await ws.receive(timeout=4)
-                    if message.type == aiohttp.WSMsgType.BINARY:
-                        continue
-                    if message.type == aiohttp.WSMsgType.TEXT and message.json()["type"] == "link":
-                        continue
-                    assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
-                    break
+                    await read_until_close(ws)
             entries = _pending_window(runtime)["requests"]
             assert not entries[long_id]["settled"] and not entries[short_id]["settled"]
             assert not entries[short_id].get("audio_too_long")

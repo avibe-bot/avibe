@@ -45,6 +45,14 @@ export type NativePushPermission = 'granted' | 'notDetermined' | 'denied';
 export type NativeLocalNotificationStatus = {
   state: 'on' | 'off';
   permission: NativePushPermission;
+  googleServices?: boolean;
+  /** True only for missing/invalid services, not a temporary availability failure. */
+  googleServicesMissing?: boolean;
+  pushOptInRequired?: boolean;
+  /** Device-owned, once-only Android 12-or-earlier home invitation. */
+  pushSetupRequired?: boolean;
+  /** Current Workbench scope; null once background delivery is ready. */
+  pushFailure?: 'google_unreachable' | 'unavailable' | null;
 };
 export type NativeLocalNotificationTestResult = NativeLocalNotificationStatus & {
   posted: boolean;
@@ -285,7 +293,8 @@ export function isNativeShell(): boolean {
 }
 
 function bridgeForCapability(capability: string): AvibeNative | null {
-  if (capability === 'accountPresentation' || capability === 'instancePresentation') {
+  if (capability === 'accountPresentation' || capability === 'instancePresentation' ||
+      capability === 'push' || capability === 'notifications') {
     return bridge() ?? androidCompatibilityBridge();
   }
   return bridge();
@@ -827,6 +836,22 @@ export function disableNativeLocalNotifications(): Promise<NativeLocalNotificati
   return callAndroidNotificationSettings('localNotifications.disable');
 }
 
+export function dismissNativeNotificationSetup(): Promise<NativeLocalNotificationStatus | null> {
+  return callAndroidNotificationSettings('localNotifications.dismissSetup');
+}
+
+/** Status changes are observation only: subscribing here would loop after push.confirm. */
+export function onNativeLocalNotificationsChanged(handler: () => void): () => void {
+  let stop: (() => void) | undefined;
+  const watch = watchNativeCompatibilityReady(() => {
+    const native = bridge() ?? androidCompatibilityBridge();
+    if (stop || native?.platform !== 'android'
+      || (native.capabilities.localNotificationSettings ?? 0) < 1) return;
+    stop = native.on('localNotifications.changed', handler);
+  });
+  return () => { watch?.(); stop?.(); };
+}
+
 /** The authoritative unread counts for conversations with notifications enabled. */
 export function syncAndroidLocalNotifications(counts: Record<string, number>): void {
   const native = androidLocalNotifications();
@@ -1241,27 +1266,36 @@ export async function nativePushUnsubscribeOutcome(): Promise<NativePushUnsubscr
   }
 }
 
-export function onNativePushOpened(
-  handler: (path: string) => void,
-): () => void {
-  const native = bridge();
-  if (!native || (native.capabilities.push ?? 0) < 1) return () => undefined;
-  return native.on('push.opened', (payload) => {
-    if (
-      payload
-      && typeof payload === 'object'
-      && 'url' in payload
-      && typeof payload.url === 'string'
-    ) {
+// Android owns display only after the instance accepts this exact endpoint.
+export async function confirmAndroidPush(endpoint: string): Promise<void> {
+  if (isAndroidNativeShell() && hasNativeCapability('push')) {
+    await callNative('push', 'push.confirm', { endpoint });
+  }
+}
+
+export function onNativePushOpened(handler: (path: string) => void): () => void {
+  let stop: (() => void) | undefined;
+  const watch = watchNativeCompatibilityReady(() => {
+    const native = bridgeForCapability('push');
+    if (stop || !native || (native.capabilities.push ?? 0) < 1) return;
+    // Android push v2 owns the tap handshake in the injected bridge, including for old pages.
+    const pageOwnsHandshake = native.platform === 'android' && native.capabilities.push < 2;
+    stop = native.on('push.opened', (payload) => {
+      if (!payload || typeof payload !== 'object' || !('url' in payload) || typeof payload.url !== 'string') return;
       try {
         const parsed = new URL(payload.url, window.location.origin);
         if (parsed.origin !== window.location.origin) return;
         handler(parsed.pathname + parsed.search + parsed.hash);
+        if (pageOwnsHandshake && 'id' in payload && typeof payload.id === 'string') {
+          void native.call('push.openedAck', { id: payload.id }).catch(() => {});
+        }
       } catch {
         // Ignore malformed navigation payloads from the native shell.
       }
-    }
+    });
+    if (pageOwnsHandshake) void native.call('push.openedReady', {}).catch(() => {});
   });
+  return () => { watch?.(); stop?.(); };
 }
 
 function isCounter(value: unknown): value is number {
@@ -1363,8 +1397,17 @@ function notifyDirectState(tracker: DirectTracker): void {
   }
 }
 
+/**
+ * Whether this page gives its word for reading ahead of the yes (rendezvous
+ * contract, section 6b). Off as shipped: without the word the App opens no
+ * window and a path from memory carries on the instance's yes alone, as
+ * before `direct` version 4. Everything the word stands on stays below and
+ * is tested with the switch on.
+ */
+export const directWriteHold = { ships: false };
+
 function supportsDirectWriteHold(native: AvibeNative): boolean {
-  return native.platform !== 'desktop' && (native.capabilities.direct ?? 0) >= 4;
+  return directWriteHold.ships && native.platform !== 'desktop' && (native.capabilities.direct ?? 0) >= 4;
 }
 
 /**

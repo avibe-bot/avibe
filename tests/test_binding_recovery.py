@@ -118,6 +118,17 @@ def test_reauthorize_only_current_generation(cli_host, monkeypatch, damage, reas
     assert recovery.resume_interactively() == {'state':'idle'}
 
 
+def test_reset_repair_does_not_follow_linked_archive(cli_host, tmp_path):
+    with gate.admitted('reset'), config_file_lock():
+        reset._seal(V2Config.load())
+    gate.reset_intent_path().write_text('{')
+    archive = recovery.paths.get_sqlite_state_path().with_name('archive.sqlite')
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.symlink_to(tmp_path / 'elsewhere')
+    with pytest.raises(ClaimError, match='reset_repair_required'):
+        reset.reset_interactively(repair=True, confirm=lambda: pytest.fail('unsafe repair'))
+
+
 def test_damaged_reset_protects_exact_pair_over_reset(cli_host, monkeypatch):
     cfg = V2Config.load()
     ident = local.ensure_installation_id()

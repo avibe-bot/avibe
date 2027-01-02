@@ -61,6 +61,19 @@ Service Worker. This change bounds accidental drift and asset substitution; it
 does not eliminate that accepted central-host trust. Build identity is a
 compatibility/diagnostic gate, not attestation.
 
+**The Mac app does without the central host.** Where it runs the passkey steps
+itself (`macos_vault_window`), it carries the releases, checks their sums at
+every start, and serves them under the same name from a listener of its own
+(`desktop/src-tauri/src/vault_page.rs`): frame, window and verification fetches
+never reach the network, and with no answer from the app nothing opens. A
+Protected entry of a home on that Mac then opens without internet. Browsers,
+phones and the other desktops keep the residual above. The app carries the
+release this Avibe pins and those of the earlier stable versions whose Workbench
+can open the window in it; for any other it says that the app is too old. So a
+new pin needs a new app: add the release's archive under
+`desktop/src-tauri/vault-pages/` in the same change
+(`scripts/vault_page_archive.py`), which a test asks for.
+
 ## Release order and compatibility
 
 1. In the sandbox repository, use Node 22.23.4/npm 11.6.2 and its committed lockfile.

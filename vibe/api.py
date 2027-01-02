@@ -144,6 +144,7 @@ from vibe.upgrade import (
     RUNTIME_PREPARE_AUTOMATIC_ENV,
     should_skip_show_runtime_prepare,
     upgrade_download_help,
+    upgrade_failure_help,
     UPGRADE_INSTALL_TIMEOUT_SECONDS,
     verify_upgrade_candidate,
 )
@@ -1248,6 +1249,7 @@ def save_config(
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
     _pairing_prepared: dict | None = None,
+    _pairing_handover: str | None = None,
     _capture_base: list | None = None,
     user_context: Any = None,
 ) -> V2Config:
@@ -1416,6 +1418,8 @@ def save_config(
         # Preserve it across a full-form save, including a future explicit off.
         cloud = config.remote_access.vibe_cloud
         previous_cloud = base_config.remote_access.vibe_cloud if base_config is not None else type(cloud)()
+        # Only pairing publication can issue an order. Never take it from a settings payload.
+        cloud._health_handover = _pairing_handover or previous_cloud._health_handover
         for key, marker in (("direct", "direct_choice"), ("public_relay_trial", "public_relay_choice")):
             if getattr(cloud, key) == getattr(previous_cloud, key):
                 setattr(cloud, marker, getattr(previous_cloud, marker))
@@ -9579,6 +9583,8 @@ def get_version_info(*, explicit: bool = False) -> dict:
             announced_only=not explicit,
             listed_only=not explicit,
         )
+        if result.pop("previews_unread", False) and explicit:
+            result["error"] = "the list of previews could not be read"
     result["build"] = build.as_dict()
     if managed_by:
         result["managed_by"] = managed_by
@@ -10079,7 +10085,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "upgrade_result": failed_result,
             "install_failure": _package_failure_code(str(e)),
             "message": str(e),
-            "output": upgrade_download_help(plan.method, _configured_backend_language()),
+            "output": upgrade_failure_help(e, plan.method, _configured_backend_language()),
             "activation_notice": None,
             "restarting": restarting,
         }

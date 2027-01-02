@@ -5,7 +5,9 @@ import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, Route, useLocation } from 'react-router-dom';
+import { settingsOverlayOpenState } from '@/lib/settingsOverlay';
+import { SettingsOverlayRouteSurface } from './SettingsOverlayRouteSurface';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
@@ -36,7 +38,7 @@ import {
 } from '@/lib/useServiceReadiness';
 import { SettingsServicePage } from './SettingsServicePage';
 
-const renderPage = (lng: 'en' | 'zh' = 'en') => {
+const renderPage = (lng: 'en' | 'zh' = 'en', initialEntry = '/settings/service') => {
   const i18n = createInstance();
   void i18n.use(initReactI18next).init({
     lng,
@@ -46,7 +48,7 @@ const renderPage = (lng: 'en' | 'zh' = 'en') => {
   });
   const page = () => (
     <I18nextProvider i18n={i18n}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <SettingsServicePage />
       </MemoryRouter>
     </I18nextProvider>
@@ -543,13 +545,16 @@ describe('database migrating state in Settings > Service', () => {
     expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('shows Stopped and keeps Start visible when cached status is restarting but readiness is unreachable', async () => {
+  it.each([
+    ['Offline when nothing answers', UNREACHABLE_SERVICE_READINESS, en.common.offline],
+    ['Stopped when its page server answers without a running service', { ...UNREACHABLE_SERVICE_READINESS, healthOk: true }, en.common.stopped],
+  ])('shows %s and keeps Start visible when cached status is restarting', async (_name, readiness, word) => {
     api.getConfig.mockResolvedValue({ ui: {} });
     statusContext.status = { state: 'restarting' } as typeof statusContext.status;
-    statusContext.readiness = UNREACHABLE_SERVICE_READINESS;
+    statusContext.readiness = readiness;
 
     renderPage('en');
-    expect(await screen.findByText(en.common.stopped)).toBeTruthy();
+    expect(await screen.findByText(word)).toBeTruthy();
     expect(screen.queryByText(en.common.starting)).toBeNull();
     expect(screen.queryByText(en.common.databaseMigrating)).toBeNull();
     expect(screen.getByRole('button', { name: en.common.start })).toBeTruthy();
@@ -567,5 +572,78 @@ describe('database migrating state in Settings > Service', () => {
     expect(screen.queryByRole('button', { name: en.common.stop })).toBeNull();
     expect(screen.queryByRole('button', { name: en.common.start })).toBeNull();
     expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('lands focus on the Service Runtime section heading (never the immediate Restart button) for #service-runtime', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    const scrollIntoView = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      renderPage('en', '/settings/service#service-runtime');
+      const heading = await screen.findByRole('heading', { level: 2, name: en.settings.serviceRuntimeTitle });
+      expect(heading.id).toBe('service-runtime');
+      expect(heading.getAttribute('tabindex')).toBe('-1');
+      await waitFor(() => expect(document.activeElement).toBe(heading));
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+      const restartButton = screen.getByRole('button', { name: en.common.restart });
+      expect(document.activeElement).not.toBe(restartButton);
+      fireEvent.keyDown(heading, { key: 'Enter' });
+      expect(statusContext.control).not.toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('returns focus to the initiating restart link when closing SettingsOverlayRouteSurface with Escape', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    const scrollIntoView = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const i18n = createInstance();
+    void i18n.use(initReactI18next).init({
+      lng: 'en',
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+      initImmediate: false,
+    });
+
+    function TriggerPage() {
+      const location = useLocation();
+      return (
+        <Link
+          to="/settings/service#service-runtime"
+          state={settingsOverlayOpenState(location)}
+        >
+          Restart Avibe once
+        </Link>
+      );
+    }
+
+    try {
+      const user = userEvent.setup();
+      render(
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={['/']}>
+            <button type="button" data-settings-toggle="true">Settings</button>
+            <SettingsOverlayRouteSurface fallbackElement={<div />}>
+              <Route path="/" element={<TriggerPage />} />
+              <Route path="/settings/service" element={<SettingsServicePage />} />
+            </SettingsOverlayRouteSurface>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+      const link = screen.getByRole('link', { name: 'Restart Avibe once' });
+      link.focus();
+      await user.keyboard('{Enter}');
+
+      const heading = await screen.findByRole('heading', { level: 2, name: en.settings.serviceRuntimeTitle });
+      await waitFor(() => expect(document.activeElement).toBe(heading));
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(document.activeElement).toBe(link));
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
   });
 });

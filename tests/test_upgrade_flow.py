@@ -65,6 +65,9 @@ def _tree_is_not_an_installed_distribution(monkeypatch):
     monkeypatch.setattr("vibe.upgrade._distributions_providing_this_package", lambda: [])
 
 
+_read_version_info = api.get_version_info
+
+
 @pytest.fixture(autouse=True)
 def _no_latest_release_lookup(monkeypatch):
     """``do_upgrade`` installs exactly the offer a version read shows.
@@ -118,7 +121,7 @@ def test_build_upgrade_plan_forces_legacy_uv_tool_install(monkeypatch):
 
 
 def test_build_upgrade_plan_uses_pip_for_non_uv_install(monkeypatch):
-    monkeypatch.setattr("vibe.release_dependencies.prepare_release", lambda spec, destination: (spec, None))
+    monkeypatch.setattr("vibe.release_dependencies.prepare_release", lambda spec, *_: (spec, None))
     plan = build_upgrade_plan(
         python_executable="/usr/bin/python3",
         uv_path="/usr/local/bin/uv",
@@ -3427,3 +3430,77 @@ def test_an_exact_plan_installs_the_named_sources_instead_of_index_pins(monkeypa
             assert f"avibe-os=={PREVIEW_VERSION}" not in command
         assert "--upgrade" not in plan.command
         assert FORCES_THE_INSTALL[plan.method] in plan.command
+
+
+def test_the_release_index_is_signed_and_never_older_than_the_last_one_read(monkeypatch, tmp_path):
+    from tests.test_program_layer_loader import Key
+    from vibe import release_dependencies
+
+    root, layer = Key("root"), Key("layer")
+    monkeypatch.setattr(release_dependencies, "ROOTS", {"root": root.public.hex()})
+    monkeypatch.setattr(vibe_upgrade.config_paths, "get_state_dir", lambda: tmp_path)
+    monkeypatch.delenv("AVIBE_RELEASE_INDEX_URL", raising=False)
+
+    def index(sequence, keys_version=1, key=layer):
+        envelope = json.loads(key.seal("releases", {"repository": "avibe-bot/avibe", "sequence": sequence, "releases": []}))
+        keys = json.loads(root.seal("keys", {"version": keys_version, "keys": [layer.entry()]}))
+        return json.dumps({**envelope, "keys": keys}).encode()
+
+    read = vibe_upgrade._read_release_index
+    assert read(index(5))["releases"] == read(index(5))["releases"] == []
+    assert read(index(7))["sequence"] == 7
+    with pytest.raises(ValueError, match="older"):
+        read(index(6))
+    with pytest.raises(ValueError, match="does not match"):
+        read(index(99, key=Key("layer")))
+    assert read(index(8))["sequence"] == 8  # A list that was refused is not remembered.
+    # After the root threw a key out, whatever that key had signed no longer counts.
+    assert read(index(1, keys_version=2))["sequence"] == 1
+    with pytest.raises(ValueError, match="older"):
+        read(index(9))
+    (tmp_path / "release-list.json").write_text("broken", encoding="utf-8")
+    assert read(index(3))["sequence"] == 3
+    # A developer's own index is taken as it is; the one from our mirror never is without a signature.
+    plain = json.dumps({"schema_version": 1, "repository": "avibe-bot/avibe", "releases": []}).encode()
+    with pytest.raises(ValueError):
+        read(plain)
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", "http://127.0.0.1:1/index.json")
+    assert read(plain)["releases"] == []
+
+
+def test_a_list_of_previews_that_cannot_be_read_is_not_nothing_newer(monkeypatch, tmp_path, capsys):
+    _write_release_feeds(tmp_path, monkeypatch, stable=["3.2.6"], candidates=["3.2.7rc1"])
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", (tmp_path / "missing.json").as_uri())
+    read = vibe_upgrade.get_latest_version_info
+
+    assert read("3.2.6", prereleases=True)["previews_unread"] is True
+    assert "previews_unread" not in read("3.2.6")  # Nobody asked for previews.
+    assert "previews_unread" not in read("3.2.5", prereleases=True)  # A newer stable release is there.
+
+    monkeypatch.setattr("vibe.__version__", "3.2.6", raising=False)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package", as_dict=lambda: {"kind": "package"}))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "prerelease_updates_enabled", lambda: True)
+    asked, unasked = _read_version_info(explicit=True), _read_version_info()
+    assert asked["error"] and not asked["has_update"]
+    assert unasked["error"] is None and "previews_unread" not in {**asked, **unasked}
+
+    monkeypatch.setattr(vibe_upgrade, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(vibe_upgrade, "self_update_block", lambda **_: None)
+    monkeypatch.setattr(vibe_upgrade, "blocked_upgrade_for_cli", lambda _version: None)
+    monkeypatch.setattr(cli, "get_latest_version", lambda: read("3.2.6", prereleases=True))
+    for command in (cli.cmd_upgrade, cli.cmd_check_update):
+        assert command() == 1
+        said = capsys.readouterr().out
+        assert "could not be read" in said and "using the latest" not in said
+    assert cli.cmd_check_update(SimpleNamespace(json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["previews_unread"] is True
+
+
+def test_a_wrong_file_is_named_as_such_and_no_proxy_is_advised():
+    from vibe.release_dependencies import WrongFile
+
+    for language, words in (("en", "not the one this release names"), ("zh", "不一样")):
+        text = vibe_upgrade.upgrade_failure_help(WrongFile("Avibe wheel SHA-256 mismatch"), "uv", language)
+        assert words in text and "PROXY" not in text
+    assert vibe_upgrade.upgrade_failure_help(OSError("unreachable"), "uv") == vibe_upgrade.upgrade_download_help("uv")

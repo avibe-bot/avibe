@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -67,8 +68,12 @@ def _publish_in_child(root):
     env.update(HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(root), PYTHONNOUSERSITE='1',
                PYTHONDONTWRITEBYTECODE='1', PATH=os.defpath)
     env.update({f'XDG_{kind}_HOME': str(home / kind.lower()) for kind in ('CONFIG', 'CACHE', 'DATA', 'STATE')})
+    # After "arm" the helper does the whole binding. Hosted Windows needs 5 to 8 seconds for start and binding, at times
+    # more; the App waits as long as the ticket lives. Here it gets 45 seconds, and says where it stands if they run out.
+    stands = home / 'where-the-helper-stands.txt'
+    watch = f'import faulthandler; faulthandler.dump_traceback_later(40, file=open({str(stands)!r}, "w"))\n'
     with subprocess.Popen(
-        [sys.executable, '-c', _A_PERSONS + 'from tests.test_service_claim_binding import _lost_reply_child; _lost_reply_child()',
+        [sys.executable, '-c', watch + _A_PERSONS + 'from tests.test_service_claim_binding import _lost_reply_child; _lost_reply_child()',
          '__desktop-claim-pipe'], cwd=Path(__file__).resolve().parents[1], env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as child:
@@ -77,7 +82,10 @@ def _publish_in_child(root):
         try:
             ticket = parent.ticket()
             parent.send(op='arm', claim_id=ticket['claim_id'], kind='new', hostname=HOST, existing_instance_id=None)
-            assert parent.receive() is None  # no publication frame was delivered
+            try:
+                assert parent.receive(timeout=45) is None  # no publication frame was delivered
+            except queue.Empty:
+                pytest.fail('the helper neither answered nor ended after "arm":\n' + stands.read_text())
             assert child.wait(timeout=10) != 0
         finally:
             parent.input.close()

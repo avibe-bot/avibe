@@ -2,6 +2,7 @@ package bot.avibe.android
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Color
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -15,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 import bot.avibe.android.direct.WorkbenchRouteReady
+import bot.avibe.android.push.PushBridge
 import java.io.ByteArrayInputStream
 import org.json.JSONObject
 
@@ -45,6 +47,9 @@ internal class InstanceWebView(
     private val onDirectNavigation: (Boolean) -> Unit = {},
     private val compatibility: Boolean = false,
     onStatusBarColor: (Int) -> Unit = {},
+    onTheme: (ChosenTheme) -> Unit = {},
+    push: PushBridge? = null,
+    dismissPushSetup: (() -> LocalNotificationStatus)? = null,
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -57,14 +62,14 @@ internal class InstanceWebView(
     private val directNavigation = DirectNavigation(policy, onDirectNavigation)
     val directNavigationEligible get() = directNavigation.eligible
     private var pendingBack: Any? = null
-    private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
+    private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor, onTheme)
     val statusBarColor get() = statusBar.color
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
         openExternal, ::isForegroundInstance, voice, { method, params -> documents.generated(this, method, params) },
         ::receiveUnreadCount, ::receiveUnreadSessions,
         localNotificationStatus, enableLocalNotifications, testLocalNotifications, disableLocalNotifications,
-        showAccount, setAccountActionAvailable, instanceName, compatibility)
+        showAccount, setAccountActionAvailable, instanceName, compatibility, push, dismissPushSetup)
     val bridgeInstalled: Boolean
 
     init {
@@ -92,6 +97,10 @@ internal class InstanceWebView(
 
     private fun receiveUnreadSessions(counts: Map<String, Int>) {
         if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadSessions(counts)
+    }
+
+    fun emit(event: String, payload: JSONObject) {
+        if (isForegroundInstance()) bridge.emit(event, payload)
     }
 
     private fun emitVoice(event: String, payload: JSONObject) {
@@ -211,6 +220,9 @@ internal class InstanceWebView(
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                // The chosen theme bridges the time until the first page has its own colours, which come with its
+                // stylesheet, later than its first frame. Pages without a background expect white.
+                view.setBackgroundColor(Color.WHITE)
                 finishInitialLoadIfReady()
             }
 

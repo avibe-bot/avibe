@@ -24,7 +24,7 @@ import asyncio
 import json
 from contextlib import contextmanager
 import time
-from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, Optional, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -45,7 +45,7 @@ from modules.agents.vibey.prompt import (
 from storage.agent_transcript import SQLiteTranscriptStore, TranscriptError, fork_link
 from storage.models import agent_sessions, messages
 
-EnvironmentSource = Callable[[str], Mapping[str, EnvironmentValue]]
+EnvironmentSource = Callable[[str], Awaitable[Mapping[str, EnvironmentValue]]]
 ResponseObserver = Callable[[str, str, AssistantMessage, Optional[bool]], None]
 ResponseMetadata = Callable[[str, AssistantMessage], Mapping[str, Any]]
 
@@ -155,7 +155,7 @@ class AdapterTranscriptStore:
             if not any(entry.session_id == session_id for entry in entries):
                 # No row of its own yet: a fork's first own input carries the notice, an empty prefix included.
                 message = await asyncio.to_thread(self._with_fork_notice, session_id, message)
-        current = self._environment(session_id)
+        current = await self._environment(session_id)
         rendered = with_environment(message, environment_delta(previous, current))
         entry = await self._store.consume_input(session_id, message_id, rendered)
         self._env_state[session_id] = {**previous, **displayed_environment(current)}

@@ -469,3 +469,41 @@ def test_prefork_bounds_captured_info_logs_per_failed_test(tmp_path: Path) -> No
     assert any("burst_line_249" in line for line in section_lines)
     assert not any("burst_line_000" in line for line in section_lines)
     assert not any("burst_line_050" in line for line in section_lines)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_single_file_collect_skips_unrelated_siblings_and_loads_conftest(tmp_path: Path) -> None:
+    """Package collection in a prefork worker ignores unrelated sibling test files while preserving conftest.py."""
+    result = _run_prefork(
+        tmp_path,
+        {
+            "__init__.py": "",
+            "conftest.py": (
+                "import pytest\n"
+                "@pytest.fixture\n"
+                "def shared_marker():\n"
+                "    return 'from-conftest'\n"
+            ),
+            "test_target.py": (
+                "def test_uses_conftest(shared_marker):\n"
+                "    assert shared_marker == 'from-conftest'\n"
+            ),
+            "test_unrelated_sibling.py": (
+                "def test_sibling():\n"
+                "    assert True\n"
+            ),
+        },
+        lanes=1,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_uses_conftest PASSED" in result.stdout
+    assert "test_sibling PASSED" in result.stdout
+
+    from scripts import ci_unit_test_lanes
+
+    plugin = ci_unit_test_lanes._make_single_file_collect_plugin(str(tmp_path / "tests" / "test_target.py"))
+    assert plugin.pytest_ignore_collect(tmp_path / "tests" / "test_target.py", None) is None
+    assert plugin.pytest_ignore_collect(tmp_path / "tests" / "conftest.py", None) is None
+    assert plugin.pytest_ignore_collect(tmp_path / "tests" / "__init__.py", None) is None
+    assert plugin.pytest_ignore_collect(tmp_path / "tests", None) is None
+    assert plugin.pytest_ignore_collect(tmp_path / "tests" / "test_unrelated_sibling.py", None) is True

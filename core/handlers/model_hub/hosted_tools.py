@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Final, Literal, Mapping, Optional
+from urllib.parse import urlsplit
 
 from config.v2_config import (
     KEYLESS_EXA_SOURCE_ID,
@@ -148,6 +149,8 @@ class HostedEvidence:
     store: CapabilityEvidenceStore
     engine: str
     avibe: str
+    # Identities of Sources that refused to search apart (``_forgets_its_search``). In memory: a restart tries again.
+    searches_itself: frozenset[str] = frozenset()
 
     def wire_for(self, source: ModelHubSourceConfig, model_id: str) -> str:
         return wire_stamp(engine=self.engine, avibe=self.avibe, source=source, model_id=model_id)
@@ -670,22 +673,54 @@ def _model_uses_own_source_google_search(model_id: str | None) -> bool:
     return bool(model_id and model_id.strip())
 
 
-def _own_source_google_executor(
-    candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None,
-) -> Optional[ExecutorCandidate]:
-    """The turn's own Source Google Search executor, or None for a Source that has none."""
+def _forgets_its_search(
+    source: ModelHubSourceConfig, model_id: str, *, evidence: HostedEvidence, spec_for: SpecLookup,
+) -> bool:
+    """Whether a chat is better off when this Source searches apart.
 
-    if source_id is None or not _model_uses_own_source_google_search(primary_model_id):
+    OpenAI returns the pages' addresses and no content, so only the answer that searched sees what it found. The model
+    then takes back what it has just said rightly, or searches again, as soon as it goes on working; and an agent goes
+    on after each search, for it speaks by a tool. A Source that refuses to search apart keeps its own.
+
+    A relay of Gemini may serve ``googleSearch`` alone and drop it without a word beside functions, which every chat
+    has. Nothing refuses, so nothing is learned, and the model tells people that it cannot search.
+    """
+
+    if evidence.searches_itself and identity_digest(source) in evidence.searches_itself:
+        return False
+    spec = runs_on(source, model_id, "web_search", spec_for=spec_for)
+    return spec is not None and (not spec.results_in_history or (source.protocol == "google" and _at_no_vendors_own(source)))
+
+
+def _at_no_vendors_own(source: ModelHubSourceConfig) -> bool:
+    """Whether the Source's host belongs to no vendor. Google's own address stays Google's when somebody enters it."""
+
+    from vibe.model_hub_runtime.api_key_vendors import official_api_key_hosts
+
+    return bool(source.base_url) and (urlsplit(source.base_url).hostname or "").lower() not in official_api_key_hosts()
+
+
+def _own_source_executor(
+    config: ModelHubConfig, candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None,
+    *, evidence: HostedEvidence, spec_for: SpecLookup,
+) -> Optional[ExecutorCandidate]:
+    """The turn's own Source as its search executor, where its model cannot search itself or would forget what it found."""
+
+    if source_id is None or not primary_model_id or not _model_uses_own_source_google_search(primary_model_id):
         return None
-    for candidate in candidates:
-        if (
-            candidate.source.id == source_id
-            and candidate.kind == "model"
-            and _antigravity(candidate.source)
-            and (candidate.settings or {}).get("enabled", True)
-        ):
-            return candidate
-    return None
+    listed = next((item for item in candidates if item.source.id == source_id and item.kind == "model"), None)
+    source = listed.source if listed is not None else next((item for item in config.sources if item.id == source_id), None)
+    # Turned off as a searcher, it is not asked, whether or not it lists one of the light models that make a candidate.
+    if source is None or source_id in hosted_tool_setting(config, "web_search").executors:
+        return None
+    if _antigravity(source):
+        return listed
+    if not _forgets_its_search(source, primary_model_id, evidence=evidence, spec_for=spec_for):
+        return None
+    # It searches with the model that would have searched. The light one brought an older version home as the newest in
+    # three of six searches, this one in none, and the chat can only repeat what it is given.
+    own = executor_candidate(source, primary_model_id, "web_search", evidence=evidence, spec_for=spec_for)
+    return listed if own is None else replace(own, settings={"enabled": True})
 
 
 def freeze_turn_tools(
@@ -703,12 +738,15 @@ def freeze_turn_tools(
     for tool in tools:
         candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
         preferred = (
-            _own_source_google_executor(candidates, primary_source_id, primary_model_id)
+            _own_source_executor(config, candidates, primary_source_id, primary_model_id, evidence=evidence, spec_for=spec_for)
             if tool == "web_search" and prefer_native
             else None
         )
         if preferred is not None:
-            candidates = (preferred, *(candidate for candidate in candidates if candidate is not preferred))
+            candidates = (preferred, *(
+                candidate for candidate in candidates
+                if (candidate.source.id, candidate.kind) != (preferred.source.id, preferred.kind)
+            ))
         executors[tool] = tuple(
             ExecutorSlot(
                 candidate.source.id, candidate.model_id, identity_digest(candidate.source),
@@ -739,10 +777,15 @@ def hop_hosted_tools(
     """``HopResolution.hosted_tools`` for one hop of a turn (C-6 item 7)."""
 
     entries: dict[str, dict[str, Any]] = {}
+    # Searched apart, what was found stays in the conversation. With nothing to search with, its own is better than none.
+    apart = turn.prefer_native is False or (
+        any(slot.enabled for slot in turn.executors.get("web_search", ()))
+        and _forgets_its_search(source, model_id, evidence=evidence, spec_for=spec_for)
+    )
     for tool in sorted(turn.tools):
         facts = (
             HostedToolFacts(native="unsupported", replay="unsupported")
-            if (tool == "web_search" and turn.prefer_native is False)
+            if (tool == "web_search" and apart)
             or (tool == "x_search" and turn.rewrite is not None and tool in turn.rewrite.config.tools)
             else hosted_tool_facts(source, model_id, tool, evidence=evidence, spec_for=spec_for)
         )
@@ -750,6 +793,8 @@ def hop_hosted_tools(
         if facts.native == "assumed":
             entry["declaration"] = dict(facts.declaration or {})
             entry["include"] = list(facts.include)
+            if tool == "web_search" and evidence.searches_itself and identity_digest(source) in evidence.searches_itself:
+                entry["searches_itself"] = True
         if facts.refused:
             entry["refused"] = True
         entries[tool] = entry

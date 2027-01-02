@@ -1244,7 +1244,8 @@ class _ModelHubUsageAndProbeMixin:
                 # a refusal the vendor gave before the reset must not pause the
                 # account again when it settles afterwards.
                 for target in targets:
-                    self._model_attempts[source.id, target] = self._mint_settlement_generation(), source_identity(source)
+                    self._model_fences[source.id, target] = self._mint_settlement_generation()
+                    self._model_attempts[source.id, target] = self._model_fences[source.id, target], source_identity(source)
                     self.recovery.succeeded(source, target)
                 resumed.append(source)
                 if targets.intersection(source.model_states):
@@ -1473,6 +1474,14 @@ class _ModelHubUsageAndProbeMixin:
             return route.backend, route.requested_model
         return None
 
+    async def models_well_at(self, source_id: str, backend: str, model_id: str) -> set[str]:
+        """The models this route asks at this Source that nobody has been refused since they last answered."""
+        route = await self._managed_recovery_route(backend, model_id)
+        return {
+            hop.model_id for hop in (route.inspected_hops if route else ())
+            if hop.source_id == source_id and hop.model_id and hop.runnable and hop.recovery is None
+        }
+
     async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
         """Half-open eligibility is not permission to send an ordinary failure notice."""
         return await self.held_notice_route(backend, model_id) is not None
@@ -1500,6 +1509,13 @@ class _ModelHubUsageAndProbeMixin:
         """Whether the backend runs on its own sign-in, past the Model Hub."""
         config = await asyncio.to_thread(self.store.load)
         return backend in MODEL_HUB_BACKENDS and self._agent(config, cast(BackendName, backend)).mode == "direct"
+
+    async def try_away_route_now(self, backend: str, model_id: str, *, effort: str | None = None) -> None:
+        """A person's press: the Sources of this route that rest because they were away may be asked at once, by one request."""
+        route = await self._managed_recovery_route(backend, model_id, effort=effort)
+        for hop in route.inspected_hops if route else ():
+            if hop.source is not None and hop.model_id is not None and hop.temporary_blocker:
+                self.recovery.end_away_rest(hop.source, hop.model_id)
 
     async def route_eligible_for_held_trial(
         self, backend: str, model_id: str, *, quota_cut: dict | None = None, effort: str | None = None,

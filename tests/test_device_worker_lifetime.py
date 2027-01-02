@@ -191,3 +191,96 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
                     if not process_exited(child):
                         child.kill()
                         child.wait(timeout=3)
+
+
+def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic(tmp_path):
+    """The synchronous staging child needs neither the service's network stack nor its ORM."""
+    from storage.device_cutover import MAIN_TABLES, _SEALED_MAIN_COLUMNS
+    from storage.models import metadata
+
+    for table in MAIN_TABLES:
+        assert _SEALED_MAIN_COLUMNS[table] == frozenset(metadata.tables[table].columns.keys())
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from vibe.device_cutover_handoff import _worker\n"
+        "from storage import (\n"
+        "    device_cutover,\n"
+        "    device_empty_move,\n"
+        "    device_detach,\n"
+        "    device_pool_erase,\n"
+        "    device_legacy_attach,\n"
+        "    device_legacy_notice,\n"
+        "    device_move_space,\n"
+        "    device_health_address,\n"
+        ")\n"
+        "from vibe.binding_admission import reset_in_progress\n"
+        "from vibe.runtime import ensure_dirs\n"
+        "from storage.installed_head import unpatched_sealing_epochs\n"
+        "assert unpatched_sealing_epochs() == (3, 4)\n"
+        "forbidden = ('sqlalchemy', 'alembic', 'pydantic', 'config.v2_config', "
+        "'storage.models', 'storage.db', 'storage.migrations', 'asyncio', 'urllib.request')\n"
+        "print(json.dumps([m for m in forbidden if m in sys.modules]))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-IB", "-c", probe, repo_root],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip()) == []
+
+
+def test_legacy_attach_stage_paired_start_rejects_replaced_registry_before_writing(monkeypatch, tmp_path):
+    """Swapping the registry pathname during stage_items must fail before writing receipts to the replacement."""
+    import shutil
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from config import paths
+    from storage import device_legacy_attach
+    from storage.db import create_sqlite_engine
+    from storage.models import metadata
+    from storage.registry_binding import IncompatibleDatabaseRevisionError
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    reg_path = paths.get_sqlite_state_path()
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    eng = create_sqlite_engine(reg_path)
+    try:
+        metadata.create_all(eng)
+    finally:
+        eng.dispose()
+    replacement = tmp_path / "replacement.sqlite"
+    shutil.copyfile(reg_path, replacement)
+
+    class _FakeMobileStore:
+        @contextlib.contextmanager
+        def transaction(self):
+            with closing(sqlite3.connect(":memory:")) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute(
+                    "CREATE TABLE channel_legacy_items(cut TEXT, outcome TEXT, binding TEXT, instance TEXT, "
+                    "subject TEXT, device TEXT, alias TEXT, since INTEGER)"
+                )
+                yield conn
+
+    fake_source = SimpleNamespace(cut="cut-1", main=reg_path, private=None, mobile_store=lambda: _FakeMobileStore())
+    monkeypatch.setattr("storage.device_cutover.open_paired_source", lambda _reg: fake_source)
+
+    def swap_registry(_source):
+        os.replace(replacement, reg_path)
+        return True
+
+    monkeypatch.setattr(device_legacy_attach, "stage_items", swap_registry)
+    with pytest.raises(IncompatibleDatabaseRevisionError):
+        device_legacy_attach.stage_paired_start(proof=None)
+
+    with closing(sqlite3.connect(reg_path)) as conn:
+        rows = conn.execute("SELECT key FROM state_meta WHERE key LIKE 'device.legacy.schedule.v1:%'").fetchall()
+    assert rows == []

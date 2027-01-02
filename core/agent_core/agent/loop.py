@@ -3434,9 +3434,10 @@ class Agent:
         names = [name for name, _ in candidates]
         from core.folder_health import FolderTimeout, read_folder
 
+        session_id, cwd = self.session_id, self.cwd or None
         try:
             rendered = await self._scope.call(lambda: read_folder(
-                self.cwd or ".", lambda: host.skill_contents(self.session_id, names),
+                cwd or ".", lambda: host.skill_contents(session_id, names, cwd=cwd),
             ))
         except FolderTimeout:
             return ()

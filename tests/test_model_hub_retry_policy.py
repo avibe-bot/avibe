@@ -204,8 +204,8 @@ async def test_what_the_person_reads_when_the_other_source_does_not_come_back(tm
         await _ask(service)
     assert raised.value.code == RECOVERY_EXHAUSTED_CODE and asked().count(RELAY) == 1
     assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == said
-    cut = raised.value.turn_outcome.quota_cut  # What lets a held Session go on by itself when the quota is back.
-    assert (cut.source_id if cut else None) == (GMAIL if failure is USED_UP else None)
+    cut = raised.value.turn_outcome.quota_cut  # What lets a held Session go on by itself when that Source is back.
+    assert (cut.source_id, cut.away) == (GMAIL, failure is CUT)
 
 
 @pytest.mark.asyncio
@@ -655,7 +655,6 @@ def test_real_gateway_has_one_half_open_owner_and_interruptible_waiters(tmp_path
                             "code": RECOVERY_EXHAUSTED_CODE,
                             "message": RECOVERY_EXHAUSTED_MESSAGE,
                             # The failure this request waited out names the ending, not the request.
-                            "cause": "network",
                         },
                     }
                     assert len(calls) == 1 and not owner.done()
@@ -1057,38 +1056,120 @@ def test_work_inside_claude_code_ends_before_it_asks_anew(tmp_path, at_once, bac
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("goes", ["through the Hub", "by its own sign-in"])
-def test_a_message_waits_for_the_engine_before_it_is_handed_to_claude_code(tmp_path, at_once, goes):
-    """There the clock of the program has not begun, so it may take a night."""
+def _by_its_own_sign_in(service):
+    service.store.config.sources = [_source("src_native001", "Own sign-in", channel="native_cli", vendor="anthropic", protocol="anthropic")]
+    return _canonicalize_fixed_test_routes(service)["claude"]
+
+
+def _before_claude_code(service, *, native_ready):
+    """A message of Claude Code that has not been handed over yet: its router, the waiting, and the one sign of it."""
     from modules.agents.base import AgentRequest
     from modules.agents.model_hub import wait_for_the_engine
 
-    async def run():
-        engine, shown = _GivenUp(tmp_path, cut_off=True, comes_up=6), []
-        service, hub = engine.service, goes == "through the Hub"
-        if not hub:
-            service.store.config.sources = [_source("src_native001", "Own sign-in", channel="native_cli", vendor="anthropic", protocol="anthropic")]
-        model = _canonicalize_fixed_test_routes(service)["claude"]
-        router = ModelHubRuntimeRouter(
-            service=service, turn_gateway=ModelHubTurnGateway(service), native_cli_ready=lambda _backend: not hub,
-        )
-        sleep = engine.sleep
+    router = ModelHubRuntimeRouter(service=service, turn_gateway=ModelHubTurnGateway(service), native_cli_ready=native_ready)
+    controller, bubble = SimpleNamespace(model_hub_runtime=router, session_turns=SimpleNamespace(in_flight={})), AsyncMock()
 
-        async def look(seconds):
-            await asyncio.sleep(0.02)
-            shown.extend(wait["reason"] for wait in router.own_sign_in_waits.values())
-            await sleep(seconds)
-
-        service.recovery.sleep, began, bubble = look, engine.clock.now(), AsyncMock()
+    def wait(model):
         request = AgentRequest(
             context=SimpleNamespace(platform_specific={"turn_token": "turn-1"}), message="", user_message="", working_path="",
             base_session_id="", composite_session_id="", session_key="", vibe_agent_model=model,
         )
-        controller = SimpleNamespace(model_hub_runtime=router, session_turns=SimpleNamespace(in_flight={}))
-        await asyncio.wait_for(wait_for_the_engine(controller, "claude", request, on_wait=bubble), 20)
-        waited = (engine.clock.now() - began).total_seconds()
-        assert (waited > 1800, set(shown), bubble.await_count) == (hub, {"engine_does_not_start"} if hub else set(), int(hub))
+        return asyncio.create_task(wait_for_the_engine(controller, "claude", request, on_wait=bubble))
+    return router, wait, bubble
+
+
+@pytest.mark.parametrize("goes", ["through the Hub", "by its own sign-in"])
+@pytest.mark.parametrize("engine", ["given up", "not here yet"])
+def test_a_message_waits_for_the_engine_before_it_is_handed_to_claude_code(tmp_path, at_once, engine, goes):
+    """There the clock of the program has not begun, so it may take a night."""
+
+    async def run():
+        shown, hub = [], goes == "through the Hub"
+        if engine == "given up":
+            held = _GivenUp(tmp_path, cut_off=True, comes_up=6)
+            service, clock = held.service, held.clock
+        else:
+            service, clock, _attempts, _ask = _new_machine(tmp_path, arrives_after=80)
+        model = _canonicalize_fixed_test_routes(service)["claude"] if hub else _by_its_own_sign_in(service)
+        router, wait, bubble = _before_claude_code(service, native_ready=lambda _backend: not hub)
+
+        async def look(seconds):
+            await asyncio.sleep(0.02)
+            shown.extend(each["reason"] for each in router.own_sign_in_waits.values())
+            clock.advance(seconds)
+
+        service.recovery.sleep, began = look, clock.now()
+        await asyncio.wait_for(wait(model), 20)
+        waited = (clock.now() - began).total_seconds()
+        reason = "engine_does_not_start" if engine == "given up" else "engine_missing"
+        assert (waited > 1800, set(shown), bubble.await_count) == (hub, {reason} if hub else set(), int(hub))
         assert router.own_sign_in_waits == {} and service.adapter.invocations == []
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
+
+
+def test_a_message_by_its_own_sign_in_does_not_wait_for_who_starts_the_engine(tmp_path, at_once):
+    """Just after a start the engine's state is known only to whoever holds its lock."""
+
+    async def run():
+        service = _new_machine(tmp_path, arrives_after=10**6)[0]
+        model = _by_its_own_sign_in(service)
+        router, wait, bubble = _before_claude_code(service, native_ready=lambda _backend: True)
+        service.adapter.status = AsyncMock(side_effect=asyncio.Event().wait)
+        await asyncio.wait_for(wait(model), 5)
+        assert bubble.await_count == 0 and router.own_sign_in_waits == {}
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["given up", "not here yet"])
+@pytest.mark.parametrize("meanwhile", ["he signs it in", "the settings cannot be read for a moment", "he stops it"])
+def test_a_message_that_waits_for_the_engine_asks_its_way_anew(tmp_path, at_once, monkeypatch, engine, meanwhile):
+    """He signed Claude Code in with his own subscription meanwhile: this message needs no engine any more."""
+    monkeypatch.setattr("modules.agents.model_hub._OWN_SIGN_IN_RECHECK_SECONDS", 0.01)
+
+    async def run():
+        service = _GivenUp(tmp_path, cut_off=True, comes_up=10**6).service if engine == "given up" else _new_machine(tmp_path, arrives_after=10**6)[0]
+
+        async def for_ever(_seconds):
+            await asyncio.Event().wait()
+
+        service.recovery.sleep = for_ever
+        model, signed_in = _canonicalize_fixed_test_routes(service)["claude"], []
+        router, wait, _bubble = _before_claude_code(service, native_ready=lambda _backend: bool(signed_in))
+        waiting = wait(model)
+        async with timeout(5):
+            while not router.own_sign_in_waits:
+                await asyncio.sleep(0.01)
+        if meanwhile == "the settings cannot be read for a moment":
+            read, asked = service.store.load, []
+
+            def load():
+                asked.append(1)
+                if len(asked) < 4:
+                    raise OSError("busy")
+                return read()
+
+            service.store.load = load
+            async with timeout(5):
+                while len(asked) < 6:
+                    await asyncio.sleep(0.01)
+            assert not waiting.done() and router.own_sign_in_waits
+        if meanwhile == "he signs it in":
+            signed_in.append(1)
+            assert _by_its_own_sign_in(service) == model
+            await asyncio.wait_for(waiting, 5)
+        else:
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        assert router.own_sign_in_waits == {} and service._engine_waiters == 0 and service.adapter.invocations == []
+        for task in (service._engine_again_task, service._first_engine_task):
+            if task is not None:
+                assert not task.done()  # The next message finds it going on.
+                task.cancel()
         await router.turn_gateway.close()
 
     asyncio.run(run())

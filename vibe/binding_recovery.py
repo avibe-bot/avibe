@@ -53,7 +53,8 @@ def _repair_snapshot(*, allow_cloud=False):
     marker = gate.reset_intent_path()
     # In particular do not replace a reset in a moved root or purge a linked
     # SQLite store. A missing config is not proof that this root is unbound.
-    for path in (marker.parent, paths.get_config_path(), paths.get_sqlite_state_path(), mobile_store_path()):
+    registry = paths.get_sqlite_state_path()
+    for path in (marker.parent, paths.get_config_path(), registry, registry.with_name('archive.sqlite'), mobile_store_path()):
         if not path.resolve().is_relative_to(root) or path.is_symlink():
             raise ClaimError('reset_repair_required')
     if not marker.is_file() or marker.is_symlink() or not paths.get_config_path().is_file():

@@ -17,6 +17,7 @@ import {
   appVersionOf,
   isPrereleaseVersion,
   normalizeVersion,
+  relayRequestFacts,
   releaseNotesUrl,
   releasePrecedes,
   releaseTag,
@@ -219,31 +220,13 @@ export function modelFromDesktopRelay(
   view: RemoteRequestView,
   subject: UpdateSubject = 'host-desktop',
 ): UpdatePanelModel {
-  const latest = info.latest ? normalizeVersion(info.latest) : null;
   const current = info.desktop_version ?? info.current;
-  const appCurrent = appVersionOf(info);
-  const completedTarget = info.remote_request?.phase === 'completed'
-    && remoteRequestSettled(info.remote_request, appCurrent)
-    && latest === normalizeVersion(info.remote_request.target);
-  const hasUpdate = info.has_update && Boolean(latest) && !completedTarget;
-  // A settled request stops describing the host once a later check has spoken,
-  // or once the host offers a different release than the one it installed.
-  const request = info.remote_request;
-  const superseded = Boolean(request && remoteRequestSettled(request, appCurrent) && (
-    (info.checked_at && Date.parse(info.checked_at) > Date.parse(request.updated_at))
-    || (request.phase === 'completed' && hasUpdate && latest !== normalizeVersion(request.target))
-  ));
-  // A check or a setting change asked of the host, until a later check speaks for it.
-  const control = info.control_request;
-  const controlSettled = control && control.phase !== 'checking'
-    && !(info.checked_at && Date.parse(info.checked_at) > Date.parse(control.updated_at));
-  // Turning automatic updates on or off checks nothing; a check, or a channel change, does.
-  const controlChecks = control?.phase === 'checking' && control.action !== 'auto_update';
-  // The relay reports any live request as `checking`; an automatic-updates change is not a check.
-  const hostChecks = info.phase === 'checking' && !(control?.phase === 'checking' && control.action === 'auto_update');
+  const {
+    latest, request, hasUpdate, superseded, control, controlSettled, controlChecks, hostChecks,
+  } = relayRequestFacts(info);
   const controlStatus: UpdatePanelStatus | null = controlChecks || hostChecks
     ? { kind: 'checking' }
-    : controlSettled && (control.phase === 'failed' || control.phase === 'expired')
+    : controlSettled && control && (control.phase === 'failed' || control.phase === 'expired')
       ? control.error_code === 'update_in_progress' ? { kind: 'update-failed', reason: 'busy' }
         : control.action === 'check'
           ? control.error_code === 'desktop_shell_reconnecting' ? { kind: 'check-failed', reason: 'reconnecting' }

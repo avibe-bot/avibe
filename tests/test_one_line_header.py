@@ -36,6 +36,7 @@ WRITE_BACK = ("Write back with `vibe send main/10555 <<'MSG_END'` when the work 
               "or when a problem changes the plan; not for progress.")
 LATE = "written 09:52, 24 minutes late"
 ENDED = "[The dispatched Turn ended without writing back{} Follow up with `vibe send x` only if you were waiting on it.]"
+from core.speaking_texts import cli_input_source
 
 
 def lines(text="…", *, config=BOTH, **facts):
@@ -78,6 +79,8 @@ def lines(text="…", *, config=BOTH, **facts):
                  [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}]'], id="a-report-to-who-had-asked"),
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(QUIET,)),
                  [f"[Harness: message from main/10555, {TIME}, no reply needed]"], id="letter-no-reply"),
+    pytest.param(dict(harness_source=cli_input_source(number=5), harness_hints=(QUIET,), unread_others=3),
+                 [f"[Harness: message 5 from the CLI (it has no address, so it cannot be answered), {TIME}, no reply needed, 3 unread]", UNREAD_HOW], id="a-script-with-facts-behind"),
     # As a version before wrote it into an input that is still carried on.
     pytest.param(dict(harness_source="message from main/10555", harness_hints=("No reply needed. If you do not do it, tell the sender.",)),
                  [f"[Harness: message from main/10555, {TIME}]"], id="letter-of-an-older-version"),

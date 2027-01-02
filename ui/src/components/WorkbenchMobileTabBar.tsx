@@ -6,6 +6,7 @@ import { Plus } from 'lucide-react';
 import { useApi } from '../context/ApiContext';
 import { useBots } from '../context/BotsContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
+import { useToast } from '../context/ToastContext';
 import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { usePendingVaultRequestsList } from '../context/PendingVaultRequestsContext';
 import { usePendingDeviceRequestsList } from '../context/PendingDeviceRequestsContext';
@@ -15,11 +16,13 @@ import { selectNothingWhileHeld } from '../lib/fingerHold';
 import { voiceConsentForPress } from '../lib/voiceConsent';
 import { loadVoiceContext, type VoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
+import { useQuietTodoCount } from './workbench/todo/useQuietTodoCount';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
 import { sendVoiceTakeMessage } from '../lib/voiceSendIdentity';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
 function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
+  const { t } = useTranslation();
   const needsLiveInboxBadge = items.some((item) => item.to === '/inbox' && item.badge === undefined);
   const inbox = useWorkbenchInbox({ feed: false });
   const { requests: pendingVaultRequests } = usePendingVaultRequestsList();
@@ -27,15 +30,17 @@ function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
   const liveBadge = needsLiveInboxBadge
     ? (inbox.badgeTotal ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
     : 0;
+  const { urgent: todo } = useQuietTodoCount({ badge: liveBadge, totalUnread: inbox.totalUnread ?? 0, unreadLoaded: inbox.unreadLoaded });
+  const spokenName = todo > 0 ? t('workbench.inbox.navTodos', { count: todo }) : undefined;
 
   return useMemo(() => {
     if (!needsLiveInboxBadge) return items;
     return items.map((item) =>
       item.to === '/inbox' && item.badge === undefined
-        ? { ...item, badge: liveBadge }
+        ? { ...item, badge: liveBadge, todo, spokenName }
         : item,
     );
-  }, [items, liveBadge, needsLiveInboxBadge]);
+  }, [items, liveBadge, needsLiveInboxBadge, spokenName, todo]);
 }
 
 // The Workbench's phone tab bar and what sits in its middle. For everyone who can
@@ -115,6 +120,7 @@ function centerPhase(phase: HoldPhase, progress: number, over: HoldOver | undefi
 const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = ({ items, barHidden }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { showToast } = useToast();
   const navigate = useNavigate();
   const { mainBot, displayName, statusBySession } = useBots();
   const { unreadBySession } = useWorkbenchInbox({ feed: false });
@@ -130,6 +136,7 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
   const hold = useHoldToTalk({
     send: (text, metadata) => sendVoiceTakeMessage(() => api.sendSessionMessage(mainSessionId, { text, metadata }), metadata),
     onTap: open,
+    onUnsentAway: (kept) => showToast(t(kept ? 'voice.interrupted.sendFailed' : 'chat.queue.sendFailed'), 'error'),
     onRingStart: () => {
       if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;
       if (prefetchedContextRef.current?.sessionId === mainSessionId) return;

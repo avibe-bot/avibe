@@ -33,7 +33,7 @@ CLOSING_SLIP = (
     '{{"doing": {{"rc36": "signing the Mac build", "test machine": {{"done": "free again"}}}},\n'
     ' "next": {{"dark cards": {{"after": "sesk8m4q2p7x/rc36", "message": "push it, then onto test-app"}}}}}}\n'
     "doing: each matter you have in hand, by name. It stands until you end it with done or dropped; whoever waits for it is woken with your words.\n"
-    "next: what you wait for, SESSION/NAME as `vibe who` shows it or a message you sent the user. When it has ended, your message comes back to you.\n"
+    "next: what you wait for: SESSION/NAME as `vibe who` shows it, a message you sent, or a SESSION and its next message. Then your message comes back to you.\n"
     "Leave out what has not changed; null drops a plan."
 )
 
@@ -121,10 +121,10 @@ FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}, and it is also the answer to this"
 #: To a Session in the background, whose chat nobody has before his eyes.
 FINAL_IS_THE_ANSWER = "in this Turn your final message is the answer to this"
 
-#: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
-T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
-T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI. It has no address, so it cannot be answered."
-T11_CLI_UNNUMBERED_BARE = "agent run from the CLI. It has no address, so it cannot be answered."
+#: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer. In brackets: the time and more facts follow it.
+T11_CLI_INPUT_HEADER = "message {number} from the CLI (it has no address, so it cannot be answered)"
+T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI (it has no address, so it cannot be answered)"
+T11_CLI_UNNUMBERED_BARE = "agent run from the CLI (it has no address, so it cannot be answered)"
 
 #: Row 15 — added to section 4 of ``CHECKPOINT_REQUEST`` so the partner does not cut its checkpoint short.
 T15_CHECKPOINT_FULL_REPLY = "This one is for you, not a closing note: write it in full."

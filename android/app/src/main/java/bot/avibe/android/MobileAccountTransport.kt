@@ -61,14 +61,16 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
         if (!response.body.optBoolean("ok")) throw AccountError("network")
     }
 
+    fun bindPush(id: String, authorization: String, generation: Long): bot.avibe.android.push.RelayResponse {
+        val result = request("$control/api/push/apns/installations/$id/binding", "PUT",
+            JSONObject().put("bind_generation", generation), mapOf("Origin" to control, "Authorization" to authorization), true)
+        return bot.avibe.android.push.RelayResponse(result.status, result.body, result.retryAfter)
+    }
+
     fun endSession() { controlRequest("DELETE", "/api/mobile/session").requireSuccess() }
 
     private fun establish(response: Response, password: Boolean): JSONArray? {
-        if (response.status in setOf(400, 401, 422)) {
-            val code = response.body.optString("error_code", response.body.optString("code"))
-            if (password && code in setOf("invalid_credentials", "email_not_confirmed")) throw AccountError(code)
-            if (!password && code in setOf("otp_expired", "invalid_otp", "invalid_grant")) throw AccountError("invalid_or_expired")
-        }
+        signInRefusal(response.status, response.body, password)?.let { throw AccountError(it) }
         response.requireSuccess()
         val callback = JSONObject().put("access_token", response.body.getString("access_token"))
             .put("refresh_token", response.body.getString("refresh_token"))
@@ -158,6 +160,14 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
             .put("available", source.getBoolean("available"))
             .put("version", displayInstanceVersion(source.opt("version")) ?: JSONObject.NULL)
     }
+}
+
+/** What the provider says about the person's own entry. Anything else is a failed request. It refuses an email code with 403. */
+internal fun signInRefusal(status: Int, body: JSONObject, password: Boolean): String? {
+    if (status !in setOf(400, 401, 403, 422)) return null
+    val code = body.optString("error_code", body.optString("code"))
+    return if (password) code.takeIf { it in setOf("invalid_credentials", "email_not_confirmed") }
+    else "invalid_or_expired".takeIf { code in setOf("otp_expired", "invalid_otp", "invalid_grant") }
 }
 
 // Keep optional display metadata out of the session's validity checks.

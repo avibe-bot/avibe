@@ -99,9 +99,8 @@ def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
         'op.execute("UPDATE items SET value = NULL")',
         'op.drop_table("items")',
         'op.drop_index("ix_unknown", table_name="agent_runs", if_exists=True)',
-        'op.drop_index("ix_messages_session_created", table_name="messages", if_exists=True)',
         'op.drop_index("ix_messages_scope_created", table_name="messages", if_exists=True)',
-        'op.drop_index("ix_messages_platform_session_created_id", table_name="messages", if_exists=True)',
+        'op.drop_index("ix_messages_session_created_id", table_name="messages", if_exists=True)',
         'op.drop_index("ix_messages_unread_scope", table_name="messages", if_exists=True)',
         'op.drop_index("ix_messages_scope_unread", table_name="agent_runs", if_exists=True)',
         'op.drop_index("ix_agent_runs_session_status", table_name="messages", if_exists=True)',
@@ -433,3 +432,76 @@ def test_runtime_epoch_parser_distinguishes_missing_from_malformed(declaration):
 
 def test_invalid_python_is_breaking():
     assert classify_migration_source("def upgrade(:").permitted == "breaking"
+
+
+def test_alembic_env_fk_guard_ignores_temp_shadow_table(tmp_path):
+    """TEMP table shadowing a child must never drop a real main FK target from the DROP authorizer."""
+    from contextlib import closing
+    import sqlite3
+    from alembic import command
+    from alembic.config import Config
+    from storage.compatibility import BRIDGE_REVISION
+
+    alembic_dir = tmp_path / "alembic"
+    versions = alembic_dir / "versions"
+    versions.mkdir(parents=True)
+    (alembic_dir / "env.py").write_text(
+        (Path(__file__).resolve().parents[1] / "storage/alembic/env.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (versions / f"{BRIDGE_REVISION}_bridge.py").write_text(
+        f"""from alembic import op
+revision = {BRIDGE_REVISION!r}
+down_revision = None
+COMPATIBILITY_EPOCH = 1
+def upgrade():
+    op.execute("CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)")
+    op.execute("INSERT INTO state_meta VALUES('compatibility_epoch', '1', 'now')")
+    op.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+    op.execute("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
+    op.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE)")
+    op.execute("INSERT INTO parent VALUES(1)")
+    op.execute("INSERT INTO child VALUES(10, 1)")
+""",
+        encoding="utf-8",
+    )
+    (versions / "20261109_0077_shadow.py").write_text(
+        f"""from alembic import op
+revision = '20261109_0077'
+down_revision = {BRIDGE_REVISION!r}
+COMPATIBILITY_EPOCH = 1
+def upgrade():
+    op.execute("CREATE TEMP TABLE child(id INTEGER PRIMARY KEY)")
+    op.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, unrelated_id INTEGER REFERENCES unrelated(id))")
+""",
+        encoding="utf-8",
+    )
+    (versions / "20261109_0078_drop_shadow.py").write_text(
+        """from alembic import op
+revision = '20261109_0078'
+down_revision = '20261109_0077'
+COMPATIBILITY_EPOCH = 1
+def upgrade():
+    op.execute("DROP TABLE temp.child")
+""",
+        encoding="utf-8",
+    )
+    (versions / "20261109_0079_drop_parent.py").write_text(
+        """from alembic import op
+revision = '20261109_0079'
+down_revision = '20261109_0078'
+COMPATIBILITY_EPOCH = 1
+def upgrade():
+    op.execute("DROP TABLE parent")
+""",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "shadow.sqlite"
+    cfg = Config()
+    cfg.set_main_option("script_location", str(alembic_dir))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    with pytest.raises(Exception, match="not authorized"):
+        command.upgrade(cfg, "head")
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT id FROM main.child").fetchall() == [(10,)]

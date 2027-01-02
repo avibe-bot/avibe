@@ -14,6 +14,9 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import nullcontext
+
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import create_engine, event, func, select
@@ -425,7 +428,7 @@ async def test_hosted_render_epoch_is_response_metadata_not_canonical_message_co
     store = AdapterTranscriptStore(
         SQLiteTranscriptStore(engine),
         engine,
-        environment=lambda _: {},
+        environment=AsyncMock(return_value={}),
         on_response=lambda *_: None,
         response_metadata=agent._response_metadata,
     )
@@ -518,7 +521,7 @@ async def test_legacy_binding_records_actual_wire_before_later_refusals(engine, 
 
     agent = object.__new__(VibeyAgent)
     agent._run_for = lambda *_: None
-    store = AdapterTranscriptStore(raw_store, engine, environment=lambda _: {}, on_response=lambda *_: None,
+    store = AdapterTranscriptStore(raw_store, engine, environment=AsyncMock(return_value={}), on_response=lambda *_: None,
                                    response_metadata=agent._response_metadata)
     await store.append_response(sid, events[-1].message, final=True)
     restored = list(await store.load(sid))
@@ -897,6 +900,65 @@ async def test_a_cancelled_write_raises_only_after_its_commit_settled(engine) ->
         holder.close()
 
 
+def test_twenty_waiting_turns_leave_even_a_single_worker_free(engine) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # A dedicated loop with only one worker: even one busy_timeout or a
+    # thread sleeping through the backoff keeps the other nineteen out.
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        store = SQLiteTranscriptStore(engine)
+        waiting, all_waiting, release = set(), asyncio.Event(), asyncio.Event()
+
+        async def write(session_id):
+            async def wait(delay):
+                waiting.add(session_id)
+                if len(waiting) == 20:
+                    all_waiting.set()
+                await release.wait()
+                raise asyncio.CancelledError
+
+            async with store.turn_writes(session_id, wait):
+                await store.append_tool_result(session_id, _tool_result("call_1", "ok"), details={})
+
+        holder = sqlite3.connect(get_sqlite_state_path(), isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        tasks = [asyncio.create_task(write(f"ses_{index}")) for index in range(20)]
+        try:
+            await asyncio.wait_for(all_waiting.wait(), 3)
+            assert not any(task.done() for task in tasks)
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "available"), 1) == "available"
+        finally:
+            holder.close()
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+async def test_turn_writer_deadline_stops_at_two_minutes_without_a_late_write(engine, monkeypatch):
+    from storage import agent_transcript
+
+    now = 0.0
+    monkeypatch.setattr(agent_transcript, "monotonic", lambda: now)
+    store = SQLiteTranscriptStore(engine)
+    holder = sqlite3.connect(get_sqlite_state_path(), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+
+    async def wait(delay):
+        nonlocal now
+        now += 119.99 if not now else delay
+
+    try:
+        async with store.turn_writes("ses_main", wait):
+            with pytest.raises(OperationalError, match="database is locked"):
+                await store.append_tool_result("ses_main", _tool_result("call_1", "ok"), details={})
+    finally:
+        holder.close()
+    assert now == 120.0
+
+
 def _writer_that_never_waits(on_busy) -> object:
     """A store engine on the test database that meets a held lock at once (``busy_timeout`` 0).
 
@@ -918,7 +980,8 @@ def _writer_that_never_waits(on_busy) -> object:
     return engine
 
 
-async def test_a_write_whose_commit_meets_another_writer_is_retried_whole_in_session_order(engine) -> None:
+@pytest.mark.parametrize("live_turn", [False, True])
+async def test_a_write_whose_commit_meets_another_writer_is_retried_whole_in_session_order(engine, live_turn) -> None:
     """A commit that fails after its inserts rolls back and runs again, allocating afresh, before the Session's next
     write: no row from the failed attempt survives, and the queued write still follows it."""
     with engine.begin() as conn:
@@ -949,10 +1012,11 @@ async def test_a_write_whose_commit_meets_another_writer_is_retried_whole_in_ses
     contended = _writer_that_never_waits(release_reader)
     store = SQLiteTranscriptStore(contended)
     try:
-        first, queued = await asyncio.gather(
-            store.append_tool_result("ses_main", _tool_result("call_1", "ok"), details={}),
-            store.append_tool_result("ses_main", _tool_result("call_2", "ok"), details={}),
-        )
+        async with store.turn_writes("ses_main", asyncio.sleep) if live_turn else nullcontext():
+            first, queued = await asyncio.gather(
+                store.append_tool_result("ses_main", _tool_result("call_1", "ok"), details={}),
+                store.append_tool_result("ses_main", _tool_result("call_2", "ok"), details={}),
+            )
         assert busy == ["COMMIT"]
         assert (first.context_seq, queued.context_seq) == (2, 3)
         assert [entry.row_id for entry in await store.load("ses_main") if entry.kind == "tool_result"] == [

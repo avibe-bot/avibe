@@ -1166,12 +1166,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._latest_source_attempt_generation: dict[str, int] = {}
         self._model_attempts: dict[tuple[str, str], tuple[int, tuple]] = {}
         self._source_fences: dict[str, int] = {}
+        # Refusals of older attempts are void: a newer one was answered, a pause was lifted, or the key is a new one.
+        self._model_fences: dict[tuple[str, str], int] = {}
         self._latest_manual_test: dict[str, int] = {}
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
         self._engine_preparation_failure_reason: str | None = None
         self._engine_preparation_failure_cause: str | None = None
+        self._searches_itself: set[str] = set()  # HostedEvidence.searches_itself
         self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._first_engine_task: asyncio.Task[None] | None = None
         # An engine that was given up: who waits for it, and the one loop that tries it for them all.
@@ -1206,6 +1209,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # and a restart rediscovers stale Sources one tick after startup.
         self._background_discovery_checked: dict[str, datetime] = {}
         self.on_verified_route_inference: Callable[[str, str, datetime], Awaitable[None]] | None = None
+        self.on_source_recovered: Callable[[str, str], Awaitable[None]] | None = None  # The Source and its model.
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
@@ -1754,6 +1758,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if source is not None:
             self._source_attempt_identities[source_id] = source_identity(source)
             if model_id is not None:
+                before = self._model_attempts.get((source_id, model_id))
+                if before is not None and before[1] != source_identity(source):
+                    self._model_fences[source_id, model_id] = generation
                 self._model_attempts[source_id, model_id] = generation, source_identity(source)
         return generation
 
@@ -1783,6 +1790,22 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 return "stale_generation"
             identity = self._source_attempt_identities.get(source.id, source_identity(source))
         return None if identity == source_identity(source) else "source_changed"
+
+    def _refusal_counts(self, source: ModelHubSourceConfig, generation: int, model_id: str) -> bool:
+        """Whether an attempt may put its Source to rest although a newer one is out.
+
+        A newer attempt outranks it by its answer, not by being sent. Dropped, the older refusal leaves no rest, so its
+        chat asks again at once and is the newest itself: two chats whose refusals cross would go on like that.
+        """
+        attempt = self._model_attempts.get((source.id, model_id))
+        return (
+            source.supply_channel == "hub"  # Nobody here asks again for a program on its own sign-in.
+            and attempt is not None and attempt[1] == source_identity(source)
+            and generation >= self._source_fences.get(source.id, generation)
+            and generation >= self._model_fences.get((source.id, model_id), generation)
+            # Whoever tries it at the end of a rest, or asks for a person, is about to say how it stands.
+            and not self.recovery.on_trial(source.id, model_id)
+        )
 
     def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str | None], SourceRecoveryAnnotation]:
         """Read live health once; preview/guard drafts cannot mutate its owner."""
@@ -8688,6 +8711,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         target = target_model_id or model_id
         observed_at = None
         self.balance.served(source_id)
+        if tested_source is None and generation is not None:
+            self._model_fences[source_id, target] = max(generation, self._model_fences.get((source_id, target), generation))
         if tested_source is None and generation is not None and not self.recovery.has_pending_state(source_id, target):
             # A probe may yield. Never let its latency qualify an observation
             # for a newer hold, and check live and persisted health after it.
@@ -8756,6 +8781,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     agent=backend, kind="recover", model_id=model_id,
                     reason="recovery", to_source=source.id, to_label=source.display_name, now=self.now(),
                 )
+        if recovered and self.on_source_recovered is not None:
+            try:
+                await self.on_source_recovered(source_id, target)
+            except Exception:
+                logger.exception("Could not free the chats that wait for a recovered Source")
 
     @staticmethod
     def _verified_recovery_outcome(outcome: RawCallOutcome) -> bool:
@@ -8875,7 +8905,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 current = self._source(config, source.id)
             except ModelHubError:
                 return event_reason, False
-            if not self._settlement_current(current, generation, target):
+            if not self._settlement_current(current, generation, target) and not (
+                settlement_rule.status == "cooldown" and self._refusal_counts(current, generation, target)
+            ):
                 return event_reason, False
             if current.state.status in {"needs_action", "error"} or not source_settlement_allowed(
                 current.state_for(target).status, event_reason,
@@ -8896,6 +8928,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         retry_delays=decision.retry_delays,
                         provider_reset=quota_reset_evidence(decision, outcome),
                     )
+                    if recovery_request is not None and quota is not None and event_reason == "quota_exhausted":
+                        # With the time at which it is asked again, which may be later than the one it named.
+                        recovery_request.quota = self.recovery.waiting_quota(current, target) or quota
                 if not changed:
                     return event_reason, False
                 if not settlement_rule.may_write_health or not decision.write_health:
@@ -9084,8 +9119,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             quota_cut=quota_cut,
         )
 
-    @staticmethod
     def _attempt_quota_cut(
+        self,
         *,
         model_id: str,
         source_id: str,
@@ -9094,6 +9129,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         decision: ResolutionDecision,
         outcome: RawCallOutcome,
         resolution: ModelHubTurnResolution,
+        generation: int | None = None,
     ) -> QuotaCutEvidence | None:
         """A surfaced attempt's quota cut, unless its route owes the user an action once the cut hop cools.
 
@@ -9114,6 +9150,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return None
         return attempt_quota_cut(
             decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
+            reset_at=self.recovery.quota_until(source_id, source_model_id, decision, outcome, generation=generation),
         )
 
     @staticmethod
@@ -9370,7 +9407,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     resolution=resolution, model_id=resolved.requested_model_id,
                     source_id=resolved.source_id, source_model_id=resolved.model_id,
                     source_label=resolved.source_label,
-                    decision=decision, outcome=outcome,
+                    decision=decision, outcome=outcome, generation=resolved.settlement_generation,
                 )
                 if quota_cut is not None:
                     record_quota_cut(quota_cut)
@@ -10677,6 +10714,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         lambda: attempt_quota_cut(
                             decision, outcome, requested_model=model_id, source_id=source.id,
                             source_label=source.display_name,
+                            reset_at=self.recovery.quota_until(
+                                source.id, target_model, decision, outcome, generation=settlement_generation,
+                            ),
                         ),
                         context=f"backend={backend} source={source.id}",
                     )
@@ -10914,10 +10954,27 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 logger.warning("Model Hub engine did not start when it was tried again: %s", exc.code)
             self._engine_asked = False  # Who came meanwhile shares this try.
 
-    async def wait_while_the_engine_is_given_up(self, observer: Callable[[dict | None], None] | None) -> None:
+    @property
+    def had_an_engine(self) -> bool:
+        return self._engine_was_ready
+
+    async def has_no_engine(self) -> bool:
+        """Whether a request would wait for one: it was given up, or a new machine has none yet."""
+        return await self._next_engine_try() is not None or (
+            not self._engine_was_ready and (await self.adapter.status()).installed_version is None
+        )
+
+    async def wait_for_an_engine(self, observer: Callable[[dict | None], None] | None) -> None:
         """For a message that has not been handed to its program yet."""
-        while await self._next_engine_try() is not None:
-            await self._wait_for_an_engine_that_does_not_start(observer)
+        while await self.has_no_engine():
+            if await self._next_engine_try() is not None:
+                await self._wait_for_an_engine_that_does_not_start(observer)
+                continue
+            try:
+                await self._wait_for_the_first_engine(observer)
+            except ModelHubError:
+                if await self._next_engine_try() is None:
+                    raise
 
     async def _wait_for_an_engine_that_does_not_start(
         self, observer: Callable[[dict | None], None] | None, *, until: float | None = None,
@@ -10952,14 +11009,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     def _request_quota_cut(
         self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
     ) -> QuotaCutEvidence | None:
-        """What the request's own attempt proved, or after a person's question the wait that stands."""
+        """What the request's own attempt proved, else the wait that stands: after a person's question, and where its own
+        attempt broke off while another request's refusal put the route to rest (Claude Code asks for a title beside the answer).
+        Where the last one it asked is out of quota and one before it is only away, it waits for that one."""
 
-        if pending is None or not pending.asked:
+        if pending is None or (attempted is not None and attempted.away and not pending.asked):
             return attempted
-        return quota_cut_or_none(
+        standing = quota_cut_or_none(
             lambda: blocked_quota_cut(resolution, self.recovery),
             context=f"backend={resolution.backend} model={resolution.requested_model}",
         )
+        if attempted is None or pending.asked or (standing is not None and standing.away):
+            return standing
+        return attempted
 
     async def _person_may_ask(self, request: object, hops: tuple[ExactHopInspection, ...]) -> PersonQuestion | None:
         """The resting Source a person's message asks once, before its known reset (docs/plans/quota-auto-continue.md).
@@ -11096,6 +11158,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         )
                         for hop in waitable
                         if hop.recovery != "in_flight" and hop.retry_at
+                        and not self.recovery.rests_briefly(hop.source_id, hop.model_id)
                     ]
                     selected = min(waits, key=lambda item: item[0]) if waits else None
                     delay = selected[0] if selected is not None else pending.remaining

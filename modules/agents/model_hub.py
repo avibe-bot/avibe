@@ -757,10 +757,10 @@ async def wait_for_own_sign_in(
 async def wait_for_the_engine(
     controller: Any, backend: str, request: Any, *, on_wait: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """Hold a Turn that would go through the Model Hub while its engine does not start, however long that takes.
+    """Hold a Turn that would go through the Model Hub while its engine is not here yet or does not start, however long.
 
     The gateway waits inside the model request, where the program's own clock runs. Here it has not begun. Shown and
-    stopped like the wait above.
+    stopped like the wait above, and over when its way changes: he may have signed the program in meanwhile.
     """
 
     router = getattr(controller, "model_hub_runtime", None)
@@ -778,15 +778,28 @@ async def wait_for_the_engine(
             router.own_sign_in_waits[turn_id] = {**wait, "request_id": "launch"}
             publish_recovery_changed(controller, turn_id)
 
+    waiting: asyncio.Future[None] | None = None
     try:
-        if not model or not await router.goes_through_a_given_up_engine(cast(BackendName, backend), model, effort):
+        service = router.service
+        if not model or (service.had_an_engine and not await service.has_no_engine()):  # Then it is one small file.
+            return
+        # The way first: until an engine has worked here, asking for it waits for whoever is starting it, and a Stop with it.
+        # His own sign-in needs none.
+        if not await router.goes_through_the_engine(cast(BackendName, backend), model, effort) or not await service.has_no_engine():
             return
         if on_wait is not None:
             await on_wait()
-        await router.service.wait_while_the_engine_is_given_up(observe)
+        waiting = asyncio.ensure_future(router.service.wait_for_an_engine(observe))
+        while not (await asyncio.wait({waiting}, timeout=_OWN_SIGN_IN_RECHECK_SECONDS))[0]:
+            if await router.goes_through_the_engine(cast(BackendName, backend), model, effort) is False:
+                return
+        await waiting
     except ModelHubError:
         return  # Switched off meanwhile, for one. The launch says what is wrong.
     finally:
+        if waiting is not None:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
         if router.own_sign_in_waits.pop(turn_id, None) is not None:
             publish_recovery_changed(controller, turn_id)
 
@@ -1163,17 +1176,18 @@ class ModelHubRuntimeRouter:
             return None
         return min(cooling, key=lambda hop: parse_model_hub_timestamp(hop.retry_at))
 
-    async def goes_through_a_given_up_engine(
+    async def goes_through_the_engine(
         self, backend: BackendName, requested_model: str, reasoning_effort: str | None = None,
-    ) -> bool:
+    ) -> bool | None:
+        """None: it cannot be told now. A way that is refused does not go there; the launch says what is wrong."""
         try:
-            if await self.service._next_engine_try() is None:  # Asked first: it is one small file.
-                return False
             config = await asyncio.to_thread(self.service.store.load)
             _, resolution = await self._resolve_turn(config, backend, requested_model, reasoning_effort=reasoning_effort)
+        except ModelHubError:
+            return False
         except Exception:
             logger.warning("Whether %s goes through the Model Hub engine is not known", backend, exc_info=True)
-            return False
+            return None
         return resolution.source is not None and resolution.source.supply_channel == "hub"
 
     @staticmethod

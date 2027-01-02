@@ -18,7 +18,9 @@ import aiohttp
 from aiohttp import web
 import pytest
 
-from config.v2_config import ModelHubConfig, ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceStateConfig
+from config.v2_config import (
+    ModelHubBackendModelConfig, ModelHubConfig, ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceStateConfig,
+)
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.provenance import render_turn_outcome_copy
 from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
@@ -517,6 +519,66 @@ async def test_cancelled_queued_outage_probe_does_not_poison_route(monkeypatch, 
     manager._run_off_loop.assert_awaited_once()
 
 
+@pytest.mark.parametrize("case", ["same model", "another model", "another provider", "refused meanwhile"])
+async def test_a_success_of_one_program_frees_who_waits_for_that_provider_with_another(tmp_path, sqlite_db_factory, case):
+    """HFR-519: the provider answers Claude Code. Vibey need not sit out its own half an hour, unless it waits elsewhere."""
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import sqlite_engine_scope
+
+    other = {"another model": "src_recovery01", "another provider": "src_elsewhere1"}.get(case)
+    asks = "one-more-model" if other else "shared-model"
+    source = _source("src_recovery01", "Relay")
+    if case == "another model":
+        source.models.append(replace(source.models[0], id=asks))
+    service, clock, models = configured_service(tmp_path, sources=[
+        source, *([_source(other, "Elsewhere", model_id=asks)] if case == "another provider" else [])])
+    config = service.store.load()
+    vibey = config.agents["vibey"]
+    vibey.models = [ModelHubBackendModelConfig(id="menu-alias")]
+    vibey.routes["menu-alias"] = ModelHubRouteConfig((ModelHubRouteHopConfig(other or source.id, asks),))
+    service.store.requested_models["vibey"] = "menu-alias"
+    waits = ("vibey", "menu-alias")
+    manager = SessionTurnManager(SimpleNamespace(model_hub_service=service, runtime_work_supervisor=None))
+    service.on_verified_route_inference = manager.record_verified_outage_recovery
+    service.on_source_recovered = manager.free_recovered_routes
+    cut = {"at": clock.now().isoformat(), "away": True, "turn_id": "turn"}
+
+    with sqlite_engine_scope(sqlite_db_factory(tmp_path / "freed.db")) as engine:
+        manager._engine = engine
+
+        def refused():
+            with engine.begin() as conn:
+                deliveries.mark_outage_route_waiting(conn, waits)
+                deliveries.record_quota_distance(conn, waits, cut, trial=True, person=False)
+
+        def state():
+            with engine.connect() as conn:
+                return deliveries.outage_route_state(conn, waits)
+
+        await fail(service, source)  # Of the other model and the other provider the Hub knows nothing, as after a restart.
+        refused()
+        clock.advance(61)
+        if case == "same model":  # Its rest is over, and nobody has asked yet: that is no proof.
+            await manager.free_recovered_routes(source.id, "shared-model")
+            assert "quota_pace" in state()
+        if case == "refused meanwhile":
+            look = service.models_well_at
+
+            async def then_refused(*asked):
+                found = await look(*asked)
+                refused()
+                return found
+
+            service.models_well_at = then_refused
+        await service._record_recovery_success(
+            source.id, service._reserve_settlement_generation(source.id, model_id="shared-model"),
+            backend="claude", model_id=models["claude"], target_model_id="shared-model")
+        freed = case in ("same model", "another model")
+        assert ("quota_pace" not in state()) is freed and not state().get("verified")  # One tries; its success frees the rest.
+        assert bool(state().get("others_got_through")) is (case == "same model")
+
+
 @pytest.mark.parametrize("late_proof", [False, True])
 async def test_outage_hold_committed_during_probe(tmp_path, sqlite_db_factory, monkeypatch, late_proof):
     """MH-RETRY-RECOVERY-001: neither share a stale read nor date old evidence after a new hold."""
@@ -756,8 +818,8 @@ def test_failure_persistence_error_keeps_temporary_admission_and_original_termin
             async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                 assert response.status == (400 if backend == "codex" else 424)
                 ending = (await response.json())["error"]
-                # The ending names the failure recovery waited out, whichever way the window closed.
-                assert (ending["code"], ending["cause"]) == (RECOVERY_EXHAUSTED_CODE, reason)
+                # Why is for Vibey alone: OpenCode asks again where the body speaks of a server error or a rate limit.
+                assert ending["code"] == RECOVERY_EXHAUSTED_CODE and "cause" not in ending and reason not in json.dumps(ending)
             projection = gateway.correlation.terminal_projection("turn_lifecycle", backend=backend)
             if backend == "opencode":
                 assert projection is None  # Shared-server HTTP does not prove an exact Turn.
@@ -878,7 +940,7 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
             async with gateway_client(service, "codex", models["codex"]) as (_gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     ending = (await response.json())["error"]
-                    assert (ending["code"], ending["cause"]) == (RECOVERY_EXHAUSTED_CODE, "quota_exhausted")
+                    assert ending["code"] == RECOVERY_EXHAUSTED_CODE and "cause" not in ending
         state = service.store.load().sources[0].state_for("shared-model")
         assert (state.status, state.detail_key) == ("cooldown", "models.source.cooldown.quota_exhausted")
         assert state.retry_at == datetime.fromtimestamp(resets_at, timezone.utc).isoformat()
@@ -895,7 +957,7 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
     ({"5h": 18000, "7d": 604800}, {"Retry-After": "60"}, 604800),
     ({"5h": 18000}, {"Retry-After": "24000", "Retry-After-Ms": "25000000"}, 18000),
     ({"5h": 18000}, {"Retry-After": "25000", "Retry-After-Ms": "24000000"}, 18000),
-    ({"5h": 20}, {}, 300),  # A short upstream reset cannot shorten the quota ladder.
+    ({"5h": 20}, {}, 120),  # Taken at its word, with two minutes as the least.
 ])
 def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
     tmp_path, monkeypatch, caplog, stream, backend, windows, advice, expected,
@@ -940,8 +1002,7 @@ def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
             async with gateway_client(service, backend, models[backend]) as (gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model", "stream": stream}) as response:
                     body = await response.json()
-                    assert body["error"]["cause"] == "quota_exhausted"
-                    assert body["error"]["code"] == RECOVERY_EXHAUSTED_CODE
+                    assert body["error"]["code"] == RECOVERY_EXHAUSTED_CODE and "cause" not in body["error"]
                     assert not any(name.lower() in response.headers for name in raw_headers)
                 gateway.correlation.settle("turn_lifecycle", settled_by=SETTLED_BY_TERMINAL_RESULT)
                 record = service.provenance.get("turn_lifecycle")
@@ -1184,7 +1245,7 @@ def test_expiry_remains_a_closed_terminal_when_live_supply_changes(tmp_path, bac
                     "type": "error",
                     "error": {
                         "type": RECOVERY_EXHAUSTED_CODE, "code": RECOVERY_EXHAUSTED_CODE,
-                        "message": RECOVERY_EXHAUSTED_MESSAGE, "cause": "network",
+                        "message": RECOVERY_EXHAUSTED_MESSAGE,
                     },
                 }
                 assert service.adapter.invocations == []

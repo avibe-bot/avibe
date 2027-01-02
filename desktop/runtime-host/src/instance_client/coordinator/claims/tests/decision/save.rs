@@ -120,7 +120,9 @@ impl Transport for SessionGet {
     async fn send(&self, req: Request) -> Result<Response> {
         assert_eq!(req.method, reqwest::Method::GET);
         assert_eq!(req.url.as_str(), "https://avibe.bot/api/mobile/session");
-        assert_eq!(req.headers[reqwest::header::COOKIE], self.0);
+        let sent = req.headers[reqwest::header::COOKIE].to_str().unwrap();
+        let (name, value) = sent.split_once('=').unwrap();
+        assert_eq!(format!("{name}={}", value.rsplit('.').next().unwrap()), self.0);
         Ok(Response {
             status: 200,
             headers: Default::default(),
@@ -169,7 +171,7 @@ pub(super) async fn exercise(c: &Arc<Coordinator>, mem: &Arc<Memory>, cut: &str)
             .unwrap()
             .account
             .session
-            .cookie_value("session")
+            .plain_value("session")
             .as_deref()
             == Some("synthetic")
     };
@@ -296,8 +298,8 @@ pub(super) async fn exercise(c: &Arc<Coordinator>, mem: &Arc<Memory>, cut: &str)
     assert!(mem.writes.lock().unwrap().is_empty());
     let disk = mem.read("fixture-a").unwrap().unwrap();
     let restored = NativeSession::restore_account(c.transport.clone(), &disk).unwrap();
-    assert_eq!(restored.cookie_value("ordinary").as_deref(), Some("new"));
-    assert!(restored.cookie_value("session").is_none());
+    assert_eq!(restored.plain_value("ordinary").as_deref(), Some("new"));
+    assert!(restored.plain_value("session").is_none());
     assert!(!String::from_utf8_lossy(&disk).contains("__Host-avibe-sign-in-"));
     let record_after = c.store.load("unused").unwrap();
     assert_eq!(
@@ -311,5 +313,5 @@ pub(super) async fn exercise(c: &Arc<Coordinator>, mem: &Arc<Memory>, cut: &str)
     }
     let ordinary = c.inner.lock().unwrap().account.session.clone();
     assert!(ordinary.account_attempt(Some(&ordinary)).is_ok()); // not fenced to the retired slot
-    assert_eq!(ordinary.cookie_value("ordinary").as_deref(), Some("new"));
+    assert_eq!(ordinary.plain_value("ordinary").as_deref(), Some("new"));
 }

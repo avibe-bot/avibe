@@ -999,7 +999,22 @@ Consecutive failed HTTP attempts on the same Hub Source identity use:
 - network: 1, 2, 4, 8, 16, 30 seconds;
 - server error: 30, 60, 120 seconds;
 - rate limit: 60, 120, 240, 300 seconds;
-- quota exhaustion: 300 seconds.
+- quota exhaustion: 300 seconds where the provider does not say when it returns;
+  where it does, until then, and at least 120, 300, 600, 1200, 1800 seconds.
+
+The last row is the gate deputy's and Product's decision of 2027-01-02: the
+provider is taken at its word, with two minutes as the least. Only a refusal at
+the end of a rest moves to the next least wait: what was under way when the rest
+began does not, nor does a person's question during it. Chat and Models page show
+this time, not the provider's. A request does not sit out a quota rest under five
+minutes inside itself; its chat is held, and held chats go one after another. A
+`Retry-After` header alone says nothing about a quota and cannot shorten the 300.
+
+A request still gives up after its window; its chat does not (Product's decision of 2027-01-02). Where every
+Source of the route is out of reach, failing or asking for less, the chat waits as for a used-up quota
+(`quota-auto-continue.md`, the cut is marked `away`): one chat tries after 1, 2, 5, 10, 20, then every 30 minutes, the
+others follow its success, and a press on Retry tries at once. A wrong key, a missing model or a refused request waits for
+nobody. A chat that alone fails eight times while others get through ends as before: then it is its own request.
 
 Each family stays at its final value. Positive jitter adds at most 20%, capped
 at that family's local maximum, and never makes a local delay shorter. A valid
@@ -1015,7 +1030,8 @@ its 429's `details`: an `ErrorInfo` with reason `QUOTA_EXHAUSTED` or the endpoin
 product or recipe form of it cools as quota exhaustion until `RetryInfo.retryDelay`,
 else until the `ErrorInfo`'s `quotaResetDelay`. Every other reason, and an answer
 without details, stays a rate limit. An answer the engine rebuilds as a Claude error
-has lost its details, so it stays a rate limit too. A 429 whose machine code names a
+keeps a `usage_limit_reached` with its `resets_at` and `resets_in_seconds` from
+v8.1.37-6 on; Google's details are lost in it, so that stays a rate limit too. A 429 whose machine code names a
 plan or billing cause settles its Source by that cause instead of as a rate limit:
 `usage_not_included` (a ChatGPT plan without Codex) is `plan_excludes_product` and
 `credit_balance_exhausted` is `balance_exhausted`, and OpenAI's
@@ -1039,6 +1055,10 @@ waiting Sessions. A waiter whose walk admits no attempt of its own ends as
 settlement fencing reuse the existing attempt-start generation. Cancellation
 releases that owner only after transport cleanup; old generations and replaced
 endpoint/credential identities cannot clear or extend the new identity's state. A
+newer attempt outranks an older refusal by its answer, not by being sent: while
+it is only out, the older refusal begins the rest, or its chat would ask again at
+once and two chats whose refusals cross would never stop. Refusals heard while the
+Source rests are one step of the streak together with the one that began it. A
 valid recovery clears the streak and emits one `recover`; mere timer expiry emits
 none. Live reads expose optional `recovery: eligible | in_flight` on AgentChain
 hops. `in_flight` is not runnable; with no stronger blocker it is temporary

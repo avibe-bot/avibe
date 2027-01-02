@@ -13,7 +13,7 @@ import { useApi, type BitcoinAddressType, type VaultCreatePayload, type VaultSec
 import { ProtectedHdDesignState } from './protectedHdDesign';
 import { blockHdWallet, isHdWalletBlocked, unblockHdWallet } from './vaultHdQuarantine';
 import { openVaultAuthorizationWindow, VaultSandboxError } from './vaultSandboxClient';
-import { isVaultPasskeyFallback, vaultPasskeyNeedsBrowser } from './vaultBrowserHandoff';
+import { isVaultPasskeyFallback, refusedWindowReason, vaultPasskeyNeedsBrowser } from './vaultBrowserHandoff';
 import {
   parseProtectedHdReconciliation,
   protectedHdMatches,
@@ -26,6 +26,8 @@ import {
 /** Why the window ended without a result; in every case nothing reached Avibe. */
 export type ProtectedHdLaunchFailure =
   | 'blocked'
+  | 'app_unavailable'
+  | 'passkey_refused'
   | 'cancelled'
   | 'closed'
   | 'timeout'
@@ -78,6 +80,8 @@ export type ProtectedHdStart = {
 
 const LAUNCH_FAILURES: Record<string, ProtectedHdLaunchFailure> = {
   authorization_popup_blocked: 'blocked',
+  sandbox_app_unavailable: 'app_unavailable',
+  passkey_refused_in_app: 'passkey_refused',
   authorization_cancelled: 'cancelled',
   authorization_window_closed: 'closed',
   authorization_window_timeout: 'timeout',
@@ -180,9 +184,10 @@ export function useProtectedHdCreate() {
   const start = useCallback((input: ProtectedHdStart) => {
     const authorization = openVaultAuthorizationWindow('hd_wallet');
     if (!authorization) {
-      // A desktop app that refused the window moved this page to the browser, whose hand-off now
-      // says so; the browser's pop-up advice would be wrong there.
-      setPhase(vaultPasskeyNeedsBrowser() ? { kind: 'idle' } : { kind: 'failed', reason: 'blocked' });
+      // A desktop app that refused the window either moved this page to the browser, whose hand-off
+      // now says so, or keeps the step; the browser's pop-up advice would be wrong in both.
+      setPhase(vaultPasskeyNeedsBrowser() ? { kind: 'idle' }
+        : { kind: 'failed', reason: refusedWindowReason() === 'popup_blocked' ? 'blocked' : 'app_unavailable' });
       return Promise.resolve();
     }
     operation.current = null;

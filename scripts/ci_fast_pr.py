@@ -78,6 +78,7 @@ DESKTOP_PYTHON_CONTRACT_FILES = frozenset({
     'desktop/src-tauri/src/lib.rs',
     'desktop/src-tauri/src/main.rs',
     'desktop/src-tauri/src/updater.rs',
+    'desktop/src-tauri/src/vault_page.rs',
     'desktop/src-tauri/src/updater/activity.rs',
     'desktop/src-tauri/src/update_install.rs',
     'desktop/src-tauri/src/update_windows.ps1',
@@ -100,6 +101,7 @@ DESKTOP_PYTHON_CONTRACT_PREFIXES = (
     'desktop/src-tauri/binaries/',
     'desktop/src-tauri/resources/',
     'desktop/src-tauri/tests/native_update/',
+    'desktop/src-tauri/vault-pages/',
 )
 
 # Exact external paths outside ui/ that ui-checks or ui-tests read.
@@ -124,7 +126,6 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'docs/plans/web-ui-first-load.md',
     'ios/Avibe/Resources/Localizable.xcstrings',
     'tests/e2e/drivers/browser_main_flow_harness.py',
-    'tests/e2e/drivers/main_flow_netlog.py',
     'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
     'vibe/model_hub_client.py',

@@ -25,6 +25,9 @@ on:
         description: "Plan against the live bucket without writing"
         type: boolean
         default: false
+      withdraw:
+        description: "A release to take back, as in gh-v3.3.1rc8. Installed Avibes are then offered the one before it"
+        default: ''
 
 # Deliberately no pull_request trigger: the R2 credentials can write and delete
 # every object, so they only reach code that is already on the default branch.
@@ -113,3 +116,55 @@ jobs:
             --bucket avibe \
             --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
             ${args[@]+"${args[@]}"}
+
+  # Installed Avibes take a release only from the signed list, which names what this job found on the
+  # mirror and compared with GitHub itself. It is told nothing by the job before it, and runs after a
+  # red one too: an installer that is missing elsewhere does not hold back a wheel that is there.
+  sign-list:
+    name: Sign the release list
+    needs: mirror
+    if: >-
+      !cancelled() && needs.mirror.result != 'skipped' && github.ref == 'refs/heads/master' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: program-layer-signer
+    outputs:
+      signed: ${{ steps.signed.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', fetch-depth: 0, persist-credentials: false}
+      - run: python3 -I scripts/ci_avault_verifier.py --output-dir "$RUNNER_TEMP/avault" > "$RUNNER_TEMP/verifier"
+      - id: sign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WITHDRAW: ${{ inputs.withdraw }}
+          PROGRAM_LAYER_SIGNING_BUNDLE: ${{ secrets.PROGRAM_LAYER_SIGNING_BUNDLE }}
+        run: |
+          python3 -I scripts/release_list.py sign --withdraw "$WITHDRAW" \
+            --avault "$(cat "$RUNNER_TEMP/verifier")" --output "$RUNNER_TEMP/releases.signed.json"
+      - id: signed
+        if: steps.sign.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: {name: 'release-list-${{ github.run_attempt }}', path: '${{ runner.temp }}/releases.signed.json', if-no-files-found: error, retention-days: 14}
+
+  publish-list:
+    name: Publish the release list
+    needs: sign-list
+    if: "!cancelled() && needs.sign-list.outputs.signed != ''"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-mirror
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with: {artifact-ids: '${{ needs.sign-list.outputs.signed }}', merge-multiple: true, path: '${{ runner.temp }}/signed'}
+      - name: Write the list, and read it back as an installed Avibe does
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: python3 -I scripts/release_list.py publish --signed "$RUNNER_TEMP/signed/releases.signed.json"

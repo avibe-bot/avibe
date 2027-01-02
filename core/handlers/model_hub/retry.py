@@ -48,8 +48,13 @@ RETRY_DELAYS = {
     "network": (1, 2, 4, 8, 16, 30),
     "server_error": (30, 60, 120),
     "rate_limited": (60, 120, 240, 300),
-    "quota_exhausted": (300,),
+    "quota_exhausted": (300,),  # Where the provider does not say when it returns.
 }
+# Where it does, it is taken at its word, with two minutes as the least. Refused again when such a rest is over, the
+# least grows by the distances of an unnamed one (``record_quota_distance``): nobody knocks every two minutes all night.
+NAMED_QUOTA_LEAST = (120, 300, 600, 1200, 1800)
+# What a provider that is away answers, if anything. Its chats wait as they do for a quota.
+AWAY_REASONS = frozenset(RETRY_DELAYS) - {"quota_exhausted"}
 
 
 def source_identity(source: ModelHubSourceConfig) -> tuple:
@@ -123,19 +128,28 @@ def provider_quota_reset(
 
 def attempt_quota_cut(
     decision: ResolutionDecision, outcome: RawCallOutcome, *,
-    requested_model: str, source_id: str, source_label: str,
+    requested_model: str, source_id: str, source_label: str, reset_at: datetime | None,
 ) -> QuotaCutEvidence | None:
-    """The quota cut one attempt's own classification proves, or ``None``.
+    """The cut one attempt's own classification proves, or ``None``.
 
-    Only a ``quota_exhausted`` verdict counts; a bare 429 or a generic rate
-    limit stays ``rate_limited`` whatever its message says.
+    A used-up quota, or a provider that is away: out of reach, failing, or asking for less. A rate limit is a quota only
+    where its message is the one ``quota_notice`` knows. ``reset_at`` is ``RecoveryPolicy.quota_until``: the chat names
+    the time at which it goes on.
     """
 
-    if decision.reason != "quota_exhausted":
+    declared = quota_notice(source_label, decision, outcome) if decision.reason == "rate_limited" else None
+    if declared is not None:
+        reset_at = declared.reset_at
+    elif decision.reason in AWAY_REASONS:
+        return QuotaCutEvidence(
+            requested_model=requested_model, source_id=source_id, source_label=source_label,
+            stream_started=outcome.stream_started, away=True,
+        )
+    elif decision.reason != "quota_exhausted":
         return None
     return QuotaCutEvidence(
         requested_model=requested_model, source_id=source_id, source_label=source_label,
-        reset_at=quota_reset_evidence(decision, outcome), stream_started=outcome.stream_started,
+        reset_at=reset_at, stream_started=outcome.stream_started, paced=declared is not None,
     )
 
 
@@ -156,20 +170,35 @@ def quota_reset_evidence(decision: ResolutionDecision, outcome: RawCallOutcome |
 
 
 def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPolicy") -> QuotaCutEvidence | None:
-    """The quota cut a route proves when every hop is waiting out its quota, or ``None``.
+    """The cut a route proves when every hop waits for its provider, or ``None``.
 
-    Names the first such hop in route order. A hop blocked for another reason,
-    a Source outside the Hub channel, or a hop whose cooldown is over (a
-    half-open trial another request holds keeps only its display reason)
+    All for a quota: names the first hop in route order. Some because the provider is away: names the first of those,
+    for nobody knows which comes back first. A hop blocked for another reason, a Source outside the Hub channel, or,
+    for a quota, a hop whose cooldown is over (a half-open trial another request holds keeps only its display reason)
     leaves the cause ambiguous.
     """
 
+    def reason(hop) -> str | None:
+        why = supply_blocker_reason(hop)
+        # A rate limit that declared itself a quota (``quota_notice``) is one for everybody who waits for it.
+        declared = why == "rate_limited" and hop.source and hop.model_id and recovery.waiting_quota(hop.source, hop.model_id)
+        return "quota_exhausted" if declared else why
+
     hops = resolution.inspected_hops
+    if resolution.supply_status == "waiting" and hops and all(
+        hop.source is not None and hop.source.supply_channel == "hub" and hop.temporary_blocker
+        and reason(hop) in RETRY_DELAYS for hop in hops
+    ) and (away := next((hop for hop in hops if reason(hop) in AWAY_REASONS), None)) is not None:
+        assert away.source is not None
+        return QuotaCutEvidence(
+            requested_model=resolution.requested_model or resolution.target_model,
+            source_id=away.source.id, source_label=away.source.display_name, away=True,
+        )
     if resolution.supply_status != "waiting" or not hops or any(
         hop.runnable or hop.source is None or hop.model_id is None
         # A person's question may be out at it. Until that is answered the quota is what everybody waits for.
         or not (hop.cooldown or recovery.questioned(hop.source.id, hop.model_id))
-        or hop.source.supply_channel != "hub" or supply_blocker_reason(hop) != "quota_exhausted"
+        or hop.source.supply_channel != "hub" or reason(hop) != "quota_exhausted"
         for hop in hops
     ):
         return None
@@ -178,7 +207,9 @@ def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPol
     return QuotaCutEvidence(
         requested_model=resolution.requested_model or resolution.target_model,
         source_id=first.source.id, source_label=first.source.display_name,
-        reset_at=recovery.quota_reset(first.source, first.model_id),
+        reset_at=recovery.quota_reset(first.source, first.model_id)
+        or getattr(recovery.waiting_quota(first.source, first.model_id), "reset_at", None),
+        paced=supply_blocker_reason(first) != "quota_exhausted",
     )
 
 
@@ -299,9 +330,11 @@ class _SourceRecovery:
     owner: int | None = None
     failed_generation: int | None = None
     quota: QuotaNotice | None = None
-    # Validated provider reset of a live quota failure (``quota_reset_evidence``),
+    # When a live quota failure that named its reset (``quota_reset_evidence``) is over,
     # for quota-cut facts only. A cooldown restored from saved state never has one.
     provider_reset: datetime | None = None
+    refusals: int = 1  # Quota refusals in a row, each at the end of a rest.
+    brief: bool = False  # See ``RecoveryPolicy.rests_briefly``.
     # When this process last heard a refusal (``turn_clock``); the question asked last and its attempt; and the
     # Turns that asked during this rest, whether or not they were answered.
     refused_at: float | None = None
@@ -383,12 +416,12 @@ class RecoveryPolicy:
         # Restore eligibility from shipped cooldowns, never a recovered verdict.
         if state is None and saved.status == "cooldown" and saved.retry_at:
             retry_at = parse_model_hub_timestamp(saved.retry_at)
+            reason = (saved.detail_key or "").rsplit(".", 1)[-1]
+            remaining = max(0.0, (retry_at - self.now()).total_seconds())
             state = _SourceRecovery(
-                source_identity(source),
-                (saved.detail_key or "").rsplit(".", 1)[-1],
-                0,
-                retry_at,
-                self.monotonic() + max(0.0, (retry_at - self.now()).total_seconds()),
+                source_identity(source), reason, 0, retry_at, self.monotonic() + remaining,
+                # Nothing saved says how long the rest was. After a restart many chats wait at once, so it counts as brief.
+                brief=reason == "quota_exhausted" and remaining < RETRY_DELAYS[reason][0],
             )
             self._sources[key] = state
         elif (
@@ -458,6 +491,16 @@ class RecoveryPolicy:
         state = self._sources.get((source_id, model_id))
         return state is not None and state.eligible_at > self.monotonic()
 
+    def rests_briefly(self, source_id: str, model_id: str) -> bool:
+        """A quota rest under five minutes. Any request would sit it out within its own window, and all would go at
+        once when it ends. Their chats are held instead, and held chats go one after another."""
+        state = self._sources.get((source_id, model_id))
+        return state is not None and state.brief and state.eligible_at > self.monotonic()
+
+    def on_trial(self, source_id: str, model_id: str) -> bool:
+        state = self._sources.get((source_id, model_id))
+        return state is not None and state.owner is not None
+
     def questioned(self, source_id: str, model_id: str) -> bool:
         state = self._sources.get((source_id, model_id))
         return state is not None and state.owner is not None and state.owner == state.asked_generation
@@ -482,7 +525,7 @@ class RecoveryPolicy:
         return observation is not None and self._retired_cooldowns.get((source.id, model_id)) == observation
 
     def quota_reset(self, source: ModelHubSourceConfig, model_id: str) -> datetime | None:
-        """This exact hop's validated provider reset while its live quota wait is still ahead."""
+        """The end of this exact hop's live quota wait, where its provider named one and it is still ahead."""
         state = self._sources.get((source.id, model_id))
         if (
             state is None or state.identity != source_identity(source) or state.reason != "quota_exhausted"
@@ -490,6 +533,40 @@ class RecoveryPolicy:
         ):
             return None
         return state.provider_reset
+
+    def _refusals(self, state: _SourceRecovery | None) -> int:
+        """Counting a refusal that comes now. What was under way while the Source rested is not another one."""
+        if state is None or state.reason != "quota_exhausted":
+            return 1
+        return state.refusals + (state.eligible_at <= self.monotonic())
+
+    def quota_until(
+        self, source_id: str, model_id: str, decision: ResolutionDecision, outcome: RawCallOutcome,
+        *, generation: int | None = None,
+    ) -> datetime | None:
+        """When the Source of a cut that names its reset is asked again: what ``failed`` sets for this attempt.
+
+        A cut is recorded before its Source is settled, so this gives the same time before and after. Without a
+        ``generation`` the attempt is settled.
+        """
+        reset = quota_reset_evidence(decision, outcome)
+        if reset is None or (decision.retry_at is None and outcome.quota_reset_advice is None):
+            return reset
+        state = self._sources.get((source_id, model_id))
+        resting = state if (
+            state is not None and state.reason == "quota_exhausted" and state.eligible_at > self.monotonic()
+        ) else None
+        question = resting is not None and generation is not None and resting.asked_generation == generation
+        if resting is not None and resting.provider_reset is not None and (
+            generation is None or (resting.failed_generation is not None and generation <= resting.failed_generation)
+        ):
+            return resting.provider_reset
+        until, _ = self.failure_deadline(
+            "quota_exhausted", 1, retry_after=outcome.retry_after, retry_after_ms=outcome.retry_after_ms,
+            response_received_at=outcome.response_received_at, upstream_retry_at=decision.retry_at,
+            quota_reset_advice=outcome.quota_reset_advice, refusals=1 if question else self._refusals(state),
+        )
+        return until if resting is None or question else max(until, resting.retry_at)
 
     def failure_deadline(
         self,
@@ -502,6 +579,7 @@ class RecoveryPolicy:
         upstream_retry_at: datetime | None = None,
         quota_reset_advice: str | None = None,
         retry_delays: tuple[int, ...] | None = None,
+        refusals: int = 1,
     ) -> tuple[datetime, float]:
         """The same backoff/advice calculation for shared and request-private waits."""
         delays = retry_delays or RETRY_DELAYS[reason]
@@ -517,6 +595,7 @@ class RecoveryPolicy:
         provider_reset = provider_quota_reset(upstream_retry_at, quota_reset_advice, received) if reason == "quota_exhausted" else None
         if provider_reset is not None:
             reset = max(reset, min(provider_reset, now + _MAX_RESET_WINDOW))
+            local = NAMED_QUOTA_LEAST[min(refusals, len(NAMED_QUOTA_LEAST)) - 1]  # No jitter: the chat names this time.
         deadline = max(now + timedelta(seconds=local), ordinary, reset)
         return deadline, mono + (deadline - now).total_seconds()
 
@@ -539,14 +618,19 @@ class RecoveryPolicy:
         state = self._state(source, model_id)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
             return state.retry_at, False
-        failures = state.failures + 1 if state is not None else 1
+        # Refused while it rests is refused together with the one that began the rest: one step, not two.
+        failures = max(1, state.failures + (state.eligible_at <= self.monotonic())) if state is not None else 1
         question = state is not None and state.asked_generation == generation
+        refusals = self._refusals(state)
+        early = question and state is not None and state.eligible_at > self.monotonic()
         deadline, eligible_at = self.failure_deadline(
             reason, failures, retry_after=retry_after, retry_after_ms=retry_after_ms,
             # A question's new time replaces the old one, so it is the one the cut names.
             response_received_at=response_received_at,
             upstream_retry_at=(provider_reset if question else None) or upstream_retry_at,
             retry_delays=retry_delays, quota_reset_advice=quota_reset_advice,
+            # A person's question brings a new word of the provider, and is no refusal at the end of a rest.
+            refusals=1 if early else refusals,
         )
         now, mono = self.now(), self.monotonic()
         if state is not None and question and state.eligible_at > mono:
@@ -559,16 +643,40 @@ class RecoveryPolicy:
             if (observation := self._cooldown_observation(source, model_id)) is not None:
                 self._retired_cooldowns[source.id, model_id] = observation
         elif state is not None:
+            if mono < state.eligible_at and eligible_at <= state.eligible_at:
+                # Refused together with the one that began this rest, and it asks for no longer one. What the rest
+                # knows stays: a bare 429 must not wipe out the time another answer has named.
+                state.refused_at, state.failed_generation = turn_clock(), generation
+                self.notify()
+                return state.retry_at, False
             eligible_at = max(eligible_at, state.eligible_at)
             deadline = max(deadline, state.retry_at, now + timedelta(seconds=eligible_at - mono))
+        if reason != "quota_exhausted":
+            provider_reset = None
+        elif provider_reset is not None:
+            provider_reset = max(provider_reset, deadline)
+            if quota is not None and quota.reset_at is not None:
+                quota = replace(quota, reset_at=provider_reset)
         self._sources[source.id, model_id] = _SourceRecovery(
             source_identity(source), reason, failures, deadline, eligible_at,
             failed_generation=generation, quota=quota,
-            provider_reset=provider_reset if reason == "quota_exhausted" else None,
-            refused_at=turn_clock(),
+            provider_reset=provider_reset, refused_at=turn_clock(), refusals=refusals,
+            brief=reason == "quota_exhausted" and eligible_at - mono < RETRY_DELAYS[reason][0],
         )
         self.notify()
         return deadline, True
+
+    def end_away_rest(self, source: ModelHubSourceConfig, model_id: str) -> None:
+        """Let the next request ask now. Refused again, its next rest is the longer one, as after any trial."""
+        state = self._state(source, model_id)
+        if (state is None or state.owner is not None or state.reason not in AWAY_REASONS
+                or state.quota is not None  # A rate limit that declared itself a quota.
+                or not self.resting(source.id, model_id)):
+            return
+        if (observation := self._cooldown_observation(source, model_id)) is not None:
+            self._retired_cooldowns[source.id, model_id] = observation
+        state.eligible_at, state.retry_at = self.monotonic(), self.now()
+        self.notify()
 
     def claim(
         self, source: ModelHubSourceConfig, model_id: str, generation: int, *, question: PersonQuestion | None = None,

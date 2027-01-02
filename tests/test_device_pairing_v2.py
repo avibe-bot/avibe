@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+import errno
 import hashlib
 import json
 import os
@@ -25,11 +27,66 @@ def plugin(monkeypatch):
     monkeypatch.syspath_prepend(str(PACKAGE))
 
 
+def _report_pairing_leftovers(root: Path) -> None:
+    import psutil
+
+    print(f"Pairing teardown failed for {root}")
+    try:
+        for entry in root.iterdir():
+            try:
+                stat = entry.lstat()
+                print(f"leftover {entry.name!r}: size={stat.st_size} mtime_ns={stat.st_mtime_ns}")
+            except OSError as error:
+                print(f"leftover {entry.name!r}: stat errno={error.errno}")
+    except OSError as error:
+        print(f"directory listing errno={error.errno}")
+
+    # Command lines can contain credentials. Use them only to select processes.
+    matches = []
+    for process in psutil.process_iter():
+        try:
+            if any(str(root) in arg for arg in process.cmdline()):
+                matches.append((process.pid, process.name()))
+        except (psutil.Error, OSError):
+            continue  # A process may already have exited or deny inspection.
+    print(f"matching processes (pid, name): {matches!r}")
+
+
 @pytest.fixture
-def short_root():
+def short_root(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from avibe_device import listener_log, v2_service
+
     # AF_UNIX paths on macOS have a 104-byte limit.
-    with tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp") as root:
-        yield Path(root)
+    directory = tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp")
+    root = Path(directory.name)
+    reapers = []
+
+    def track_thread(*, target, args, **kwargs):
+        thread = threading.Thread(target=target, args=args, **kwargs)
+        if target is listener_log.reap and args[0].resolve().is_relative_to(root.resolve()):
+            reapers.append(thread)
+        return thread
+
+    # Capture at construction, before the worker is scheduled. Patch only this launcher.
+    monkeypatch.setattr(v2_service, "threading", SimpleNamespace(Thread=track_thread))
+    try:
+        with directory:
+            yield root
+            # stop() waits for the lease, not the parent's final plugin.log write after wait().
+            deadline = time.monotonic() + 5
+            for thread in reapers:
+                thread.join(max(0, deadline - time.monotonic()))
+                if thread.is_alive():
+                    pytest.fail("Pairing listener reaper did not finish before directory cleanup")
+    except OSError as error:
+        if error.errno == errno.ENOTEMPTY:
+            # Best-effort evidence must never replace the original cleanup failure.
+            with suppress(Exception):
+                _report_pairing_leftovers(root)
+        raise
 
 
 class Device:
@@ -912,6 +969,25 @@ def test_a_start_that_times_out_ends_its_own_child(tmp_path, monkeypatch):
     assert children and children[0].terminated  # A failed start can never come up later.
 
 
+def test_start_cannot_report_success_with_a_stuck_loser(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+    from avibe_device import v2_service
+    from avibe_device.v2 import PairingError
+
+    child = Mock(pid=123)
+    child.poll.return_value = None
+    child.wait.side_effect = subprocess.TimeoutExpired("serve-v2", 1)
+    monkeypatch.setattr(v2_service, "launch", lambda *args, **kwargs: child)
+    monkeypatch.setattr(v2_service, "_ready_listener", lambda root: (456, {"host": "127.0.0.1", "port": 9000}))
+    with pytest.raises(PairingError, match="listener_failed"):
+        v2_service.start(tmp_path, bind="127.0.0.1", port=9000, timeout=2)
+    child.terminate.assert_called_once_with()
+    child.kill.assert_called_once_with()
+    assert child.wait.call_count == 2
+    assert all(0 <= call.kwargs["timeout"] <= 2 for call in child.wait.call_args_list)
+
+
 def test_listener_diagnostics_drop_free_text_and_bound_storage(tmp_path):
     from io import BytesIO
     from types import SimpleNamespace
@@ -984,6 +1060,15 @@ def _spawned_pid(root):
     return json.loads((root / "serve.lock").read_text())["pid"]
 
 
+def _still_running(pid):
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+    except psutil.Error:
+        return False
+
+
 @pytest.fixture
 def lifecycle_env(short_root, monkeypatch, voice_codec):
     pytest.importorskip("audioop")
@@ -992,7 +1077,56 @@ def lifecycle_env(short_root, monkeypatch, voice_codec):
     return short_root
 
 
-def test_listener_lifecycle_matrix(lifecycle_env):
+def test_stop_after_concurrent_starts_cannot_revive_listener(lifecycle_env, monkeypatch):
+    import queue
+    import subprocess
+    import time
+    from avibe_device import v2_service
+    from avibe_device.v2_server import lease_held, listener
+
+    root = lifecycle_env
+    address = {"host": "127.0.0.1", "port": _port()}
+    spawned = queue.Queue()
+    popen = subprocess.Popen
+
+    def gated(argv, **kwargs):
+        if "serve-v2" not in argv:
+            return popen(argv, **kwargs)
+        # Keep the same PID and exec the real, unmodified command only on stdin EOF.
+        wait = "import os, sys; os.read(0, 1); os.execv(sys.argv[1], sys.argv[1:])"
+        kwargs["stdin"] = subprocess.PIPE
+        child = popen([argv[0], "-S", "-c", wait, *argv], **kwargs)
+        spawned.put(child)
+        return child
+
+    def start():
+        return v2_service.start(root, bind=address["host"], port=address["port"])["listener"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with monkeypatch.context() as gate:
+            gate.setattr(subprocess, "Popen", gated)
+            first = pool.submit(start)
+            delayed = spawned.get(timeout=8)
+        try:
+            assert start() == first.result(timeout=8) == address
+            assert _spawned_pid(root) != delayed.pid
+            exited_at_return = delayed.poll() is not None
+            assert v2_service.stop(root)["listener"] is None
+            delayed.stdin.close()
+            # Wait for exit or readiness, not just a quiet instant before the child runs.
+            deadline = time.monotonic() + 8
+            while delayed.poll() is None and listener(root) is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert listener(root) is None and not lease_held(root)
+            assert exited_at_return
+        finally:
+            delayed.kill()
+            delayed.stdin.close()
+            delayed.wait(timeout=5)
+            v2_service.stop(root)
+
+
+def test_listener_lifecycle_matrix(lifecycle_env, monkeypatch):
     import signal
     import threading
     import time
@@ -1011,9 +1145,11 @@ def test_listener_lifecycle_matrix(lifecycle_env):
     port = _port()
     v2_service.start(root, bind="127.0.0.1", port=port)
     record = (root / "listener.json").read_text()
-    os.kill(_spawned_pid(root), signal.SIGKILL)
+    killed = _spawned_pid(root)
+    os.kill(killed, signal.SIGKILL)
     for _ in range(100):
-        if not lease_held(root):
+        # A dying process gives up its lock before it stops counting as running: wait for both.
+        if not lease_held(root) and not _still_running(killed):
             break
         time.sleep(0.05)
     assert (root / "listener.json").read_text() == record  # The stale record survived the crash.
@@ -1039,9 +1175,18 @@ def test_listener_lifecycle_matrix(lifecycle_env):
             v2_service.start(root, bind="127.0.0.1", port=taken, timeout=4)
     assert listener(root) is None and not lease_held(root)
 
-    # (8) Concurrent starts: one listener, both callers see it ready or a clean failure.
+    # (8) Put all three starts past the idempotent fast path before any child wins.
     port = _port()
     results = []
+    children = []
+    contenders = threading.Barrier(3, timeout=8)
+    launch = v2_service.launch
+
+    def concurrent_launch(*args, **kwargs):
+        contenders.wait()
+        child = launch(*args, **kwargs)
+        children.append(child)
+        return child
 
     def begin():
         try:
@@ -1049,11 +1194,18 @@ def test_listener_lifecycle_matrix(lifecycle_env):
         except PairingError as error:
             results.append(error.code)
 
-    threads = [threading.Thread(target=begin) for _ in range(3)]
-    [thread.start() for thread in threads]
-    [thread.join() for thread in threads]
+    with monkeypatch.context() as starts:
+        starts.setattr(v2_service, "launch", concurrent_launch)
+        threads = [threading.Thread(target=begin) for _ in range(3)]
+        [thread.start() for thread in threads]
+        [thread.join() for thread in threads]
     assert results == [{"host": "127.0.0.1", "port": port}] * 3  # Every caller sees the one listener.
     pid = _spawned_pid(root)
+    assert len(children) == 3
+    for child in children:
+        if child.pid != pid:
+            child.wait(timeout=5)
+    assert [child.pid for child in children if child.poll() is None] == [pid]
 
     # (2) target and (6) reset need the lease: refused while a listener serves.
     with pytest.raises(PairingError, match="stop_device_before_target_change"):

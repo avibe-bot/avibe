@@ -50,7 +50,7 @@ function renderWithLocale(lng: 'en' | 'zh', ui: ReactElement) {
 const EXPECTED = {
   en: {
     plain: 'Ended',
-    waiting: 'Disconnected. It continues by itself when the quota returns.',
+    waiting: 'Disconnected. It goes on by itself as soon as it can.',
     stopUnconfirmed: "Couldn't confirm that it stopped. You can press again.",
     endFailed: "It didn't stop. Try again.",
     visibilityFailed: "That didn't change. Try again.",
@@ -63,7 +63,7 @@ const EXPECTED = {
   },
   zh: {
     plain: '已结束',
-    waiting: '已断开。额度恢复后会自动继续。',
+    waiting: '已断开，恢复以后自己接着做。',
     stopUnconfirmed: '没能确认它已停下，可以再点一次。',
     endFailed: '没有停下，再试一次。',
     visibilityFailed: '没有改成，再试一次。',

@@ -310,7 +310,7 @@ def harness_source(
     marked = speaks_by_send or spec.get("speaks_by_send") is True
     trigger = _token(spec.get("task_trigger_kind"))
     if trigger == "quota_continuation":
-        return "continuation after a quota stop"
+        return "continuation after a cut"  # Its first line says what cut it.
     run_id = _token(spec.get("task_execution_id"))
     definition = _token(spec.get("task_definition_id"))
     name = _token(spec.get("task_definition_name")).replace('"', "'")
@@ -409,6 +409,10 @@ def _matter(news: Mapping[str, Any]) -> str:
         return f"nobody goes on here, each waits for the next: {ring}"
     if kind == "answered":
         return f"the user has answered {name}, which you waited for"
+    if kind == "letter":
+        return f"the letter of {who} that you waited for has come"
+    if kind in ("reset", "left", "gone") and not name:
+        return f"{who}, whose letter you wait for, {'is put away' if kind == 'gone' else 'is no partner any more' if kind == 'left' else 'had its memory reset'}"
     if kind == "reset":
         return f'"{name}" of {who} has ended: its memory was reset; ask it again if you still need this'
     if kind == "left":
@@ -574,7 +578,10 @@ SPEAKING_TRANSITION_LINE = f"{SPEAKING_AGAIN_LINE} Your earlier final messages w
 SPEAKING_NEWS = (SPEAKING_TRANSITION_LINE, SPEAKING_AGAIN_LINE)
 #: System-authored Harness triggers whose own body is never quoted as untrusted user/agent text.
 _SYSTEM_AUTHORED_TRIGGERS = frozenset({"quota_continuation", "mail"})
-_SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation after a quota stop"})
+_SYSTEM_AUTHORED_LABELS = frozenset({
+    RETRY_HARNESS_SOURCE, "Mail", "continuation after a cut",
+    "continuation after a quota stop",  # Until 3.3.1.
+})
 #: Body lines matching one of Avibe's own input/inbox headers (quoted with ``> `` under ``speaks_by_send`` and in ``vibe inbox read``).
 FORGED_INBOX_HEADER_RE = re.compile(
     r"^\[(?:"

@@ -36,6 +36,7 @@ from core.read_attribution import outside_read_family, track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
+from storage.archive_writes import rehydrate
 from storage import message_quotes, revision_replies, turn_speech
 from storage.message_reactions import TICKED
 from storage.optional_step import StepFailed, optional_step
@@ -446,31 +447,37 @@ def get_delivery_by_native_identity(
     )
     if canonical_key is None:
         return None
-    delivery = get_delivery_by_dedupe(conn, canonical_key)
-    if delivery is not None or scope_id is None:
-        return delivery
+    from storage.archive_reads import native_row, projection, snapshot
 
-    legacy_key = native_dedupe_key(platform, native_message_id)
-    if legacy_key is None or legacy_key == canonical_key:
-        return None
-    delivery = get_delivery_by_dedupe(conn, legacy_key)
-    if delivery is None:
-        return None
-    if session_id is not None and delivery["session_id"] != session_id:
-        return None
+    if normalize_legacy and session_id:
+        rehydrate(conn, session_id)
+    with snapshot(conn) as db:
+        def lookup(key):
+            return get_delivery_by_dedupe(conn, key) or native_row(db, 'delivery_dedupe', key, target=session_id)
 
-    delivery_scope = _json_object(delivery.get("snapshot_json")).get("scope_id")
-    if delivery_scope is None and delivery.get("message_id"):
-        delivery_scope = conn.execute(
-            select(messages.c.scope_id)
-            .where(messages.c.id == delivery["message_id"])
-            .limit(1)
-        ).scalar_one_or_none()
-    if delivery_scope != scope_id:
-        return None
-    if not normalize_legacy:
-        return delivery
+        delivery = lookup(canonical_key)
+        if delivery is not None or scope_id is None:
+            return delivery
+        legacy_key = native_dedupe_key(platform, native_message_id)
+        if legacy_key is None or legacy_key == canonical_key:
+            return None
+        delivery = lookup(legacy_key)
+        if delivery is None or (session_id is not None and delivery['session_id'] != session_id):
+            return None
+        delivery_scope = _json_object(delivery.get('snapshot_json')).get('scope_id')
+        if delivery_scope is None and delivery.get('message_id'):
+            with projection(conn, [delivery['session_id']], ids=[delivery['message_id']], kinds={'messages'}):
+                delivery_scope = conn.execute(
+                    select(messages.c.scope_id).where(messages.c.id == delivery['message_id']).limit(1)
+                ).scalar_one_or_none()
+        if delivery_scope != scope_id:
+            return None
+        if not normalize_legacy:
+            return delivery
 
+    # Mutations must outlive the read savepoint.
+    if delivery['session_id'] != session_id:
+        rehydrate(conn, delivery['session_id'])
     result = conn.execute(
         update(message_deliveries)
         .where(message_deliveries.c.id == delivery["id"])
@@ -1389,6 +1396,7 @@ def insert_turn(
     delivery_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """``delivery_ids``: all that begin the Turn together, where they are more than the initial one."""
+    rehydrate(conn, session_id)
     from storage.agent_session_rows import require_runnable_session
 
     require_runnable_session(session_id)
@@ -1481,6 +1489,7 @@ def insert_delivery(
     history_event: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    rehydrate(conn, session_id)
     from core import device_channel_release
 
     from storage.agent_session_rows import require_runnable_session
@@ -1561,6 +1570,7 @@ def enqueue_queued(
 ) -> dict[str, Any]:
     """Persist one P3 submission without creating a transcript Message."""
 
+    rehydrate(conn, session_id)
     delivery_id = new_delivery_id()
     row = insert_delivery(
         conn,
@@ -3490,12 +3500,15 @@ def _outage_hold_query(route: tuple[str, str]) -> Select:
 def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any]]:
     """Live FIFO candidates; Session and route eligibility belong to the runtime owner."""
     from storage.messages_service import canonical_message_timestamp
-    from storage.quota_continuations import cuts
+    from storage.quota_continuations import cuts, pressed
 
     def route_order(row):
         # Keep a wait's Session position across re-cuts, but let other
         # Sessions try the route before that same request gets another turn.
+        # Where somebody pressed Retry, his chat is the next.
         history = cuts(row) if is_quota_row(row) else []
+        if history and pressed(row):
+            return "", row["id"]
         cut_at = history[-1].get("at") if history else None
         return canonical_message_timestamp(cut_at or row["submitted_at"]) or "", row["id"]
 
@@ -3568,8 +3581,20 @@ def outage_hold_needs_external_input(conn: Connection, delivery: dict[str, Any])
     ))
 
 
+_OUTAGE_SUCCESS = "harness_outage_success:"
+
+
 def _outage_success_key(route: tuple[str, str]) -> str:
-    return "harness_outage_success:" + _canonical_json(route)
+    return _OUTAGE_SUCCESS + _canonical_json(route)
+
+
+def spaced_outage_routes(conn: Connection) -> dict[tuple[str, str], str | None]:
+    """The routes whose next try waits for its distance, each with the generation of its last cut."""
+    rows = conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(
+        state_meta.c.key >= _OUTAGE_SUCCESS, state_meta.c.key < _OUTAGE_SUCCESS[:-1] + ";"))
+    states = [(json.loads(row.key.removeprefix(_OUTAGE_SUCCESS)), _json_object(row.value_json)) for row in rows]
+    return {(backend, model): state.get("generation") for (backend, model), state in states
+            if "quota_pace" in state and not state.get("verified")}
 
 
 def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | None:
@@ -3629,6 +3654,10 @@ def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> str:
     return episode
 
 
+_QUOTA_MINUTES = (5, 10, 20, 30)
+AWAY_MINUTES = (1, 2, *_QUOTA_MINUTES)  # Most outages are short.
+
+
 def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
     pace = state.get("quota_pace")
     if state.get("verified") or not isinstance(pace, dict):
@@ -3636,7 +3665,7 @@ def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
     try:
         minutes = pace["minutes"]
         remaining = (_utc_instant(pace["next"]) - now).total_seconds()
-        if type(minutes) is int and minutes in (5, 10, 20, 30) and remaining <= 1800:
+        if type(minutes) is int and minutes in AWAY_MINUTES and remaining <= 1800:
             return minutes, remaining
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         pass
@@ -3665,10 +3694,12 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
             state = outage_route_state(conn, route)
             now = _utc_instant(cut["at"])
             prior, _ = _quota_distance(state, now)
-            if cut.get("reset_at"):
+            if cut.get("reset_at") and not cut.get("paced"):
                 state.pop("quota_pace", None)
             elif trial or person or not prior:
-                minutes = min(30, 2 * prior) if trial and prior and not person else 5
+                steps = AWAY_MINUTES if cut.get("away") else _QUOTA_MINUTES
+                further = trial and prior and not person
+                minutes = next((step for step in steps if step > prior), steps[-1]) if further else steps[0]
                 state["quota_pace"] = {"minutes": minutes, "next": (now + timedelta(minutes=minutes)).isoformat()}
             else:
                 return
@@ -3676,6 +3707,15 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
                 value_json=_canonical_json(state)))
     except StepFailed:
         logging.getLogger(__name__).warning("Quota trial distance not recorded for Turn=%s", cut["turn_id"])
+
+
+def forget_quota_distance(conn: Connection, route: tuple[str, str], *, others_got_through: bool = False) -> None:
+    state = outage_route_state(conn, route)
+    if state.pop("quota_pace", None) is not None:
+        if others_got_through:  # Until the next cut: one that still fails then is counted as failing alone.
+            state["others_got_through"] = True
+        conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
+            value_json=_canonical_json(state)))
 
 
 def record_outage_retained_runs(conn: Connection, route: tuple[str, str], episode: str, by_caller: dict[str, list[str]]) -> None:

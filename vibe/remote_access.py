@@ -458,12 +458,10 @@ def _clear_cloudflared_logs() -> None:
 
 
 def _version(path: str) -> str | None:
-    try:
-        result = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=8, check=False)
-    except Exception:
-        return None
-    output = (result.stdout or result.stderr or "").strip().splitlines()
-    return output[0] if output else None
+    from core.cloudflared_runtime import cloudflared_version_output
+
+    output = cloudflared_version_output(path)
+    return output.splitlines()[0] if output else None
 
 
 def install_cloudflared() -> dict[str, Any]:
@@ -2930,6 +2928,7 @@ def start_authorization_revision_polling(
         monitor = RevisionMonitor(interval_seconds=interval_seconds)
         retry_delay = 1
         retry_at = 0.
+        waiting_since: float | None = None
         while True:
             # Pairing replay/reset can publish a new binding in SQLite. Keep
             # the watermark transport, but defer replay and credential verdicts.
@@ -2945,10 +2944,19 @@ def start_authorization_revision_polling(
                     pending, delay = _drive_pending_pairing()
                 except Exception:
                     pending, delay = True, 0
+                now = time.monotonic()
                 if pending:
-                    retry_at = time.monotonic() + max(retry_delay, delay)
-                    retry_delay = min(60, retry_delay * 2)
+                    # An unbinding waits until avibe.bot sees the connector gone, on Windows more than a
+                    # minute. Ask steadily for that long, so its end is not slept through.
+                    if _RESET_WAIT_NOTED is None or _RESET_WAIT_NOTED[1] != 'waiting':
+                        waiting_since = None
+                    elif waiting_since is None:
+                        waiting_since = now
+                    steady = waiting_since is not None and now - waiting_since < 180
+                    retry_at = now + max(min(retry_delay, 5) if steady else retry_delay, delay)
+                    retry_delay = min(5 if steady else 60, retry_delay * 2)
                 else:
+                    waiting_since = None
                     retry_delay = 1
                     retry_at = 0.
             if pending:
@@ -7833,6 +7841,22 @@ def _identity_for(record: Mapping[str, Any], config: V2Config) -> dict[str, Any]
     return _pairing_identity_from_cloud(cloud)
 
 
+def _wake_handover():
+    # The normal definitions bridge can wait for another process. Never put
+    # that wait (or the worker itself) on the publication path.
+    def send():
+        try:
+            from core.inbox_events import publish_definitions_updated
+            publish_definitions_updated(definition_type='binding-handover')
+        except Exception:
+            logger.debug('Binding handover hint unavailable')
+
+    try:
+        threading.Thread(target=send, name='binding-handover-hint', daemon=True).start()
+    except RuntimeError:
+        pass  # The durable order also has a periodic consumer.
+
+
 def _persist_pairing_impl(
     result: Mapping[str, Any] | None,
     *,
@@ -8097,6 +8121,23 @@ def _persist_pairing_impl(
                     options = {'validate_remote_access_network': False} if pins else {}
                     if prepared is not None:
                         options['_pairing_prepared'] = prepared
+                    # Commit intent with the credentials on every publication, even
+                    # when there was no readable predecessor. Session rotation (Off)
+                    # does not change the issuer pairing epoch. No Health I/O here.
+                    from vibe.account_session_revoke import pairing_epoch_for_identity
+                    epoch = pairing_epoch_for_identity(
+                        target_identity['backend_url'], target_identity['instance_id'], target_identity['instance_secret'])
+                    previous = current_config.remote_access.vibe_cloud
+                    prior = '' if record.get('source_damaged') else pairing_epoch_for_identity(
+                        current_identity.get('backend_url') or '', current_identity.get('instance_id'),
+                        current_identity.get('instance_secret')) or ''
+                    # A different issuer cannot speak for this pool, including
+                    # after another pairing to that issuer. Reset starts afresh.
+                    origin = previous.backend_url.rstrip('/') if previous.instance_id else 'https://avibe.bot'
+                    if (origin != target_identity['backend_url'].rstrip('/') or
+                            str(previous._health_handover).startswith('foreign:')):
+                        prior = 'foreign'
+                    options['_pairing_handover'] = f'{prior}:{epoch}:{target_fingerprint}'
                     config = api.save_config(payload, **options)
                     if prepared and all(prepared.values()):
                         from vibe.system_secrets import pin_pairing_publication
@@ -8215,6 +8256,7 @@ def _persist_pairing_impl(
 
     assert config is not None
     _check_pairing_home()
+    _wake_handover()
     start_result = None
     if config.remote_access.vibe_cloud.enabled:
         # Older sealed records have no source credential flag: preserve their
@@ -8736,9 +8778,11 @@ def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
 
 def revoke_browser_session_with_cleanup(
     payload: Mapping[str, Any], *, logout: bool = False, account: bool = False, proof: tuple[str, str] | None = None,
-    proof_generation: str | None = None,
+    proof_generation: str | None = None, on_ended: Callable[[], None] = lambda: None,
 ) -> tuple[bool, bool]:
     """Durably sign one browser session out; report revocation and deferred cleanup separately.
+
+    ``on_ended``: this very call ended a live session; one that was out already is recorded the same and ends nothing.
 
     ``account``: avibe.bot is asked to end the sign-in of this browser there as well, with the computer's proof of
     ``proof_generation`` (``credential_scope``).
@@ -8771,7 +8815,7 @@ def revoke_browser_session_with_cleanup(
             proof=proof,
             binding=payload.get("_device_binding"),
             subject=payload.get("sub"),
-            on_revoked=lambda: publish_browser_session_revoked(session_id),
+            on_revoked=lambda: (publish_browser_session_revoked(session_id), on_ended()),
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)
@@ -8780,6 +8824,19 @@ def revoke_browser_session_with_cleanup(
         from vibe.account_signout_worker import notify_committed
         notify_committed()
     return True, bool(deferred)
+
+
+def account_sign_in_is_known(payload: Mapping[str, Any]) -> bool:
+    """Whether this Avibe itself can end the avibe.bot sign-in behind this session. In doubt yes: then nothing goes on from here."""
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_account_signout import is_known
+
+    try:
+        with get_cached_sqlite_engine().connect() as conn:
+            return is_known(conn, payload.get(_SESSION_BROWSER_ID_KEY))
+    except Exception:
+        logger.warning("could not look up the account sign-in of a session", exc_info=True)
+        return True
 
 
 def publish_browser_session_revoked(session_id: str) -> None:
