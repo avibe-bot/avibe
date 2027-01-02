@@ -18,4 +18,5 @@ def local_failure(diagnostic: str, language: str, *, kind: str | None = None, ba
         r'\b(?:database(?: table| schema)? is (?:locked|busy)|SQLITE_(?:LOCKED|BUSY)(?:_\w+)?)\b', diagnostic, re.IGNORECASE,
     ):
         return LocalFailure('database_busy', t('turn.interrupted.databaseBusy', language))
-    return LocalFailure('internal', t('vibeyAgent.error.internal', language, backend='Vibey' if kind == 'internal' else backend))
+    technical = kind if isinstance(kind, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', kind) else 'internal'
+    return LocalFailure(technical, t('vibeyAgent.error.internal', language, backend=backend))

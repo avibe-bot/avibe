@@ -226,7 +226,7 @@
         "error_kind": {
           "type": "string",
           "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
-          "description": "Optional backend_error fact: the reporting backend's typed failure kind from its closed vocabulary (Vibey: its named AgentError kinds, for example stalled). Never free text, an unexpected exception class, or an upstream code. Absent when the backend has no typed kind and in historical records."
+          "description": "Optional backend_error fact: the reporting backend's typed failure kind. Source failures use the engine vocabulary (for example stalled); local failures use database_busy or the local exception type. Never free text or an upstream code. Absent when the backend has no typed kind and in historical records."
         },
         "backend_error_detail": {
           "type": "string",
@@ -236,7 +236,7 @@
         },
         "local_error_detail": {
           "type": "string",
-          "description": "Optional local OS message derived from numeric errno or a catalog sentence for a local Turn failure (database_busy or internal). Never contains exception paths, upstream text, credentials, or request bodies. Historical records may omit it."
+          "description": "Optional local OS message derived from numeric errno or a catalog sentence for a local Turn failure. Never contains exception paths, upstream text, credentials, or request bodies. Historical records may omit it."
         },
         "http_status": {
           "type": ["integer", "null"],

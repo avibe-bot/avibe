@@ -433,7 +433,7 @@ async def test_live_failure_requires_positive_dispatch_evidence(harness, monkeyp
         monkeypatch.setattr(pairs, "dispatch_failure_origin", unavailable)
     context = SimpleNamespace(platform_specific=dict(agent_session_id=target, turn_token=turn,
                               task_trigger_kind="watch" if case == "trigger" else "agent_run", task_execution_id=run.id))
-    assert await dispatcher_owns_failure(context) is (case == "dispatch")
+    assert await dispatcher_owns_failure(context) is (case in {"dispatch", "bot_target"})
 
 
 @pytest.mark.parametrize("kind,status,expected", [("binding_change", "sent", "deliver"), ("failure", "pending", "defer")])
@@ -445,6 +445,48 @@ def test_dispatch_decision_preserves_separate_obligations(kind, status, expected
     decision = failure_notices.decide(run_id="r", definition_id=None, notice=notice, streak_facts=None,
                                       earlier_unsettled=None, callback_status=status, dispatcher_owned=True)
     assert decision.action == expected
+
+
+@pytest.mark.parametrize('stage', ['before_delivery', 'prewrite', 'accepted'])
+async def test_letter_to_a_bot_belongs_to_its_sender(harness, stage, _no_background_web_push):
+    """HFR-507/512/516: a Bot's own work needs an independent notice; a letter is its author's."""
+    from core.backend_failure import emit_backend_failure
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from modules.im import MessageContext
+    from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
+
+    h = harness
+    controller, _, _ = _live_turn_dispatcher()
+    h.service.controller.emit_agent_message = controller.emit_agent_message
+    run = _send(h, recipient='ses_main', callback_session_id='sesA')
+    claimed = h.requests.claim(run.id)
+    if stage == 'before_delivery':
+        h.requests.complete(claimed, ok=False, error='database is locked')
+    else:
+        spec = dict(agent_session_id='ses_main', task_trigger_kind='agent_run', task_execution_id=run.id,
+                    source_kind='agent', source_actor='sesA', callback_session_id='sesA')
+        context = MessageContext(user_id='test', channel_id='ses_main', platform='avibe', platform_specific=spec)
+        if stage == 'prewrite':
+            set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+        else:
+            spec['turn_token'] = _accept(h, run, finish=False)
+        await emit_backend_failure(controller, context, 'vibey', 'database is locked')
+        if stage == 'accepted':
+            with h.engine.begin() as conn:
+                deliveries.terminalize_turn(conn, spec['turn_token'], outcome='failed', settled_by='terminal_result',
+                                            evidence_kind='terminal_result')
+    store = h.requests.sqlite_backend
+    await h.service._drain_failure_notices()
+    assert store.owed_failure_notice(run.id)['state'] == 'pending'
+    await h.service._drain_callbacks()
+    [callback] = h.requests.list_pending()
+    assert callback.session_id == 'sesA' and 'database is locked' in callback.prompt
+    h.requests.complete(h.requests.claim(callback.id), ok=True)
+    store.update_owed_failure_notice(run.id, next_attempt_at=None)
+    await h.service._drain_failure_notices()
+    assert store.owed_failure_notice(run.id)['state'] == 'skipped'
+    assert not controller.im_client.sent and not _no_background_web_push
+    assert not [row for row in _persisted_messages() if row['author'] == 'agent']
 
 
 @pytest.mark.parametrize("case", ["person", "bot", "task", "watch", "gone", "unknown", "attempted"])
@@ -475,10 +517,11 @@ async def test_failed_start_notice_boundaries(harness, case, _no_background_web_
                                            run_type="watch", definition_id="signal", prompt="event")
         spec.update(task_trigger_kind="watch", task_definition_id="signal")
     elif case != "person":
-        run = _send(h, recipient=target, callback_session_id="sesA", armed=case == "gone",
+        callback = None if case == 'bot' else 'sesA'  # the Bot's own work, without a return
+        run = _send(h, recipient=target, callback_session_id=callback, armed=case == "gone",
                     metadata={"callback_mode": "failure"})
         spec.update(task_trigger_kind="agent_run", source_kind="agent", source_actor="sesA",
-                    callback_session_id="sesA", suppress_delivery=case in {"unknown", "attempted"})
+                    callback_session_id=callback, suppress_delivery=case in {"unknown", "attempted"})
     if case != "person":
         assert h.requests.claim(run.id)
         spec["task_execution_id"] = run.id

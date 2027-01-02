@@ -3446,7 +3446,8 @@ async def test_a_run_failure_is_reported_to_model_hub_like_the_other_backends(en
 @pytest.mark.parametrize('language, kind, expected', [
     ('en', 'database_busy', 'Avibe was too busy just now, so this stopped.'),
     ('zh', 'database_busy', 'Avibe 刚才太忙，这一步停下了。'),
-    ('en', 'internal', 'Vibey stopped because of an internal error. Try again; if it happens again, the service log names the cause.'),
+    ('en', 'RuntimeError', 'Vibey stopped because of an internal error. Try again; if it happens again, the service log names the cause.'),
+    ('zh', 'ValueError', 'Vibey 因内部错误而停止。可以重试；如果再次出现，服务日志里记录了原因。'),
 ])
 async def test_local_turn_failure_after_model_answer(engine, session, tmp_path, published, language, kind, expected, monkeypatch):
     """MH-TURN-RESULT-001: the notice and record agree even if the model answered before a local fault."""
@@ -3456,7 +3457,7 @@ async def test_local_turn_failure_after_model_answer(engine, session, tmp_path, 
     from tests.test_model_hub_l3 import RawOutcomeKind, _assert_valid, _outcome
 
     failure = (OperationalError('BEGIN IMMEDIATE', (), sqlite3.OperationalError('database is locked'))
-               if kind == 'database_busy' else RuntimeError('Traceback: /private/path/to/file'))
+               if kind == 'database_busy' else (RuntimeError if language == 'en' else ValueError)('Traceback: /private/path/to/file'))
     harness = _Harness(engine, tmp_path, 'telegram', [[Done(assistant('answer'))]], language=language)
     request, registry, turn_id = _hub_request(harness, tmp_path)
 
@@ -4118,7 +4119,7 @@ async def test_the_footer_reports_the_runs_final_outcome(engine, session, tmp_pa
 
 @pytest.mark.parametrize(
     ("break_turn", "kind", "copy"),
-    [("identity", None, "generic"), ("raise", "internal", "internal")],
+    [("identity", None, "generic"), ("raise", "RuntimeError", "internal")],
 )
 async def test_a_turn_that_fails_before_settlement_names_its_kind_or_none(
     engine, session, tmp_path, published, caplog, break_turn, kind, copy

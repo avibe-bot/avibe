@@ -205,7 +205,7 @@ def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
 
 
 def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
-    """The failure's kind as Model Hub records it: a kind the engine names, never an unexpected exception's class."""
+    """Only engine-named kinds are attributable to a model source."""
     return kind if kind in NAMED_ERROR_KINDS else None
 
 
@@ -3690,7 +3690,7 @@ class VibeyAgent(BaseAgent):
         if local:
             from core.local_failure import local_failure
 
-            failure = local_failure(diagnostic, self._language(), backend=display_name_for_backend(BACKEND))
+            failure = local_failure(diagnostic, self._language(), kind=kind, backend=display_name_for_backend(BACKEND))
             user_copy = failure.detail
             output = replace(output, metadata={**output.metadata, 'error_kind': failure.kind,
                                                 'local_error_detail': user_copy})

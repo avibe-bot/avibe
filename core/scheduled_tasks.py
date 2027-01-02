@@ -3504,7 +3504,8 @@ class ScheduledTaskService:
 
     def _notice_reason(self, run, notice) -> LocalFailure:
         language = getattr(getattr(self.controller, 'config', None), 'language', 'en')
-        return local_failure(str(run.get('error') or ''), language, kind=notice.get('error_kind'))
+        kind = notice.get('error_kind')
+        return local_failure(str(run.get('error') or ''), language, kind=kind, backend='Vibey' if kind else 'Avibe')
 
     async def _definition_failure_headline(self, run):
         definition_id = run.get('task_id') or run.get('definition_id')
@@ -3696,6 +3697,9 @@ class ScheduledTaskService:
             elif provenance:
                 dispatch = await self._run_runtime_sync(dispatch_failure_origin, provenance, run.get("session_id"), live=False)
         if dispatch == run_id:
+            # A letter is the sender's work even when the receiver is a Bot.
+            # An automation origin or a Turn with person input never qualifies.
+            independent_source = None
             # The sender's own callback may fail independently. Wait for that
             # outcome, not another participant's successful callback.
             callback_status, callback_id = await self._run_runtime_sync(
