@@ -55,6 +55,21 @@ import type {
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
 
+// Metadata follows the returned object through the transport's cache. It is
+// never written into the server payload or persisted with an Inbox snapshot.
+const inboxReadTimes = new WeakMap<InboxFeedResult, number>();
+
+export function inboxReadStartedAt(result: InboxFeedResult): number | undefined {
+  return inboxReadTimes.get(result);
+}
+
+function noteInboxRead(result: InboxFeedResult, startedAt: number): InboxFeedResult {
+  if (result && typeof result === 'object' && !inboxReadTimes.has(result)) {
+    inboxReadTimes.set(result, startedAt);
+  }
+  return result;
+}
+
 /** GET /api/sessions/:id carries capabilities as a sibling of the row fields. */
 function sessionCanChatFromPayload(
   payload: { capabilities?: { can_chat?: unknown } } | null,
@@ -840,9 +855,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const qs = search.toString();
       const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
       if (params?.backgroundPush) {
-        return apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } }).then(async (response) => {
+        const answer = apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } });
+        const startedAt = inFlightGetSince(path) ?? Date.now();
+        return answer.then(async (response) => {
           if (!response.ok) throw new ApiError(`Background Inbox refresh failed (${response.status})`, response.status, null);
-          return response.json();
+          return noteInboxRead(await response.json(), startedAt);
         });
       }
       const options = { handleError: params?.handleError, quiet: params?.quiet };
@@ -851,7 +868,9 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const answer = params?.cache === false
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
+      const startedAt = inFlightGetSince(path) ?? asked;
       return answer.then((result) => {
+        noteInboxRead(result, startedAt);
         seenChats.read(result?.seen_by_session, asked, epoch, result?.seen_waiting);
         atHand.take(result?.at_hand, asked, epoch);
         return result;
