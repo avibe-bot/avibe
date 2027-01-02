@@ -10,11 +10,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import i18n from '../i18n';
 import uiEn from '../i18n/en.json';
 import uiZh from '../i18n/zh.json';
+import { RestartAvibeSentence } from './RestartAvibeSentence';
 import {
-  RestartAvibeSentence,
   SERVICE_RUNTIME_RESTART_PATH,
   parseRestartLinkTemplate,
-} from './RestartAvibeSentence';
+} from '../lib/restartAvibeSentence';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverEn = JSON.parse(readFileSync(resolve(here, '../../../vibe/i18n/en.json'), 'utf8'));

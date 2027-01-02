@@ -12,7 +12,7 @@ import { SettingsPageShell } from './SettingsPageShell';
 import { BrowserExtensionSettingRow } from './BrowserExtensionSettingRow';
 import { CompactField, SettingsPanel, SettingsRow } from './SettingsPrimitives';
 import { ServiceStartButton } from '@/components/ServiceStartButton';
-import { SERVICE_RUNTIME_ANCHOR } from '@/components/RestartAvibeSentence';
+import { SERVICE_RUNTIME_ANCHOR } from '@/lib/restartAvibeSentence';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { setConfigField } from '@/lib/configMutations';

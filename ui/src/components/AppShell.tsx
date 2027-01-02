@@ -103,7 +103,8 @@ import { appLanguageFor } from '../i18n/options';
 import { isChatRoutePath } from '../lib/mobileProjectsListMemory';
 import { abandonCarriedKeyboard } from '../lib/softKeyboard';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
-import { DEVICE_STORAGE_WAITING_KEY, RestartAvibeSentence } from './RestartAvibeSentence';
+import { DEVICE_STORAGE_WAITING_KEY } from '../lib/restartAvibeSentence';
+import { RestartAvibeSentence } from './RestartAvibeSentence';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';

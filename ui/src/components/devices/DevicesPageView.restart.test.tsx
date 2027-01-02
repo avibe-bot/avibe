@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import i18n from '../../i18n';
-import { SERVICE_RUNTIME_RESTART_PATH } from '../RestartAvibeSentence';
+import { SERVICE_RUNTIME_RESTART_PATH } from '../../lib/restartAvibeSentence';
 import { DevicesPageView } from './DevicesPageView';
 import type { Device, Reach } from './types';
 import { devicesFromWire } from './wire';
