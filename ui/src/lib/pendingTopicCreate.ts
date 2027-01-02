@@ -628,7 +628,12 @@ function runCreate(
     !isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched();
   const createCall: Promise<WorkbenchSession | null> = needsRevalidation
     ? ensureConfirmedHomeIdentity().then((confirmed) => {
-        if (entry.epoch !== readerEpoch || entry.discarded) return null;
+        if (entry.epoch !== readerEpoch) return null;
+        if (entry.discarded && !hasPendingUserState(entry)) {
+          entries.delete(entry.id);
+          notify();
+          return null;
+        }
         if (!entry.origin && confirmed) entry.origin = confirmed;
         return startCreate();
       })

@@ -13,6 +13,7 @@ import { open, serveProduct } from './support';
 //     reaches another home.
 
 const SESSION_ID = 'ses_main';
+const SECOND_SESSION_ID = 'ses_post_update';
 const HOME_A_MARK = 'hm1.homeA00000000000000000000000000000000000000';
 const HOME_B_MARK = 'hm1.homeB00000000000000000000000000000000000000';
 
@@ -117,11 +118,11 @@ async function attachHomeServer(page: Page, getHome: () => HomeState) {
     });
   });
 
-  const sessionObj = () => ({
-    id: SESSION_ID,
+  const sessionObj = (id: string) => ({
+    id,
     scope_id: null,
     project_id: null,
-    title: 'Main Bot',
+    title: id === SESSION_ID ? 'Main Bot' : 'Post Update Topic',
     agent_id: 'agt-main',
     agent_name: 'main',
     agent_backend: 'vibey',
@@ -129,10 +130,10 @@ async function attachHomeServer(page: Page, getHome: () => HomeState) {
     reasoning_effort: null,
     status: 'active',
     agent_status: 'idle',
-    pinned: true,
+    pinned: id === SESSION_ID,
     workdir: '/fixture/work',
     native_session_id: null,
-    metadata: { partner: 'main' },
+    metadata: id === SESSION_ID ? { partner: 'main' } : {},
     created_at: '2027-01-01T00:00:00Z',
     updated_at: '2027-01-01T00:00:00Z',
   });
@@ -147,55 +148,58 @@ async function attachHomeServer(page: Page, getHome: () => HomeState) {
     connection: 'connected',
   };
 
-  await page.route(`**/api/sessions/${SESSION_ID}/bootstrap`, async (route) => {
-    const home = getHome();
-    await route.fulfill({
-      json: {
-        session: sessionObj(),
-        capabilities: { can_chat: true },
-        agents: [{ id: 'agt-main', name: 'main', backend: 'vibey', enabled: true }],
-        default_agent_name: 'main',
-        config: { ui: {} },
-        messages: [],
-        queued: [],
-        next_after_id: null,
-        next_before_id: null,
-        draft: home.draft,
-        turn_state: turnState,
-      },
-    });
-  });
-
-  await page.route(`**/api/sessions/${SESSION_ID}`, (route) => route.fulfill({ json: sessionObj() }));
-  await page.route(`**/api/sessions/${SESSION_ID}/queue`, (route) => route.fulfill({ json: { queued: [] } }));
-  await page.route(`**/api/sessions/${SESSION_ID}/turn-state`, (route) => route.fulfill({ json: turnState }));
-  await page.route(`**/api/sessions/${SESSION_ID}/activity**`, (route) => route.fulfill({ json: { groups: [] } }));
-  await page.route(`**/api/inbox/${SESSION_ID}/read`, (route) => route.fulfill({ json: { ok: true } }));
-
-  await page.route(`**/api/sessions/${SESSION_ID}/draft`, async (route) => {
-    const home = getHome();
-    if (route.request().method() === 'PUT') {
-      const headers = route.request().headers();
-      const body = route.request().postDataJSON() as { text?: string };
-      home.draftPuts.push({
-        text: body?.text ?? '',
-        originInstance: headers['x-avibe-origin-instance'],
-        originPrincipal: headers['x-avibe-origin-principal'],
+  for (const sid of [SESSION_ID, SECOND_SESSION_ID]) {
+    await page.route(`**/api/sessions/${sid}/bootstrap`, async (route) => {
+      const home = getHome();
+      await route.fulfill({
+        json: {
+          session: sessionObj(sid),
+          capabilities: { can_chat: true },
+          agents: [{ id: 'agt-main', name: 'main', backend: 'vibey', enabled: true }],
+          default_agent_name: 'main',
+          config: { ui: {} },
+          messages: [],
+          queued: [],
+          next_after_id: null,
+          next_before_id: null,
+          draft: sid === SESSION_ID ? home.draft : { text: '', updated_at: null },
+          turn_state: turnState,
+        },
       });
-      if (home.failDraftPut) {
-        await route.fulfill({ status: 503, json: { error: 'offline' } });
+    });
+
+    await page.route(`**/api/sessions/${sid}`, (route) => route.fulfill({ json: sessionObj(sid) }));
+    await page.route(`**/api/sessions/${sid}/queue`, (route) => route.fulfill({ json: { queued: [] } }));
+    await page.route(`**/api/sessions/${sid}/turn-state`, (route) => route.fulfill({ json: turnState }));
+    await page.route(`**/api/sessions/${sid}/activity**`, (route) => route.fulfill({ json: { groups: [] } }));
+    await page.route(`**/api/inbox/${sid}/read`, (route) => route.fulfill({ json: { ok: true } }));
+
+    await page.route(`**/api/sessions/${sid}/draft`, async (route) => {
+      const home = getHome();
+      if (route.request().method() === 'PUT') {
+        const headers = route.request().headers();
+        const body = route.request().postDataJSON() as { text?: string };
+        home.draftPuts.push({
+          text: body?.text ?? '',
+          originInstance: headers['x-avibe-origin-instance'],
+          originPrincipal: headers['x-avibe-origin-principal'],
+        });
+        if (home.failDraftPut) {
+          await route.fulfill({ status: 503, json: { error: 'offline' } });
+          return;
+        }
+        home.revision += 1;
+        const nextDraft = {
+          text: body?.text ?? '',
+          updated_at: `2027-01-02T10:00:${String(home.revision).padStart(2, '0')}Z`,
+        };
+        if (sid === SESSION_ID) home.draft = nextDraft;
+        await route.fulfill({ json: { ok: true, draft: nextDraft } });
         return;
       }
-      home.revision += 1;
-      home.draft = {
-        text: body?.text ?? '',
-        updated_at: `2027-01-02T10:00:${String(home.revision).padStart(2, '0')}Z`,
-      };
-      await route.fulfill({ json: { ok: true, draft: home.draft } });
-      return;
-    }
-    await route.fulfill({ json: home.draft });
-  });
+      await route.fulfill({ json: sid === SESSION_ID ? home.draft : { text: '', updated_at: null } });
+    });
+  }
 
   await page.route('**/api/asr/status', (route) =>
     route.fulfill({ json: { available: true, consent: 'granted' } }),
@@ -384,15 +388,11 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
   expect(legacyPut.originInstance).toBeUndefined();
   expect(legacyPut.originPrincipal).toBeUndefined();
 
-  // Clear and settle the pre-update legacy draft so no unmarked v1 record remains,
-  // then type a brand-new post-update draft (while offline -> stored marked under Home A's v2 key).
-  await page.getByRole('textbox').first().fill('');
-  await expect
-    .poll(async () =>
-      page.evaluate(() => localStorage.getItem('avibe.session-draft.v1.ses_main')),
-    )
-    .toBeNull();
+  // Now open a fresh conversation without a pre-update legacy record and write a
+  // brand-new post-update draft while offline -> stored marked under Home A's v2 key.
   homeA.failDraftPut = true;
+  await open(page, `/chat/${SECOND_SESSION_ID}`);
+  await expect(page.getByRole('textbox').first()).toBeVisible();
   await page.getByRole('textbox').first().fill('post-update draft on Home A');
   await expect
     .poll(async () =>
@@ -405,11 +405,11 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
     )
     .toBe(true);
 
-  // Open Home B (same account alice, empty ses_main): Home A's post-update draft NEVER reaches Home B.
+  // Open Home B (same account alice, empty conversation): Home A's post-update draft NEVER reaches Home B.
   const pageB = await context.newPage();
   const homeB = createHome(HOME_B_MARK, 'alice');
   await attachHomeServer(pageB, () => homeB);
-  await open(pageB, `/chat/${SESSION_ID}`);
+  await open(pageB, `/chat/${SECOND_SESSION_ID}`);
   await expect.poll(() => homeB.sessionReads).toBeGreaterThan(0);
   await expect(pageB.getByRole('textbox').first()).toBeVisible();
   await pageB.waitForTimeout(800);

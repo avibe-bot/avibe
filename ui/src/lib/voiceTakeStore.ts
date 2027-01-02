@@ -274,10 +274,14 @@ function writer(fence: VoiceTakeFence | null = voiceTakeFence()): string | null 
  * oldest the reader keeps. Resolves false when nothing could be stored.
  */
 export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | null): Promise<boolean> {
-  const owner = writer(fence === undefined ? voiceTakeFence() : fence);
-  if (!owner) return false;
+  const activeFence = fence === undefined ? voiceTakeFence() : fence;
+  const owner = writer(activeFence);
+  if (!owner || !activeFence) return false;
   const saved = await withStores('readwrite', async (takes, segments) => {
     const all = (await settle(takes.getAll() as IDBRequest<StoredTake[]>)).filter((record) => owned(record, owner));
+    // Re-check the writer fence after awaiting IndexedDB so a sign-out during
+    // open/getAll cannot stamp a departing take with the post-sign-out generation.
+    if (writer(activeFence) !== owner) return false;
     if (!all.some((record) => record.id === take.id)) {
       const others = all.sort((left, right) => left.createdAt - right.createdAt);
       for (const old of others.slice(0, Math.max(0, others.length - (VOICE_TAKE_LIMIT - 1)))) {
@@ -286,9 +290,9 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
     }
     const { origin: _origin, ...cleanTake } = take;
     const existing = all.find((record) => record.id === take.id);
-    // Preserve an existing unmarked take's principal rather than relabelling it.
+    // Preserve an existing unmarked take's principal/generation rather than relabelling it.
     const storedPrincipal = existing ? existing.principal : owner;
-    const generation = readGenerationFor(storedPrincipal);
+    const generation = existing ? existing.generation : activeFence.generation;
     takes.put({ ...cleanTake, principal: storedPrincipal, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
     return true;
   });

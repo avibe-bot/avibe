@@ -622,4 +622,217 @@ describe('H3 home + person identity contract', () => {
     const remainingA = await docA2.voiceStore.readVoiceTakes('ses_main');
     expect(remainingA.map((t) => t.id)).toEqual(['take-a-keep']);
   });
+
+  it('invalidates confirmed remote identity synchronously on workbench stream reconnect before /api/session resolves', async () => {
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    const docA = await freshDocument(HOME_A);
+    const { createWorkbenchEventsController } = await import('./apiClient/workbenchEvents');
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(true);
+
+    // Feed a real SSE `connected` frame through WorkbenchEventSource while holding /api/session pending.
+    let resolveSession!: (res: Response) => void;
+    let sessionRevalidateStarted!: () => void;
+    const sessionRevalidatePromise = new Promise<void>((resolve) => {
+      sessionRevalidateStarted = resolve;
+    });
+    let connectedDelivered!: () => void;
+    const connectedPromise = new Promise<void>((resolve) => {
+      connectedDelivered = resolve;
+    });
+    const OriginalES = globalThis.EventSource;
+    class StubEventSource extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+      readyState = 1;
+      constructor(public url: string) {
+        super();
+        setTimeout(() => {
+          this.dispatchEvent(new MessageEvent('connected', { data: JSON.stringify({ sub_id: 1 }) }));
+        }, 10);
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    (globalThis as unknown as { EventSource: unknown }).EventSource = StubEventSource;
+    let sessionCallCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/api/session')) {
+        sessionCallCount += 1;
+        if (sessionCallCount === 1) {
+          // 1st call: WorkbenchEventSource transport admission.
+          return Promise.resolve(
+            new Response(JSON.stringify(remoteSession(HOME_A, 'alice')), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
+        // 2nd call: post-reconnect revalidation held pending.
+        return new Promise<Response>((resolve) => {
+          resolveSession = resolve;
+          sessionRevalidateStarted();
+        });
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    try {
+      const controller = createWorkbenchEventsController({
+        transport: {
+          getJson: vi.fn(),
+          getCachedJson: vi.fn(),
+          requestJson: vi.fn(),
+          postJson: vi.fn(),
+          deleteJson: vi.fn(),
+          patchJson: vi.fn(),
+          putJson: vi.fn(),
+          clearReadCache: vi.fn(),
+          clearReadCacheMatching: vi.fn(),
+          deleteReadCacheKey: vi.fn(),
+          rememberCsrfToken: vi.fn(),
+        } as unknown as Parameters<typeof createWorkbenchEventsController>[0]['transport'],
+        clearSessionDraftCaches: vi.fn(),
+        syncSessionDrafts: vi.fn(),
+      });
+      const detach = controller.connectWorkbenchEvents({
+        onConnected: () => connectedDelivered(),
+      });
+      await connectedPromise;
+      // Confirmed identity MUST be synchronously invalidated on stream reconnect while /api/session is pending!
+      expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+      expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_A, principal: 'remote:alice' })).toBe(false);
+      await sessionRevalidatePromise;
+      resolveSession(new Response(JSON.stringify(remoteSession(HOME_B, 'alice')), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+      // Home B answered -> document permanently sealed.
+      expect(docA.homeIdentity.isDocumentHomeMismatched()).toBe(true);
+      expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_A, principal: 'remote:alice' })).toBe(false);
+      detach();
+    } finally {
+      (globalThis as unknown as { EventSource: unknown }).EventSource = OriginalES;
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('preserves abandoned staged files when a pending topic is discarded during remote revalidation', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+
+    let finishRevalidate!: () => void;
+    docA.homeIdentity.registerLiveSessionRevalidator(
+      () =>
+        new Promise((resolve) => {
+          finishRevalidate = () => resolve(docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice')));
+        }),
+    );
+
+    const createdSession = { id: 'ses_abandoned_1', title: 'New' };
+    const createSession = vi.fn().mockResolvedValue(createdSession);
+    const cacheSessionDraft = vi.fn();
+    const setSessionDraft = vi.fn().mockResolvedValue({});
+    const entry = docA.pendingTopic.startPendingTopicCreate({
+      api: {
+        createSession,
+        discardEmptySession: vi.fn(),
+        cacheSessionDraft,
+        setSessionDraft,
+      },
+      partner: 'main',
+      projectId: null,
+      fallbackError: '无法开始对话',
+    });
+    // User types a draft and navigates away BEFORE revalidation finishes.
+    docA.pendingTopic.updatePendingTopicDraft(entry.id, 'abandoned text during revalidation');
+    docA.pendingTopic.discardPendingTopic(entry.id);
+    // Revalidation completes on the same originating home/account.
+    finishRevalidate();
+    await entry.promise;
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(cacheSessionDraft).toHaveBeenCalledWith('ses_abandoned_1', 'abandoned text during revalidation');
+    expect(setSessionDraft).toHaveBeenCalledWith('ses_abandoned_1', 'abandoned text during revalidation');
+    expect(docA.pendingTopic.readPendingTopic(entry.id)).toBeNull();
+  });
+
+  it('rejects async saveVoiceTake if sign-out lands before IndexedDB write completes', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const fence = docA.voiceStore.voiceTakeFence();
+    expect(fence).not.toBeNull();
+
+    // Start saveVoiceTake, then immediately trigger sign-out before IDB transaction puts.
+    const savePromise = docA.voiceStore.saveVoiceTake(
+      {
+        id: 'take-race-signout',
+        target: 'ses_main',
+        intent: 'send',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        status: 'pending',
+        segments: [{ sequence: 0, final: true, durationMs: 800 }],
+      },
+      fence,
+    );
+    await docA.localSnapshots.forgetLocalSnapshots();
+    await savePromise;
+
+    // Sign back into the same home/account -> the take must NOT survive sign-out.
+    const docA2 = await freshDocument(HOME_A);
+    docA2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA2.localSnapshots.setLocalSnapshotPrincipal(
+      docA2.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(await docA2.voiceStore.readVoiceTakes('ses_main')).toEqual([]);
+  });
+
+  it('unwraps composite homeMark owner in localStore offline summary speaker resolution', async () => {
+    const docA = await freshDocument(HOME_A);
+    const localStore = await import('./localStore');
+    const owner = docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' });
+    docA.localSnapshots.setLocalSnapshotPrincipal(owner);
+
+    const sessionRow = {
+      id: 'ses_summary_1',
+      title: 'Test',
+      agent_name: 'main',
+      status: 'active',
+      visibility: 'foreground',
+      last_active_at: '2027-01-02T10:00:00Z',
+      updated_at: '2027-01-02T10:00:00Z',
+    };
+    const userMsg = {
+      id: 'msg_1',
+      session_id: 'ses_summary_1',
+      type: 'user',
+      author: 'user',
+      author_id: 'remote:alice',
+      author_name: 'Alice',
+      text: 'hello from alice',
+      seq: 1,
+      revision: 1,
+      created_at: '2027-01-02T10:00:00Z',
+    };
+    await localStore.recordLocalStorePage(
+      localStore.beginLocalStoreRead('ses_summary_1'),
+      { kind: 'tail' },
+      { messages: [userMsg as never], next_before_id: null, details_hidden: false },
+      sessionRow as never,
+      { details_hidden: false, capabilities: { can_chat: true } } as never,
+    );
+    const listed = await localStore.listLocalStoreSessions();
+    const found = listed.find((s) => s.session.id === 'ses_summary_1');
+    expect(found?.summary).toEqual({ text: 'hello from alice', speaker: { kind: 'you' } });
+  });
 });

@@ -182,9 +182,17 @@ export function createWorkbenchEventsController(
 
   const announceStreamGap = ({ evictInFlight = true }: { evictInFlight?: boolean } = {}) => {
     if (evictInFlight) invalidateInFlightGets();
+    const current = getConfirmedHomeIdentity();
+    const shouldRevalidateRemote =
+      isRemoteHostContext()
+      && !(current && current.homeMark === LOCAL_HOME_MARK)
+      && (current !== null || remoteReader !== null);
+    if (shouldRevalidateRemote) {
+      invalidateConfirmedHomeIdentity();
+    }
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
-    if (remoteReader || getShownExperiments() !== null) {
+    if (shouldRevalidateRemote || remoteReader || getShownExperiments() !== null) {
       void readAuthSession({ quiet: true }).catch(() => undefined);
     }
     rereadVoiceConsent();
