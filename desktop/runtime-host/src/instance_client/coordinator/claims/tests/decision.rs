@@ -88,6 +88,7 @@ struct Hosted {
     observing: Notify,
     resume_observation: Notify,
     ticket_reads: AtomicU64,
+    renewals: AtomicU64,
     factors: AtomicU64,
     factor_accepted: std::sync::atomic::AtomicBool,
     factor_entered: Notify,
@@ -99,9 +100,64 @@ struct Hosted {
     setup_release: Notify,
     platform: passkey::Platform,
 }
+/// avibe.bot signs the session anew for every authenticated request, so the jar differs after each
+/// answer (its `middleware.ts`; the first-party ceremony and the public configuration are outside).
+/// Here the answers of every second-code case do the same. A renewed value carries the plain one, and
+/// the rest of the fixture sees only that.
 #[async_trait::async_trait]
 impl Transport for Hosted {
-    async fn send(&self, req: Request) -> Result<Response> {
+    async fn send(&self, mut req: Request) -> Result<Response> {
+        use reqwest::header::{COOKIE, SET_COOKIE};
+        let path = req.url.path();
+        let renews = self.require_proof
+            && req.url.origin().ascii_serialization() == "https://avibe.bot"
+            && !path.starts_with("/api/auth/first-party/")
+            && path != "/api/config/auth";
+        let mut sessions = Vec::new();
+        if let Some(raw) = req.headers.get(COOKIE).map(|v| v.to_str().unwrap().to_owned()) {
+            let pairs: Vec<_> = raw
+                .split("; ")
+                .map(|pair| {
+                    let (name, value) = pair.split_once('=').unwrap();
+                    if !matches!(name, "session" | "ordinary") {
+                        return pair.to_owned();
+                    }
+                    let plain = value.rsplit('.').next().unwrap().to_owned();
+                    sessions.push((name.to_owned(), plain.clone()));
+                    format!("{name}={plain}")
+                })
+                .collect();
+            req.headers.insert(COOKIE, pairs.join("; ").parse().unwrap());
+        }
+        let mut reply = self.answer(req).await?;
+        for (name, plain) in sessions.into_iter().filter(|_| renews) {
+            // What the route itself writes takes precedence over the renewal (`commitAuthCookies`).
+            let written = reply
+                .headers
+                .get_all(SET_COOKIE)
+                .iter()
+                .any(|raw| raw.to_str().unwrap().starts_with(&format!("{name}=")));
+            if !written {
+                let n = self.renewals.fetch_add(1, Ordering::SeqCst);
+                let renewed = format!("{name}=renewed-{n}.{plain}; Path=/; Secure; HttpOnly");
+                reply.headers.append(SET_COOKIE, renewed.parse().unwrap());
+            }
+        }
+        Ok(reply)
+    }
+}
+/// The plain value of a session, whatever the last answer renewed it to.
+trait Plain {
+    fn plain_value(&self, name: &str) -> Option<String>;
+}
+impl Plain for NativeSession {
+    fn plain_value(&self, name: &str) -> Option<String> {
+        self.cookie_value(name)
+            .map(|value| value.rsplit('.').next().unwrap().to_owned())
+    }
+}
+impl Hosted {
+    async fn answer(&self, req: Request) -> Result<Response> {
         let mut status = 200;
         let mut headers = reqwest::header::HeaderMap::new();
         if (self.publication_case.starts_with("monitor_") || self.publication_case.starts_with("proof_start_monitor_"))
@@ -814,7 +870,7 @@ async fn refresh_same_generation(c: &Coordinator, memory: &save::Memory, generat
     assert_eq!(
         NativeSession::restore_account(c.transport.clone(), &stored)
             .unwrap()
-            .cookie_value("session")
+            .plain_value("session")
             .as_deref(),
         Some("successor")
     );
@@ -920,6 +976,7 @@ async fn check_cut(cut: &'static str) {
         observing: Notify::new(),
         resume_observation: Notify::new(),
         ticket_reads: AtomicU64::new(0),
+        renewals: AtomicU64::new(0),
         factors: AtomicU64::new(0),
         factor_accepted: std::sync::atomic::AtomicBool::new(false),
         factor_entered: Notify::new(),
@@ -1022,7 +1079,7 @@ async fn check_cut(cut: &'static str) {
                 .unwrap()
                 .account
                 .session
-                .cookie_value("session")
+                .plain_value("session")
                 .as_deref(),
             Some("successor")
         );
@@ -1069,7 +1126,7 @@ async fn check_cut(cut: &'static str) {
                 .unwrap()
                 .account
                 .session
-                .cookie_value("session")
+                .plain_value("session")
                 .as_deref(),
             Some("successor")
         );
@@ -1085,7 +1142,7 @@ async fn check_cut(cut: &'static str) {
                 .unwrap()
                 .account
                 .session
-                .cookie_value("session")
+                .plain_value("session")
                 .as_deref(),
             Some("from-review")
         );
@@ -1124,7 +1181,7 @@ async fn check_cut(cut: &'static str) {
                         .unwrap()
                         .account
                         .session
-                        .cookie_value("session")
+                        .plain_value("session")
                         .as_deref(),
                     Some("successor")
                 );
@@ -1142,7 +1199,7 @@ async fn check_cut(cut: &'static str) {
                 .unwrap()
                 .account
                 .session
-                .cookie_value("session")
+                .plain_value("session")
                 .as_deref(),
             Some("synthetic")
         );
@@ -1459,7 +1516,7 @@ async fn check_cut(cut: &'static str) {
                     .unwrap()
                     .account
                     .session
-                    .cookie_value("session")
+                    .plain_value("session")
                     .as_deref(),
                 Some("from-refusal")
             );
