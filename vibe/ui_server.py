@@ -3252,7 +3252,12 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
-        _remember_device(config, identity)
+        # A legacy session's first device record must travel with its cookie.
+        # Wait for routing on possible cookie-free Show worker answers only.
+        if request.path.startswith("/show/"):
+            g.show_worker_fallback = _show_worker_fallback(request._request.scope, retired=False)
+        if getattr(g, "show_worker_fallback", None) is None:
+            _remember_device(config, identity)
         _note_direct_carrier(identity)
         if remote_access.session_needs_renewal(
             payload,
@@ -4057,7 +4062,7 @@ async def add_api_timing_headers(response: Response) -> Response:
 
 @app.after_request
 async def add_csrf_cookie(response: Response) -> Response:
-    if getattr(g, "mobile_device_route", False):
+    if getattr(g, "mobile_device_route", False) or isinstance(response, _RetiringShowWorker):
         return response
     return _ensure_csrf_cookie(response)
 
@@ -4223,6 +4228,41 @@ def _start_instance_address(*, binding_changed: bool = False) -> bool:
         return False
 
 
+class _RetiringShowWorker(Response):
+    """An update at the old URL, not an origin cleanup or a session refresh."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));\n"
+            "self.addEventListener('activate', e => e.waitUntil(self.registration.unregister()));\n",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+
+def _show_worker_fallback(scope: Any, *, retired: bool) -> Response | None:
+    """Prepare, but do not select, a complete answer before any cookie work."""
+    try:
+        req = FastAPIRequest(scope)
+        if req.method != "GET" or not re.fullmatch(r"/(?:show|p)/[^/]+/.+", scope["path"]):
+            return None
+        if [v.strip().lower() for v in req.headers.getlist("service-worker")] != ["script"]:
+            return None
+        if any(v.strip().lower() != "serviceworker" for v in req.headers.getlist("sec-fetch-dest")):
+            return None
+        if not retired and not (
+            getattr(req.state, "show_remote", False)
+            and instance_address.is_managed_name(_effective_normalized_host())
+            and getattr(g, "remote_session_payload", None)
+            and g.authorization_context.can_read_instance
+        ):
+            return None
+        return _RetiringShowWorker()
+    except Exception:
+        # Optional: never drop the ordinary answer on a construction failure.
+        return None
+
+
 class _InstanceAddressRoleMiddleware:
     """Give every request's Host its role before anything else sees the request.
 
@@ -4349,6 +4389,16 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
+        if path.startswith(("/show/", "/p/")):
+            worker = _show_worker_fallback(scope, retired=True)
+            if worker is not None:
+                if not await self._begin_cleanup(host):
+                    return False
+                try:
+                    await worker(scope, receive, send)
+                finally:
+                    instance_address.end_cleanup_response(host)
+                return True
         raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
         request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
         cookie_header = "; ".join(
@@ -4899,8 +4949,10 @@ def _observe_device_proof(response, config, *, session_cookie=None, identity=Non
 @app.after_request
 def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
-    if getattr(g, "remote_session_logout", False):
+    if getattr(g, "remote_session_logout", False) or isinstance(response, _RetiringShowWorker):
         return response
+    if getattr(g, "show_worker_fallback", None) is not None:
+        _remember_device(g.proof_config, g.remote_session_identity)
     if new_device_cookie := getattr(g, "new_device_cookie", None):
         _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
@@ -22536,6 +22588,10 @@ async def serve_private_show_page(session_id, asset_path):
             if markdown_requested:
                 return _show_page_markdown_error_response("forbidden", 403)
             return _show_page_access_forbidden_response()
+        # Only this store result proves absence. A runtime 404 or unknown
+        # public share can be indistinguishable from a deliberate denial.
+        if exc.code == "show_page_not_found" and getattr(g, "show_worker_fallback", None) is not None:
+            return g.show_worker_fallback
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()
