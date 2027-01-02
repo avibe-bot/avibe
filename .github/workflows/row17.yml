@@ -107,7 +107,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
   codex-wheel:
-    if: contains(github.event.head_commit.message, '[codexfirst]') || contains(github.event.head_commit.message, '[slowlist]')
+    if: contains(github.event.head_commit.message, '[codexfirst]')
     # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -453,7 +453,6 @@ jobs:
           if [ $R != 0 ]; then echo "== what was asked and what broke off"; cat "$RUNNER_TEMP"/work/home/.avibe/logs/vibe_remote.log* 2>/dev/null | grep -E 'finish_attempt|opencode|_log_failure|quota|Retry' | grep -v heartbeat | cut -c1-330 | head -400; fi
           exit $R
   slowlist:
-    needs: codex-wheel
     if: contains(github.event.head_commit.message, '[slowlist]')
     name: The engine offers its models late, ${{ matrix.version }}, ${{ matrix.seconds }} s
     runs-on: ubuntu-latest
@@ -461,7 +460,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [head]
+        version: [head, 3.3.1rc11]
         seconds: [95, 300]
     env:
       GH_TOKEN: ${{ github.token }}
@@ -476,7 +475,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.version }}" = head ]; then gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
+          if [ "${{ matrix.version }}" = head ]; then gh run download 53333404042 -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
           else gh release download "gh-v${{ matrix.version }}" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
           W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"

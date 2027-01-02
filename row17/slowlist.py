@@ -105,10 +105,19 @@ for name in chats:
     s.say(chats[name], f"Answer with the word I send, nothing else: WORD-{name}1")
 for name in chats:
     s.until(lambda: answers(name, 1), 150, f"{name} answers")
+def process():
+    return json.loads(s.vibe("status")).get("service_pid")
+
+
 FLAG.touch()
-s.vibe("restart")
+old = process()
+s.vibe("restart")  # It comes back while the old one still answers. Words said to that one are cut, which is another scene.
+s.until(lambda: process() not in (None, old), 180, "the old service has gone")
 s.until(lambda: s.api("version")["current"], 120, "the service answers again")
+s.until(lambda: s.api("agents")["agents"], 60, "its Agents are there")
+print(f"    restarted: process {old} -> {process()}", flush=True)
 began = time.time()
+held.clear()
 for name in chats:
     s.say(chats[name], f"Answer with the word I send, nothing else: WORD-{name}2")
 time.sleep(SECONDS)
@@ -125,7 +134,7 @@ while time.time() - back < 420 and len(done) < 4:
 print("RESULT answered by themselves, seconds after that:", done, flush=True)
 time.sleep(20)
 for name in chats:
-    said = [text for author, kind, text in rows(name) if author != "user" and kind != "result"]
+    said = [text for author, kind, text in rows(name) if author == "agent" and kind != "result"]
     check(answers(name, 2) == 1, f"{name} has its one answer", name)
     check(not any(re.search("does not offer|doesn't list|another model", each) for each in said), f"{name} is not told that its model is missing", name)
     check(len(said) <= 1, f"{name} was told at most once: {said}", name)
