@@ -109,7 +109,7 @@ internal class MobileOnboardingView(
             }
             if (method == "app.openPage") {
                 val page = params.opt("page") as? String
-                if (page !in setOf("privacyPolicy", "accountDeletion")) {
+                if (page !in ACCOUNT_PAGES) {
                     send(error("forbidden"))
                     return@addWebMessageListener
                 }
@@ -199,6 +199,7 @@ internal class MobileOnboardingView(
     )
 
     companion object {
+        internal val ACCOUNT_PAGES = setOf("privacyPolicy", "termsOfUse", "accountDeletion")
         private const val ORIGIN = "https://appassets.androidplatform.net"
         private const val PORT = "avibeMobilePort"
         private const val PRESS_BACK = """

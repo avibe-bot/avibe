@@ -24,8 +24,8 @@ export function SignInWelcome({
   const { t } = useTranslation();
   return (
     <>
-      <div className={cn('relative flex flex-1 flex-col items-center justify-center', compact ? '' : 'py-8')}>
-        <div className={cn('relative grid place-items-center', compact ? 'mb-8 size-48 welcome-short:mb-5 welcome-short:size-32 welcome-tall:mb-10 welcome-tall:size-64' : 'mb-8 size-64')}>
+      <div className={cn('relative flex flex-1 flex-col items-center justify-center', compact ? '' : 'py-4')}>
+        <div className={cn('relative grid place-items-center', compact ? 'mb-8 size-48 welcome-short:mb-4 welcome-short:size-32 welcome-tall:mb-10 welcome-tall:size-64' : 'mb-6 size-64')}>
           <div className="absolute inset-0 rounded-full border border-edge bg-surface/30 shadow-elevation-0" />
           <div className={cn('absolute rounded-full border border-surface/70 bg-surface/30', compact ? 'inset-5 welcome-short:inset-3 welcome-tall:inset-6' : 'inset-6')} />
           <img
@@ -58,11 +58,11 @@ export function SignInWelcome({
           <br />
           {t('mobileApp.welcome.titleLine2')}
         </h1>
-        <p className={cn('text-center text-sm text-muted', compact ? 'mt-3 w-max max-w-none whitespace-nowrap leading-6 welcome-short:mt-2 welcome-tall:mt-4 welcome-tall:leading-7' : 'mt-5 max-w-xs leading-7')}>
+        <p className={cn('text-center text-sm text-muted', compact ? 'mt-3 w-max max-w-none whitespace-nowrap leading-6 welcome-short:mt-2 welcome-tall:mt-4 welcome-tall:leading-7' : 'mt-3 max-w-xs leading-7')}>
           {typeof subtitle === 'string' ? subtitle : <>{subtitle[0]}<br />{subtitle[1]}</>}
         </p>
       </div>
-      <div className={cn('flex flex-col', compact ? 'mt-10 gap-4 welcome-short:mt-6 welcome-short:gap-3 welcome-tall:mt-12 welcome-tall:gap-5' : 'pb-3 gap-4')}>
+      <div className={cn('flex flex-col', compact ? 'mt-10 gap-4 welcome-short:mt-5 welcome-short:gap-3 welcome-tall:mt-12 welcome-tall:gap-5' : 'pb-2 gap-3.5')}>
         {children}
         {!compact && <p className="text-center text-xs leading-relaxed text-muted">
           {t('mobileApp.welcome.footerLine1')}

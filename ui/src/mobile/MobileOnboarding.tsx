@@ -77,6 +77,7 @@ import {
   ForgotPassword,
   PasskeySignIn,
   SecondFactor,
+  type SignInLegalLinks,
   SignInStart,
   WeakPasswordNotice,
 } from '@/sign-in/screens';
@@ -309,6 +310,7 @@ export function WelcomeScreen({
   onContinue,
   onProvider,
   onPasskey,
+  legal,
 }: {
   locked: boolean;
   errorKey?: MobileErrorKey | null;
@@ -318,6 +320,8 @@ export function WelcomeScreen({
   onProvider?: (provider: SignInProvider) => void;
   /** Passkey sign-in with no email first, below the marks (ui/design: mobile-app/passkey/passkey-link). */
   onPasskey?: () => void;
+  /** Terms of Use and Privacy Policy line below the sign-in options. */
+  legal?: SignInLegalLinks;
 }) {
   return (
     <WelcomeHero>
@@ -328,6 +332,7 @@ export function WelcomeScreen({
         onContinue={onContinue}
         onProvider={onProvider}
         onPasskey={onPasskey}
+        legal={legal}
       />
     </WelcomeHero>
   );
@@ -1306,6 +1311,15 @@ function MobileOnboardingScreens() {
     },
     onDifferentAccount: () => void logout(),
     onOpenSecurity: () => openAccountSecurity(),
+    // Keep the line hidden on iPhone until the build in App Store review settles and `AvibePage`
+    // adds `termsOfUse` + language query; Android opens both pages in a Custom Tab.
+    legal: mobilePlatform() === 'android'
+      ? {
+        kind: 'actions',
+        onTerms: () => openSignInLegal('termsOfUse'),
+        onPrivacy: () => openSignInLegal('privacyPolicy'),
+      }
+      : undefined,
   });
   const { follow: followSignIn, reset: resetSignIn } = signIn;
   // The start step asks again when it appears and whenever the App returns to the foreground on
@@ -1598,6 +1612,11 @@ function MobileOnboardingScreens() {
     } finally {
       finishOperation(token);
     }
+  };
+
+  const openSignInLegal = (page: 'termsOfUse' | 'privacyPolicy') => {
+    if (isOperationLocked()) return;
+    void openMobilePage(page).catch(() => {});
   };
 
   const openPrivacyPolicy = () => {
