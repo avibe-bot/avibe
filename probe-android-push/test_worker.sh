@@ -7,7 +7,7 @@ w() { bash "$H/worker.sh" "$@" > "$RUNNER_TEMP/said" 2>&1; }
 is() { if [ "$1" = "$2" ]; then echo "ok   $3"; else echo "BAD  $3"; bad=1; fi; }
 says() { grep -q "$1" "$RUNNER_TEMP/said"; is $? 0 "$2"; }
 ended() { w end; is $? 0 "$1: the end is known"; says "$2" "$1: $2"; [ -e "$RUNNER_TEMP/walk.pem" ]; is $? 1 "$1: the key is gone"; }
-alive() { kill -0 "$1" 2>/dev/null; }
+alive() { kill -0 -- "$1" 2>/dev/null; }  # A process, or with a minus before it somebody of its group.
 GOOD="echo '{\"at\":\"08:00:00\",\"kind\":\"ok\",\"say\":\"signed in with code {count}\",\"about\":\"\",\"n\":[1]}'; echo '{\"at\":\"08:00:00\",\"kind\":\"sum\",\"say\":\"=== {count} good, {count} bad ===\",\"about\":\"\",\"n\":[1,0]}'"
 fresh; w start bash -c "$GOOD"; w result; is $? 0 "a good walk is green"; ended "a good walk" "ended by itself"
 fresh; w start bash -c "$GOOD; exit 3"; w result; is $? 1 "a good log and a bad status are red"; ended "a bad status" "ended by itself"
@@ -23,7 +23,7 @@ fresh; w start sleep 600; g=$(cat "$RUNNER_TEMP/walk.group"); mkdir "$RUNNER_TEM
 WORKER_PROC="$RUNNER_TEMP/proc" w end; is $? 1 "a living member that cannot be read: red"; says "not known" "a member not read: it says so"; alive "$g"; is $? 0 "a member not read: nothing is signalled"; ended "the same walk, read again" "ended with TERM"
 fresh; w start bash -c "trap '' TERM; while :; do sleep 1; done"; sleep 1; g=$(cat "$RUNNER_TEMP/walk.group"); setsid sleep 600 & stranger=$!; sleep 0.5
 w end & ending=$!; sleep 2.5; echo "$stranger" > "$RUNNER_TEMP/walk.group"; wait $ending; is $? 1 "the noted group changes on the way: red"; says "not known" "a changed group: it says so"
-alive "$stranger"; is $? 0 "a changed group: the other one is not signalled"; alive "$g"; is $? 0 "a changed group: no KILL on a guess"
+alive "$stranger"; is $? 0 "a changed group: the other one is not signalled"; alive "-$g"; is $? 0 "a changed group: no KILL on a guess"
 echo "$g" > "$RUNNER_TEMP/walk.group"; ended "the same walk, its group noted again" "ended with KILL"; kill "$stranger"
 fresh; ln -s "$RUNNER_TEMP/nowhere/mark" "$RUNNER_TEMP/walk.mark"; w start touch "$RUNNER_TEMP/ran"; is $? 1 "a mark that is a dead link: no start"; [ -e "$RUNNER_TEMP/ran" ]; is $? 1 "a dead link: nothing ran"
 fresh; broken sync; PATH="$RUNNER_TEMP/sync:$PATH" w start touch "$RUNNER_TEMP/ran"; is $? 1 "a mark that is not safely written: no start"; sleep 0.5; [ -e "$RUNNER_TEMP/ran" ]; is $? 1 "a mark not written: nothing ran"
