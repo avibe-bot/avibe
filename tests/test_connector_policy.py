@@ -270,7 +270,6 @@ def launch(serving, monkeypatch):
     child.start_worker = comparison.start
     monkeypatch.setattr(comparison, 'start', lambda *args: child.comparisons.append(args))
     monkeypatch.setattr(remote, 'origin_service_for_pairing', lambda cfg: 'http://127.0.0.1:5013')
-    command = remote._connector_command(str(serving.binary), 'http://127.0.0.1:5152')
 
     class Process:
         returncode = None
@@ -282,6 +281,7 @@ def launch(serving, monkeypatch):
                 argv = [*argv[:4], *argv[5:]]
             else:
                 assert Path(argv[4]) == Path(connector_policy.__file__).with_name('connector_macos.py')
+            command = remote._connector_command(str(serving.binary), 'http://127.0.0.1:5152')
             assert argv[7:] == [os.environ['VIBE_UI_PORT'], *command]
             self.pid = child.pid
             self.fallback = fallback
@@ -1491,7 +1491,7 @@ def test_comparison_verdict_is_scoped_to_the_group_it_tested(ordinary, serving, 
         with monkeypatch.context() as rollback:
             rollback.setattr(connector_policy, 'VERSION', 1)
             assert connector_policy.tried_unreachable(binary) is passed
-            assert not comparison.available(binary)
+            assert comparison.available(binary) is passed
     if change in ('expiry', 'policy'):
         # The previous active line exits; protection still cannot start.
         serving.live.pop(remote._read_pid())
@@ -1505,7 +1505,74 @@ def test_comparison_verdict_is_scoped_to_the_group_it_tested(ordinary, serving, 
             monkeypatch.setattr(connector_policy, 'VERSION', 1)
             clock.sleep(601)
             assert connector_policy.tried_unreachable(binary) is passed
-            assert not comparison.available(binary)  # Switching back retains this group's own verdict.
+            assert comparison.available(binary) is passed  # Only a negative rules out a fresh comparison.
+
+
+@pytest.mark.parametrize('gap', ['read', 'clock', 'pin_changed'])
+def test_retirement_checks_the_actual_launch_not_just_the_start_preference(ordinary, serving, launch, outside, monkeypatch, gap):
+    binary = str(serving.binary)
+    path = paths.get_state_dir() / 'connector-comparison.json'
+    if gap == 'pin_changed':
+        updated = Path(binary.replace('2026.10.3', '2026.11.1'))
+        updated.parent.mkdir(parents=True)
+        updated.write_bytes(b'fixture')
+        updated.chmod(0o700)
+        stop = runtime.stop_pid
+
+        def installed(pid, **kwargs):
+            result = stop(pid, **kwargs)
+            serving.binary = updated
+            monkeypatch.setattr(remote, '_resolve_binary', lambda cfg: str(updated))
+            return result
+        monkeypatch.setattr(runtime, 'stop_pid', installed)
+    else:
+        ordinary.begin()
+        comparison._run(*ordinary.args)
+        prior = runtime.read_json(path)
+        assert connector_policy.tried_unreachable(binary)
+        serving.live.pop(43)
+        launch.pid = 44
+        ordinary.clock.sleep(480)
+        with monkeypatch.context() as missed:
+            if gap == 'read':
+                read = Path.read_bytes
+
+                def unreadable(self):
+                    if self == path:
+                        raise OSError
+                    return read(self)
+                missed.setattr(Path, 'read_bytes', unreadable)
+            else:
+                missed.setattr(ordinary.clock, 'time', lambda: prior['passed_at'] - 1)
+            assert remote.start(serving.config)['network_policy']['state'] == 'applied'
+        ordinary.clock.sleep(121)
+        assert connector_policy.tried_unreachable(binary)
+        with comparison.reservation(binary):
+            assert not connector_policy.tried_unreachable(binary)
+        assert runtime.read_json(path) == prior  # Admission lost before signalling: no renewal or erasure.
+    ordinary.registered = False
+    outside.pause()
+    trial = outside.arm(registered=False)
+    trial.since -= 121
+    trial.unregistered_since -= 121
+    outside.fault = 'gateway'
+    outside.ask()
+    assert outside.retry(trial)
+    if gap == 'pin_changed':
+        assert serving.binary == updated and ordinary.stopped == [42]
+        assert launch.admitted == [42] and not launch.comparisons
+        ordinary.clock.now = runtime.read_json(path)['started'] + 599
+        monkeypatch.setattr(comparison, 'time', ordinary.clock)
+        assert not comparison.available(str(updated))
+        ordinary.clock.sleep(1)
+        assert comparison.available(str(updated)) and comparison.available(binary)
+    else:
+        assert ordinary.stopped == [44] and len(launch.comparisons) == 2
+        assert not connector_policy.tried_unreachable(binary)
+        ordinary.registered = True
+        comparison._run(*launch.comparisons[-1])
+        assert remote._read_pid() == 45 and connector_policy.tried_unreachable(binary)
+        assert runtime.read_json(path)['passed_at'] > prior['passed_at']
 
 
 @pytest.mark.parametrize('change', ['success', 'bad_date', 'unreadable', 'read_error', 'future', 'missing_group',

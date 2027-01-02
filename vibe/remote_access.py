@@ -801,7 +801,7 @@ def _spawn_connector(
             nonlocal published
             # Keep the writer's exact snapshot even if the first readback fails.
             if 'comparing' in policy:
-                policy['reservation'] = connector_comparison.reservation_id()
+                policy['reservation'] = connector_comparison.reservation_id(policy['binary'])
             published = publish(pid, policy)
             entry = published[slot]
             if (entry.get('pid') != pid or entry.get('network_policy') != policy

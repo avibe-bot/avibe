@@ -72,7 +72,7 @@ def _valid(claim, boot: str) -> bool:
 
 
 def _choice(binary: str) -> tuple[bool, dict | None]:
-    """One snapshot: prefer ordinary, offer a reservation, or neither."""
+    """One snapshot: startup preference and eligibility for a fresh comparison."""
     if not policy.first_use() or not (boot := _boot()):
         return False, None
     try:
@@ -97,6 +97,7 @@ def _choice(binary: str) -> tuple[bool, dict | None]:
     # answers for other shipped combinations so a rollback finds its own.
     now = time.time()
     others = previous.pop('others')
+    prefer = False
     for record in (previous, *others):
         passed = record['outcome'] == 'passed'
         if passed:
@@ -105,11 +106,17 @@ def _choice(binary: str) -> tuple[bool, dict | None]:
         elif record['outcome'] != 'failed' or record['boot'] != boot:
             continue
         if record['group'] == group:
-            return passed, None
-        offer['others'].append(record)
+            if not passed:
+                return False, None
+            # A protected launch may have missed the preference at start.
+            # Do not let it veto fresh evidence that this launch cannot serve.
+            prefer = True
+            offer['refund'] = record
+        else:
+            offer['others'].append(record)
     if previous['boot'] == boot and time.monotonic() < previous['started'] + _COOLDOWN:
-        return False, None
-    return False, offer
+        return prefer, None
+    return prefer, offer
 
 
 def prefers_ordinary(binary: str) -> bool:
@@ -127,6 +134,7 @@ def reservation(binary: str):
     if not offer:
         raise policy.HandoverFailed()
     path = _claim_path()
+    refund = offer.pop('refund', None)  # Only an unused reservation can restore the old preference.
     # A killed launcher still leaves the monotonic start of the cooldown.
     claim = {**offer, 'reservation': secrets.token_hex(16), 'started': time.monotonic(), 'outcome': 'pending'}
     spent = False
@@ -142,7 +150,9 @@ def reservation(binary: str):
         yield spend
     finally:
         if not spent and runtime.read_json(path) == claim:
-            if offer['others']:
+            if refund:
+                runtime.write_json(path, {**refund, 'others': offer['others']})
+            elif offer['others']:
                 latest, *others = offer['others']
                 runtime.write_json(path, {**latest, 'others': others})
             else:
@@ -157,10 +167,10 @@ def _current_claim() -> dict | None:
     return None
 
 
-def reservation_id() -> str:
+def reservation_id(binary: str) -> str:
     """Bind the pending publication to this launch's reservation before exec."""
     claim = _current_claim()
-    if not claim or claim['outcome'] != 'pending':
+    if not claim or claim['outcome'] != 'pending' or claim['group'] != policy.comparison_group(binary):
         raise policy.HandoverFailed()
     return claim['reservation']
 
