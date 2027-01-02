@@ -24,7 +24,8 @@ VIBEY_TOOL_PROJECTION_EPOCH = 2
 # Recognizing the sealed representation for offline inspection is not admission
 # for application reads or writes. An OFF build serves only the pre-cut epochs.
 _PRE_DEVICE_READER_EPOCHS = frozenset({1, VIBEY_TOOL_PROJECTION_EPOCH, 3})
-_KNOWN_READER_EPOCHS = _PRE_DEVICE_READER_EPOCHS | {4}
+# Read the sibling before the later, separate representation migration writes it.
+_KNOWN_READER_EPOCHS = _PRE_DEVICE_READER_EPOCHS | {4, 5}
 
 
 def supported_reader_epochs() -> frozenset[int]:

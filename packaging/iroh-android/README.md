@@ -104,9 +104,10 @@ Only an explicit `dry_run=false` dispatch on `master` enters `publish`. After
 via the GitHub REST API: it rejects any unexpected file in `dist/`, atomically
 reserves `refs/tags/<tag>` at the proven `GITHUB_SHA` (failing closed on HTTP
 422 conflict), creates a fresh draft release, uploads only the exact verified
-manifest asset set plus `iroh-android-release.json`, rechecks ref immutability
-and release uniqueness, and finalizes only that release ID with
-`make_latest: "false"` and `<!-- avibe:update-notification=none -->`. Owner
+manifest asset set plus `iroh-android-release.json`, rechecks ref immutability,
+release uniqueness, draft status, and the live draft's exact asset IDs, states,
+sizes, and SHA-256 digests against upload receipts before finalizing only that
+release ID with `make_latest: "false"` and `<!-- avibe:update-notification=none -->`. Owner
 approval is required before running `publish`. After publication, download and
 independently hash every asset before promoting `release.json` to `published`
 and switching `android/` to consume the AAR.

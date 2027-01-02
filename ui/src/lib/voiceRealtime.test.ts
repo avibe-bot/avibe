@@ -638,5 +638,96 @@ describe('voice realtime client protocol', () => {
     expect(abortedSession.timings().asrFinishMs).toBeUndefined();
     expect(abortedSession.timings().cleanupMs).toBeUndefined();
   });
+
+  it('parses ready streamCleanup capability and emits cleanup progress frames while staying backwards-compatible with older servers', async () => {
+    expect(parseVoiceRealtimeMessage(JSON.stringify({
+      type: 'ready',
+      protocol: VOICE_REALTIME_PROTOCOL,
+      streamCleanup: true,
+      streamCleanupMinChars: 90,
+    }))).toEqual({
+      type: 'ready',
+      protocol: VOICE_REALTIME_PROTOCOL,
+      streamCleanup: true,
+      streamCleanupMinChars: 90,
+    });
+    expect(parseVoiceRealtimeMessage(JSON.stringify({
+      type: 'ready',
+      protocol: VOICE_REALTIME_PROTOCOL,
+    }))).toEqual({
+      type: 'ready',
+      protocol: VOICE_REALTIME_PROTOCOL,
+    });
+    expect(parseVoiceRealtimeMessage(JSON.stringify({
+      type: 'cleanup',
+      text: '第一句，',
+      rest: '第二句原话。',
+      spokenEnd: 5,
+    }))).toEqual({
+      type: 'cleanup',
+      text: '第一句，',
+      rest: '第二句原话。',
+      spokenEnd: 5,
+    });
+
+    // Old server without streamCleanup -> streamCleanupMinChars() stays null
+    const oldSocket = new FakeSocket();
+    const oldSession = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(oldSocket),
+    });
+    const oldStart = oldSession.start();
+    oldSocket.open();
+    await oldStart;
+    expect(oldSession.streamCleanupMinChars()).toBeNull();
+    oldSession.abort();
+
+    // New server with streamCleanup -> exposes threshold and streams progress frames until final/abort
+    const newSocket = new FakeSocket();
+    newSocket.autoReady = false;
+    newSocket.autoFinal = false;
+    const progress: Array<{ text: string; rest: string; spokenEnd: number }> = [];
+    const newSession = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(newSocket),
+      onCleanupProgress: (update) => progress.push(update),
+    });
+    const newStart = newSession.start();
+    newSocket.open();
+    await vi.waitFor(() => expect(newSocket.sent.some((s) => JSON.parse(s).type === 'start')).toBe(true));
+    newSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'ready',
+        protocol: VOICE_REALTIME_PROTOCOL,
+        streamCleanup: true,
+        streamCleanupMinChars: 90,
+      }),
+    });
+    await newStart;
+    expect(newSession.streamCleanupMinChars()).toBe(90);
+
+    const finished = newSession.finish();
+    await vi.waitFor(() => expect(newSocket.sent.some((s) => JSON.parse(s).type === 'finish')).toBe(true));
+    newSocket.emit('message', {
+      data: JSON.stringify({ type: 'cleanup', text: '', rest: '原话第一句。原话第二句。', spokenEnd: 0 }),
+    });
+    newSocket.emit('message', {
+      data: JSON.stringify({ type: 'cleanup', text: '整理第一句。', rest: '原话第二句。', spokenEnd: 6 }),
+    });
+    newSocket.emit('message', {
+      data: JSON.stringify({ type: 'final', text: '整理第一句。整理第二句。', cleanup: 'success' }),
+    });
+    await expect(finished).resolves.toEqual({ text: '整理第一句。整理第二句。', cleanup: 'success' });
+    // Any stray cleanup frame after final is ignored
+    newSocket.emit('message', {
+      data: JSON.stringify({ type: 'cleanup', text: 'late', rest: '', spokenEnd: 12 }),
+    });
+    expect(progress).toEqual([
+      { text: '', rest: '原话第一句。原话第二句。', spokenEnd: 0 },
+      { text: '整理第一句。', rest: '原话第二句。', spokenEnd: 6 },
+    ]);
+  });
 });
 

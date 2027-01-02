@@ -191,6 +191,11 @@ def test_a_copy_of_our_database_goes_nowhere_under_any_name(tmp_path, monkeypatc
     with pytest.raises(MailError) as refused:
         mail_sources.take(str(tmp_path / "notes.txt"))
     assert refused.value.code == "file_is_ours"
+    from storage import session_archive
+    renamed = tmp_path / 'unused.dat'
+    with contextlib.closing(sqlite3.connect(renamed)) as archive:
+        archive.executescript(session_archive.SCHEMA)
+    assert _why(renamed) == 'file_is_ours'
     with contextlib.closing(sqlite3.connect(tmp_path / "his.db")) as own:
         own.execute("create table t(x)")
     assert mail_sources.take(str(tmp_path / "his.db")).size
