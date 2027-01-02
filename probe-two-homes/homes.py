@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two Avibes side by side on one hosted machine, each with its own home, program and port: walnut (the newest preview) and hazel (3.3.0).
 homes.py install | start | model | words | look      No account, no model. Everything here is made up, so all of it may be printed."""
-import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.error, urllib.request
+import hashlib, json, os, re, sqlite3, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(os.environ["HOMES_ROOT"])
@@ -22,7 +22,7 @@ c.save(Path(os.environ["AVIBE_HOME"]) / "config" / "config.json")
 def env(name, **more):
     home = ROOT / name
     keep = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR")}
-    return {**keep, "HOME": str(home / "user"), "AVIBE_HOME": str(home / "avibe"), **more}
+    return {**keep, "HOME": str(home / "user"), "AVIBE_HOME": str(home / "avibe"), "PATH": f"{home}/venv/bin:{keep['PATH']}", **more}
 
 
 def run(name, *args, stdin=None, timeout=240, **more):
@@ -81,7 +81,10 @@ def model():
         base = api("GET", "/api/models/agents/vibey/models")["agent"].get("catalog_models") or []
         api("PUT", "/api/models/agents/vibey/models", dict(baseline=base, models=[*base, dict(id="made-up", origin="manual")]))
         api("PUT", "/api/models/agents/vibey/chain?model=made-up", dict(hops=[dict(source_id=source["id"], model_id="made-up")]))
-        run(name, "vibe", "agent", "update", "vibey", "--model", "made-up"); run(name, "vibe", "session", "update", "--session-id", "ses_main", "--model", "made-up")
+        run(name, "vibe", "agent", "update", "vibey", "--model", "made-up")
+        # A timer of the partner's own wakes it: no word of the user stands in the chat, and none below a message it changes.
+        made = run(name, "vibe", "task", "add", "--name", "walk", "--session-id", "ses_main", "--cron", "0 0 1 1 *", "--message", "Go on.")
+        text = made.stdout; (home / "task").write_text(re.search(r'"id": "([0-9a-f]{12})"', text)[1])
 
 
 def said(name):
@@ -91,7 +94,7 @@ def said(name):
 def partner(name, command, mark, seconds=90):
     """One Turn of the partner in which it runs COMMAND; ends when MARK stands in its chat with the user."""
     (ROOT / name / "next").write_text(command)
-    began = time.time(); run(name, "vibe", "send", "main", "--json", stdin="Say it.\n")
+    began = time.time(); run(name, "vibe", "task", "run", (ROOT / name / "task").read_text())
     while time.time() - began < seconds:
         if any(mark in str(r[3]) and r[1] == "agent" for r in said(name)): print(f"[{name}] '{mark}' stands in the chat after {time.time() - began:.1f} s", flush=True); return True
         time.sleep(0.5)
