@@ -33,26 +33,15 @@ jobs:
           gcc -shared -fPIC -O2 -Wall -o "$RUNNER_TEMP/wal.so" scripts/wal_time.c -lsqlite3 -ldl
           LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --service-gc
           LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --mix idle --service-gc --label dry
-      - name: Invented history, same runner, same database
+      - name: Count writer returns on a small synthetic database
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/letter-bench-writer"
-          .venv/bin/python -IB scripts/test_letters.py seed --repo . --root "$root"
-          cp storage/browser_handover_receipts.py "$RUNNER_TEMP/before.py"
-          cp candidate/storage/browser_handover_receipts.py "$RUNNER_TEMP/after.py"
+          .venv/bin/python -IB scripts/test_letters.py seed --repo . --root "$root" --target-mb 32
+          cp candidate/storage/browser_handover_receipts.py storage/browser_handover_receipts.py
           function trial() { LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py run --repo . --root "$root" --service-gc "$@"; }
-          for variant in before after; do
-            cp "$RUNNER_TEMP/$variant.py" storage/browser_handover_receipts.py
-            trial --label "quiet-$variant" --mix idle
-            trial --label "letters-$variant"
-          done
-          for quarter in 0 1 2 3; do
-            if (( quarter % 2 )); then order='before after'; else order='after before'; fi
-            for variant in $order; do
-              cp "$RUNNER_TEMP/$variant.py" storage/browser_handover_receipts.py
-              trial --label "hour-$quarter-$variant" --mix hour --quarter "$quarter" --pressure 1
-            done
-          done
+          trial --label quiet-after --mix idle
+          trial --label letters-after
       - name: Separate synthetic binding retirement
         run: |
           LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --mix schema --service-gc --label schema

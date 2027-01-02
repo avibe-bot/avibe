@@ -151,6 +151,18 @@ def stop(cfg):
     for i, name in names.items():
         print("LOCATION", cfg.label, i, name, flush=True)
     lib.dump_sites()
+    # Count every return during a real hold against the site which acquired it,
+    # including calls later charged to commit or another SQL statement in SITE.
+    owners = {}
+    for row in rows:
+        owners.setdefault(row[13], []).append(row)
+    for owner, group in owners.items():
+        returns = sorted(r[9] for r in group)
+        print("OWNER", cfg.label, owner, json.dumps(dict(
+            n=len(group), calls=sum(returns), median=returns[len(returns) // 2],
+            minimum=returns[0], maximum=returns[-1], worst_ms=round(group[-1][0] / 1e6, 3),
+            worst_calls=group[-1][9], over200=sum(r[0] >= 200000000 for r in group),
+        )), flush=True)
     for r in rows[-10:]:
         print("LONG", cfg.label, names[r[13]], json.dumps(summary([r])), flush=True)
     for op in range(1, 6):
@@ -159,6 +171,8 @@ def stop(cfg):
             print("BYOP", cfg.label, op, json.dumps(dict(
                 n=len(matches),
                 over200=sum(r[0] >= 200000000 for r in matches),
+                calls=sum(r[9] for r in matches),
+                median_calls=sorted(r[9] for r in matches)[len(matches) // 2],
                 over1000=sum(r[0] >= 1000000000 for r in matches),
                 median_ms=round(matches[len(matches)//2][0] / 1e6, 3),
                 longest=summary(matches[-1:]),
