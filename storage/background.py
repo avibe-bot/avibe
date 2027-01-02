@@ -2201,59 +2201,35 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if self._owns_engine:
             self.engine.dispose()
 
-    def track_definition_changes(self) -> None:
-        """Only definition mirrors can ignore unrelated local commits; Run stores cannot."""
-        if self._probe is not None:
-            self._probe.track_definitions(self.engine)
-
     def maybe_reload(self) -> bool:
         return self._probe is None or self._probe.has_external_write()
 
     def resident_changed(self, kind: str, baseline: list[tuple] | None) -> bool:
-        keys = self._probe.changed_keys() if self._probe is not None else None
-        if keys is not None and not keys:
+        # The mirror owns invalidation. Writers never visit probe connections
+        # while holding SQLite. A changed data_version costs one revision read
+        # per mirror poll; a missing or changed revision needs an exact comparison.
+        if not self.maybe_reload():
             return False
-        # Unknown or incomplete publications cannot prove equality.
         if baseline is None:
             return True
-        # An unknown writer may have changed just an unindexed field. When the
-        # trigger-maintained ``definition_revisions`` counter is available and
-        # unchanged for ``kind``, no resident row changed and we skip the full
-        # scan in one 4 KiB page read; otherwise compare ordered resident rows
-        # exactly, stopping at the first difference.
         from storage.background_definitions import ResidentRows, read_definition_revision
 
-        stmt = self._definitions_query(kind, include_retired=False, columns=(run_definitions,)).order_by(
-            run_definitions.c.created_at, run_definitions.c.id
-        )
-        if keys is not None:
-            # Only exact local PK writes since this mirror's last observation.
-            # Even a receipt may belong to another mirror; compare the complete
-            # ordered post-images, including disappearance and type changes.
-            ident = run_definitions.c.keys().index("id")
-            expected_rows = [row for row in baseline if row[ident] in keys]
-            stmt = select(run_definitions).where(
-                run_definitions.c.id.in_(keys), literal_column("+run_definitions.definition_type") == kind,
-                run_definitions.c.deleted_at.is_(None), run_definitions.c.retired_at.is_(None),
-            ).order_by(run_definitions.c.created_at, run_definitions.c.id)
-        else:
-            expected_rows = baseline
         try:
             with track_read_op("definition_compare"), self.engine.connect() as conn, _sqlite_read_snapshot(conn):
                 baseline_rev = baseline.revision if isinstance(baseline, ResidentRows) else None
                 current_rev: int | None = None
-                if keys is None and baseline_rev is not None:
+                if baseline_rev is not None:
                     current_rev = read_definition_revision(conn, kind)
                     if current_rev is not None and current_rev == baseline_rev:
                         count_logical("definition_compare", compares=1, matches=1, mismatches=0)
                         return False
+                stmt = self._definitions_query(kind, include_retired=False, columns=(run_definitions,)).order_by(
+                    run_definitions.c.created_at, run_definitions.c.id
+                )
                 with conn.execute(stmt) as result:
-                    changed = any(result.fetchone() != row for row in expected_rows) or result.fetchone() is not None
-                if not changed and keys is None and isinstance(baseline, ResidentRows):
-                    # Only a full resident comparison proves no sibling row changed
-                    # in this snapshot. Never advance the shared kind revision after
-                    # a partial key check, or an unseen external edit to another
-                    # key that entered before this snapshot would be masked (#7121).
+                    changed = any(result.fetchone() != row for row in baseline) or result.fetchone() is not None
+                if not changed and isinstance(baseline, ResidentRows):
+                    # Only advance the revision after comparing the whole snapshot.
                     if current_rev is None:
                         current_rev = read_definition_revision(conn, kind)
                     if current_rev is not None:

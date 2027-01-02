@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from dataclasses import replace
 from importlib import import_module
 
 import pytest
@@ -60,8 +61,8 @@ def test_mirror_skips_unrelated_writes_but_observes_body_only_edits(kind, monkey
                 conn.exec_driver_sql(statement, (name,))
             assert store.maybe_reload()
             assert get("paused").name == name
-        # An unknown writer immediately followed by a known unrelated commit
-        # must not get swallowed by the local writer's data_version advance.
+        # One data_version change can cover both an external edit and a
+        # later unrelated local commit. The edit must still be visible.
         with sqlite3.connect(db.db_path) as raw:
             raw.execute(statement, ("external",))
         raw.close()
@@ -70,23 +71,23 @@ def test_mirror_skips_unrelated_writes_but_observes_body_only_edits(kind, monkey
         assert store.maybe_reload()
         assert get("paused").name == "external"
 
-        # Inject an external commit after the pooled COMMIT but before the
-        # probe samples it. Both changes can coalesce into a single bump.
+        # A write after the reader sampled data_version must reach this or
+        # the next poll. There is no writer-side acknowledgement to lose it.
         probe = store.sqlite_backend._probe
-        sample = probe.clean_version
+        sample = probe._read_data_version
         raced = []
 
-        def race(*, require_clean=True):
-            if not require_clean:
+        def race():
+            version = sample()
+            if not raced:
                 with sqlite3.connect(db.db_path) as writer:
                     writer.execute(statement, ("raced",))
                 writer.close()
                 raced.append(True)
-            return sample(require_clean=require_clean)
+            return version
 
-        monkeypatch.setattr(probe, "clean_version", race)
-        with engine.begin() as conn:
-            conn.exec_driver_sql("UPDATE state_meta SET value_json = '4' WHERE key = 'unrelated-1'")
+        monkeypatch.setattr(probe, "_read_data_version", race)
+        assert not store.maybe_reload()
         assert raced and store.maybe_reload()
         assert get("paused").name == "raced"
     finally:
@@ -284,8 +285,8 @@ def test_resident_index_upgrade_and_downgrade_preserve_retirement(monkeypatch):
         db.close()
 
 
-def test_partial_key_compare_does_not_advance_revision_past_sibling_edit(monkeypatch):
-    """A partial-key compare must not advance the shared revision over a concurrent sibling edit."""
+def test_local_receipt_does_not_advance_revision_past_sibling_edit():
+    """A receipt can only prove its own change; the next poll must catch the sibling."""
     store = ManagedWatchStore()
     writer = SQLiteBackgroundTaskStore()
     try:
@@ -302,21 +303,15 @@ def test_partial_key_compare_does_not_advance_revision_past_sibling_edit(monkeyp
         store.load()
         baseline = store._resident_rows
         assert baseline is not None and baseline.revision is not None
-        initial_rev = baseline.revision
-
-        # Simulate another process editing watch_b after changed_keys() returned
-        # a local key set {watch_a.id} but before resident_changed opens its snapshot.
+        # An external edit precedes a successful local write to another key.
+        # The local receipt must not claim the sibling's revision as its own.
         with sqlite3.connect(writer.db_path) as raw:
             raw.execute("UPDATE run_definitions SET name = 'B-external' WHERE id = ?", (watch_b.id,))
         raw.close()
-        monkeypatch.setattr(store.sqlite_backend._probe, "changed_keys", lambda: frozenset({watch_a.id}))
-        assert store.sqlite_backend.resident_changed("watch", baseline) is False
-        assert baseline.revision == initial_rev
-
-        # On the subsequent ambiguous-commit check (changed_keys -> None), the revision
-        # fast path must see the revision delta and detect watch_b's external edit.
-        monkeypatch.setattr(store.sqlite_backend._probe, "changed_keys", lambda: None)
-        assert store.sqlite_backend.resident_changed("watch", baseline) is True
+        # mark_cycle_start polls first; put the edit between that poll and its writer.
+        assert store._write_watch(replace(watch_a, name="A-local"), store._read_state(watch_a))
+        assert store.maybe_reload()
+        assert store.get_watch(watch_b.id).name == "B-external"
     finally:
         store.sqlite_backend.close()
         writer.close()

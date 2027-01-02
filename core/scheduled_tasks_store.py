@@ -77,8 +77,6 @@ class ScheduledTaskStore:
         self._reload_required = False
         self._resident_rows: list[tuple] | None = None
         self._reload_lock = threading.RLock()
-        if self._sqlite is not None:
-            self._sqlite.track_definition_changes()
         self.load()
 
     def load(self) -> None:
