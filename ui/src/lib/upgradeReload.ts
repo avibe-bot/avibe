@@ -3,6 +3,8 @@ export const UPGRADE_RELOAD_MIGRATING_RECHECK_MS = 2_000;
 export const UPGRADE_RELOAD_LOOK_MS = 1_000;
 /** A read that hangs longer than this, as through a tunnel whose other end is gone, is no answer. */
 export const UPGRADE_RELOAD_ANSWER_MS = 5_000;
+/** After this long without any answer the page reloads all the same: what the panel says would no longer be true. */
+export const UPGRADE_RELOAD_GIVE_UP_MS = 120_000;
 
 type ReloadScheduler = (callback: () => void, delayMs: number) => unknown;
 
@@ -23,8 +25,8 @@ let cancelActiveUpgradeReload: (() => void) | null = null;
 /** Reloads the page once Avibe is back from a restart this page asked for.
  *
  *  With `answering` it looks every second. Another version, or any answer after a moment without one, says that the
- *  restart is over. Without such a sign it reloads after 30 seconds, but only while something answers: a reload into
- *  nothing would leave the browser's own error page. */
+ *  restart is over; a single lost read does not, since a phone loses one now and then. Without such a sign it reloads
+ *  after 30 seconds, but only while something answers: a reload into nothing would leave the browser's own error page. */
 export function scheduleUpgradeReload(
   reload: () => void,
   schedule: ReloadScheduler = (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
@@ -48,8 +50,10 @@ export function scheduleUpgradeReload(
 
   const due = Date.now() + UPGRADE_RELOAD_DELAY_MS;
   let away = false;
+  let silentSince: number | null = null;
   const back = async (): Promise<boolean> => {
     if (!options?.answering) return true;
+    const asked = Date.now();
     let limit: ReturnType<typeof setTimeout> | undefined;
     try {
       const version = await Promise.race([
@@ -58,10 +62,13 @@ export function scheduleUpgradeReload(
           limit = globalThis.setTimeout(() => reject(new Error('no answer')), UPGRADE_RELOAD_ANSWER_MS);
         }),
       ]);
+      silentSince = null;
       return away || Date.now() >= due || (version !== null && version !== options.from);
     } catch {
-      away = true;
-      return false;
+      silentSince ??= asked;
+      const silent = Date.now() - silentSince;
+      away ||= silent >= UPGRADE_RELOAD_LOOK_MS;
+      return silent >= UPGRADE_RELOAD_GIVE_UP_MS;
     } finally {
       globalThis.clearTimeout(limit);
     }

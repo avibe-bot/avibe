@@ -126,12 +126,19 @@ describe('scheduleUpgradeReload', () => {
       expect((await run([old, old, undefined, undefined, old], 20)).reloadedAt).toBe(4);
     });
 
-    it('takes a refusal after that moment for an answer', async () => {
-      expect((await run([old, undefined, null], 20)).reloadedAt).toBe(2);
+    it('does not take one lost read for a restart', async () => {
+      expect((await run([old, undefined, old, undefined, old], 25)).reloadedAt).toBeNull();
+      expect((await run([old, undefined, old, undefined, undefined, old], 25)).reloadedAt).toBe(5);
     });
 
-    it('never reloads while nothing answers, however long that takes', async () => {
+    it('takes a refusal after that moment for an answer', async () => {
+      expect((await run([old, undefined, undefined, null], 20)).reloadedAt).toBe(3);
+    });
+
+    it('waits while nothing answers, and gives up after two minutes', async () => {
       expect((await run([old, ...Array<undefined>(89).fill(undefined), '3.3.1'], 120)).reloadedAt).toBe(90);
+      expect((await run([old, undefined], 119)).reloadedAt).toBeNull();
+      expect((await run([old, undefined], 125)).reloadedAt).toBe(121);
     });
 
     it('goes on looking when a read hangs', async () => {
