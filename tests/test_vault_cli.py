@@ -1096,6 +1096,39 @@ def test_sign_cli_standard_key_returns_inline_signature_without_request(capfd, m
         assert list(conn.execute(vault_requests.select()).mappings()) == []
 
 
+def test_sign_cli_takes_everything_the_command_offers_for_the_card_when_no_card_is_needed(capfd, monkeypatch):
+    """Every Agent is told to give a reason; a Standard key that asks nobody must sign with it all the same."""
+    from vibe import api
+
+    signature = {"signature": "01" * 64, "recovery_id": 0}
+    monkeypatch.setattr(api, "avault_sign", Mock(return_value=signature))
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(conn, name="ETH_KEY", kind="keypair", signer_kind="local", sealed=_sealed("key"))
+
+    args = cli.build_parser().parse_args([
+        "vault", "sign", "ETH_KEY", "--digest", "00" * 32, "--scheme", "ecdsa-secp256k1-recoverable",
+        "--reason", "Sign the test order", "--skill", "trade", "--command", "send order", "--egress", "example.com",
+        "--session-id", "ses_sign_reason",
+    ])
+    assert cli.cmd_vault_sign(args) == 0
+    assert json.loads(capfd.readouterr().out)["signature"] == signature
+
+
+@pytest.mark.parametrize("place", ["delivery", "payload"])
+def test_sign_api_keeps_the_reason_when_asking_was_switched_on_in_between(place):
+    from vibe import api
+
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="ETH_KEY", kind="keypair", signer_kind="local", sealed=_sealed("key"), policy={"always_ask": True},
+        )
+    payload = {"name": "ETH_KEY", "digest": "00" * 32, "scheme": "ecdsa-secp256k1-recoverable"}
+    reason = {"reason": "Sign the test order"}
+    result = api.vault_sign({**payload, **(reason if place == "payload" else {"delivery": {"mode": "sign", **reason}})})
+    assert result["code"] == "approval_required"
+    assert result["request"]["delivery"]["card"]["reason"] == "Sign the test order"
+
+
 def test_sign_request_and_await_cli_reads_approved_signature_for_always_ask_standard_key(capfd, monkeypatch):
     from vibe import api
 
