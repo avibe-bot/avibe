@@ -100,7 +100,7 @@ const designFrames = frames([
     frame(`form-invalid-${key}`, `更改域名 · 不合规则：${title}`, MID, { rename: { step: 'form', name }, onRenameNameChange: typing }),
     frame(`form-invalid-${key}-390`, `更改域名 · 不合规则：${title} · 390 宽`, { width: 390, height: 900 }, { rename: { step: 'form', name }, onRenameNameChange: typing }),
   ]),
-  frame('form-no-date', '更改域名 · avibe.bot 没给放出日期：说 30 天，不编日期', WIDE,
+  frame('form-no-date', '更改域名 · avibe.bot 没给放出日期：先留一段时间，不编日期', WIDE,
     { address: address({ releaseAtIfChangedNow: undefined }), rename: { step: 'form', name: 'maxwell' } }),
   frame('form-no-health', '更改域名 · 没有设备连着健康：后果清单少一条', WIDE,
     { address: address({ healthConnected: false }), rename: { step: 'form', name: 'maxwell' } }),

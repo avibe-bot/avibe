@@ -40,11 +40,12 @@ describe('UnbindConfirm', () => {
     expect(text).not.toContain('那台电脑');
   });
 
-  it('says nothing about Health where none was synced, and never invents a day', () => {
+  it('says nothing about Health where none was synced, and uses the undated sentence without a day', () => {
     render(<UnbindConfirm host={host} confirm={{ ...base, remote: false, healthConnected: false, releaseAt: undefined, holdDays: 30 }} />);
     const text = screen.getByRole('dialog').textContent ?? '';
     expect(text).not.toContain('健康');
-    expect(text).toContain('max-app.avibe.bot 在你的账号下保留 30 天');
+    expect(text).toContain('max-app.avibe.bot 先给你留一段时间，这期间只有你能拿回来。之后，它可能会通到别人那里。');
+    expect(text).not.toContain('30 天');
   });
 
   it('from another device without the computer\'s name says the computer running Avibe', () => {

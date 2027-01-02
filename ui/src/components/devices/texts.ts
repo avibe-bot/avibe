@@ -129,7 +129,7 @@ const CJK = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/;
  * Latin name needs in Chinese; where the name begins or ends with a Chinese character next to a
  * Chinese one, that space is dropped (「运行 Avibe 的那台电脑上」, not 「…那台电脑 上」).
  */
-export function withComputer(t: TFunction, key: TranslationKey | 'devices.unbind.nameKeptDaysNamed', values: Record<string, unknown> & { computer: string }): string {
+export function withComputer(t: TFunction, key: TranslationKey, values: Record<string, unknown> & { computer: string }): string {
   const mark = '\u0001';
   const rendered = String(t(key, { ...values, computer: mark }));
   if (!rendered.includes(mark)) return rendered;
@@ -141,14 +141,7 @@ export function withComputer(t: TFunction, key: TranslationKey | 'devices.unbind
   return head + name + tail;
 }
 
-/** How long a name given up by unbinding stays the account's, and where it can be taken back. */
-export function unbindNameKeptText(t: TFunction, host: string, date?: string, holdDays?: number, computer?: string): string {
-  if (date) return t('devices.unbind.nameKept', { host, date });
-  // From another device the computer is named, never 「这台」.
-  if (computer) {
-    if (typeof holdDays === 'number') return withComputer(t, 'devices.unbind.nameKeptDaysNamed', { host, count: holdDays, computer });
-    return withComputer(t, 'devices.unbind.nameKeptPlainNamed', { host, computer });
-  }
-  if (typeof holdDays === 'number') return t('devices.unbind.nameKeptDays', { host, count: holdDays });
-  return t('devices.unbind.nameKeptPlain', { host });
+/** How long a name given up by unbinding stays the account's. */
+export function unbindNameKeptText(t: TFunction, host: string, date?: string): string {
+  return date ? t('devices.unbind.nameKept', { host, date }) : t('devices.unbind.nameKeptPlain', { host });
 }

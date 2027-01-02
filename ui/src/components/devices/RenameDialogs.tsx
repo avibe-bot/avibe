@@ -91,9 +91,7 @@ function Consequences({ host, address, onHostComputer }: { host: string; address
   const date = address.releaseAtIfChangedNow ? longDay(address.releaseAtIfChangedNow, i18n.language) : null;
   const kept = date
     ? t('devices.rename.keptUntil', { host, date })
-    : typeof address.holdDays === 'number'
-      ? t('devices.rename.keptDays', { count: address.holdDays })
-      : t('devices.rename.keptPlain', { host });
+    : t('devices.rename.keptPlain', { host });
   const items = [
     t(onHostComputer ? 'devices.rename.signedOutLocal' : 'devices.rename.signedOut'),
     t('devices.rename.links'),
@@ -208,9 +206,7 @@ export function RenameDialogs({ host, rename, address, devices, onHostComputer =
     const date = rename.releaseAt ? longDay(rename.releaseAt, i18n.language) : null;
     const body = date
       ? t(onHostComputer ? 'devices.rename.confirmBodyLocal' : 'devices.rename.confirmBody', { host, date })
-      : typeof rename.holdDays === 'number'
-        ? t(onHostComputer ? 'devices.rename.confirmBodyLocalDays' : 'devices.rename.confirmBodyDays', { host, count: rename.holdDays })
-        : t(onHostComputer ? 'devices.rename.confirmBodyLocalPlain' : 'devices.rename.confirmBodyPlain', { host });
+      : t(onHostComputer ? 'devices.rename.confirmBodyLocalPlain' : 'devices.rename.confirmBodyPlain', { host });
     return (
       <Dialog open onOpenChange={close}>
         <DialogContent className="max-w-md" closeLabel={t('common.close')}>

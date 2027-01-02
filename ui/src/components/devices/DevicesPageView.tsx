@@ -3,7 +3,7 @@
 // reached (set once), the devices (one row each, a detail with its functions and one way out), and
 // recent activity. No pairing key anywhere: remote access uses the sign-in at avibe.bot.
 // A view: props only. `DevicesPage` reads the APIs, maps them onto `./types`, and passes handlers.
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import {
   AlarmClock, Bell, ChevronRight, Copy, Download, ExternalLink, Globe, HeartPulse, Laptop, LoaderCircle,
   LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone, TriangleAlert,
@@ -135,6 +135,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
    *  every remote device. Null: nothing to sign out in bulk. */
   bulk?: 'other_sessions' | 'all_remote' | null;
   unlinkedHealth?: UnlinkedHealth[];
+  /** Current clock epoch ms for checking whether a stored unbind receipt's release day has passed. */
+  now?: number;
   /** Whether synced Health history is kept on this Avibe: boolean when read, `null` when the read
    *  failed (clearing is still available), omitted when clearing is unavailable. */
   healthHistory?: boolean | null;
@@ -991,10 +993,12 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 }
 
 export function DevicesPageView({
-  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
+  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [], now,
   healthHistory, unrecognizedChange, tunnelRenewedElsewhere = false, remote: remoteSession = false, organization = false, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
+  const [mountNow] = useState(() => Date.now());
+  const clockMs = now ?? mountNow;
   // The notice about an address changed elsewhere sends the owner to binding again (and then
   // 「更改域名」) only where this instance has binding again.
   const outsideWayOut = rebindOffered;
@@ -1123,22 +1127,27 @@ export function DevicesPageView({
           </div>
         </Notice>
       )}
-      {owner && unbind?.state === 'done' && (
-        <Notice tone="plain">
-          <div className="text-balance text-[14px] font-semibold">{t('devices.unbind.done')}</div>
-          {unbind.host && (
-            <p className="mt-1">
-              <KeptTail
-                text={unbind.originalAccount
-                  ? (unbind.releaseAt
-                    ? t('devices.rebind.asNewCloud.loseName', { host: unbind.host, date: longDay(unbind.releaseAt, i18n.language) })
-                    : t('devices.rebind.asNewCloud.loseNameDays', { host: unbind.host, count: unbind.holdDays ?? 30 }))
-                  : unbindNameKeptText(t, unbind.host, unbind.releaseAt ? longDay(unbind.releaseAt, i18n.language) : undefined, unbind.holdDays)}
-              />
-            </p>
-          )}
-        </Notice>
-      )}
+      {owner && unbind?.state === 'done' && (() => {
+        const releaseMs = unbind.releaseAt ? Date.parse(unbind.releaseAt) : NaN;
+        const past = Number.isFinite(releaseMs) && releaseMs <= clockMs;
+        const nameLine = !unbind.host || past
+          ? null
+          : unbind.originalAccount
+            ? (unbind.releaseAt
+              ? t('devices.rebind.asNewCloud.loseName', { host: unbind.host, date: longDay(unbind.releaseAt, i18n.language) })
+              : t('devices.rebind.asNewCloud.loseNameDays', { host: unbind.host, count: unbind.holdDays ?? 30 }))
+            : unbindNameKeptText(t, unbind.host, unbind.releaseAt ? longDay(unbind.releaseAt, i18n.language) : undefined);
+        return (
+          <Notice tone="plain">
+            <div className="text-balance text-[14px] font-semibold">{t('devices.unbind.done')}</div>
+            {nameLine && (
+              <p className="mt-1">
+                <KeptTail text={nameLine} />
+              </p>
+            )}
+          </Notice>
+        );
+      })()}
       {owner && unrecognizedChange && (outsideWayOut ? (
         <Notice tone="danger" action={<Button variant="destructive" size="sm" onClick={actions.onOpenRebind}>{t('devices.outsideChange.action')}</Button>}>
           <div className="text-balance text-[14px] font-semibold">{t('devices.outsideChange.title')}</div>
