@@ -57,6 +57,8 @@ def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
 def _inspect_registry(path: Path, *, require_link_target: bool) -> tuple[Path, os.stat_result | None]:
     path = path.expanduser()
     resolved = path.resolve()
+    if resolved.name == 'vibe.sqlite' and os.path.lexists(resolved.with_name('.archive-restore.json')):
+        raise RegistryPathError('archive_restore_pending', path, 'Interrupted archive restore; retry the same offline restore')
     ordinary = _missing_selection.get() if require_link_target else None
     selected = (ordinary is not None and resolved == ordinary.target
                 and path.absolute() in (ordinary.original, ordinary.target))

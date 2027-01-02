@@ -101,7 +101,9 @@ def forbid_open(monkeypatch, protected):
         monkeypatch.setattr(module, 'open', checked(module.open))
 
 
-def test_browser_never_opens_live_family_or_aliases(database, tmp_path, monkeypatch):
+@pytest.mark.parametrize('name', ['vibe.sqlite', 'archive.sqlite'])
+def test_browser_never_opens_live_family_or_aliases(database, tmp_path, monkeypatch, name):
+    database = database.with_name(name)
     ordinary = database.parent / 'notes'
     ordinary.write_bytes(b'needle')
     copy = tmp_path / database.name  # Independent copy, even with the same name and bytes.
