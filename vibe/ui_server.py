@@ -22276,16 +22276,20 @@ def _show_page_content_stamp(session_id: str) -> str | None:
 
 
 # Vite's HMR client reloads the page whenever its socket closes and the server
-# answers a ping again. A phone drops every socket when the App or browser goes
-# to the background, so each return reloaded an already-loaded Show Page and
-# lost its state. This wraps only the `vite-hmr` socket: a drop after the page
-# has been hidden reconnects quietly, so Vite never sees it. A drop while the
-# page stayed visible (a runtime restart), or a reconnect that does not open,
-# still reaches Vite, which then pings and reloads as before. After a quiet
-# reconnect the page reloads once only if its source changed while it was
-# away (see _show_page_content_stamp), so an Agent's edit is not missed. Runs
-# before the page's first module script, so it is in place when Vite opens
-# its socket.
+# answers a ping again. A Show Page loses its socket when a phone goes to the
+# background, when the line from outside is changed and when the runtime
+# restarts, and each time lost the reader's place and what he had typed. This
+# wraps only the `vite-hmr` socket: once it has opened, a drop reconnects
+# quietly and Vite never sees it. After the reconnect the page reloads only if
+# its source changed meanwhile (see _show_page_content_stamp), so an Agent's
+# edit is not missed. A reconnect that does not open, or is closed at once (so
+# the server tells a session that has ended), asks for the page's own
+# document: refused or sent to the sign-in, the page reloads, so its reader
+# stands there and not on a dead page; the source unchanged, the socket is
+# tried again with the token of the runtime that runs now; no answer, it waits.
+# A page without a stamp keeps the older rule: only a drop around a trip to the
+# background is quiet, any other is Vite's. Runs before the page's first module
+# script, so it is in place when Vite opens its socket.
 _SHOW_HMR_RESUME_SCRIPT = """
 (function(){
   var Native=globalThis.WebSocket;
@@ -22329,41 +22333,111 @@ _SHOW_HMR_RESUME_SCRIPT = """
     self.close=function(code,reason){closedByPage=true;if(current)current.close(code,reason);};
     var show=globalThis.__AVIBE_SHOW__||{};
     var baselineTimer=null;
-    function withSourceStamp(run){
-      if(!show.contentStamp||!show.basePath||typeof fetch!=='function')return;
-      fetch(show.basePath,{cache:'no-store',credentials:'same-origin'})
-        .then(function(response){return response.ok?response.text():'';})
-        .then(function(html){
-          var match=/"contentStamp":"([^"]*)"/.exec(html);
-          if(match)run(match[1]);
+    function canAsk(){return !!(show.contentStamp&&show.basePath&&typeof fetch==='function');}
+    function read(path){
+      var stop=typeof AbortController==='function'?new AbortController():null;
+      var timer=setTimeout(function(){if(stop)stop.abort();},10000);
+      function done(answer){clearTimeout(timer);return answer;}
+      // Not followed: a sign-in elsewhere would only look like no answer.
+      return fetch(path,{cache:'no-store',credentials:'same-origin',redirect:'manual',signal:stop?stop.signal:undefined})
+        .then(function(response){
+          if(!response.ok)return {status:response.type==='opaqueredirect'?302:response.status,text:''};
+          // The page that stands in while the runtime starts again: not yet.
+          if(response.headers&&response.headers.get('X-Avibe-Show-Recovery'))return {status:503,text:''};
+          return response.text().then(function(text){return {status:200,text:text};});
         })
-        .catch(function(){});
+        .then(done,function(){return done({status:0,text:''});});
     }
-    function reloadIfSourceChanged(){
-      withSourceStamp(function(stamp){if(stamp!==show.contentStamp)location.reload();});
+    // The stamp of the source now; 'gone' when this page is no longer given to
+    // its reader, null when nobody answers. Inside Avibe's own page or the App
+    // the page around it brings the sign-in: here it is no answer yet.
+    function askSource(run){
+      if(!canAsk())return;
+      read(show.basePath).then(function(answer){
+        var match=/"contentStamp":"([^"]*)"/.exec(answer.text);
+        var refused=[403,404,410].indexOf(answer.status)>=0;
+        // This very page without a stamp: its reader may only read it now.
+        var lowered=answer.text.indexOf('__AVIBE_SHOW__')>=0;
+        var signIn=window.parent===window&&[200,302,401].indexOf(answer.status)>=0;
+        run(match?match[1]:refused||lowered||signIn?'gone':null);
+      });
+    }
+    function withSourceStamp(run){
+      askSource(function(stamp){if(stamp&&stamp!=='gone')run(stamp);});
+    }
+    // Spread a little, so that many open pages do not come back in one step.
+    function later(wait,run){
+      function go(){clearTimeout(timer);window.removeEventListener('online',soon);run();}
+      function soon(){clearTimeout(timer);timer=setTimeout(go,Math.random()*2000);}
+      var timer=setTimeout(go,wait*(1+Math.random()*0.3));
+      window.addEventListener('online',soon);
+    }
+    // A runtime that was started again takes only its own token.
+    function renewToken(run){
+      read(show.basePath+'@vite/client').then(function(answer){
+        var match=/const wsToken = "([^"]+)"/.exec(answer.text);
+        if(match)url=String(url).replace(/([?&]token=)[^&]*/,function(_,key){return key+match[1];});
+        run();
+      });
+    }
+    // The line is cut, or the runtime away: stay as we are until we know more.
+    function retry(lost,wait){
+      function mine(){return current===lost&&!closedByPage;}
+      later(wait,function(){whenVisible(function(){
+        if(!mine())return;
+        var next=Math.min(wait*2,15000);
+        askSource(function(stamp){
+          if(!mine())return;
+          if(stamp===null){retry(lost,next);return;}
+          if(stamp!==show.contentStamp){location.reload();return;}
+          renewToken(function(){if(mine())connect(true,next);});
+        });
+      });});
+    }
+    // The socket is back: was there an edit meanwhile? Asked until somebody
+    // answers, for an open socket tells nothing of what it missed.
+    var unsure=false;
+    function reloadIfSourceChanged(socket,wait){
+      function mine(){return current===socket&&socket.readyState===1&&!closedByPage;}
+      if(!canAsk())return;
+      unsure=true;
+      askSource(function(stamp){
+        if(!mine())return;
+        if(stamp===null){
+          later(wait,function(){whenVisible(function(){
+            if(mine())reloadIfSourceChanged(socket,Math.min(wait*2,15000));
+          });});
+          return;
+        }
+        unsure=false;
+        if(stamp!==show.contentStamp)location.reload();
+      });
     }
     // An update Vite applied live is source the page already shows: move the
-    // baseline so the next return does not reload for it.
+    // baseline so the next return does not reload for it. Not before the
+    // question above is answered: it would hide the edit that was missed.
     function refreshBaseline(socket){
       clearTimeout(baselineTimer);
       baselineTimer=setTimeout(function(){
         withSourceStamp(function(stamp){
-          if(current===socket&&socket.readyState===1)show.contentStamp=stamp;
+          if(current===socket&&socket.readyState===1&&!unsure)show.contentStamp=stamp;
         });
       },300);
     }
-    function connect(reconnecting){
+    function connect(reconnecting,wait){
       var socket=new Native(url,protocols);
       var opened=false;
+      var openedAt=0;
       var hidesAtOpen=hides;
       current=socket;
       socket.addEventListener('open',function(){
         opened=true;
+        openedAt=Date.now();
         hidesAtOpen=hides;
         var queued=pending;pending=[];
         queued.forEach(function(data){socket.send(data);});
         if(!reconnecting)self.dispatchEvent(new Event('open'));
-        else reloadIfSourceChanged();
+        else reloadIfSourceChanged(socket,1000);
       });
       socket.addEventListener('message',function(event){
         if(current!==socket)return;
@@ -22378,9 +22452,12 @@ _SHOW_HMR_RESUME_SCRIPT = """
         clearTimeout(baselineTimer);
         // A background drop arrives while hidden or right after the return.
         // A reconnect that a second trip away dropped before it opened gets
-        // another try; any other drop is Vite's to handle.
+        // another try. One that did not open, or not for long, asks first, with
+        // a pause that grows.
         var away=hidden()||(hides!==hidesAtOpen&&Date.now()-shownAt<10000);
-        if((opened||reconnecting)&&!closedByPage&&away){
+        var brief=!opened||Date.now()-openedAt<5000;
+        if(reconnecting&&brief&&!closedByPage&&!away&&canAsk()){retry(socket,wait||1000);return;}
+        if((opened||reconnecting)&&!closedByPage&&(away||canAsk())){
           whenVisible(function(){if(current===socket)connect(true);});
           return;
         }
