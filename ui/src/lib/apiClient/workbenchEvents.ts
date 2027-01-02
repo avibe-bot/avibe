@@ -14,6 +14,7 @@ import {
   isLiveSessionConfirmed,
   isRemoteHostContext,
   LOCAL_HOME_MARK,
+  parseOwnerKey,
   recordLiveAuthSession,
   registerLiveSessionRevalidator,
   subscribeConfirmedHomeIdentity,
@@ -21,7 +22,12 @@ import {
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
 import { liveStreamVia, setLiveStreamVia } from '../liveStreamVia';
-import { clearLocalSnapshots, forgetLocalSnapshots } from '../localSnapshots';
+import {
+  clearLocalSnapshots,
+  forgetLocalSnapshots,
+  getLocalSnapshotPrincipal,
+} from '../localSnapshots';
+import { reportRemoteAuthorizationState } from '../remoteAuth';
 import {
   applyLocalStoreSessionActivity,
   noteLocalStoreStreamGap,
@@ -158,6 +164,39 @@ export function createWorkbenchEventsController(
       })
       : await transport.getJson('/api/session');
     const session = normalizeSessionInfo(payload);
+    // If a quiet background recheck (stream reconnect or foreground resume)
+    // discovers a DIFFERENT remote reader or home than currently rendered in
+    // InstanceAuthorizationProvider, do NOT enable sending under the new
+    // principal while the open composer still belongs to the previous reader.
+    // Trigger AuthGuard to re-read /api/session and reconcile the UI first.
+    const nextIdentity = homeIdentityFromSession(session);
+    const rawDisplayedOwner = getLocalSnapshotPrincipal();
+    const displayedOwner = parseOwnerKey(rawDisplayedOwner);
+    const displayedPrincipal = displayedOwner?.principal ?? rawDisplayedOwner;
+    const homeChanged = Boolean(
+      nextIdentity
+      && nextIdentity.homeMark !== LOCAL_HOME_MARK
+      && displayedOwner
+      && displayedOwner.homeMark !== nextIdentity.homeMark,
+    );
+    const principalChanged = Boolean(
+      nextIdentity
+      && nextIdentity.homeMark !== LOCAL_HOME_MARK
+      && (
+        (displayedPrincipal && displayedPrincipal !== nextIdentity.principal)
+        || (remoteReader && remoteReader !== nextIdentity.principal)
+      ),
+    );
+    if (quiet && (homeChanged || principalChanged)) {
+      invalidateConfirmedHomeIdentity();
+      if (homeChanged) {
+        // Different home answered on this already-open document: permanently seal it.
+        recordLiveAuthSession(session);
+      }
+      reportRemoteAuthorizationState('changed');
+      await applyAuthorizationChange({});
+      return session;
+    }
     recordLiveAuthSession(session);
     if (quiet) {
       const shown = getShownExperiments();

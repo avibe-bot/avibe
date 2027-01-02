@@ -21,7 +21,11 @@ import {
   unmarkedWorkDisposition,
 } from './homeIdentity';
 import { createIndexedDbOpener } from './idbOpen';
-import { bumpSignOutGeneration, readSignOutGeneration } from './signOutGeneration';
+import {
+  bumpHomeVoiceSignOutGeneration,
+  bumpSignOutGeneration,
+  readSignOutGeneration,
+} from './signOutGeneration';
 
 const DB_NAME = 'avibe-local-snapshots';
 const DB_VERSION = 1;
@@ -266,6 +270,13 @@ export async function forgetLocalSnapshots(): Promise<void> {
   const departingOwner = principal;
   // Every tab's pending writes were captured under the old generation.
   bumpSignOutGeneration();
+  // Advance the departing home's voice sign-out generation here (always loaded)
+  // so signing out on a non-chat page before the lazy voice store loads still
+  // invalidates that home's retained audio without touching other homes.
+  const departingParsed = parseOwnerKey(departingOwner);
+  if (departingParsed) {
+    bumpHomeVoiceSignOutGeneration(departingParsed.homeMark);
+  }
   invalidateConfirmedHomeIdentity();
   setLocalSnapshotPrincipal(null);
   for (const listener of [...forgetListeners]) {

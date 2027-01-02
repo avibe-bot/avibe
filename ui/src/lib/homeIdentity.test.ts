@@ -1048,4 +1048,122 @@ describe('H3 home + person identity contract', () => {
       unmount();
     }
   });
+
+  it('invalidates home voice generation during sign-out even before the lazy voice store is loaded', async () => {
+    // 1. Save a retained voice take on Home A and a retained voice take on Home B.
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(
+      await docA.voiceStore.saveVoiceTake({
+        id: 'take-a-nonchat-signout',
+        target: 'ses_main',
+        intent: 'send',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        status: 'pending',
+        segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+      }),
+    ).toBe(true);
+
+    const docB = await freshDocument(HOME_B);
+    docB.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB.localSnapshots.setLocalSnapshotPrincipal(
+      docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    expect(
+      await docB.voiceStore.saveVoiceTake({
+        id: 'take-b-survives',
+        target: 'ses_main',
+        intent: 'send',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        status: 'pending',
+        segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+      }),
+    ).toBe(true);
+
+    // 2. Reload onto a non-chat page of Home A (DO NOT import voiceTakeStore!) and sign out.
+    vi.resetModules();
+    document.head.innerHTML = `<meta name="avibe-home-mark" content="${HOME_A}">`;
+    const homeIdentityOnly = await import('./homeIdentity');
+    const localSnapshotsOnly = await import('./localSnapshots');
+    homeIdentityOnly.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    localSnapshotsOnly.setLocalSnapshotPrincipal(
+      homeIdentityOnly.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    await localSnapshotsOnly.forgetLocalSnapshots();
+
+    // 3. Sign back into Home A and lazily load voiceTakeStore -> Home A's take MUST be rejected!
+    const docA2 = await freshDocument(HOME_A);
+    docA2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA2.localSnapshots.setLocalSnapshotPrincipal(
+      docA2.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect(await docA2.voiceStore.readVoiceTakes('ses_main')).toEqual([]);
+
+    // 4. Home B's retained voice take MUST still survive Home A's non-chat sign-out!
+    const docB2 = await freshDocument(HOME_B);
+    docB2.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB2.localSnapshots.setLocalSnapshotPrincipal(
+      docB2.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    const remainingB = await docB2.voiceStore.readVoiceTakes('ses_main');
+    expect(remainingB.map((t) => t.id)).toEqual(['take-b-survives']);
+  });
+
+  it('does not enable Bob sending identity on quiet recheck while Alice is still displayed, and signals auth change', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { createWorkbenchEventsController } = await import('./apiClient/workbenchEvents');
+    const { REMOTE_AUTH_STATE_EVENT } = await import('./remoteAuth');
+    // Alice is currently displayed in InstanceAuthorizationProvider.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+
+    const authStates: string[] = [];
+    const onAuthState = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ state?: string }>).detail;
+      if (detail?.state) authStates.push(detail.state);
+    };
+    window.addEventListener(REMOTE_AUTH_STATE_EVENT, onAuthState);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(remoteSession(HOME_A, 'bob')), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    try {
+      const controller = createWorkbenchEventsController({
+        transport: {
+          getJson: vi.fn(),
+          getCachedJson: vi.fn(),
+          requestJson: vi.fn(),
+          postJson: vi.fn(),
+          deleteJson: vi.fn(),
+          patchJson: vi.fn(),
+          putJson: vi.fn(),
+          clearReadCache: vi.fn(),
+          clearReadCacheMatching: vi.fn(),
+          deleteReadCacheKey: vi.fn(),
+          rememberCsrfToken: vi.fn(),
+        } as unknown as Parameters<typeof createWorkbenchEventsController>[0]['transport'],
+        clearSessionDraftCaches: vi.fn(),
+        syncSessionDrafts: vi.fn(),
+      });
+      await controller.readAuthSession({ quiet: true });
+      // Bob's sending identity MUST NOT be enabled while Alice's UI is still mounted.
+      expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+      expect(docA.homeIdentity.getConfirmedHomeIdentity()).toBeNull();
+      expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_A, principal: 'remote:bob' })).toBe(false);
+      expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_A, principal: 'remote:alice' })).toBe(false);
+      expect(authStates).toContain('changed');
+    } finally {
+      window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onAuthState);
+      fetchSpy.mockRestore();
+    }
+  });
 });

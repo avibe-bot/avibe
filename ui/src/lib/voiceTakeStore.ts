@@ -37,7 +37,12 @@ import {
   subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
-import { readSignOutGeneration, SIGN_OUT_GENERATION_KEY } from './signOutGeneration';
+import {
+  HOME_VOICE_SIGNOUT_GEN_PREFIX,
+  readHomeVoiceSignOutGeneration,
+  readSignOutGeneration,
+  SIGN_OUT_GENERATION_KEY,
+} from './signOutGeneration';
 
 const DB_NAME = 'avibe-voice-takes';
 const DB_VERSION = 1;
@@ -100,34 +105,6 @@ export const voiceTakeDurationMs = (take: Pick<VoiceTake, 'segments'>): number =
 };
 
 const listeners = new Set<() => void>();
-const HOME_VOICE_SIGNOUT_GEN_PREFIX = 'avibe.voice-signout-gen.v1.';
-
-function homeGenerationKey(homeMark: string): string {
-  return `${HOME_VOICE_SIGNOUT_GEN_PREFIX}${encodeURIComponent(homeMark)}`;
-}
-
-function readHomeGeneration(homeMark: string): number {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return 0;
-    const raw = window.localStorage.getItem(homeGenerationKey(homeMark));
-    const parsed = raw === null ? 0 : Number(raw);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function bumpHomeGeneration(homeMark: string): number {
-  const next = readHomeGeneration(homeMark) + 1;
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(homeGenerationKey(homeMark), String(next));
-    }
-  } catch {
-    // Best effort: the explicit deleteWhere still removes this home's takes.
-  }
-  return next;
-}
 
 function readGeneration(): number {
   try {
@@ -139,7 +116,7 @@ function readGeneration(): number {
 
 function readGenerationFor(owner: string | null): number {
   const parsed = parseOwnerKey(owner);
-  if (parsed) return readHomeGeneration(parsed.homeMark);
+  if (parsed) return readHomeVoiceSignOutGeneration(parsed.homeMark);
   return readGeneration();
 }
 
@@ -654,7 +631,7 @@ function noteSignOut(departingOwner?: string | null): Promise<void> {
   pendingDepartingOwner = null;
   const parsedDeparting = parseOwnerKey(targetOwner);
   if (parsedDeparting) {
-    const homeGen = readHomeGeneration(parsedDeparting.homeMark);
+    const homeGen = readHomeVoiceSignOutGeneration(parsedDeparting.homeMark);
     wipedGeneration = readGeneration();
     deletedTakes.clear();
     wipe = deleteWhere((record) => {
@@ -677,7 +654,7 @@ function noteSignOut(departingOwner?: string | null): Promise<void> {
 }
 
 function noteHomeSignOut(homeMark: string): Promise<void> {
-  const homeGen = readHomeGeneration(homeMark);
+  const homeGen = readHomeVoiceSignOutGeneration(homeMark);
   deletedTakes.clear();
   wipe = deleteWhere((record) => {
     const rp = parseOwnerKey(record.principal);
@@ -692,10 +669,6 @@ function watchReader(): void {
   watching = true;
   subscribeLocalSnapshotForget((departingOwner) => {
     pendingDepartingOwner = departingOwner;
-    const parsed = parseOwnerKey(departingOwner);
-    if (parsed) {
-      bumpHomeGeneration(parsed.homeMark);
-    }
   });
   // The sign-out waits for this before it navigates away. An authorization change or a full
   // quota clears the snapshots without moving the generation, and leaves the takes.

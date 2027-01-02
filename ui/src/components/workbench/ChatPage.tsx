@@ -4111,10 +4111,10 @@ export const ChatPage: React.FC = () => {
         // content and metadata only), so gating the send would trade the gap for
         // the very latency this optimistic path removes — a slow PATCH would make
         // Enter feel dead. Atomic admission belongs to the server.
-        const capturedOrigin = getConfirmedHomeIdentity()
-          ?? (readerHomeMark && readerPrincipal
-            ? { homeMark: readerHomeMark, principal: readerPrincipal }
-            : null);
+        const capturedOrigin = (readerHomeMark && readerPrincipal
+          ? { homeMark: readerHomeMark, principal: readerPrincipal }
+          : null)
+          ?? getConfirmedHomeIdentity();
         if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
           await ensureConfirmedHomeIdentity();
         }
@@ -5971,10 +5971,10 @@ export const ChatPage: React.FC = () => {
       }
       try {
         const capturedOrigin = pendingTopic?.origin
-          ?? getConfirmedHomeIdentity()
           ?? (readerHomeMark && readerPrincipal
             ? { homeMark: readerHomeMark, principal: readerPrincipal }
-            : null);
+            : null)
+          ?? getConfirmedHomeIdentity();
         if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
           await ensureConfirmedHomeIdentity();
         }
