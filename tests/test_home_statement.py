@@ -264,6 +264,84 @@ def test_restore_after_older_save_removes_stray_sibling(home):
     assert list(store.signer_envelopes()) == [store.path(KEY, old.home_signing_key_generation)]
 
 
+@pytest.mark.parametrize('fault', ['unseal', 'read', 'unknown_code', 'no_verdict'])
+def test_backup_survives_inconclusive_store_result(home, monkeypatch, fault):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old = _cloud()
+    signed = home_signing.refresh(old, _statement())
+    envelope = store.path(KEY, old.home_signing_key_generation)
+    _older_save(store)
+    store.path(KEY, 'ab' * 16).write_text('sibling')
+    settings = store.config_path.read_bytes()
+    record = store.signer_record.read_bytes()
+    envelopes = {p: p.read_bytes() for p in store.signer_envelopes()}
+    monkeypatch.setattr(api, 'avault_system_seal', lambda *a, **kw: pytest.fail('unexpected replacement'))
+    unseal, read = api.avault_system_unseal, system_secrets.read_snapshot
+    attempts = []
+
+    def fail_unseal(key, *args, **kwargs):
+        if key == KEY:
+            attempts.append(key)
+            if fault == 'unknown_code':
+                raise api.AvaultSystemEnvelopeError('unknown_code')
+            raise api.AvaultError('unavailable')
+        return unseal(key, *args, **kwargs)
+
+    def fail_read(path, **kwargs):
+        if path == envelope:
+            attempts.append(KEY)
+            raise OSError('unavailable')
+        return read(path, **kwargs)
+
+    def no_verdict(items):
+        attempts.extend(item['key'] for item in items)
+        return []
+
+    with monkeypatch.context() as patch:
+        if fault == 'read':
+            patch.setattr(system_secrets, 'read_snapshot', fail_read)
+        elif fault == 'no_verdict':
+            patch.setattr(system_secrets, '_unseal', no_verdict)
+        else:
+            patch.setattr(api, 'avault_system_unseal', fail_unseal)
+        assert home_signing.refresh(_cloud(), _statement()) is None
+    assert attempts == [KEY]
+    assert store.config_path.read_bytes() == settings
+    assert store.signer_record.read_bytes() == record
+    assert {p: p.read_bytes() for p in store.signer_envelopes()} == envelopes
+    home_signing.refresh(_cloud(), None)
+    assert _cloud() == old and home_signing.refresh(_cloud(), _statement()) == signed
+    assert list(store.signer_envelopes()) == [envelope]
+
+
+def test_restore_rechecks_envelope_after_open_before_saving(home, monkeypatch):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old = _cloud()
+    _older_save(store)
+    settings = store.config_path.read_bytes()
+    record = store.signer_record.read_bytes()
+    envelope = store.path(KEY, old.home_signing_key_generation)
+    backup = home_signing._backup
+
+    def retire_after_open(*args):
+        generation = backup(*args)
+        if generation == old.home_signing_key_generation:
+            envelope.unlink()
+        return generation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(home_signing, '_backup', retire_after_open)
+        patch.setattr(api, 'avault_system_seal', lambda *a, **kw: pytest.fail('unexpected replacement'))
+        home_signing.refresh(_cloud(), None)
+    assert not envelope.exists() and not list(store.signer_envelopes())
+    assert store.config_path.read_bytes() == settings and store.signer_record.read_bytes() == record
+    home_signing.refresh(_cloud(), None)
+    assert _cloud().home_signing_key_generation != old.home_signing_key_generation
+    assert home_signing.refresh(_cloud(), _statement()) is not None
+
+
 @pytest.mark.parametrize('damage', ['orphan', 'missing', 'unreadable', 'bad_record'])
 def test_no_config_name_or_usable_backup_starts_fresh(home, damage):
     store, _ = home

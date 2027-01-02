@@ -47,20 +47,32 @@ def _current(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig) ->
     return live
 
 
+_UNUSABLE_ENVELOPE = ('envelope_missing', 'corrupt_envelope', 'key_mismatch', 'invalid_domain')
+
+
 def _backup(store: SystemSecretStore, candidate: V2Config, previous: bytes, binding: str | None) -> str | None:
-    """Only settings with both signer fields absent may consult this copy."""
+    """Return None only when the backup is definitively unusable for this binding."""
     try:
         record = json.loads(previous)
         generation = record['generation']
-        if record['binding'] == binding and valid_generation(generation):
-            cloud = candidate.remote_access.vibe_cloud
-            cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
-            cloud.home_signing_key_generation = generation
-            _open_key(store, candidate)
-            return generation
+        if record['binding'] != binding or not valid_generation(generation):
+            return None
     except (KeyError, ValueError, TypeError, RecursionError):
-        pass  # No usable backup for this binding.
-    return None
+        return None
+    cloud = candidate.remote_access.vibe_cloud
+    key = HOME_SIGNING_KEY.key
+    cloud.home_signing_key_ref = key
+    cloud.home_signing_key_generation = generation
+    result = store.resolve(candidate, fields=(HOME_SIGNING_KEY,))
+    if result.errors.get(key) in _UNUSABLE_ENVELOPE:
+        return None
+    if key in result.errors or key not in result.values:
+        raise OSError('signing key unavailable')  # Stop this refresh without changing anything.
+    try:
+        _from_seed(result.values[key])
+    except ValueError:
+        return None
+    return generation
 
 
 def _tidy(store: SystemSecretStore, generation: str, binding: str | None) -> None:
@@ -88,6 +100,8 @@ def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig) -> 
         if live is None or _record(store) != previous:
             return
         if restore:
+            if not store.path(HOME_SIGNING_KEY.key, restore).is_file():
+                return
             live.remote_access.vibe_cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
             live.remote_access.vibe_cloud.home_signing_key_generation = restore
             live.save(store.config_path)
@@ -108,9 +122,13 @@ def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig) -> 
                 raise
 
 
+def _from_seed(seed: str) -> Ed25519PrivateKey:
+    return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+
+
 def _open_key(store: SystemSecretStore, config: V2Config) -> Ed25519PrivateKey:
     seed = store.resolve(config, fields=(HOME_SIGNING_KEY,)).values[HOME_SIGNING_KEY.key]
-    return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+    return _from_seed(seed)
 
 
 def _sign(store: SystemSecretStore, config: V2Config, statement: Statement | None) -> dict[str, str] | None:
