@@ -763,6 +763,10 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.LETTERS_OF), {'ids': '["d"]', 'sid': DESIGN}).all())
     assert 'uq_agent_runs_delivery (delivery_id=?)' in plan and '(run_id=?)' in plan and 'SCAN' not in plan.replace('SCAN i', ''), plan
+    for which, asked in ((matters._ANSWERED_JUST_NOW, {'sid': LEAD, 'n': 332}), (matters.ON_ITS_WAY, {'sid': LEAD, 'to': DESIGN}),
+                         (f'SELECT started_at FROM session_turns WHERE {matters._RUNS}', {'sid': LEAD})):
+        _, plan = _plan(h, lambda conn: conn.execute(text(which), asked).all())
+        assert 'session_turns USING INDEX uq_session_turns_live_session (session_id=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.ON_ITS_WAY), {'sid': LEAD, 'to': DESIGN}).all())
     assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan and 'ix_agent_messages_in (receiver_session_id=? AND held_state=?)' in plan, plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room=LEAD, at='a', last='z', heard='topic:')).all())

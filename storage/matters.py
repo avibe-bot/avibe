@@ -40,6 +40,9 @@ HOWS = ("done", "dropped")
 CIRCLE = "circle"
 #: A wait that still stands: neither its answer nor the end of its matter has come.
 STANDS = "came_with IS NULL AND heard IS NULL"
+#: The Turn of a Session that runs now, by the index of the live one: by the state alone SQLite reads every Turn the chat
+#: ever had, 1.5 s for one partner (owner's data, 2027-01-02).
+_RUNS = "session_id = :sid AND state IN ('starting', 'active') AND state = 'active'"
 
 
 @contextmanager
@@ -247,7 +250,7 @@ def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] 
 ON_ITS_WAY = (
     "SELECT m.answers FROM agent_messages m LEFT JOIN agent_runs r ON r.id = m.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
     "WHERE m.sender_session_id = :sid AND m.receiver_session_id = :to AND m.held_state IS NULL AND r.status IN ('pending', 'queued', 'running', 'processing') "
-    "AND coalesce(d.state, '') <> 'accepted' AND m.created_at >= (SELECT substr(max(started_at), 1, 19) FROM session_turns WHERE session_id = :sid AND state = 'active') "
+    f"AND coalesce(d.state, '') <> 'accepted' AND m.created_at >= (SELECT substr(started_at, 1, 19) FROM session_turns WHERE {_RUNS}) "
     "UNION ALL SELECT answers FROM agent_messages WHERE receiver_session_id = :to AND held_state = 'waiting' AND +sender_session_id = :sid")
 
 
@@ -281,7 +284,7 @@ def _has_come(conn: Connection, wait: Mapping[str, Any], heard: str) -> None:
 
 def _has_heard(conn: Connection, session_id: str, asked_by: str, since: str | None, stamp: str) -> bool:
     """Whether the maker has written to whoever asked since the matter began. One that began and ended in the same Turn: since that Turn began."""
-    since = since or conn.execute(sql("SELECT max(started_at) FROM session_turns WHERE session_id = :sid AND state = 'active'"), {"sid": session_id}).scalar() or stamp
+    since = since or conn.execute(sql(f"SELECT started_at FROM session_turns WHERE {_RUNS}"), {"sid": session_id}).scalar() or stamp
     return conn.execute(sql(  # As text, so that the index of the pair bounds it: to the millisecond, or to the second where there is no more.
         "SELECT 1 FROM agent_messages WHERE sender_session_id = :sid AND receiver_session_id = :to AND created_at >= :since LIMIT 1"),
         {"sid": session_id, "to": asked_by, "since": since[:23].rstrip("Z")}).first() is not None
@@ -438,7 +441,7 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
 #: waits for, and the next word counts (gate deputy, 2027-01-02). By its Delivery, or by the time it was read in the inbox.
 _ANSWERED_JUST_NOW = (
     "SELECT 1 FROM agent_messages a LEFT JOIN agent_runs r ON r.id = a.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
-    "JOIN session_turns t ON t.session_id = :sid AND t.state = 'active' "
+    f"CROSS JOIN (SELECT id, started_at FROM session_turns WHERE {_RUNS}) t "
     "WHERE a.answers = :n AND a.sender_session_id <> :sid AND (d.turn_id = t.id OR substr(a.settled_at, 1, 19) >= substr(t.started_at, 1, 19)) LIMIT 1")
 
 
