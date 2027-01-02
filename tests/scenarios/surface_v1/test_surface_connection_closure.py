@@ -87,7 +87,11 @@ async def test_saturated_handoff_keeps_exact_reservation_after_disconnect(launch
 
 
 async def test_surface_and_web_reach_bot_in_admission_order(launch_turns, surface_runtime):
-    """SURFACE-PULL-012: shared admission, not a Surface FIFO, orders Bot consumption."""
+    """SURFACE-PULL-012: shared admission, not a Surface FIFO, orders Bot consumption.
+
+    What is being consumed stays first. Whether the Surface's or the Web's message reaches
+    admission next is not promised (docs/surface-text.md): each looks its Session up before.
+    """
     from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
     from core.services.agent_steering import SteerOutcome, result
     from storage import message_deliveries as deliveries
@@ -122,7 +126,7 @@ async def test_surface_and_web_reach_bot_in_admission_order(launch_turns, surfac
                     await asyncio.wait_for(began.wait(), 2)
                 if rid == 'second':
                     await asyncio.wait_for(blocked.wait(), 2)
-            # Third has its durable receipt before Web even reserves its correction.
+            # Third has its durable receipt by now; that is no place in the order yet.
             with engine.begin() as conn:
                 did = deliveries.new_delivery_id()
                 admit_input(conn, InputEnvelope(
@@ -139,7 +143,7 @@ async def test_surface_and_web_reach_bot_in_admission_order(launch_turns, surfac
         async with asyncio.timeout(3):
             while len(consumed) < 3:
                 await asyncio.sleep(.01)
-        assert consumed == ['Second', 'Third', 'Web correction']
+        assert consumed[0] == 'Second' and sorted(consumed[1:]) == ['Third', 'Web correction']
     finally:
         release.set()
         finish.set()
