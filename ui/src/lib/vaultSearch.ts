@@ -12,11 +12,13 @@ export function vaultSearchTerms(query: string): string[] {
 export function matchesVaultQuery(secret: VaultSecret, terms: readonly string[], labels: readonly string[]): boolean {
   const { tags, skills } = partitionTags(secret.tags);
   const auth = secret.policy.auth as { type?: unknown; name?: unknown } | undefined;
-  const fields = vaultFieldNames(secret);
-  const defaultField = vaultDefaultField(secret);
+  const isOnePassword = secret.source === 'op-reference';
+  const fields = isOnePassword ? (secret.fields ?? []) : vaultFieldNames(secret);
+  const defaultField = isOnePassword ? (secret.default_field ?? '') : vaultDefaultField(secret);
   const recordRefs = fields.flatMap((field) => [`${secret.name}.${field}`, field === defaultField ? `${secret.name}.${defaultField}` : '']).filter(Boolean);
   const text = [
     secret.name, secret.description, secret.kind, secret.protection, secret.signer_kind,
+    secret.onepassword?.title, secret.onepassword?.vault_title,
     ...fields, ...recordRefs, ...tags, ...skills, ...labels,
     ...(Array.isArray(secret.policy.allowed_hosts) ? secret.policy.allowed_hosts : []),
     auth?.type, auth?.name,

@@ -9,6 +9,7 @@ import type {
   VaultPasskeyStatus,
   VaultRequest,
   VaultSecret,
+  VaultSourceSummary,
 } from '@/context/ApiContext';
 
 import { DESIGN_NOW } from '../../shell/clock';
@@ -204,16 +205,24 @@ export function vaultApi({
   grants = vaultGrants,
   requests = vaultRequests,
   capabilities,
+  sources,
   passkey,
 }: {
   secrets?: VaultSecret[];
   grants?: VaultGrant[];
   requests?: VaultRequest[];
   capabilities?: VaultCapabilities;
+  sources?: VaultSourceSummary[];
   passkey?: VaultPasskeyStatus;
 } = {}): Record<string, unknown> {
   return {
-    '/api/vault/secrets': { ok: true, secrets, ...(capabilities ? { capabilities } : {}) },
+    '/api/vault/secrets': {
+      ok: true,
+      secrets,
+      ...(capabilities ? { capabilities } : {}),
+      ...(sources ? { sources } : {}),
+    },
+    '/api/vault/sources/sync': { ok: true, sources: sources ?? [] },
     '/api/vault/grants': { ok: true, grants },
     '/api/vault/requests': { ok: true, requests },
     '/api/vault/audit': { ok: true, events: auditEvents },
