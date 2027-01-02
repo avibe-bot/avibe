@@ -2,6 +2,7 @@ package bot.avibe.android
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Color
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -45,6 +46,7 @@ internal class InstanceWebView(
     private val onDirectNavigation: (Boolean) -> Unit = {},
     private val compatibility: Boolean = false,
     onStatusBarColor: (Int) -> Unit = {},
+    onTheme: (ChosenTheme) -> Unit = {},
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -57,7 +59,7 @@ internal class InstanceWebView(
     private val directNavigation = DirectNavigation(policy, onDirectNavigation)
     val directNavigationEligible get() = directNavigation.eligible
     private var pendingBack: Any? = null
-    private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
+    private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor, onTheme)
     val statusBarColor get() = statusBar.color
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
@@ -211,6 +213,9 @@ internal class InstanceWebView(
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                // The chosen theme bridges the time until the first page has its own colours, which come with its
+                // stylesheet, later than its first frame. Pages without a background expect white.
+                view.setBackgroundColor(Color.WHITE)
                 finishInitialLoadIfReady()
             }
 

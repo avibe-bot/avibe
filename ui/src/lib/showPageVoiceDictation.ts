@@ -70,6 +70,8 @@ export type VoiceDictationMetrics = {
   legacyFirstPreviewMs?: number;
   firstSpeechMs?: number;
   stopToFinalMs?: number;
+  asrFinishMs?: number;
+  cleanupMs?: number;
   tokenMs?: number;
   wsOpenMs?: number;
   readyMs?: number;
@@ -584,6 +586,12 @@ export class ShowPageVoiceDictation {
       ...(legacyFirstPreviewMs !== undefined ? { legacyFirstPreviewMs } : {}),
       ...(firstSpeechMs !== undefined ? { firstSpeechMs } : {}),
       ...(this.stopToFinalMs !== undefined ? { stopToFinalMs: this.stopToFinalMs } : {}),
+      ...(this.finalizedViaRealtime && this.realtimeTimings.asrFinishMs !== undefined
+        ? { asrFinishMs: this.realtimeTimings.asrFinishMs }
+        : {}),
+      ...(this.finalizedViaRealtime && this.realtimeTimings.cleanupMs !== undefined
+        ? { cleanupMs: this.realtimeTimings.cleanupMs }
+        : {}),
       ...(this.realtimeTimings.tokenMs !== undefined ? { tokenMs: this.realtimeTimings.tokenMs } : {}),
       ...(this.realtimeTimings.wsOpenMs !== undefined ? { wsOpenMs: this.realtimeTimings.wsOpenMs } : {}),
       ...(this.realtimeTimings.readyMs !== undefined ? { readyMs: this.realtimeTimings.readyMs } : {}),
@@ -598,6 +606,8 @@ export class ShowPageVoiceDictation {
     if (current.tokenMs !== undefined) this.realtimeTimings.tokenMs = current.tokenMs;
     if (current.wsOpenMs !== undefined) this.realtimeTimings.wsOpenMs = current.wsOpenMs;
     if (current.readyMs !== undefined) this.realtimeTimings.readyMs = current.readyMs;
+    if (current.asrFinishMs !== undefined) this.realtimeTimings.asrFinishMs = current.asrFinishMs;
+    if (current.cleanupMs !== undefined) this.realtimeTimings.cleanupMs = current.cleanupMs;
   }
 
   private recordRealtimeError(error: unknown): void {
@@ -678,8 +688,9 @@ export class ShowPageVoiceDictation {
     this.clearReplayBuffer(true);
     if (this.abortController.signal.aborted) return;
     this.realtimeGeneration += 1;
-    this.abortController.abort();
+    // Abort realtime before aborting the shared signal so user cancellation re-warms standby.
     this.realtime?.abort();
+    this.abortController.abort();
     this.pipeline?.abort();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.releaseCaptureClaim();

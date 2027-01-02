@@ -443,6 +443,14 @@ const voiceTimingFields = (session: VoiceRecordingSession) => {
   };
 };
 
+const realtimeTimingFields = (session: VoiceRecordingSession) => {
+  const timings = session.realtime?.timings?.();
+  if (!timings) return {};
+  if (session.realtimeState === 'finalized') return timings;
+  const { asrFinishMs: _asrFinishMs, cleanupMs: _cleanupMs, ...handshakeTimings } = timings;
+  return handshakeTimings;
+};
+
 const reportVoiceFinalization = (
   session: VoiceRecordingSession,
   outcome: VoiceTelemetryOutcome,
@@ -470,7 +478,7 @@ const reportVoiceFinalization = (
     stopToFinalMs: session.realtimeFinalAt == null || session.stoppedAt == null
       ? undefined
       : session.realtimeFinalAt - session.stoppedAt,
-    ...(session.realtime?.timings?.() ?? {}),
+    ...realtimeTimingFields(session),
     retry: session.retryCount > 0,
   });
   session.reportedAttemptCount = attemptCount;
@@ -495,7 +503,7 @@ const reportVoiceInsertion = (session: VoiceRecordingSession): void => {
     stopToFinalMs: session.realtimeFinalAt == null || session.stoppedAt == null
       ? undefined
       : session.realtimeFinalAt - session.stoppedAt,
-    ...(session.realtime?.timings?.() ?? {}),
+    ...realtimeTimingFields(session),
     stopToInsertionMs: session.stoppedAt == null
       ? undefined
       : Date.now() - session.stoppedAt,
@@ -2006,6 +2014,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     recorderRef.current?.finish();
   }, []);
   const abortRecording = useCallback(() => {
+    // Abort the realtime session BEFORE aborting the shared signal so cancellation cleanly
+    // re-warms the next standby socket instead of routing through socket-close failure.
+    recordingSessionRef.current?.realtime?.abort();
     recordingSessionRef.current?.abortController.abort();
     recorderRef.current?.abort();
   }, []);

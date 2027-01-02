@@ -146,6 +146,8 @@ def test_voice_reliability_handshake_timings_survive_redactor_as_valid_json(ui_l
             "legacyFirstPreviewMs": 865,
             "firstSpeechMs": 390,
             "stopToFinalMs": 4120,
+            "asrFinishMs": 215,
+            "cleanupMs": 435,
             "totalDurationMs": 9281,
             "tokenMs": 14,
             "wsOpenMs": 420,
@@ -168,6 +170,8 @@ def test_voice_reliability_handshake_timings_survive_redactor_as_valid_json(ui_l
     assert metric["firstPreviewMs"] == 1083
     assert metric["legacyFirstPreviewMs"] == 865
     assert metric["firstSpeechMs"] == 390
+    assert metric["asrFinishMs"] == 215
+    assert metric["cleanupMs"] == 435
     assert metric["wsOpenMs"] == 420
     assert metric["readyMs"] == 310
     assert metric["totalDurationMs"] == 9281

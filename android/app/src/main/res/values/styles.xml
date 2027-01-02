@@ -1,5 +1,15 @@
 <resources>
     <style name="AvibeTheme" parent="android:style/Theme.Material.Light.NoActionBar" />
+    <!-- Only for the start window: a theme chosen in the App, whatever the phone is set to. Android takes its colour
+         only from a resource, not from a value written here; these two have no night version on purpose. -->
+    <color name="start_light">#F4F6FB</color>
+    <color name="start_dark">#080812</color>
+    <style name="AvibeTheme.Light" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/start_light</item>
+    </style>
+    <style name="AvibeTheme.Dark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/start_dark</item>
+    </style>
     <color name="page_background">#F4F6FB</color>
     <color name="primary">#10B981</color>
     <color name="primary_foreground">#FFFFFF</color>

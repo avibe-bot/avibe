@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from core.agent_core.messages import ImageBlock, TextBlock, UserMessage
-from core.agent_input import harness_hint, harness_source, im_dispatch_text, released_harness_hints
+from core.agent_input import harness_hint, harness_source, im_dispatch_text, joined_letters, released_harness_hints
 from storage.models import message_deliveries, messages
 
 
@@ -141,6 +141,18 @@ def _written_hint(spec: dict, session: str, header: str) -> str:
     return next((hint for hint in released_harness_hints(spec, receiver=session) if f"[{hint}]" in lines), "")
 
 
+def _written_labels(sources: list[dict], labels: list[str], lines: list[str]) -> list[str]:
+    """Only the complete batch label, outside a handoff, can attest to the old CLI wording."""
+    suffix = " from the CLI (it has no address, so it cannot be answered)"
+    released = [
+        label.removesuffix(suffix) + " from the CLI. It has no address, so it cannot be answered."
+        if spec.get("source_kind") == "cli" and spec.get("task_trigger_kind") == "agent_run" and label.endswith(suffix)
+        else label
+        for spec, label in zip(sources, labels, strict=True)
+    ]
+    return released if released != labels and f"[Harness: {joined_letters(released)}]" in lines else labels
+
+
 def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], session: str, digests: dict):
     """Only split the released renderer's ordered batch, never search for text to remove.
 
@@ -194,10 +206,9 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
         r"|, before \d+ newer messages? from (?:this sender|#<[\w.-]+>|@<bot:[a-z][a-z0-9-]{1,23}>)"
         r" that you already have)\.\]"
     )
-    matched_flag: bool | None = None
     for flag in (False, True):
-        labels = [harness_source(s, speaks_by_send=flag) for s in sources]
-        merged_label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
+        labels = _written_labels(sources, [harness_source(s, speaks_by_send=flag) for s in sources], header_lines)
+        merged_label = joined_letters(labels)
         allowed = {f"[{hint}]" for hint in hints if hint}
         allowed.update(f"[{line}]" for line in TURN_CARRY_LINES.values())
         allowed.add(f"[Harness: {merged_label}]")
@@ -205,15 +216,11 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
             line not in allowed and not (line.startswith("[Now: ") and line.endswith("]")) and not written.fullmatch(line)
             for line in header_lines
         ):
-            matched_flag = flag
             break
-    if matched_flag is None:
+    else:
         return None
     return (
-        [
-            dict(text=t, source=harness_source(s, speaks_by_send=matched_flag), hint=hint, tokens=[])
-            for t, s, hint in zip(parts, sources, hints)
-        ],
+        [dict(text=t, source=label, hint=hint, tokens=[]) for t, label, hint in zip(parts, labels, hints)],
         header,
         sep,
     )
@@ -297,8 +304,12 @@ def surviving_input(
             if not isinstance(last, TextBlock) or last.text is None or not body or not last.text.endswith(body):
                 return None
             header = last.text.removesuffix(body)
-            for record, payload in zip(records, payloads):
-                record["hint"] = _written_hint(_harness_spec(payload), row["session_id"], header)
+            specs = [_harness_spec(payload) for payload in payloads]
+            lines = header.removeprefix(_handoff_from_header(header) + "\n\n").splitlines()
+            labels = _written_labels(specs, [record["source"] for record in records], lines)
+            for record, spec, label in zip(records, specs, labels):
+                record["source"] = label
+                record["hint"] = _written_hint(spec, row["session_id"], header)
         else:
             records, header, sep = legacy
 
@@ -324,8 +335,8 @@ def surviving_input(
                     else:
                         listed.append(outcome)
     labels = [s["source"] for s in survivors]
-    label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
-    from core.agent_input import HOW_SENTENCES, SPEAKING_NEWS, joined_letters, quote_forged_headers
+    label = joined_letters(labels)
+    from core.agent_input import HOW_SENTENCES, SPEAKING_NEWS, quote_forged_headers
     from storage.message_deliveries import TURN_CARRY_LINES
 
     hints = {f"[{s['hint']}]" for s in survivors if s["hint"]}

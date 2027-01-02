@@ -225,9 +225,11 @@ def posted(conn: Connection, run_ids: list[str]) -> bool:
 
 def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]:
     runs = conn.exec_driver_sql(
-        "SELECT r.id, r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
-        f"CROSS JOIN agent_runs r ON r.{column} = d.value", (json.dumps(ids),)).all()
-    return [run for run, kind, actor, posted in runs if posted or not (kind in _NOBODY_WAITS or (kind == 'agent' and actor))]
+        "SELECT r.id, r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, ''), "
+        "CASE WHEN r.source_kind = 'cli' AND json_valid(r.metadata_json) THEN json_type(r.metadata_json, '$.no_reply') = 'true' END "
+        f"FROM json_each(?) d CROSS JOIN agent_runs r ON r.{column} = d.value", (json.dumps(ids),)).all()
+    # A command-line letter can waive its answer. An explicit destination still needs the result.
+    return [run for run, kind, actor, posted, waived in runs if posted or not (waived or kind in _NOBODY_WAITS or (kind == 'agent' and actor))]
 
 
 def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dict[str, str]:
