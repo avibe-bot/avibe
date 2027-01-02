@@ -1111,8 +1111,9 @@ def cmd_data_cache(args):
                     str(exc),
                     code=exc.code,
                     hint=(
-                        "Narrow the query with --session-id <id>, --model <name>, "
-                        "or a shorter --since (or add --creation-window with a shorter --since)."
+                        "Use --session-id <id> for one Session, or --creation-window with a shorter --since "
+                        "(for example 24h) for all of them. Without one of these the report reads the whole history, "
+                        "whatever --since or --model says."
                     ),
                     help_command=help_command,
                 )

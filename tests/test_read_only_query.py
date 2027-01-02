@@ -252,6 +252,7 @@ def test_read_only_query_timeout_hint_covers_views_step_limit_and_cache_cli(
     captured = capsys.readouterr()
     out = json.loads(captured.err or captured.out)
     assert out["code"] == "query_timeout"
-    assert "--session-id" in out["hint"]
+    assert "--session-id <id>" in out["hint"]
     assert "--creation-window" in out["hint"]
+    assert "whatever --since or --model says" in out["hint"]
     assert "SELECT" not in out["hint"]
