@@ -1587,6 +1587,34 @@ pub(crate) async fn desktop_claim_review(
     app: AppHandle,
     request: ClaimRequest,
 ) -> Result<Option<serde_json::Value>, ClientError> {
+    let step = request.action.step();
+    let begun = std::time::Instant::now();
+    let mut reason = None;
+    let reply = claim_review(window, &app, request, &mut reason).await;
+    // The dialog has one sentence for many of these, and some never reach it under their own name.
+    if let (Err(shown), Some(shell)) = (&reply, app.try_state::<Shell>()) {
+        let reason = reason.as_ref().unwrap_or(shown);
+        let mut fields = vec![
+            ("step", step.to_owned()),
+            ("code", reason.code.clone()),
+            ("shown", shown.code.clone()),
+            ("ms", begun.elapsed().as_millis().to_string()),
+        ];
+        if let Some(status) = reason.hosted_status() {
+            fields.push(("status", status.to_string()));
+        }
+        shell.diagnostics.record("binding.dialog", &fields);
+    }
+    reply
+}
+
+/// `reason`: the error itself where the page is only told that its request was not taken.
+async fn claim_review(
+    window: Webview,
+    app: &AppHandle,
+    request: ClaimRequest,
+    reason: &mut Option<ClientError>,
+) -> Result<Option<serde_json::Value>, ClientError> {
     let deny = || ClientError::new("untrusted_desktop_caller");
     let client = app.try_state::<Client>().ok_or_else(deny)?;
     let shell = app.try_state::<Shell>().ok_or_else(deny)?;
@@ -1703,6 +1731,7 @@ pub(crate) async fn desktop_claim_review(
             }
             // An unadmitted action owns no result or ongoing operation. In particular,
             // presentation contention cannot let it revoke another action's receipt.
+            *reason = Some(error);
             return Err(deny());
         }
     };
