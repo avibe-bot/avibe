@@ -630,7 +630,7 @@ async def test_a_fault_of_ours_never_costs_the_turn_its_end(engine, slip, tmp_pa
 
 
 async def test_a_wrong_name_comes_back_in_the_same_turn_and_what_was_not_kept_is_told_once(engine, slip, tmp_path):  # noqa: F811
-    why = 'Your next "a" was not kept: "nobody/x" is neither a matter of another Session nor a message you sent the user.'
+    why = 'Your next "a" was not kept: "nobody/x" is no Session that is there, and no message you sent.'
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"next": {"a": {"after": "nobody/x", "message": "x"}}}\n{"did": "a",}'))], [Done(assistant(''))],
                                                    [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
@@ -769,7 +769,7 @@ def _next(**plans):
 
 
 BESIDE_ONE = (ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)
-NOBODY = '"nobody/x" is neither a matter of another Session nor a message you sent the user.'
+NOBODY = '"nobody/x" is no Session that is there, and no message you sent.'
 
 
 @pytest.mark.parametrize('scripts,line', [

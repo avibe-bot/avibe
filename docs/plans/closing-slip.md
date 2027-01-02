@@ -66,10 +66,15 @@ asked for with all the usual tries, its failure is told, and its answer can come
 Owner, 2026-12-29. `storage/matters.py` acts on written facts alone. It never guesses from words that somebody waits. The one
 time in it is the half hour a maker rests before he is asked.
 
-- **A name** is found without regard to capitals and spaces. `after` is `SESSION/NAME`, as `vibe who` shows it, or the
-  address of a message the Session sent the user. Every wait of the Turn that would not be kept comes back in the same Turn,
-  once, with the reason (`closing_slip.refused`): nobody would ever wake a Session that sleeps on a wrong name. A wait for the
-  answer to a letter of its own is not needed, for that wakes it by itself; it hears so with its next input.
+- **A name** is found without regard to capitals and spaces. `after` is one of three (Product, 2027-01-02:
+  of 92 refused plans 74 had named a letter or another Session, and a letter came every time):
+  `SESSION/NAME`, as `vibe who` shows it, until that matter ends; a message of its own, by its number, until the user or that
+  Session answers it, asked for or not; or a Session, whatever else stands behind it, until its next letter comes.
+  A letter wakes its receiver anyway, so nobody is woken for the last two: the Session's own words stand before the letter,
+  in `vibe inbox read` too. A letter that names no number counts as the answer, one that answers another letter does not.
+  A name that is not in hand waits for both: for the next letter, or for the end of that matter once it is taken in hand.
+  Every wait of the Turn that would not be kept comes back in the same Turn, once, with the reason (`closing_slip.refused`):
+  nobody would ever wake a Session that sleeps on its own matter, on an answer it has had, or on a Session that is not there.
 - **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
   the maker's words and the waiter's own `message`. The last twenty ends stay to be found: who names one meanwhile is woken
   at once. An end that is said again tells nobody, and the same wait, word for word, for an end its Session was told of is

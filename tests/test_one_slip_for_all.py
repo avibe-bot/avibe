@@ -122,7 +122,7 @@ async def test_who_asked_and_was_told_nothing_is_asked_about_once(world, final, 
 
 async def test_a_wait_that_nothing_would_end_is_its_next_input_and_once(world):
     wrong = '{"doing": {"quote": "with him"}, "next": {"a": {"after": "nobody/x", "message": "x"}}}'
-    why = '"nobody/x" is neither a matter of another Session nor a message you sent the user.'
+    why = '"nobody/x" is no Session that is there, and no message you sent.'
     await world.ending(world.turn(), wrong)
     assert world.lines() == [f'[Nothing would wake you for this in your next. "a": {why} Write it again with what is there, or with null.]']
     assert world.told() == [] and world.in_hand() == {'machine': 'taken', 'quote': 'with him'}  # The rest of it counts.
