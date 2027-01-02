@@ -10,7 +10,7 @@ from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe.authorization import current_invocation_authority
 
 
-def create_command(receipt, ctx, operation, args, device, until):
+def create_command(receipt, ctx, operation, args, device, until, *, reuse_open=False, check_device=None):
     with health.admitted(ctx) as expected, ExitStack() as stack:
         connect = operation == 'health.connect'
         object_fields(args, set(), set() if connect else {'metrics'})
@@ -23,6 +23,8 @@ def create_command(receipt, ctx, operation, args, device, until):
         with devices._observed_transaction(observation) as (reg, owner, now, _):
             devices.require_health_instance()
             health._check_scope(expected, (owner.instance, owner.binding, owner.pairing_epoch))
+            if check_device is not None:
+                check_device(reg, now)
             health._session(reg,ctx)
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
@@ -33,6 +35,8 @@ def create_command(receipt, ctx, operation, args, device, until):
             health._prepare(reg,owner,create=True,source=health.retire.paired(reg,ctx.open_source))
         with tx.live_writer(receipt=receipt, observation=observation, open_source=ctx.open_source,
                             new_health_work=True) as w:
+            if check_device is not None:
+                check_device(w.reg, w.now)
             health._session(w.reg,ctx)
             if connect:
                 row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
@@ -41,7 +45,12 @@ def create_command(receipt, ctx, operation, args, device, until):
             if row is None or any(row[k] != selected[k] for k in ('binding','subject','device_id','epoch','grant_revision')):
                 raise MobileError('instance_eligibility_unavailable', 503)
             w.service_link = row
+            eligible = None
+            if reuse_open:
+                from core.handlers.device_native_delivery import _eligible
+                eligible = lambda link, req: req['session_id'] is None or _eligible(w.reg, link, req)
             req, _ = w.enqueue(row['subject'],row['device_id'],row['epoch'],operation,args.get('metrics'),ctx.session_id,
+                               reuse_open=reuse_open, eligible=eligible,
                                metadata=metadata_with_resource_user_context(None,ctx.authority))
             if req is None:
                 return {'connected':True, 'already_connected':True}

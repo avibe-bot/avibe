@@ -9,7 +9,7 @@ import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { devicesApi as api } from './api';
-import { madeFromHere, touch, useQuestion } from './passkeyWay';
+import { madeFromHere, NeverAsked, touch, useQuestion } from './passkeyWay';
 import type { PasskeyWay } from './types';
 
 /** Nothing could be read yet: asked again until it can. */
@@ -22,7 +22,7 @@ export function usePasskey({ may, on, devices, remote }: { may: boolean; on: boo
   const { showToast } = useToast();
   const [stands, setStands] = useState<PasskeyWay | null>(null);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<PasskeyWay['failed']>(false);
   const [fresh, setFresh] = useState(false);
   const wanted = Boolean(may && on);
   // With the switch off and on again the last try is an old matter.
@@ -76,6 +76,7 @@ export function usePasskey({ may, on, devices, remote }: { may: boolean; on: boo
     setFailed(false);
     setFresh(false);
     let done = false;
+    let why: PasskeyWay['failed'] = true;
     try {
       const asked = await take();
       if (asked?.go) {
@@ -85,11 +86,13 @@ export function usePasskey({ may, on, devices, remote }: { may: boolean; on: boo
         return setFailed(!page && !isDesktopShell());  // The browser kept it from opening.
       }
       if (asked?.question) done = await api.answerPasskey(await touch(asked.question, name));
-    } catch { /* He broke it off, or the word of it was lost: then how it stands says it. */ }
+    } catch (error) {  // He broke it off, or the word of it was lost: then how it stands says it.
+      if (error instanceof NeverAsked) why = 'neverAsked';
+    }
     const counts = (await load()).state === 'counts' || done;
     setBusy(false);
     setFresh(counts);
-    setFailed(!counts);
+    setFailed(!counts && why);
     return undefined;
   })(), [load, name, take]);
 

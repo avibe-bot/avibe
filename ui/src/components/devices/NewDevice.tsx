@@ -214,9 +214,9 @@ export type WaitState = 'waiting' | 'in' | 'refused' | 'expired' | 'left' | 'ful
 
 /** Where the third way stands on the waiting page. `offered`: it can be pressed. `busy`: the browser asks for the key, or this
  *  Avibe is judging it. `failed`: the answer was not taken, it can be pressed again. `missed`: nothing was judged, he broke it
- *  off or came too late. `ended`: five answers were not taken, so this request has no third way any more. */
+ *  off or came too late. `neverAsked`: the App's system did not ask him. `ended`: five answers were not taken, so this request has no third way any more. */
 export type WaitPasskey = 'offered' | 'busy' | keyof typeof NOT_TAKEN | 'ended';
-const NOT_TAKEN = { failed: 'devices.guard.wait.passkeyFailed', missed: 'devices.guard.failed' } as const;
+const NOT_TAKEN = { failed: 'devices.guard.wait.passkeyFailed', missed: 'devices.guard.failed', neverAsked: 'devices.guard.passkey.neverAsked' } as const;
 
 /** What the new device itself shows after the sign-in, before anything of this Avibe: that it is new, by
  *  which name it is asked about, and the ways in, one beside the other. Two are answered elsewhere and need
@@ -502,7 +502,7 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
           <InfoHint hover collisionPadding={16} label={t('devices.guard.passkey.whyLabel')} content={t('devices.guard.passkey.why')} />
         </span>
         {line && <span className="block text-foreground">{line}</span>}
-        {passkey.failed && !asks && <span role="alert" className="block text-gold-ink">{t('devices.guard.failed')}</span>}
+        {passkey.failed && !asks && <span role="alert" className="block text-gold-ink">{t(passkey.failed === 'neverAsked' ? 'devices.guard.passkey.neverAsked' : 'devices.guard.failed')}</span>}
       </div>
       <span className="flex min-w-0 items-center justify-end gap-2.5">
         {/* Always there: a change in it is read out. */}

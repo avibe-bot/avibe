@@ -545,13 +545,16 @@ describe('database migrating state in Settings > Service', () => {
     expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('shows Stopped and keeps Start visible when cached status is restarting but readiness is unreachable', async () => {
+  it.each([
+    ['Offline when nothing answers', UNREACHABLE_SERVICE_READINESS, en.common.offline],
+    ['Stopped when its page server answers without a running service', { ...UNREACHABLE_SERVICE_READINESS, healthOk: true }, en.common.stopped],
+  ])('shows %s and keeps Start visible when cached status is restarting', async (_name, readiness, word) => {
     api.getConfig.mockResolvedValue({ ui: {} });
     statusContext.status = { state: 'restarting' } as typeof statusContext.status;
-    statusContext.readiness = UNREACHABLE_SERVICE_READINESS;
+    statusContext.readiness = readiness;
 
     renderPage('en');
-    expect(await screen.findByText(en.common.stopped)).toBeTruthy();
+    expect(await screen.findByText(word)).toBeTruthy();
     expect(screen.queryByText(en.common.starting)).toBeNull();
     expect(screen.queryByText(en.common.databaseMigrating)).toBeNull();
     expect(screen.getByRole('button', { name: en.common.start })).toBeTruthy();

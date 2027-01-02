@@ -530,7 +530,7 @@ async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
         assert ok is True
         fallback.assert_not_awaited()
         assert send.await_count == 1
-        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        assert send.await_args.args[1] == "Stopped. It won't go on by itself."
     elif cancel_case == "not_in_flight":
         assert ok is True
         fallback.assert_awaited_once_with(ctx, "")
@@ -660,7 +660,7 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
     assert await handler._handle_inline_stop(ctx) is True
     assert send.await_count == (1 if active else 2)
     if not active:
-        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        assert send.await_args.args[1] == "Stopped. It won't go on by itself."
     with engine.connect() as conn:
         assert quota.pending(conn, SID) is None
         assert store.get_delivery(conn, wait_id)["state"] == "retired"
@@ -669,8 +669,8 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
 @pytest.mark.parametrize(
     ("lang", "expected"),
     [
-        ("en", "Stopped. It will not continue when the quota returns."),
-        ("zh", "已停止，额度恢复后不会自动继续。"),
+        ("en", "Stopped. It won't go on by itself."),
+        ("zh", "已停止，不会再自己接着做。"),
     ],
 )
 async def test_slash_stop_wait_only_sends_localized_confirmation_once(lang, expected):
@@ -747,12 +747,12 @@ async def test_slash_stop_wait_only_respects_suppress_notice_flag():
     [
         (
             "en",
-            "Stopped. It will not continue when the quota returns.",
+            "Stopped. It won't go on by itself.",
             "No active session to stop for this channel.",
         ),
         (
             "zh",
-            "已停止，额度恢复后不会自动继续。",
+            "已停止，不会再自己接着做。",
             "此频道没有要停止的活动会话。",
         ),
     ],
@@ -837,7 +837,7 @@ async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_li
     assert send.await_count == 1
     sent = send.await_args.args[1]
     assert sent == _STOP_FAILED_SHORT_COPY["en"]
-    assert "Stopped. It will not continue when the quota returns." not in sent
+    assert "Stopped. It won't go on by itself." not in sent
     with engine.connect() as conn:
         assert quota.pending(conn, SID) is not None
 
@@ -924,7 +924,7 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
     sent = send.await_args.args[1]
     assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert _T("command.stop.noActiveSession") not in sent
-    assert "Stopped. It will not continue when the quota returns." not in sent
+    assert "Stopped. It won't go on by itself." not in sent
     assert "private room lookup fault" not in sent
     assert "{error}" not in sent
 
@@ -1072,8 +1072,8 @@ async def test_slash_stop_room_lookup_cancelled_error_propagates(monkeypatch, wh
 @pytest.mark.parametrize(
     ("lang", "expected"),
     [
-        ("en", "Stopped. It will not continue when the quota returns."),
-        ("zh", "已停止，额度恢复后不会自动继续。"),
+        ("en", "Stopped. It won't go on by itself."),
+        ("zh", "已停止，不会再自己接着做。"),
     ],
 )
 async def test_inline_stop_wait_only_sends_localized_confirmation_once(lang, expected):
@@ -1131,12 +1131,12 @@ async def test_inline_stop_wait_only_send_failure_still_returns_true_without_sto
     [
         (
             "en",
-            "Stopped. It will not continue when the quota returns.",
+            "Stopped. It won't go on by itself.",
             "No active session to stop for this channel.",
         ),
         (
             "zh",
-            "已停止，额度恢复后不会自动继续。",
+            "已停止，不会再自己接着做。",
             "此频道没有要停止的活动会话。",
         ),
     ],
@@ -1466,7 +1466,7 @@ async def test_im_stop_matches_ordinary_session_across_platforms_without_mutatin
 
     assert await cmd_handler.handle_im_stop(slash_ctx) is True
     assert send.await_count == 1
-    assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+    assert send.await_args.args[1] == "Stopped. It won't go on by itself."
     with engine.connect() as conn:
         assert quota.pending(conn, sid) is None
     assert _db_session_snapshot(engine) == before_snapshot
@@ -1487,7 +1487,7 @@ async def test_im_stop_matches_ordinary_session_across_platforms_without_mutatin
         send.reset_mock()
         assert await msg_handler._handle_inline_stop(inline_ctx) is True
         assert send.await_count == 1
-        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        assert send.await_args.args[1] == "Stopped. It won't go on by itself."
         with engine.connect() as conn:
             assert quota.pending(conn, sid) is None
         assert _db_session_snapshot(engine) == before_snapshot
@@ -1674,7 +1674,7 @@ async def test_telegram_topic_stop_handles_wait_active_turn_and_starting_turn(
         assert quota.pending(conn, sid) is None
         if state == "wait_only":
             assert send.await_count == 1
-            assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+            assert send.await_args.args[1] == "Stopped. It won't go on by itself."
             assert store.active_turn(conn, sid) is None
         elif state == "wait_and_active_turn":
             assert send.await_count == 0

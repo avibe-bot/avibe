@@ -46,6 +46,7 @@ from .provenance import (
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     TurnOutcomeProjectionInput,
     TurnCorrelationRegistry,
+    is_quota_cut_ending,
     produce_turn_outcome,
     project_turn_outcome_copy,
     render_turn_outcome_copy,
@@ -1546,9 +1547,12 @@ class ModelHubTurnGateway:
                     "message": message,
                 }
                 cause = exc.data.get("cause")
-                if isinstance(cause, str):
-                    # The failure recovery waited out, so a caller can name it instead of blaming the request.
+                if isinstance(cause, str) and backend == "vibey":
+                    # The failure recovery waited out, so Vibey can name it instead of blaming the request. Nobody else
+                    # reads it, and OpenCode asks again up to five times where "server_error" or "rate_limit" stands in a body.
                     ending["cause"] = cause
+                    if turn_outcome is not None and is_quota_cut_ending(turn_outcome) and turn_outcome.quota_cut is not None:
+                        ending["waits"] = True  # The chat waits for it and goes on by itself. Asked again, it would say so later.
                 response = web.json_response(
                     {"type": "error", "error": ending},
                     status=400 if backend == "codex" else 424,

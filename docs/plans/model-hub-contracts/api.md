@@ -1564,10 +1564,13 @@ Only exhaustion of automatic temporary recovery uses this exact terminal body:
 the structured recovery family the `recovery_snapshot` `reason` uses:
 `server_error`, `rate_limited`, `quota_exhausted` or `network`. The walk's own
 most recent failure wins over the waited hop's reason. It is omitted when no
-reason is known, and it is never raw upstream text. Native clients ignore it;
-Avibe's own agent classifies the ending by it, so the user is told what failed
-rather than that the request was rejected, and never retries an ending the hub
-already retried.
+reason is known, and it is never raw upstream text. Only backend `vibey` gets
+it: Avibe's own agent classifies the ending by it, so the user is told what
+failed rather than that the request was rejected. `"waits": true` beside it says
+that the chat waits for the provider and goes on by itself, so the agent does
+not continue on its own. A native client gets neither: OpenCode 1.19.6 reads the
+whole body and asks again up to five times where it finds `server_error` or
+`rate_limit` in it.
 
 The HTTP status is 400 for backend `codex`, 424 for backend `claude`,
 `opencode` or `vibey`, independently of protocol. No Retry-After, raw upstream

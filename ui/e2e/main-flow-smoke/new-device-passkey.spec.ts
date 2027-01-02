@@ -86,6 +86,7 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     try {
       await writeEvidenceArtifact('evidence-new-device-passkey.json', { suite: 'new-device-passkey', cases: evidence });
     } finally {
+      await Promise.all(chrome?.contexts().map((context) => context.unrouteAll({ behavior: 'ignoreErrors' })) ?? []);
       await chrome?.close();
       await harness.stop();
     }

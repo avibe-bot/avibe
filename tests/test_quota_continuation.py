@@ -641,7 +641,7 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypat
     assert asyncio.run(handler.handle_im_stop(context)) is canceled
     assert send.await_count == int(canceled)
     if canceled:
-        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        assert send.await_args.args[1] == "Stopped. It won't go on by itself."
     find_spy.assert_called_once()
     assert find_spy.call_args.args[0].message_id is None
     assert find_spy.call_args.kwargs["base_session_id"] == ("slack_T1" if case == "thread" else "slack_C1")
@@ -668,7 +668,7 @@ def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, 
         spec = store.scheduled_delivery_provenance(payload)["platform_specific"]
         label = harness_label(spec)
         rendered = AgentInputMetadata(harness_source=label).render(row["dispatch_text"], None)
-        assert rendered.startswith("[Harness: continuation after a quota stop, 20")
+        assert rendered.startswith("[Harness: continuation after a cut, 20")
         assert "may have begun to write." in row["dispatch_text"]
         assert "2099" not in str(row["dispatch_text"]) and "private" not in row["dispatch_text"]
     other._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")

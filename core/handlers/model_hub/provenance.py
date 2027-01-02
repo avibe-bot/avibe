@@ -409,10 +409,10 @@ class QuotaNotice:
 
 @dataclass(frozen=True)
 class QuotaCutEvidence:
-    """The quota cut a terminal producer classified, naming one exact hop.
+    """The cut a terminal producer classified, naming one exact hop: its quota is used up, or it is ``away``.
 
-    Produced only from that hop's own ``quota_exhausted`` classification, or
-    from the live quota state of every hop that blocked the route. Notice copy,
+    Produced only from that hop's own classification, or
+    from the live state of every hop that blocked the route. Notice copy,
     a bare 429 or a generic rate limit never produces one. ``reset_at`` is that
     hop's validated provider reset in UTC, never prose, generic retry advice
     or a restored cooldown deadline.
@@ -423,11 +423,17 @@ class QuotaCutEvidence:
     source_label: str
     reset_at: datetime | None = None
     stream_started: bool = False
+    away: bool = False
+    # It names its reset in words only, and its Source rests no longer than after a rate limit. So the tries keep their distances.
+    paced: bool = False
 
 
 @dataclass(frozen=True)
 class QuotaCutFacts:
-    """A Hub Turn ended because a Source's quota ran out, as its terminal producer classified it."""
+    """A Hub Turn ended because a Source's quota ran out or it was ``away``, as its terminal producer classified it.
+
+    ``cause`` is the same for both: an older Avibe then goes on with the work too, and only names the wrong reason.
+    """
 
     cause: Literal["quota_exhausted"]
     backend: BackendName
@@ -438,6 +444,8 @@ class QuotaCutFacts:
     reset_at: datetime | None
     stream_started: bool
     model_output_possible: bool
+    away: bool = False
+    paced: bool = False
 
 
 @dataclass(frozen=True)
@@ -764,12 +772,16 @@ _QUOTA_CUT_ENDINGS: Final = frozenset(
 )
 
 
-def _is_quota_cut_ending(projection: TurnOutcomeProjectionInput) -> bool:
-    """An ending a quota cut may explain; an interrupted route owes the user an action instead."""
+def is_quota_cut_ending(projection: TurnOutcomeProjectionInput) -> bool:
+    """An ending a cut may explain; an interrupted route owes the user an action instead.
 
-    facts = projection.supply_facts
+    The rest after an outage is short, so it may just be over when the request gives up.
+    """
+
+    facts, cut = projection.supply_facts, projection.quota_cut
     return (projection.outcome, projection.discriminator) in _QUOTA_CUT_ENDINGS and (
         facts is None or facts.supply_state == "waiting"
+        or (cut is not None and cut.away and facts.supply_state != "interrupted")
     )
 
 
@@ -1936,7 +1948,7 @@ class TurnCorrelationRegistry:
         return self.unprocessed_route_failure_facts(turn_id, backend=backend) is not None
 
     def quota_cut_facts(self, turn_id: str, *, backend: str) -> QuotaCutFacts | None:
-        """Positive, exact evidence that this Turn ended because a Source's quota ran out.
+        """Positive, exact evidence that this Turn ended because a Source's quota ran out, or it was away.
 
         Separate from ``unprocessed_route_failure_facts``: a cut after possible
         output or tools is still a quota cut, but never permission to replay the
@@ -1963,6 +1975,8 @@ class TurnCorrelationRegistry:
                 reset_at=reset_at,
                 stream_started=evidence.stream_started,
                 model_output_possible=trace.model_output_possible or evidence.stream_started,
+                away=evidence.away,
+                paced=evidence.paced,
             )
 
     def recovery_snapshot(self, turn_id: str) -> list[dict]:
@@ -3208,7 +3222,7 @@ class TurnCorrelationRegistry:
                 trace.ending_quota_cut = quota_cut_or_none(
                     lambda: (
                         turn_outcome.quota_cut
-                        if turn_outcome is not None and _is_quota_cut_ending(turn_outcome)
+                        if turn_outcome is not None and is_quota_cut_ending(turn_outcome)
                         else None
                     ),
                     context=f"turn={turn_id}",
