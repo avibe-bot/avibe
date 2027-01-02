@@ -4109,12 +4109,12 @@ class ScheduledTaskService:
         failure_id = str(notice.get("failure_id") or f"failure:{run['id']}")
         reason = None
         if not failure_notices.is_binding_change(notice) and not failure_notices.is_interruption(notice):
-            # A command's nonzero exit is not an internal failure. Keep its
-            # stderr private. Preserve a known refusal, never arbitrary Run text.
+            # Neither a missed schedule nor a command's nonzero exit is an
+            # internal error. Preserve a known refusal, never arbitrary Run text.
             refusal = i18n_t('vibeyAgent.error.refusal', getattr(getattr(self.controller, 'config', None), 'language', 'en'))
             if run.get('error') == refusal:
                 body = '\n'.join(filter(None, (body, refusal)))
-            elif not body or run.get('exit_code') in (None, 0):
+            elif not body or (not notice.get('schedule_missed') and run.get('exit_code') in (None, 0)):
                 reason = self._notice_reason(run, notice)
                 body = '\n'.join(filter(None, (body, reason.detail)))
         elif not body:

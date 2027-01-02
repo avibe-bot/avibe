@@ -3528,7 +3528,7 @@ def test_the_drain_does_not_turn_an_owed_notice_into_a_live_auth_prompt(
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_SENT
     # ...and what the user got is the notice, not an OAuth prompt.
     assert len(controller.im_client.sent) == 1
-    assert "harness.notice" in controller.im_client.sent[0][2]
+    assert 'service log' in controller.im_client.sent[0][2] and '401' not in controller.im_client.sent[0][2]
 
 
 def test_auth_recovery_stays_on_for_every_other_caller() -> None:
@@ -3953,7 +3953,7 @@ def test_a_replayed_notice_reaches_the_user_without_touching_the_live_lifecycle(
     channel, _thread, sent_text = controller.im_client.sent[0]
     assert channel == "C123"
     assert sent_text == emissions[0]["text"]
-    assert "backend exploded" in sent_text
+    assert 'service log' in sent_text and 'backend exploded' not in sent_text
 
     rows = _persisted_messages()
     assert [row["type"] for row in rows] == ["notify"], (
