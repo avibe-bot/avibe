@@ -388,12 +388,14 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   const on = reach.state === 'on';
   const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';
+  // The switch is on: what the line asks for begins with turning it off.
+  const stuck = reach.state === 'paused' && reach.stuck === true;
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
   const hasNativeRouteSlot = showRouteBand || showRouteSkeleton;
   const onDirectOrRelay = showRouteBand && thisDeviceRoute?.using.kind !== 'tunnel';
   const status = reach.state === 'paused'
-    ? t('devices.reach.paused')
+    ? t(stuck ? 'devices.reach.stuck' : 'devices.reach.paused')
     : down
       ? t('devices.reach.down')
       : reach.tunnel === 'unknown'
@@ -415,7 +417,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
           <IconTile tone={on && !down && !damaged ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
-            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
+            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged && !stuck ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
             <div
               className={hasNativeRouteSlot
                 ? 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-relaxed text-muted'
@@ -425,7 +427,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
               {reach.account && <span aria-hidden className={hasNativeRouteSlot ? undefined : 'max-md:hidden'}>{t('devices.dot')}</span>}
               {damaged
                 ? <span className="text-destructive-ink">{t('devices.reach.held.statusDamaged')}</span>
-                : <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
+                : <span className={down || stuck || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
             </div>
           </div>
         </div>
@@ -439,14 +441,14 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           {down && !damaged && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
-            enabled={on}
+            enabled={on || stuck}
             disabled={reach.busy || (damaged && !on)}
-            onClick={() => actions.onRemoteAccessChange?.(!on)}
+            onClick={() => actions.onRemoteAccessChange?.(!(on || stuck))}
             label={t('devices.reach.title')}
           />
         </div>
       </div>
-      {reach.state === 'paused' && !damaged && ownStay ? (
+      {reach.state === 'paused' && !damaged && !stuck && ownStay ? (
         <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
       ) : null}
       {showRouteBand && thisDeviceRoute && (
@@ -1280,7 +1282,7 @@ export function DevicesPageView({
           ) : (
             <p className="px-5 py-3 text-[12px] text-muted">{t(list === 'loading' ? 'common.loading' : 'devices.list.empty')}</p>
           ))}
-          {owner && (reach.state === 'off' || reach.state === 'paused') && mine.length === 1 && onlyHost && (
+          {owner && (reach.state === 'off' || (reach.state === 'paused' && !reach.stuck)) && mine.length === 1 && onlyHost && (
             <p className="px-5 py-3 text-[12px] text-muted">{t('devices.list.emptyOff')}</p>
           )}
           {on && onlyHost && (
