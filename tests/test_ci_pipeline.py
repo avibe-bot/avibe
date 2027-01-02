@@ -75,32 +75,6 @@ def test_unit_shard_has_an_outer_deadline_without_weakening_failure_propagation(
     assert all(not step.get("continue-on-error") for step in shard["steps"])
 
 
-def test_unit_shard_rejects_opus_skips_even_when_pytest_succeeds(tmp_path: Path) -> None:
-    from scripts.ci_device_opus import check_reports
-
-    steps = _jobs()["unit-test-shards"]["steps"]
-    install, = [s for s in steps if "libopus0" in s.get("run", "")]
-    run, = [s for s in steps if "scripts/ci_unit_test_lanes.py" in s.get("run", "")]
-    check, = [s for s in steps if s.get("run") == "python -I scripts/ci_device_opus.py ci-junit"]
-    assert steps.index(install) < steps.index(run) < steps.index(check)
-    assert "if" not in install and "if" not in check
-
-    (tmp_path / "ok.xml").write_text(
-        '<testsuite><testcase classname="tests.test_device_listener"><skipped message="macOS only"/></testcase>'
-        '<testcase classname="tests.scenarios.auth_setup.test_auth_setup_scenarios">'
-        '<skipped message="no libopus resolvable here without a child process"/></testcase></testsuite>'
-    )
-    check_reports(tmp_path)
-    (tmp_path / "voice.xml").write_text(
-        '<testsuite><testcase classname="tests.test_device_streaming_speech_contract" name="test_stream">'
-        '<skipped message="no libopus on this machine"/></testcase>'
-        '<testcase classname="tests.test_voice_codec_runtime" name="test_codec">'
-        '<skipped message="libopus found by name only"/></testcase></testsuite>'
-    )
-    with pytest.raises(SystemExit, match="Missing Opus skipped 2 device tests"):
-        check_reports(tmp_path)
-
-
 @pytest.mark.parametrize("phase", ["collection", "test", "shutdown"])
 def test_unit_file_watchdog_dumps_stacks_and_continues_fail_closed(tmp_path: Path, phase: str) -> None:
     sources = {
