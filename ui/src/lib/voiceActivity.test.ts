@@ -109,5 +109,22 @@ describe('a dropped take in the reliability log', () => {
       vi.useRealTimers();
     }
   });
+
+  it('backdates firstSpeechAt onto the audio timeline for buffered PCM and omits it for untimed fallback audio', () => {
+    // 320 ms chunk (128 ms silence + 192 ms speech) delivered at t = 10_000 ms:
+    // speech began 192 ms before chunk end, i.e. t = 9_808 ms.
+    const buffered = new Int16Array(16 * 320);
+    buffered.fill(Math.round(0.05 * 32_767), 16 * 128);
+    const liveActivity = createVoiceActivity();
+    liveActivity.observePcm(buffered, 10_000);
+    expect(liveActivity.firstSpeechAt()).toBe(10_000 - 192);
+
+    // Post-stop decoded recorder fallback passes endAtMs = null -> silence gate still sees speech,
+    // but firstSpeechAt is omitted because capture wall-clock time is unknown.
+    const fallbackActivity = createVoiceActivity();
+    fallbackActivity.observePcm(buffered, null);
+    expect(fallbackActivity.silent()).toBe(false);
+    expect(fallbackActivity.firstSpeechAt()).toBeUndefined();
+  });
 });
 

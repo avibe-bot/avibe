@@ -258,6 +258,9 @@ type VoiceRecordingSession = {
   context: Promise<VoiceContext>;
   /** How much of what the microphone heard was loud enough to be speech. */
   activity: VoiceActivity;
+  /** True if capture fell back from live Web Audio/native PCM to post-stop MediaRecorder blobs,
+   *  where audio onset wall-clock timing is unavailable. */
+  recorderFallback?: boolean;
   /** The take kept on the device until its text is inserted (lib/voiceTakeStore). */
   keeper?: VoiceTakeKeeper;
 };
@@ -429,7 +432,7 @@ const voiceTimingFields = (session: VoiceRecordingSession) => {
   const legacyFirstPreviewMs = session.realtimeFirstAnyPreviewAt == null || session.startedAt == null
     ? undefined
     : Math.max(0, Math.round(session.realtimeFirstAnyPreviewAt - session.startedAt));
-  const speechAt = session.activity.firstSpeechAt();
+  const speechAt = session.recorderFallback ? undefined : session.activity.firstSpeechAt();
   const firstSpeechMs = speechAt == null || pressAnchor == null
     ? undefined
     : Math.max(0, Math.round(speechAt - pressAnchor));
@@ -816,7 +819,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const voiceCaptureClaimRef = useRef<VoiceCaptureClaim | null>(null);
   const recordingSessionRef = useRef<VoiceRecordingSession | null>(null);
   const recordingStartRef = useRef(false);
-  const pendingVoiceInsertionRef = useRef<VoiceInsertionSnapshot | null>(null);
+  const pendingVoicePressRef = useRef<{ insertion: VoiceInsertionSnapshot; pressedAt: number } | null>(null);
   const focusNextVoiceControlRef = useRef(false);
   const voiceEditorFocusReturnRef = useRef<{
     target: HTMLElement;
@@ -1590,7 +1593,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     };
   }, [presentVoiceSession, voiceKey]);
 
-  const startRecording = async (capturedInsertion?: VoiceInsertionSnapshot) => {
+  const startRecording = async (
+    capturedInsertion?: VoiceInsertionSnapshot,
+    capturedPressedAt?: number,
+  ) => {
     if (!desktopVoiceLock.allowed()) return;
     const lockToken = desktopVoiceLock.token();
     if (
@@ -1608,7 +1614,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       };
     }
     const hadConsentAtPress = voiceConsentForPress() === 'granted';
-    const pressStartAt = Date.now();
+    const pressStartAt = capturedPressedAt ?? Date.now();
     const context = resolveVoiceContext(readVoiceContext?.());
     // Voice goes to a third-party AI service: the mic button and ⌥Z ask until this account
     // said yes, and record nothing meanwhile. The draft's caret and the
@@ -1802,10 +1808,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           if (metadata.unjudged) session.unjudgedAudio = true;
           queueVoiceSegment(session, blob, metadata.durationMs, metadata.overlapMs, metadata.final);
         },
-        onPcm: (samples) => {
+        onPcm: (samples, endAtMs) => {
           if (session.abortController.signal.aborted) return;
           // What would be transcribed, its flushed tail included, is what the gate judges.
-          session.activity.observePcm(samples);
+          session.activity.observePcm(samples, session.recorderFallback ? null : endAtMs);
           if (session.realtimeState === 'connecting' || session.realtimeState === 'active') {
             session.liveness?.observePcm(samples);
             if (session.realtime?.sendPcm(samples) === false) {
@@ -1828,6 +1834,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         },
         onCaptureState: (state) => {
           if (session.abortController.signal.aborted) return;
+          if (state !== 'live') session.recorderFallback = true;
           // Recorded without Web Audio: no live PCM, so its words come over HTTP when it ends.
           if (state !== 'live' && session.realtime && session.realtimeState !== 'failed') {
             session.liveness?.stop();
@@ -2003,10 +2010,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     recorderRef.current?.abort();
   }, []);
   const toggleRecording = (pointerActivation: boolean) => {
-    const pointerInsertion = pointerActivation ? pendingVoiceInsertionRef.current : null;
-    pendingVoiceInsertionRef.current = null;
+    const pointerPress = pointerActivation ? pendingVoicePressRef.current : null;
+    pendingVoicePressRef.current = null;
     if (recording) stopRecording();
-    else void startRecording(pointerInsertion ?? captureVoiceInsertion());
+    else void startRecording(pointerPress?.insertion ?? captureVoiceInsertion(), pointerPress?.pressedAt);
   };
 
   // ESC aborts an in-progress recording (discard, no transcribe).
@@ -2869,13 +2876,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               if (loadedRuntime) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
               else void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
             }
-            pendingVoiceInsertionRef.current = captureVoiceInsertion();
+            pendingVoicePressRef.current = {
+              insertion: captureVoiceInsertion(),
+              pressedAt: Date.now(),
+            };
           }}
           onPointerCancel={() => {
-            pendingVoiceInsertionRef.current = null;
+            pendingVoicePressRef.current = null;
           }}
           onContextMenu={() => {
-            pendingVoiceInsertionRef.current = null;
+            pendingVoicePressRef.current = null;
           }}
           onClick={(event) => {
             focusNextVoiceControlRef.current = true;

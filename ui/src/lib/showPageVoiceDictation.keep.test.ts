@@ -1881,9 +1881,9 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
       });
       await dictation.start(); // startedAt = pressedAt + 350
 
-      // First sustained human speech arrives 100 ms after startedAt (450 ms after pressedAt).
+      // 80 ms of sustained speech finishes capturing 100 ms after startedAt (started at +20 ms -> 370 ms after pressedAt).
       vi.advanceTimersByTime(100);
-      pipeOptions.onPcm?.(new Int16Array(16 * 80).fill(Math.round(0.05 * 32_767)));
+      pipeOptions.onPcm?.(new Int16Array(16 * 80).fill(Math.round(0.05 * 32_767)), Date.now());
 
       // Empty preview frame is ignored; real word arrives 500 ms after startedAt (850 ms after pressedAt).
       vi.advanceTimersByTime(150);
@@ -1897,7 +1897,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         realtime: true,
         firstPreviewMs: 850,
         legacyFirstPreviewMs: 500,
-        firstSpeechMs: 450,
+        firstSpeechMs: 370,
         wsOpenMs: 0,
         readyMs: 180,
       });

@@ -465,7 +465,7 @@ const acquireAudioContext = async (): Promise<{
 export type VoiceCaptureState = 'live' | 'recorder' | 'no_sound';
 
 export type VoicePcmCaptureHandlers = {
-  onSamples: (samples: Int16Array<ArrayBuffer>) => void;
+  onSamples: (samples: Int16Array<ArrayBuffer>, endAtMs?: number | null) => void;
   /** The input's loudness (RMS, 0–1) every `VOICE_LEVEL_INTERVAL_MS`. */
   onLevel?: (rms: number) => void;
   /** Called once when real audio is flowing (first non-zero sample, or on Bluetooth headsets
@@ -674,7 +674,7 @@ class AudioWorkletPcmCapture implements VoicePcmCapture {
         } else if (event.data.type === 'samples' && event.data.samples) {
           this.rendered = true;
           if (attempt) this.trace?.frames(attempt);
-          this.handlers.onSamples(new Int16Array(event.data.samples));
+          this.handlers.onSamples(new Int16Array(event.data.samples), Date.now());
         } else if (event.data.type === 'level' && typeof event.data.rms === 'number') {
           if (attempt) this.trace?.level(attempt);
           this.handlers.onLevel?.(event.data.rms);
@@ -819,7 +819,9 @@ class AudioWorkletPcmCapture implements VoicePcmCapture {
           onSamples: (samples) => {
             if (this.recorder !== recorder) return;
             if (attempt) this.trace?.frames(attempt);
-            this.handlers.onSamples(samples);
+            // MediaRecorder fallback decodes audio only after a segment stops, so wall-clock
+            // onset timing cannot be recovered from its delivery timestamp.
+            this.handlers.onSamples(samples, null);
           },
           onFile: (blob, durationMs, last) => {
             if (this.recorder === recorder) this.handlers.onFile?.(blob, durationMs, last);
@@ -1024,7 +1026,7 @@ export type VoiceRecordingPipelineOptions = {
   stream: MediaStream;
   segmentMs: number;
   onSegment: (blob: Blob, metadata: VoiceRecordingSegmentMetadata) => void;
-  onPcm?: (samples: Int16Array<ArrayBuffer>) => void;
+  onPcm?: (samples: Int16Array<ArrayBuffer>, endAtMs?: number | null) => void;
   /** The microphone's loudness (RMS, 0–1) every `VOICE_LEVEL_INTERVAL_MS` while it records;
    *  a meter's, never stored. */
   onLevel?: (rms: number) => void;
@@ -1188,7 +1190,7 @@ export class VoiceRecordingPipeline {
     );
     const createCapture = options.createCapture ?? defaultCaptureFactory;
     this.capture = createCapture(options.stream, this.sampleRate, this.segmentSamples, {
-      onSamples: (samples) => this.handleSamples(samples),
+      onSamples: (samples, endAtMs) => this.handleSamples(samples, endAtMs),
       ...(options.onLevel
         ? {
             onLevel: (rms: number) => {
@@ -1310,10 +1312,10 @@ export class VoiceRecordingPipeline {
     return true;
   }
 
-  private handleSamples(samples: Int16Array<ArrayBuffer>): void {
+  private handleSamples(samples: Int16Array<ArrayBuffer>, endAtMs?: number | null): void {
     if (this.stopped || this.stopping === 'abort') return;
     this.trace.observePcm(samples);
-    this.options.onPcm?.(samples);
+    this.options.onPcm?.(samples, endAtMs);
     let offset = 0;
     while (offset < samples.length) {
       const available = this.segmentSamples - this.segmentSampleCount;

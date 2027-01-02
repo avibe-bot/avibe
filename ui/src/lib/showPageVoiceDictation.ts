@@ -426,13 +426,13 @@ export class ShowPageVoiceDictation {
           this.queueSegment(blob, metadata.durationMs, metadata.overlapMs, metadata.final);
         },
         ...(this.input.onAudio ? { onAudio: notifyAudio } : {}),
-        onPcm: (samples) => {
+        onPcm: (samples, endAtMs) => {
           if (this.abortController.signal.aborted && !this.setAsideRequested) return;
           if (!this.sawAudio && this.input.onAudio && samples.some((sample) => sample !== 0)) {
             notifyAudio();
           }
           // What would be transcribed, its flushed tail included, is what the gate judges.
-          this.activity.observePcm(samples);
+          this.activity.observePcm(samples, this.captureState === 'live' ? endAtMs : null);
           if (!this.abortController.signal.aborted && this.realtimeState !== 'failed') {
             if (!this.replayOverflow && this.realtimeRetries < MAX_REALTIME_RECONNECTS && !this.shelved && !this.stopped) {
               if (this.replaySamples + samples.length <= MAX_REALTIME_REPLAY_SAMPLES) {
@@ -574,7 +574,7 @@ export class ShowPageVoiceDictation {
     const legacyFirstPreviewMs = this.firstPreviewAt !== undefined && this.startedAt !== undefined
       ? Math.max(0, Math.round(this.firstPreviewAt - this.startedAt))
       : undefined;
-    const speechAt = this.activity.firstSpeechAt();
+    const speechAt = this.captureState === 'live' ? this.activity.firstSpeechAt() : undefined;
     const firstSpeechMs = speechAt !== undefined && pressAnchor !== undefined
       ? Math.max(0, Math.round(speechAt - pressAnchor))
       : undefined;

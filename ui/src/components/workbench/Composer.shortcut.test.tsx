@@ -1042,22 +1042,26 @@ describe('Composer native App Lock cancellation', () => {
 
       renderComposer('unified-tap-metric');
       const micButton = await screen.findByRole('button', { name: 'Voice input' });
-      fireEvent.click(micButton);
+      // Pointer press-down 120 ms before click release: unified anchor must start at pointerDown!
+      fireEvent.pointerDown(micButton);
+      vi.advanceTimersByTime(120);
+      fireEvent.click(micButton, { detail: 1 });
       await screen.findByRole('button', { name: en.chat.compose.stopRecording });
 
-      // Sustained speech starts 100 ms after startedAt (320 ms after press-down).
-      vi.advanceTimersByTime(100);
+      // 100 ms of sustained speech finishes 180 ms after startedAt -> started 80 ms after startedAt
+      // = 120 (down->up) + 220 (mic) + 80 = 420 ms after pointerDown.
+      vi.advanceTimersByTime(180);
       act(() => {
         voiceMocks.onPcm?.(pcm(0.05, 100));
       });
 
-      // Empty preview arrives 180 ms after startedAt (400 ms after press-down) -> only legacy counts it.
+      // Empty preview arrives 260 ms after startedAt -> only legacy counts it.
       vi.advanceTimersByTime(80);
       act(() => {
         voiceMocks.realtimeOptions.at(-1)?.onPreview?.({ text: '', stash: '' });
       });
 
-      // First non-empty word arrives 480 ms after startedAt (700 ms after press-down).
+      // First non-empty word arrives 560 ms after startedAt = 120 + 220 + 560 = 900 ms after pointerDown.
       vi.advanceTimersByTime(300);
       act(() => {
         voiceMocks.realtimeOptions.at(-1)?.onPreview?.({ text: 'hello', stash: '' });
@@ -1077,11 +1081,13 @@ describe('Composer native App Lock cancellation', () => {
           .map(([, init]) => JSON.parse(String((init as RequestInit)?.body ?? '{}')) as Record<string, unknown>)
           .find((event) => event.event === 'dictation_finalized');
         expect(finalized).toBeDefined();
-        expect(finalized?.legacyFirstPreviewMs).toBeGreaterThanOrEqual(170);
-        expect(finalized?.legacyFirstPreviewMs).toBeLessThan(350);
-        expect(finalized?.firstPreviewMs).toBeGreaterThanOrEqual(680);
-        expect(finalized?.firstSpeechMs).toBeGreaterThanOrEqual(300);
-        expect((finalized?.firstPreviewMs as number) - (finalized?.legacyFirstPreviewMs as number)).toBeGreaterThanOrEqual(500);
+        expect(finalized?.legacyFirstPreviewMs).toBeGreaterThanOrEqual(250);
+        expect(finalized?.legacyFirstPreviewMs).toBeLessThan(400);
+        // Includes the 120 ms pointer-down-to-up interval plus 220 ms mic startup + 560 ms to word.
+        expect(finalized?.firstPreviewMs).toBeGreaterThanOrEqual(880);
+        expect(finalized?.firstSpeechMs).toBeGreaterThanOrEqual(400);
+        expect(finalized?.firstSpeechMs).toBeLessThan(520);
+        expect((finalized?.firstPreviewMs as number) - (finalized?.legacyFirstPreviewMs as number)).toBeGreaterThanOrEqual(620);
       });
     } finally {
       vi.useRealTimers();
