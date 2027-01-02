@@ -69,7 +69,8 @@ open class MainActivity : Activity() {
     private val webViewSupportNoticeKey by lazy {
         webViewNoticeKey(webViewUserAgent())
     }
-    private val appearance by lazy { getSharedPreferences("appearance", MODE_PRIVATE) }
+    @Suppress("DEPRECATION") // The compatibility Workbench writes the choice in its own process; the launcher has to read it anew.
+    private val appearance by lazy { getSharedPreferences("appearance", MODE_PRIVATE or MODE_MULTI_PROCESS) }
     private var chosenTheme = ChosenTheme.SYSTEM
     /** For every view and colour of the App's own: this Activity in the chosen theme. */
     private var themed: Context = this
