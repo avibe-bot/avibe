@@ -7105,63 +7105,78 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             for watch_id, runtime_payload in watches.items()
             if isinstance(runtime_payload, dict)
         }
+
+        def read_rows(conn, ids):
+            return {
+                row["id"]: row
+                for batch in _id_batches(ids)
+                for row in conn.execute(select(agent_runs).where(agent_runs.c.id.in_(batch))).mappings()
+            }
+
+        def changes(run_id, existing):
+            watch_id, runtime_payload = entries[run_id]
+            values = self._run_values(
+                {
+                    "id": run_id,
+                    "request_type": _WATCH_RUNTIME_RUN_TYPE,
+                    "status": "running" if runtime_payload.get("running") else "completed",
+                    "definition_id": watch_id,
+                    "pid": runtime_payload.get("pid"),
+                    "created_at": runtime_payload.get("started_at")
+                    or (existing["created_at"] if existing is not None else updated_at),
+                    "started_at": runtime_payload.get("started_at"),
+                    "updated_at": runtime_payload.get("updated_at") or updated_at,
+                    "metadata": runtime_payload,
+                }
+            )
+            if existing is None:
+                return values
+            changed = {
+                key: value for key, value in values.items()
+                if key not in {"updated_at", "metadata_json"} and existing[key] != value
+            }
+            old_metadata = _json_loads(existing["metadata_json"], {})
+            if not isinstance(old_metadata, dict) or (
+                {key: value for key, value in old_metadata.items() if key != "updated_at"}
+                != {key: value for key, value in runtime_payload.items() if key != "updated_at"}
+            ):
+                changed["metadata_json"] = values["metadata_json"]
+            if changed:
+                # Carry the new observation time only with a real change,
+                # and put only changed columns in SET to avoid index churn.
+                for key in ("updated_at", "metadata_json"):
+                    if existing[key] != values[key]:
+                        changed[key] = values[key]
+            return changed
+
+        active = (
+            agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE,
+            agent_runs.c.status.in_(_status_query_values("running") + _status_query_values("queued")),
+        )
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            active_ids = set(conn.execute(select(agent_runs.c.id).where(*active)).scalars())
+            observed = read_rows(conn, entries)
+        missing = active_ids - entries.keys()
+        pending = [key for key in entries if changes(key, observed.get(key))]
+        if not (missing or pending):
+            return
         with self.engine.begin() as conn:
-            # Keep the read/diff/write atomic just as the old leading UPDATE did,
-            # but BEGIN IMMEDIATE itself generates no WAL frames on a no-op.
             reserve_write_lock(conn)
-            active_ids = set(conn.execute(
-                select(agent_runs.c.id)
-                .where(agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE)
-                .where(agent_runs.c.status.in_(_status_query_values("running") + _status_query_values("queued")))
-            ).scalars())
-            for batch in _id_batches(active_ids - entries.keys()):
+            for batch in _id_batches(missing):
                 conn.execute(
                     update(agent_runs)
-                    .where(agent_runs.c.id.in_(batch))
+                    .where(agent_runs.c.id.in_(batch), *active)
                     .values(status="succeeded", completed_at=updated_at, updated_at=updated_at)
                 )
-            existing_rows = {}
-            for batch in _id_batches(entries):
-                existing_rows.update({
-                    row["id"]: row
-                    for row in conn.execute(select(agent_runs).where(agent_runs.c.id.in_(batch))).mappings()
-                })
-            for run_id, (watch_id, runtime_payload) in entries.items():
-                existing = existing_rows.get(run_id)
-                values = self._run_values(
-                    {
-                        "id": run_id,
-                        "request_type": _WATCH_RUNTIME_RUN_TYPE,
-                        "status": "running" if runtime_payload.get("running") else "completed",
-                        "definition_id": watch_id,
-                        "pid": runtime_payload.get("pid"),
-                        "created_at": runtime_payload.get("started_at")
-                        or (existing["created_at"] if existing is not None else updated_at),
-                        "started_at": runtime_payload.get("started_at"),
-                        "updated_at": runtime_payload.get("updated_at") or updated_at,
-                        "metadata": runtime_payload,
-                    }
-                )
-                if existing is None:
-                    conn.execute(insert(agent_runs).values(**values))
-                    continue
-                changed = {
-                    key: value for key, value in values.items()
-                    if key not in {"updated_at", "metadata_json"} and existing[key] != value
-                }
-                old_metadata = _json_loads(existing["metadata_json"], {})
-                if not isinstance(old_metadata, dict) or (
-                    {key: value for key, value in old_metadata.items() if key != "updated_at"}
-                    != {key: value for key, value in runtime_payload.items() if key != "updated_at"}
-                ):
-                    changed["metadata_json"] = values["metadata_json"]
-                if changed:
-                    # Carry the new observation time only with a real change,
-                    # and put only changed columns in SET to avoid index churn.
-                    for key in ("updated_at", "metadata_json"):
-                        if existing[key] != values[key]:
-                            changed[key] = values[key]
-                    conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(**changed))
+            # The supervisor owns the process snapshot. Recompute the patch
+            # against the current row, including whether it exists at all.
+            current = read_rows(conn, pending)
+            for run_id in pending:
+                patch = changes(run_id, current.get(run_id))
+                if run_id not in current:
+                    conn.execute(insert(agent_runs).values(**patch))
+                elif patch:
+                    conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(**patch))
 
     def load_watch_runtime(self) -> dict[str, Any]:
         with self.engine.connect() as conn:

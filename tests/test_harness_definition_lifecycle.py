@@ -443,6 +443,67 @@ def test_watch_runtime_updates_only_changed_rows_and_columns(store, change, chan
     assert store.load_watch_runtime() == {"watches": {"gone": changed}}
 
 
+def test_watch_runtime_reserves_writer_only_for_changed_ids(store) -> None:
+    watches = {str(i): {"running": True, "pid": i} for i in range(1, 501)}
+    store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+    held = []
+
+    def capture(_conn, _cursor, sql, params, _context, _many):
+        if held or sql.startswith("BEGIN IMMEDIATE"):
+            held.append((sql.split()[0], params))
+
+    event.listen(store.engine, "before_cursor_execute", capture)
+    try:
+        store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+        assert not held
+        watches["7"]["pid"] = 700
+        store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", capture)
+    assert [verb for verb, _ in held] == ["BEGIN", "SELECT", "UPDATE"]
+    assert held[1][1] == ("runtime:7",)
+
+
+def test_watch_runtime_rechecks_candidates_after_concurrent_write(store) -> None:
+    first = {"running": True, "pid": 42}
+    store.write_watch_runtime(
+        {"watches": dict.fromkeys(("changed", "absent", "deleted", "moved", "peer"), first)}, updated_at=NOW,
+    )
+    later = "2026-07-26T00:01:00+00:00"
+    committed = False
+
+    def compete(_conn, _cursor, sql, _params, _context, _many):
+        nonlocal committed
+        if committed or not sql.startswith("SELECT") or "agent_runs" not in sql:
+            return
+        with closing(sqlite3.connect(store.db_path, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE agent_runs SET id='runtime:new' WHERE id='runtime:moved'")
+            other.execute("DELETE FROM agent_runs WHERE id='runtime:deleted'")
+            other.execute("UPDATE agent_runs SET pid=99 WHERE id='runtime:changed'")
+            other.execute(
+                "UPDATE agent_runs SET status='succeeded', completed_at=? WHERE id='runtime:absent'", (later,)
+            )
+            other.commit()
+            committed = True
+
+    event.listen(store.engine, "after_cursor_execute", compete)
+    try:
+        watches = dict.fromkeys(("changed", "deleted", "new", "peer"), first | {
+            "pid": 43, "process_identity": {"pid": 43, "start_time": "fresh"},
+        })
+        store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+    finally:
+        event.remove(store.engine, "after_cursor_execute", compete)
+    assert committed
+    assert store.load_watch_runtime() == {"watches": {
+        key: entry | {"started_at": None, "updated_at": NOW} for key, entry in watches.items()
+    }}
+    with store.engine.connect() as conn:
+        assert conn.scalar(select(agent_runs.c.pid).where(agent_runs.c.id == "runtime:changed")) == 43
+        assert conn.scalar(select(agent_runs.c.completed_at).where(agent_runs.c.id == "runtime:absent")) == later
+
+
 def test_process_alive_tells_a_dead_waiter_from_one_never_seen(store) -> None:
     """The defect this field exists for: an armed watch whose waiter died looks
     exactly like a healthy one. ``False`` means we watched it exit; ``None``
