@@ -139,7 +139,11 @@ async def test_a_restart_keeps_the_rest_and_does_not_start_at_two_minutes_again(
     await hub.say("auto")
     hub.service.recovery = hub.clock.policy()
     assert not await _may_go(hub)
-    hub.clock.advance(timedelta(minutes=2).total_seconds() + 1)
+    for number in range(3):  # Who comes after the restart is held too, and does not wait inside its request.
+        hub.clock.advance(20)
+        assert (await hub.say(f"auto-{number}"))[0] != 200
+    assert hub.clock.delays == [] and len(hub.asked) == 1
+    hub.clock.advance(timedelta(minutes=2).total_seconds() - 59)
     hub.script.append(_refusal(seconds=30))
     await hub.say("auto")
     assert _wait(hub) == pytest.approx(300, abs=0.5)

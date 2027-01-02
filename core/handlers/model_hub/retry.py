@@ -389,12 +389,12 @@ class RecoveryPolicy:
         # Restore eligibility from shipped cooldowns, never a recovered verdict.
         if state is None and saved.status == "cooldown" and saved.retry_at:
             retry_at = parse_model_hub_timestamp(saved.retry_at)
+            reason = (saved.detail_key or "").rsplit(".", 1)[-1]
+            remaining = max(0.0, (retry_at - self.now()).total_seconds())
             state = _SourceRecovery(
-                source_identity(source),
-                (saved.detail_key or "").rsplit(".", 1)[-1],
-                0,
-                retry_at,
-                self.monotonic() + max(0.0, (retry_at - self.now()).total_seconds()),
+                source_identity(source), reason, 0, retry_at, self.monotonic() + remaining,
+                # Nothing saved says how long the rest was. After a restart many chats wait at once, so it counts as brief.
+                brief=reason == "quota_exhausted" and remaining < RETRY_DELAYS[reason][0],
             )
             self._sources[key] = state
         elif (
