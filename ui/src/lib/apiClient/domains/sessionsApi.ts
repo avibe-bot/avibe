@@ -221,7 +221,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         capabilities: sessionCanChatFromPayload(payload),
       };
     },
-    getSessionBootstrap: async (sessionId: string): Promise<WorkbenchSessionBootstrap> => {
+    getSessionBootstrap: async (sessionId: string, options?: { onUnanswered?: () => void }): Promise<WorkbenchSessionBootstrap> => {
       const read = drafts.persistence.beginRead(sessionId);
       const reader = sessionDraftQuotes.reader();
       const stored = beginLocalStoreRead(sessionId);
@@ -229,7 +229,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const payload = await getJson<WorkbenchSessionBootstrap>(
           `/api/sessions/${encodeURIComponent(sessionId)}/bootstrap`,
           // A chat that is gone is said by the page itself.
-          { expectedCodes: ['not_found'] },
+          { expectedCodes: ['not_found'], onUnanswered: options?.onUnanswered },
         ).catch((error) => {
           forgetRefusedSession(sessionId, error);
           throw error;
@@ -397,6 +397,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         cache?: boolean;
         /** With `cache: false`: a failure is the caller's alone, without a toast. */
         quiet?: boolean;
+        onUnanswered?: () => void;
       },
     ): Promise<{
       messages: WorkbenchMessage[];
@@ -426,13 +427,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
-        }>(path, params.quiet ? { quiet: true } : undefined)
+        }>(path, params.quiet || params.onUnanswered
+          ? { ...(params.quiet ? { quiet: true } : {}), onUnanswered: params.onUnanswered }
+          : undefined)
         : getCachedJson<{
           messages: WorkbenchMessage[];
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
-        }>(path);
+        }>(path, undefined, params?.onUnanswered ? { onUnanswered: params.onUnanswered } : undefined);
       const kind: LocalStorePageRequest['kind'] | null =
         params?.aroundId || params?.aroundNativeId || params?.aroundTurnId || params?.aroundRunId
           ? 'around'
@@ -844,6 +847,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       handleError?: boolean;
       quiet?: boolean;
       backgroundPush?: boolean;
+      unanswered?: 'fail';
+      onUnanswered?: () => void;
     }): Promise<InboxFeedResult> => {
       const search = new URLSearchParams();
       if (params?.platform) search.set('platform', params.platform);
@@ -855,14 +860,16 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const qs = search.toString();
       const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
       if (params?.backgroundPush) {
-        const answer = apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } });
+        const answer = apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' }, unanswered: 'fail' });
         const startedAt = inFlightGetSince(path) ?? Date.now();
         return answer.then(async (response) => {
           if (!response.ok) throw new ApiError(`Background Inbox refresh failed (${response.status})`, response.status, null);
           return noteInboxRead(await response.json(), startedAt);
         });
       }
-      const options = { handleError: params?.handleError, quiet: params?.quiet };
+      const options = {
+        handleError: params?.handleError, quiet: params?.quiet, unanswered: params?.unanswered, onUnanswered: params?.onUnanswered,
+      };
       const epoch = getLocalSnapshotEpoch();
       const asked = inFlightGetSince(path) ?? Date.now();
       const answer = params?.cache === false

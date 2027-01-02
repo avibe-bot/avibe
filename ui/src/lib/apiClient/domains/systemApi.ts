@@ -37,10 +37,12 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
         options.quiet ? { quiet: true } : undefined,
       ),
     getStorageSlimStatus: async (
-      options: { refresh?: boolean; signal?: AbortSignal } = {},
+      options: { refresh?: boolean; signal?: AbortSignal; unanswered?: 'fail' } = {},
     ): Promise<StorageSlimStatusResponse> => {
       const path = options.refresh ? '/api/storage/slim?refresh=1' : '/api/storage/slim';
-      const res = await apiFetch(path, options.signal ? { signal: options.signal } : undefined);
+      const res = await apiFetch(path, options.signal || options.unanswered
+        ? { ...(options.signal ? { signal: options.signal } : {}), ...(options.unanswered ? { unanswered: options.unanswered } : {}) }
+        : undefined);
       const payload = await res.json().catch(() => null);
       if (!res.ok) {
         const message = typeof payload?.error === 'string' ? payload.error : `HTTP ${res.status}`;

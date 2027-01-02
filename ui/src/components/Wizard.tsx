@@ -607,7 +607,8 @@ export function Wizard() {
     let paired: boolean | null = null;
     if (!remote && (!desktopShell || desktopLocal) && !isNativeShell()) {
       try {
-        const status = await api.remoteAccessStatus();
+        // Nobody is kept on a finished setup for it: with no line it fails at once.
+        const status = await api.remoteAccessStatus({ unanswered: 'fail' });
         paired = typeof status?.paired === 'boolean' ? status.paired : null;
       } catch {
         // Setup is over either way; the step is simply not offered.

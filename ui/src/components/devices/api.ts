@@ -74,7 +74,7 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
 
 async function call<T = Record<string, unknown>>(
   path: string,
-  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; unanswered?: 'fail' } = {},
 ): Promise<{ status: number; body: T }> {
   const headers: Record<string, string> = {
     ...(init.headers ?? {}),
@@ -89,6 +89,7 @@ async function call<T = Record<string, unknown>>(
         body: init.body === undefined ? undefined : JSON.stringify(init.body),
         cache: 'no-store',
         ...(init.signal ? { signal: init.signal } : {}),
+        ...(init.unanswered ? { unanswered: init.unanswered } : {}),
       }),
       init.signal,
     );
@@ -120,6 +121,9 @@ async function call<T = Record<string, unknown>>(
 
 const get = async <T = Record<string, unknown>>(path: string, headers?: Record<string, string>) =>
   (await call<T>(path, { headers })).body;
+/** A read that acts on getting no answer: a poll with its own pauses, or the question whether the way here still stands. */
+const getOnce = async <T = Record<string, unknown>>(path: string, headers?: Record<string, string>) =>
+  (await call<T>(path, { headers, unanswered: 'fail' })).body;
 const post = async <T = Record<string, unknown>>(path: string, body: unknown = {}, signal?: AbortSignal) =>
   (await call<T>(path, { method: 'POST', body, signal })).body;
 
@@ -188,7 +192,8 @@ export type RenamePreview = {
 };
 
 export const devicesApi = {
-  status: () => get<RemoteAccessStatus>('/api/remote-access/status'),
+  /** `once`: whether anybody still answers here is the question itself. */
+  status: (once = false) => (once ? getOnce : get)<RemoteAccessStatus>('/api/remote-access/status'),
   start: () => post<RemoteAccessStatus>('/api/remote-access/start'),
   stop: () => post<RemoteAccessStatus>('/api/remote-access/stop'),
   /** Whether `/api/health` reports the saved remote-access binding as damaged (`needs_reentry`), or null if unreadable. */
@@ -201,11 +206,11 @@ export const devicesApi = {
     return health.remote_access === 'needs_reentry';
   },
 
-  devices: async (language?: string): Promise<DevicesSnapshot> =>
-    devicesFromWire(await get('/api/devices', language ? { 'Accept-Language': language } : undefined)),
+  devices: async (language?: string, once = false): Promise<DevicesSnapshot> =>
+    devicesFromWire(await (once ? getOnce : get)('/api/devices', language ? { 'Accept-Language': language } : undefined)),
   /** One page of the activity, newest first; `nextCursor` asks for the page of older entries. */
-  activity: async (nameOf: (id: string | undefined) => string | null, cursor?: string, limit = 50): Promise<{ items: DeviceActivity[]; nextCursor: string | null }> => {
-    const body = await get(`/api/devices/activity?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+  activity: async (nameOf: (id: string | undefined) => string | null, cursor?: string, limit = 50, once = false): Promise<{ items: DeviceActivity[]; nextCursor: string | null }> => {
+    const body = await (once ? getOnce : get)(`/api/devices/activity?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
     return {
       items: (Array.isArray(body.items) ? body.items : []).map((each) => activityFromWire(each, nameOf))
         .filter((each): each is DeviceActivity => each !== null),
@@ -214,7 +219,7 @@ export const devicesApi = {
   },
   /** Who waits for this viewer's answer, for the card on whatever page is open. */
   waiting: async (): Promise<Device[]> => {
-    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/waiting', { signal }));
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/waiting', { signal, unanswered: 'fail' }));
     return (Array.isArray(body.waiting) ? body.waiting : []).map(waitingFromWire).filter((each): each is Device => each !== null);
   },
   /** How it stands afterwards: somebody else may have answered, or nobody in time. */
@@ -231,7 +236,7 @@ export const devicesApi = {
   /** The owner's passkey for letting in a new device. `askPasskey`: what the browser signs, or at the computer itself where the
    *  browser beside this page is to go for it. `answerPasskey`: whether it counts now. */
   passkey: async (): Promise<PasskeyWay | null> => passkeyFromWire(
-    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { signal }))).body),
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { signal, unanswered: 'fail' }))).body),
   askPasskey: async (what: Question['do']): Promise<{ question?: Question; go?: string }> =>
     await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', { do: what }, signal)) as { question?: Question; go?: string },
   answerPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>
@@ -253,7 +258,7 @@ export const devicesApi = {
   clearStorage: async () => { await post('/api/devices/storage/clear'); },
 
   startClaim: async (locale: string) => claimForm(await post('/api/remote-access/claims', { locale })),
-  claim: async (id: string) => claimState(await get(`/api/remote-access/claims/${encodeURIComponent(id)}`)),
+  claim: async (id: string) => claimState(await getOnce(`/api/remote-access/claims/${encodeURIComponent(id)}`)),
   cancelClaim: async (id: string) => { await post(`/api/remote-access/claims/${encodeURIComponent(id)}/cancel`); },
 
   connection: async (interfaces: TunnelNetworkInterface[]): Promise<ConnectionState | null> =>
@@ -283,7 +288,8 @@ export const devicesApi = {
   },
   diagnose: () => post<TunnelConnectivityDiagnostics>('/api/remote-access/diagnostics'),
 
-  address: async (): Promise<AddressState | null> => addressFromWire(await get('/api/instance-address')),
+  /** `once`: around a change of the address, where the old one may never answer again. */
+  address: async (once = false): Promise<AddressState | null> => addressFromWire(await (once ? getOnce : get)('/api/instance-address')),
   previewRename: async (prefix: string): Promise<RenamePreview> => {
     const body = await post('/api/instance-address/preview', { prefix });
     if (typeof body.confirmation_id !== 'string' || typeof body.hostname !== 'string') throw new LostAnswer();
@@ -312,7 +318,7 @@ export const devicesApi = {
    */
   rebindOffered: async (): Promise<boolean> => {
     try {
-      await get('/api/remote-access/rebind');
+      await getOnce('/api/remote-access/rebind');
       return true;
     } catch (error) {
       // Only the overview's own refusals: the role gate answers a member before any route is
@@ -321,7 +327,7 @@ export const devicesApi = {
     }
   },
   startRebind: async (locale: string) => claimForm(await post('/api/remote-access/rebind/claims', { locale })),
-  rebindClaim: async (id: string) => claimState(await get(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}`)),
+  rebindClaim: async (id: string) => claimState(await getOnce(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}`)),
   cancelRebind: async (id: string) => { await post(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/cancel`); },
   /**
    * Binding as a new computer, previewed. `unbind`: the binding at avibe.bot is deleted first.
@@ -365,7 +371,7 @@ export const devicesApi = {
     };
   },
   damagedSignInState: async (claimId: string): Promise<SignInAttempt> => {
-    const body = await get(`/api/remote-access/rebind/sign-in/${encodeURIComponent(claimId)}`);
+    const body = await getOnce(`/api/remote-access/rebind/sign-in/${encodeURIComponent(claimId)}`);
     const parsed = signInAttemptFromWire(body, claimId);
     if (!parsed) throw new LostAnswer();
     return parsed;

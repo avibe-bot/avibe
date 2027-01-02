@@ -922,7 +922,7 @@ describe('Session-switch & older-paging parallelization', () => {
 
     // Before bootstrapB resolves, getSessionActivity('session-b') MUST already be in flight in parallel.
     await waitFor(() => {
-      expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-b');
+      expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-b', expect.anything());
       expect(mocks.api.getSessionActivity).toHaveBeenCalledWith('session-b');
     });
     expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
@@ -1279,10 +1279,10 @@ describe('Session-switch & older-paging parallelization', () => {
     // Even while local IndexedDB older read is still pending, server listSessionMessages already started!
     await waitFor(() => {
       expect(localStore.readLocalStoreOlder).toHaveBeenCalledTimes(1);
-      expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-page', {
+      expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-page', expect.objectContaining({
         limit: 50,
         beforeId: 'm10',
-      });
+      }));
     });
 
     await act(async () => {

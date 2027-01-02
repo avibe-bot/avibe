@@ -905,6 +905,7 @@ describe('SourceDetailPanel', () => {
   // the band renders: a cell added later is covered without editing a list.
   it('places every manual-draft cell without column arithmetic in the markup', async () => {
     vi.spyOn(modelsApi, 'addCustomModel').mockRejectedValueOnce(new Error('write failed'));
+    vi.spyOn(modelsApi, 'listSources').mockRejectedValueOnce(new Error('not read'));
     renderPanel();
     await userEvent.click(screen.getAllByRole('button', { name: /^Add model ID$|^补充模型 ID$/i })[0]);
     const draft = screen.getByPlaceholderText(/^Model ID$|^模型 ID$/i)
