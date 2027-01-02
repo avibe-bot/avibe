@@ -118,7 +118,7 @@ def test_build_upgrade_plan_forces_legacy_uv_tool_install(monkeypatch):
 
 
 def test_build_upgrade_plan_uses_pip_for_non_uv_install(monkeypatch):
-    monkeypatch.setattr("vibe.release_dependencies.prepare_release", lambda spec, destination: (spec, None))
+    monkeypatch.setattr("vibe.release_dependencies.prepare_release", lambda spec, *_: (spec, None))
     plan = build_upgrade_plan(
         python_executable="/usr/bin/python3",
         uv_path="/usr/local/bin/uv",
