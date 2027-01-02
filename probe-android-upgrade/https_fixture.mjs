@@ -126,6 +126,7 @@ const assetTypes = {
 };
 
 const stats = {
+  codeRequests: 0,
   passwordSignIns: 0,
   callbacks: 0,
   mobileSessionReads: 0,
@@ -203,6 +204,7 @@ const server = createServer({ cert, key }, async (req, res) => {
     if (path.startsWith('/auth/v1/')) {
       if (req.headers.cookie) return sendJson(400, { error: 'unexpected_cookie' });
       if (path === '/auth/v1/otp' && req.method === 'POST') {
+        stats.codeRequests++;
         // The real one needs a few seconds until the mail is on its way; the address field stands there meanwhile.
         await new Promise((done) => setTimeout(done, 5000));
         return sendJson(200, {});
