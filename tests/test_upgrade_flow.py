@@ -3489,9 +3489,12 @@ def test_a_list_of_previews_that_cannot_be_read_is_not_nothing_newer(monkeypatch
     monkeypatch.setattr(vibe_upgrade, "self_update_block", lambda **_: None)
     monkeypatch.setattr(vibe_upgrade, "blocked_upgrade_for_cli", lambda _version: None)
     monkeypatch.setattr(cli, "get_latest_version", lambda: read("3.2.6", prereleases=True))
-    assert cli.cmd_upgrade() == 1
-    said = capsys.readouterr().out
-    assert "could not be read" in said and "already using the latest" not in said
+    for command in (cli.cmd_upgrade, cli.cmd_check_update):
+        assert command() == 1
+        said = capsys.readouterr().out
+        assert "could not be read" in said and "using the latest" not in said
+    assert cli.cmd_check_update(SimpleNamespace(json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["previews_unread"] is True
 
 
 def test_a_wrong_file_is_named_as_such_and_no_proxy_is_advised():
