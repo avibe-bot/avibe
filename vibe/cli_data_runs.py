@@ -1105,6 +1105,19 @@ def cmd_data_cache(args):
                 )
             )
             return 1
+        if exc.code in {"query_timeout", "query_interrupted"}:
+            cli._print_task_error(
+                cli.TaskCliError(
+                    str(exc),
+                    code=exc.code,
+                    hint=(
+                        "Narrow the query with --session-id <id>, --model <name>, "
+                        "or a shorter --since (or add --creation-window with a shorter --since)."
+                    ),
+                    help_command=help_command,
+                )
+            )
+            return 1
         cli._print_task_error(cli.TaskCliError(str(exc), code=exc.code, hint=exc.hint, help_command=help_command))
         return 1
     except Exception as exc:

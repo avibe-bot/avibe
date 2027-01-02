@@ -635,22 +635,26 @@ def _interrupted_hint(statement: str) -> str:
     hints: list[str] = []
     if "transcript" in tables:
         hints.append(
-            "transcript scans every conversation unless narrowed. Filter by session_id = '...' or topic = '...', "
-            "or pair a recent at >= '...' window with ORDER BY at, rather than scanning all text with LIKE."
+            "transcript scans every conversation unless narrowed. Filter by session_id = '...' "
+            "(a topic's id goes in session_id too), or pair a recent at >= '...' window with ORDER BY at, "
+            "rather than scanning all text with LIKE."
         )
     if "messages" in tables:
         hints.append(
             "messages has no standalone index on created_at. Filter by a leading indexed column such as "
-            "session_id = '...', author IN ('user','agent','system') AND created_at >= '...', "
-            "or scope_id = '...' AND created_at >= '...' (and add LIMIT)."
+            "session_id = '...', author IN ('user','agent','system','harness') AND created_at >= '...' "
+            "(or a single author = '...' to narrow further), or scope_id = '...' AND created_at >= '...' (and add LIMIT)."
         )
-    if tables & {"tool_calls", "tool_results", "agent_events"}:
+    if "tool_calls" in tables:
+        hints.append("Filter tool_calls by session_id = '...' (and add LIMIT).")
+    if tables & {"tool_results", "agent_events"}:
         hints.append(
-            "Filter agent_events, tool_calls, and tool_results by a leading indexed column such as "
-            "session_id = '...' (or event_type = '...' AND created_at >= '...') and add LIMIT."
+            "Filter agent_events and tool_results by session_id = '...' or a leading created_at >= '...' range (and add LIMIT)."
         )
-    if tables & {"turns", "session_turns"}:
-        hints.append("Filter turns/session_turns by session_id = '...' or id = '...' and add LIMIT.")
+    if "turns" in tables:
+        hints.append("Filter turns by session_id = '...' or turn_id = '...' and add LIMIT.")
+    if "session_turns" in tables:
+        hints.append("Filter session_turns by session_id = '...' or id = '...' and add LIMIT.")
     if "agent_runs" in tables:
         hints.append("Filter agent_runs by session_id = '...', definition_id = '...', or status = '...' and add LIMIT.")
     if not hints:
