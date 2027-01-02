@@ -82,12 +82,17 @@ export type ApiGetOptions = {
   signal?: AbortSignal;
   /** The read got no answer and goes on waiting for one (`apiFetch`). */
   onUnanswered?: () => void;
+  /** Reject when nobody answers, instead of waiting for an answer (`apiFetch`). */
+  unanswered?: 'fail';
 };
 
 export type ApiCachedGetOptions = {
   cache?: boolean;
   handleError?: boolean;
   quiet?: boolean;
+  unanswered?: 'fail';
+  /** Not called for a read another caller has out already. */
+  onUnanswered?: () => void;
 };
 
 export type ApiTransport = {
@@ -288,10 +293,10 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
 
   const getJson = async <T = ApiJsonPayload>(
     path: string,
-    { handleError = true, quiet = false, expectedCodes, signal, onUnanswered }: ApiGetOptions = {},
+    { handleError = true, quiet = false, expectedCodes, signal, onUnanswered, unanswered }: ApiGetOptions = {},
   ): Promise<T> => {
-    const res = await (signal || onUnanswered
-      ? apiFetch(path, { ...(signal ? { signal } : {}), ...(onUnanswered ? { onUnanswered } : {}) })
+    const res = await (signal || onUnanswered || unanswered
+      ? apiFetch(path, { ...(signal ? { signal } : {}), ...(onUnanswered ? { onUnanswered } : {}), ...(unanswered ? { unanswered } : {}) })
       : apiFetch(path));
     if (!res.ok && (handleError || quiet)) {
       await handleApiError(res, path, { expectedCodes, quiet });
@@ -355,7 +360,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
     // silently-failing request can't hand its suppressed-error promise to a
     // toast-enabled caller hitting the same path.
     if (opts?.cache === false || opts?.handleError === false || opts?.quiet) {
-      return getJson<T>(path, { handleError: opts?.handleError, quiet: opts?.quiet });
+      return getJson<T>(path, { handleError: opts?.handleError, quiet: opts?.quiet, unanswered: opts?.unanswered, onUnanswered: opts?.onUnanswered });
     }
     const now = Date.now();
     const cached = readCache.get(path);
@@ -363,7 +368,9 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       return cached.promise as Promise<T>;
     }
 
-    const promise = getJson<T>(path).catch((err) => {
+    const promise = (opts?.unanswered || opts?.onUnanswered
+      ? getJson<T>(path, { unanswered: opts.unanswered, onUnanswered: opts.onUnanswered })
+      : getJson<T>(path)).catch((err) => {
       readCache.delete(path);
       throw err;
     });

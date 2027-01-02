@@ -2436,8 +2436,12 @@ export const ChatPage: React.FC = () => {
       type ServerPageResult =
         | { ok: true; value: Awaited<ReturnType<typeof api.listSessionMessages>> }
         | { ok: false; error: unknown };
+      let noAnswer: (() => void) | null = null;
+      const unanswered = new Promise<ServerPageResult>((resolve) => {
+        noAnswer = () => resolve({ ok: false, error: new TypeError('No answer yet') });
+      });
       const serverRead: Promise<ServerPageResult> | null = !painted
-        ? api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor }).then(
+        ? api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor, onUnanswered: () => noAnswer?.() }).then(
             (value) => ({ ok: true as const, value }),
             (error: unknown) => ({ ok: false as const, error }),
           )
@@ -2475,7 +2479,9 @@ export const ChatPage: React.FC = () => {
         if (!more) retryBootstrapRef.current();
         return more;
       }
-      const serverResult = await serverRead;
+      // Where the device has more, it goes on from there; otherwise the read waits for its answer.
+      const deviceHasMore = saved.length > 0 || Boolean(local?.startReached || local?.moreStored);
+      const serverResult = await (deviceHasMore ? Promise.race([serverRead, unanswered]) : serverRead);
       if (!serverResult.ok) {
         const error = serverResult.error;
         if (replaced()) return true;
@@ -2977,6 +2983,7 @@ export const ChatPage: React.FC = () => {
     setLoading(true);
     setError(null);
     setFailedBootstrapSessionId((current) => current === sessionId ? null : current);
+    let answered = false;
     const readSavedChat = (unanswered = false) => {
       setOfflineSessionId(sessionId, unanswered);
       if (workingSeededRef.current) {
@@ -3024,13 +3031,13 @@ export const ChatPage: React.FC = () => {
           backgroundSig: backgroundActivitySigRef.current,
         };
       }
-      let answered = false;
       const bootstrap = await api.getSessionBootstrap(sessionId, {
         onUnanswered: () => void (async () => {
           if (!isSavedChatPainted()) await whenChatSnapshotRead();
           if (!answered && requestIsCurrent() && isSavedChatPainted()) readSavedChat(true);
         })(),
-      }).finally(() => { answered = true; });
+      });
+      answered = true;
       const atRest = untilFirstWindowMayLand();
       if (atRest) await atRest;
       // Drop a response if the user switched chats or a newer bootstrap for
@@ -3203,6 +3210,7 @@ export const ChatPage: React.FC = () => {
       setOfflineSessionId(null);
       setHistoryGap(false);
     } catch (err) {
+      answered = true;
       // A superseded failure must not stamp an error onto the newer request's
       // loading state, even when both requests belong to the same route.
       // A saved chat may still be on its way from IndexedDB: the server failing

@@ -98,7 +98,8 @@ function askAgain(key: string, read: WaitingRead): void {
       else pause(key, read);
       return;
     }
-    settle(key, read, askers, (waiter, last) => waiter.resolve(last ? answer : answer.clone()));
+    const canClone = typeof answer.clone === 'function';
+    settle(key, read, askers, (waiter, last) => waiter.resolve(last || !canClone ? answer : answer.clone()));
   }, (error: unknown) => {
     read.question = null;
     settle(key, read, askers, (waiter) => waiter.reject(error));

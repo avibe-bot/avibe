@@ -366,6 +366,8 @@ export function createTopicListSource() {
     read: number,
     places: readonly string[],
     currentReader: string,
+    /** The server's read is over; while it still waits for its answer it ends its read itself. */
+    over = true,
   ): Promise<void> => {
     try {
       const stored = await listLocalStoreSessions({ excludeBots: true });
@@ -387,7 +389,7 @@ export function createTopicListSource() {
         }
       }
     } finally {
-      if (mine === list) endRead(read);
+      if (over && mine === list) endRead(read);
     }
   };
 
@@ -409,6 +411,12 @@ export function createTopicListSource() {
     try {
       let answer: TopicListAnswer = await host.api().readTopicList(
         [...wanted].map(([key, length]) => ({ place: placeOfKey(key), length: Math.min(MOST_ROWS, length) })),
+        {
+          onUnanswered: () => {
+            const currentReader = getLocalSnapshotPrincipal();
+            if (mine === list && !list.refused && currentReader) void fillOfflinePlaces(mine, read, open, currentReader, false);
+          },
+        },
       );
       for (const [key, length] of wanted) {
         if (length <= MOST_ROWS || mine !== list) continue;
@@ -518,10 +526,71 @@ export function createTopicListSource() {
     tell(setGroupFlags(key, append ? { loadingMore: true } : { loading: true, error: false }));
     const read = beginRead();
     let again = false;
+    /** Shows what the device has of this place; whether nothing is left to say about the read. */
+    const fromDevice = async (): Promise<boolean> => {
+      const currentReader = getLocalSnapshotPrincipal();
+      if (!list.refused && !list.refusedPlaces.has(key) && currentReader && (key === ROOT || host.inTree(key))) {
+        const stored = await listLocalStoreSessions({ projectId: placeOfKey(key), excludeBots: true });
+        if (
+          mine !== list
+          || list.refused
+          || list.refusedPlaces.has(key)
+          || getLocalSnapshotPrincipal() !== currentReader
+          || (key !== ROOT && !host.inTree(key))
+        ) {
+          return true;
+        }
+        const overtaken = !list.reads.has(read) || placeOvertaken(key, read)
+          || (append && list.state.groups[key]?.cursor !== cursor);
+        if (stored.length > 0 && !overtaken) {
+          const localRows = stored.map(topicRowFromLocalStore).sort(compareTopicRows);
+          const currentGroup = list.state.groups[key];
+          if (!currentGroup?.sessions) {
+            const replayed = replayOfflineRows(read, key, localRows);
+            if (replayed.length > 0) {
+              tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
+              return true;
+            }
+          } else if (more) {
+            const existingIds = new Set(currentGroup.sessions.map((row) => row.id));
+            const extra = replayOfflineRows(
+              read,
+              key,
+              localRows.filter((row) => !existingIds.has(row.id)),
+            );
+            if (extra.length > 0) {
+              const tracked = list.offlineRowIds.get(key) ?? new Set<string>();
+              for (const row of extra) tracked.add(row.id);
+              list.offlineRowIds.set(key, tracked);
+              const merged = [...currentGroup.sessions, ...extra].sort(compareTopicRows);
+              // Keep live cursor, edge, and painted=false intact so the next Load-more
+              // retries the server cursor first and the list length never collapses.
+              tell((state) => ({
+                ...state,
+                groups: {
+                  ...state.groups,
+                  [key]: {
+                    ...currentGroup,
+                    sessions: merged,
+                    total: Math.max(currentGroup.total ?? 0, merged.length),
+                    loading: false,
+                    loadingMore: false,
+                    error: false,
+                  },
+                },
+              }));
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
     try {
       let answer = await host.api().readTopicPage({
         place: placeOfKey(key), cursor, limit: append ? MORE_ROWS : Math.min(MOST_ROWS, length),
-      });
+        // The next rows come from the device, and the next "more" asks the server again; a first page waits for its answer.
+      }, append ? { unanswered: 'fail' } : { onUnanswered: () => { if (mine === list && !list.state.groups[key]?.sessions) void fromDevice(); } });
       if (!append && length > MOST_ROWS) answer = await lengthen(mine, placeOfKey(key), answer, length);
       if (mine !== list || (key !== ROOT && !host.inTree(key))) return;
       // The list was read anew meanwhile, and this is from before that. If it brought
@@ -570,62 +639,8 @@ export function createTopicListSource() {
         tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
         return;
       }
-      const currentReader = getLocalSnapshotPrincipal();
-      if (!list.refused && !list.refusedPlaces.has(key) && currentReader && (key === ROOT || host.inTree(key))) {
-        const stored = await listLocalStoreSessions({ projectId: placeOfKey(key), excludeBots: true });
-        if (
-          mine !== list
-          || list.refused
-          || list.refusedPlaces.has(key)
-          || getLocalSnapshotPrincipal() !== currentReader
-          || (key !== ROOT && !host.inTree(key))
-        ) {
-          return;
-        }
-        const overtaken = !list.reads.has(read) || placeOvertaken(key, read)
-          || (append && list.state.groups[key]?.cursor !== cursor);
-        if (stored.length > 0 && !overtaken) {
-          const localRows = stored.map(topicRowFromLocalStore).sort(compareTopicRows);
-          const currentGroup = list.state.groups[key];
-          if (!currentGroup?.sessions) {
-            const replayed = replayOfflineRows(read, key, localRows);
-            if (replayed.length > 0) {
-              tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
-              return;
-            }
-          } else if (more) {
-            const existingIds = new Set(currentGroup.sessions.map((row) => row.id));
-            const extra = replayOfflineRows(
-              read,
-              key,
-              localRows.filter((row) => !existingIds.has(row.id)),
-            );
-            if (extra.length > 0) {
-              const tracked = list.offlineRowIds.get(key) ?? new Set<string>();
-              for (const row of extra) tracked.add(row.id);
-              list.offlineRowIds.set(key, tracked);
-              const merged = [...currentGroup.sessions, ...extra].sort(compareTopicRows);
-              // Keep live cursor, edge, and painted=false intact so the next Load-more
-              // retries the server cursor first and the list length never collapses.
-              tell((state) => ({
-                ...state,
-                groups: {
-                  ...state.groups,
-                  [key]: {
-                    ...currentGroup,
-                    sessions: merged,
-                    total: Math.max(currentGroup.total ?? 0, merged.length),
-                    loading: false,
-                    loadingMore: false,
-                    error: false,
-                  },
-                },
-              }));
-              return;
-            }
-          }
-        }
-      }
+      if (await fromDevice()) return;
+      if (mine !== list) return;
       tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
     } finally {
       if (mine === list) {

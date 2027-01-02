@@ -288,7 +288,8 @@ export const devicesApi = {
   },
   diagnose: () => post<TunnelConnectivityDiagnostics>('/api/remote-access/diagnostics'),
 
-  address: async (): Promise<AddressState | null> => addressFromWire(await get('/api/instance-address')),
+  /** `once`: around a change of the address, where the old one may never answer again. */
+  address: async (once = false): Promise<AddressState | null> => addressFromWire(await (once ? getOnce : get)('/api/instance-address')),
   previewRename: async (prefix: string): Promise<RenamePreview> => {
     const body = await post('/api/instance-address/preview', { prefix });
     if (typeof body.confirmation_id !== 'string' || typeof body.hostname !== 'string') throw new LostAnswer();

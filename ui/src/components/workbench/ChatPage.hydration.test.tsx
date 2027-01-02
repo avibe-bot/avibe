@@ -2135,7 +2135,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
 
     await act(async () => activityWrite.resolve({ ui: { show_agent_activity: true } }));
     await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledTimes(2));
-    expect(mocks.api.getSessionBootstrap).toHaveBeenLastCalledWith('session-running');
+    expect(mocks.api.getSessionBootstrap).toHaveBeenLastCalledWith('session-running', expect.anything());
     await waitFor(() => expect(screen.queryByRole('button', {
       name: 'chat.agentActivity.enable',
     })).toBeNull());
