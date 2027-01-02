@@ -68,6 +68,7 @@ export function TodoMarks({ messageId, className }: { messageId: string; classNa
         <button
           type="button"
           data-todo-mark=""
+          aria-label={t('todo.openList', { mark: todo.answered_at ? answeredLabel : t('todo.add') })}
           onClick={() => navigate('/inbox', { state: seekTodo(todo.id) })}
           className={clsx(
             'relative inline-flex cursor-pointer items-center gap-1 rounded-sm before:absolute before:-inset-x-1.5 before:-top-1 before:-bottom-2.5 before:content-[""] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',

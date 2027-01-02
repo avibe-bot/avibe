@@ -11787,6 +11787,7 @@
     "answeredByOwner": "所有者回过了",
     "answeredByOther": "别人回过了",
     "answeredByPerson": "{{name}}回过了",
+    "openList": "{{mark}}，打开列表",
     "add": "待办",
     "keep": "收藏",
     "unkeep": "取消收藏",
