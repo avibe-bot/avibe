@@ -43,7 +43,7 @@ const AWAY_MS = 10_000;
 const ANSWER_MS = 5_000;
 
 /** The same notice over the top edge of a chat that was open when the connection went: laid over it, so that nothing
- *  moves under his eyes. Only once Avibe does not answer either, or only its page server does: a stream that a proxy
+ *  moves under his eyes. Only once Avibe does not answer either, or only its page server does, for one that starts or has stopped: a stream that a proxy
  *  cuts is no reason to say it. A page that comes back from the background begins to count again. */
 export function ChatAwayNotice({ connected }: { connected: boolean }) {
   const [away, setAway] = useState(false);
@@ -54,10 +54,12 @@ export function ChatAwayNotice({ connected }: { connected: boolean }) {
     const later = () => { timer = window.setTimeout(() => void ask(), AWAY_MS); };
     const ask = async () => {
       const mine = ++asked;
-      const unanswered = new Promise<'unreachable'>((resolve) => { window.setTimeout(() => resolve('unreachable'), ANSWER_MS); });
-      const state = await Promise.race([probeServiceReadiness().then((found) => found.state, () => 'unreachable' as const), unanswered]);
+      const stop = new AbortController();
+      const unanswered = window.setTimeout(() => stop.abort(), ANSWER_MS);
+      const state = await probeServiceReadiness({ signal: stop.signal }).then((found) => found.state, () => 'unreachable' as const);
+      window.clearTimeout(unanswered);
       if (mine !== asked) return;
-      setAway(state === 'unreachable' || state === 'restarting');
+      setAway(state === 'unreachable' || state === 'restarting' || state === 'stopped');
       later();
     };
     const begin = () => {
