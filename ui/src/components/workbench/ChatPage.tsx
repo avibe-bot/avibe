@@ -293,6 +293,9 @@ const serverUnreachable = (error: unknown): boolean => {
   return typeof status !== 'number' || status >= 500;
 };
 
+/** A name of the program (`service_unavailable`), not a sentence for a person. */
+const isBareCode = (reason: string): boolean => /^[a-z0-9]+([_-][a-z0-9]+)*$/i.test(reason);
+
 // The server answered that this chat is not there for the reader: deleted, or
 // outside what they may read.
 const sessionUnavailable = (error: unknown): boolean => {
@@ -3932,6 +3935,10 @@ export const ChatPage: React.FC = () => {
           ? uncertain.clientId
           : newClientMessageId()
       );
+      // Where nobody gives a reason a person could read. The card of a spoken message says it itself, and what was
+      // pressed or sent again never was a draft.
+      const unsent = metadata?.input === 'voice' ? null
+        : t(keepDraft || metadata?.quick_reply_for ? 'chat.queue.sendFailed' : 'chat.compose.sendFailed');
       const baseMetadata = metadata
         ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision' && key !== 'held_revisions'))
         : undefined;
@@ -4126,16 +4133,11 @@ export const ChatPage: React.FC = () => {
             } else if (body?.code === 'bot_unavailable') {
               setError(t('topics.partnerGoneUnsent'));
             } else {
-              const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
-              setError(
-                parsed
-                  ? parsed.code
-                    ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-                    : parsed.fallback
-                  : body?.detail
-                    ? String(body.detail)
-                    : `HTTP ${response.status}`,
-              );
+              const parsed = body ? selectApiErrorFields(body, '') : null;
+              const reason = parsed
+                ? parsed.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed.fallback
+                : body?.detail ? String(body.detail) : '';
+              setError(!reason || isBareCode(reason) ? unsent : reason);
             }
           }
           return false;
@@ -4245,7 +4247,7 @@ export const ChatPage: React.FC = () => {
           // Reconcile rather than clearing that turn's Stop state optimistically.
           void syncTurnStateRef.current?.();
           setWorking(false);
-          setError(errorMessage(err) ?? String(err));
+          setError(unsent); // No answer: what is thrown is the browser's own word for it.
         }
         // Recovery belongs to the original session, while UI mutation is gated
         // above. Returning false also lets an unmounted old Composer persist its

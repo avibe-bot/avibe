@@ -72,7 +72,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    // As i18next does with a code nobody has put into words.
+    t: (key: string, options?: { defaultValue?: string }) => (key === 'errors.service_unavailable' ? options?.defaultValue ?? key : key),
+  }),
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
@@ -803,8 +806,21 @@ describe('ChatPage optimistic send', () => {
 
     await expect(result).resolves.toBe(false);
     expect(rowsOf('lost in transit')).toHaveLength(0);
-    expect(screen.getByText('Failed to fetch')).toBeTruthy();
+    expect(screen.getByText('chat.compose.sendFailed')).toBeTruthy();
+    expect(screen.queryByText('Failed to fetch')).toBeNull();
     expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION);
+  });
+
+  it.each([
+    [{ error: 'service_unavailable' }, 'chat.compose.sendFailed'],
+    [null, 'chat.compose.sendFailed'],
+    [{ error: 'The attachment is too large.' }, 'errors.The attachment is too large.'],
+  ])('says in words why it was not sent, never the name the program has for it: %j', async (body, words) => {
+    await openChat();
+    const { post, result } = send('while it restarts');
+    await act(async () => post.reply.resolve(body ? Response.json(body, { status: 503 }) : new Response('<html>', { status: 502 })));
+    await expect(result).resolves.toBe(false);
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(words);
   });
 
   it('says of a message the server has not answered for a while that it has not arrived, and shows the eyes once it has', async () => {
