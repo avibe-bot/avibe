@@ -7457,6 +7457,49 @@ def _callback_service(
     )
 
 
+def test_busy_callback_reservation_leaves_one_answer_pending(tmp_path, monkeypatch):
+    """Contention before enqueue must not turn into a durable failed callback.
+
+    Deduplication after a successful enqueue does not cover a rejected BEGIN.
+    """
+    import sqlite3
+
+    from sqlalchemy import event
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    sender = _make_avibe_session(monkeypatch, tmp_path)
+    store = TaskExecutionStore()
+    parent = store.enqueue_agent_run(session_id='target-session', message='delegated work',
+                                     agent_name='codex', callback_session_id=sender)
+    store.complete(parent, ok=False, error='interrupted', session_id='target-session')
+    service = _callback_service(tmp_path=tmp_path, request_store=store)
+    [pending] = store.list_pending_callbacks()
+    engine = store.sqlite_backend.engine
+    other = sqlite3.connect(engine.url.database, check_same_thread=False)
+    other.execute('BEGIN IMMEDIATE')
+    misses = []
+
+    def refused(ctx):
+        if ctx.statement == 'BEGIN IMMEDIATE' and str(ctx.original_exception) == 'database is locked':
+            # The writer clears before the old catch-all can record a permanent failure.
+            other.rollback()
+            misses.append(ctx.connection.connection.driver_connection.execute('PRAGMA busy_timeout').fetchone()[0])
+
+    event.listen(engine, 'handle_error', refused)
+    try:
+        assert not asyncio.run(service._process_run_callback(pending))
+    finally:
+        event.remove(engine, 'handle_error', refused)
+        other.close()
+    assert store.get_run(parent.id)['callback_status'] == 'pending'
+    assert misses == [0]
+    [retry] = store.list_pending_callbacks()
+    assert asyncio.run(service._process_run_callback(retry))
+    assert not store.list_pending_callbacks()
+    [answer] = store.list_pending()
+    assert answer.session_id == sender and answer.id == store.get_run(parent.id)['callback_run_id']
+
+
 def test_a_settled_runs_callback_drain_never_runs_store_work_on_the_loop(tmp_path: Path, monkeypatch) -> None:
     """#2630: a settled run drains its callbacks from the execution task on the loop. The listing, the callback enqueue
     (under SQLite's write lock) and the status update run on a thread, as the RUN_CALLBACKS lane's do."""

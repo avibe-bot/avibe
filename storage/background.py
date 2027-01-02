@@ -47,6 +47,7 @@ from storage.agent_session_rows import (
     require_runnable_session,
     INBOX_SESSION_VISIBILITIES,
     reserve_write_lock,
+    try_reserve_write_lock,
     session_openable_in_chat,
     unchanged_text,
 )
@@ -837,6 +838,10 @@ def _present_archived_agent_titles(conn, targets):
         match = archived.get(target["agent_name"])
         if match and target.get("agent_id") in (None, "", match[0]):
             row["agent_display_name"] = match[1]
+
+
+class CallbackWriterBusy(RuntimeError):
+    """No callback admission began. The parent still owns the pending answer."""
 
 
 class DefinitionWriteConflict(RuntimeError):
@@ -2790,7 +2795,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         values = self._run_values(payload)
         now = str(values.get("updated_at") or _utc_now_iso())
         with run_update_event_transaction(self.engine) as conn:
-            reserve_write_lock(conn)
+            if not try_reserve_write_lock(conn, busy_only=True):
+                raise CallbackWriterBusy
             parent = conn.execute(
                 select(agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.id, agent_runs.c.source_kind,
                        agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json)
