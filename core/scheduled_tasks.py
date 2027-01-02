@@ -1570,6 +1570,7 @@ class ScheduledTaskService:
                     await self._retry_retired_device_cleanup()
                     if isinstance(getattr(self.controller, 'device_staged_generation', None), str):
                         await self._retry_device_notices()
+                        await self._ask_who_is_still_here()
                 for wanted, job_id, seconds in (
                     # Delivery follows commits; these sweeps only recover what no commit announces
                     # (time-based expiry, a crashed waiter, a lost hint) and run cleanup/eligibility.
@@ -1677,6 +1678,21 @@ class ScheduledTaskService:
             # Durable debt stays pending. An unreadable preference or store
             # must not disable callback recovery or block the next service tick.
             logger.warning('device update notice reconciliation unavailable')
+
+    async def _ask_who_is_still_here(self) -> None:
+        """Health of somebody who is no longer in this Avibe is closed, and later deleted, on avibe.bot's answer."""
+        from core.handlers.device_health_membership import ask
+
+        now = time.monotonic()
+        if now < getattr(self, '_membership_retry_after', 0):
+            return
+        self._membership_retry_after = now + 60
+        try:
+            await self._run_runtime_sync(ask)
+        except Exception:
+            # No answer says nothing about anybody. An older server or an outage is not asked every minute.
+            self._membership_retry_after = now + 600
+            logger.warning('Health membership check unavailable')
 
     async def _device_channel_wake(self) -> None:
         if await self._device_dispatch_ready():
