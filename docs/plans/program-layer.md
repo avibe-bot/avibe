@@ -83,12 +83,15 @@ if no merge since then changed the native shell and the program together. Else
 layers pause until the next release candidate. Whoever runs an older app installs
 the newest first: what came into it without a yes must not reach him by a layer.
 
-The form of the database is `storage/alembic`, the three files that run it,
-`storage/models.py`, and every statement elsewhere in the program that creates,
+The form of the database is its migrations (`storage/alembic/versions`),
+`storage/models.py`, the epochs in `storage/compatibility.py` by which an older
+program accepts or refuses it, and every statement in the program that creates,
 alters or drops a table, index, trigger or view: some stores do that when they
-are opened. The statements are compared, not their files. Of 721 merges in five
-days 18 changed one. `admit` and `sign` each compare for themselves, and `check`
-looks at a real database before and after the change. What this does not see: a
+are opened. The statements are compared, not their files, and the code that
+runs the migrations may change. Of 452 merges in two and a half days 4 changed
+the form. `admit` and `sign` each compare for themselves, and `check` looks at a
+real database before and after the change, its epoch and its migration stamp
+with it. What this does not see: a
 statement put together from pieces in another file, one that breaks between
 its first two words in a file that holds no other, and rows rewritten without a
 change of form.

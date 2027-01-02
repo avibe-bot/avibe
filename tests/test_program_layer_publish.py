@@ -11,9 +11,11 @@ import base64
 import hashlib
 import io
 import json
+import sqlite3
 import subprocess
 import sys
 import zipfile
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -135,7 +137,8 @@ def test_only_a_newer_commit_with_a_green_full_run_and_no_stop(master):
         {"scripts/show_runtime_source_pin.json": "{ }"},
         {"pyproject.toml": '[project]\nrequires-python = ">=3.10"\ndependencies = ["fastapi", "new"]\n'},
         {"storage/alembic/versions/0002_x.py": 'MIGRATION_COMPATIBILITY = "additive"\n'},
-        {"storage/migrations.py": "1"},
+        {"storage/compatibility.py": "SUPPORTED_EPOCHS = {1, 2}\n"},
+        {"storage/migrations.py": "def run(db):\n    db.execute('CREATE TABLE late (a)')\n"},
         {"storage/models.py": "1"},
         {"storage/pool.py": 'def opened(db):\n    db.execute("""CREATE TABLE IF NOT EXISTS\n        lines (n, more)""")\n'},
         {"core/lines.py": 'SQL = f"ALTER TABLE {NAME} ADD COLUMN extra"\n'},
@@ -163,6 +166,36 @@ def test_a_store_may_change_around_the_statements_that_shape_it(master):
     refused(master, master.merge(**{"storage/pool.py": later.replace("(a)", "(a, b)")}), "no released app can carry")
     # What came and went again since the app was sealed never reached a computer.
     assert master.admit(master.merge(**{"storage/pool.py": later})).over == {"3.3.0rc11": 2}
+
+
+@pytest.mark.parametrize("path", ["storage/alembic/env.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py"])
+def test_what_only_runs_the_migrations_may_change(master, path):
+    there = publisher._at(BASE, path, repo=master.repo) or b""
+    sha = master.merge(**{path: there.decode() + "\n\ndef run(db):\n    return db.execute('SELECT 1')\n"})
+    assert master.admit(sha).over == {"3.3.0rc11": 1}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["UPDATE state_meta SET value_json = '4' WHERE key = 'compatibility_epoch'", "UPDATE alembic_version SET version_num = '0002'",
+     "PRAGMA user_version = 2", "CREATE INDEX late ON state_meta (key)"],
+)
+def test_the_check_sees_every_number_and_statement_a_program_knows_a_database_by(tmp_path, statement):
+    from scripts.program_layer_check import App
+
+    path = tmp_path / ".avibe/state/vibe.sqlite"
+    path.parent.mkdir(parents=True)
+    home = SimpleNamespace(home=tmp_path)
+    with closing(sqlite3.connect(path)) as database:
+        database.executescript(
+            "CREATE TABLE state_meta (key, value_json); CREATE TABLE alembic_version (version_num);"
+            "INSERT INTO state_meta VALUES ('compatibility_epoch', '3'), ('other', '1'); INSERT INTO alembic_version VALUES ('0001');"
+        )
+        before = App.shape(home)
+        database.executescript("UPDATE state_meta SET value_json = '2' WHERE key = 'other'")
+        assert App.shape(home) == before
+        database.executescript(statement)
+    assert App.shape(home) != before
 
 
 def test_the_shell_alone_does_not_close_it(master):

@@ -76,8 +76,9 @@ _SAME_FILES = ("uv.lock", "desktop/runtime-sources.json", "scripts/show_runtime_
 _ROOTS = "desktop/program-layer/roots.json"
 _SHELL = ("desktop/src-tauri/src/", "desktop/runtime-host/src/")
 _PROGRAM = ("vibe/", "core/", "config/", "modules/", "storage/", "ui/src/", "main.py")
-#: What shapes the database: the migrations and, in the rest of the program, every statement of this form.
-_DATABASE = ("storage/alembic", "storage/models.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py")
+#: What shapes the database: the migrations and the models, the epochs (`_STAMPED`) by which an older
+#: program accepts or refuses it and, in the whole program, every statement of this form.
+_DATABASE = ("storage/alembic/versions", "storage/models.py")
 _SHAPES = r"(create|alter|drop)[[:space:]]+((virtual|unique)[[:space:]]+)*(table|index|trigger|view)"
 _SHAPES_RE = re.compile(_SHAPES.replace("[[:space:]]", r"\s"), re.IGNORECASE)
 _TAG_RE = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
@@ -195,16 +196,19 @@ def shapes_database(revision: str, *, repo: Path) -> tuple[bytes, frozenset[str]
 
     Some stores add their columns and triggers when they are opened, outside the
     migrations. Their statements are compared, not their files: most changes to
-    those files leave the database alone.
+    those files, and to the ones that run the migrations, leave the database
+    alone. The check before signing compares a real database as well.
     """
 
     migrations = _git("ls-tree", revision, "--", *_DATABASE, repo=repo)
     statements = set()
     found = _git("grep", "-lziE", _SHAPES, revision, "--", *_PROGRAM, repo=repo, nothing=1).decode().split("\0")
-    for path in (name.partition(":")[2] for name in found):
+    for path in {*(name.partition(":")[2] for name in found), _STAMPED}:
         if not path.endswith(".py") or path.startswith(_DATABASE):
             continue
         tree = ast.parse(_at(revision, path, repo=repo) or b"")
+        if path == _STAMPED:
+            statements |= {ast.unparse(node) for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))}
         spoken = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}  # Docstrings.
         for node in ast.walk(tree):
             if isinstance(node, (ast.Constant, ast.JoinedStr)) and id(node) not in spoken and _SHAPES_RE.search(text := ast.unparse(node)):
