@@ -4,7 +4,37 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { createServer } from 'vite';
+import { createLogger, createServer } from 'vite';
+
+test('the Vite dev server installs no backend proxy when VIBE_UI_BACKEND is unset and logs how to set it', async () => {
+  const previous = process.env.VIBE_UI_BACKEND;
+  delete process.env.VIBE_UI_BACKEND;
+  const infoLines = [];
+  const baseLogger = createLogger('info');
+  const customLogger = {
+    ...baseLogger,
+    info(message) { infoLines.push(message); },
+  };
+  let vite;
+  try {
+    vite = await createServer({
+      root: fileURLToPath(new URL('../', import.meta.url)),
+      configFile: fileURLToPath(new URL('../vite.config.ts', import.meta.url)),
+      server: { port: 0, host: '127.0.0.1', open: false },
+      customLogger,
+    });
+    assert.equal(vite.config.server.proxy, undefined);
+    await vite.listen();
+    assert.ok(
+      infoLines.some((line) => line.includes('VIBE_UI_BACKEND')),
+      `expected startup notice mentioning VIBE_UI_BACKEND, got: ${JSON.stringify(infoLines)}`,
+    );
+  } finally {
+    await vite?.close();
+    if (previous === undefined) delete process.env.VIBE_UI_BACKEND;
+    else process.env.VIBE_UI_BACKEND = previous;
+  }
+});
 
 test('the real Vite dev proxy forwards event upgrades with the backend Origin', async () => {
   const sockets = new Set();
