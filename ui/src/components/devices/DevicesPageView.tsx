@@ -626,10 +626,18 @@ const functionState = (t: TFunction, fn: DeviceFunction) => (
 );
 const functionOn = (fn: DeviceFunction) => (fn.kind === 'computerUse' ? fn.status === 'ready' : fn.on);
 
+/** 「健康 · 今天 07:42 同步」: that this person's Health is connected, and when it last came. Never what came. */
+function healthLine(t: TFunction, language: string, device: Device): string | null {
+  const health = device.functions.find((each): each is Extract<DeviceFunction, { kind: 'health' }> => each.kind === 'health');
+  const synced = health?.on && health.awaitingAdoption !== true && health.syncedAt ? timeParts(health.syncedAt, language) : null;
+  return synced && t(healthSyncedKeys[synced.day], { data: t(functionKeys.health), date: synced.date, time: synced.time });
+}
+
 function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) => void }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
-  const offered = device.functions.filter(functionOn).map((each) => t(functionKeys[each.kind]));
+  const health = healthLine(t, i18n.language, device);
+  const offered = device.functions.filter((each) => functionOn(each) && !(health && each.kind === 'health')).map((each) => t(functionKeys[each.kind]));
   // A device with no name of its own is already named by its kind: the line does not say it twice.
   // An unknown kind ("设备") says nothing a name does not.
   const bare = !device.client.version && !device.client.platform;
@@ -638,13 +646,14 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
   const signedIn = unrecognized(device) && device.signedInAt ? signedInText(t, device.signedInAt, i18n.language) : null;
   const second = joinParts(t, [device.person, client, signedIn, device.pushOnly ? t('devices.list.pushOnly') : offered.join(t('devices.listSeparator'))]);
   // Where it is now: the path of a connection observed right now, or when it was last here. The
-  // computer the page is open on says nothing: the page being open is the fact.
+  // computer the page is open on says nothing: the page being open is the fact. Nor does an iPhone that
+  // syncs Health: it has been heard from, whenever its App was last opened (the detail says that).
   const where = device.self && !device.online?.path ? null : device.online ? (
     <>
       <StatusDot tone="running" />
       <span className="text-foreground">{connectionText(t, device.online, false)}</span>
     </>
-  ) : device.lastActiveAt ? <span>{deviceTime(device.lastActiveAt, t, i18n.language, 'ago')}</span> : null;
+  ) : device.lastActiveAt && !health ? <span>{deviceTime(device.lastActiveAt, t, i18n.language, 'ago')}</span> : null;
   // Signed in, not let in. The row says so in the place where others say where they are.
   if (device.waiting) {
     const from = device.record ? recordFrom(t, i18n.language, device.record) : null;
@@ -682,6 +691,8 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
           {device.kind === 'host' && <Badge variant="secondary">{t('devices.list.runsAvibe')}</Badge>}
         </div>
         <div className="mt-0.5 text-[11px] leading-relaxed text-muted md:truncate">{second}</div>
+        {/* ui/design: settings/devices-health/owner-phone */}
+        {health && <div data-device-health="" className="mt-0.5 text-[11px] leading-relaxed text-foreground">{health}</div>}
         {where && <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted md:hidden">{where}</div>}
       </div>
       {where && <div className="hidden shrink-0 items-center gap-1.5 text-[12px] text-muted md:flex">{where}</div>}
@@ -706,9 +717,11 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, healthHistory, proposed, guardOn = false, answer, actions }: {
+function DeviceDetail({ device, account, member, healthOffered, healthHistory, proposed, guardOn = false, answer, actions }: {
   answer?: WaitingAnswer['answer'];
   device: Device; account?: string; member: boolean; healthHistory?: boolean | null; proposed?: ReactNode; actions: DevicesPageActions;
+  /** Whether this person may connect Health here: everybody who can chat, not a viewer. */
+  healthOffered: boolean;
   /** New devices need a yes, so signing in again does not bring this one back by itself. */
   guardOn?: boolean;
 }) {
@@ -750,7 +763,7 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
         ? t(member ? 'devices.detail.signOutMember' : 'devices.detail.signOutOwn', { account })
         : t('devices.detail.signOutPlain');
   const functions: DeviceFunction[] = (() => {
-    if (member || device.kind !== 'iphone' || device.group !== 'mine' || device.pushOnly
+    if (!healthOffered || device.kind !== 'iphone' || device.group !== 'mine' || device.pushOnly
         || device.functions.some((each) => each.kind === 'health')) {
       return device.functions;
     }
@@ -796,7 +809,8 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
             {functions.map((each) => {
               const FunctionIcon = functionIcon[each.kind];
               const name = t(functionKeys[each.kind]);
-              const showClearHealth = each.kind === 'health' && healthHistory !== undefined && ((each.on && each.canChange) || healthHistory === true);
+              // His own only: the days of somebody else's iPhone are that person's to clear.
+              const showClearHealth = each.kind === 'health' && device.group === 'mine' && healthHistory !== undefined && ((each.on && each.canChange) || healthHistory === true);
               return (
                 <div key={each.kind} className="px-6 py-2.5 max-md:px-5">
                   <div className="flex items-center gap-3">
@@ -1082,6 +1096,7 @@ export function DevicesPageView({
   const self = effectiveDevices.find((each) => each.self);
   const selfKind: 'desktop' | 'phone' = self?.kind === 'iphone' ? 'phone' : 'desktop';
   const ownerReachShown = owner && unbind?.state !== 'unbinding' && problem !== 'restrictedFromAfar' && !((problem === 'offFromAfar' || problem === 'closedFromAfar') && reach.state === 'unknown');
+  const healthOffered = owner || operate;
   const operateReachShown = !owner && operate && (reach.state === 'on' || reach.state === 'paused');
   const hasReachBand = (ownerReachShown || operateReachShown) && on;
   const showStandaloneBand = !hasReachBand && Boolean(thisDeviceRoute) && unbind?.state !== 'unbinding'
@@ -1359,14 +1374,14 @@ export function DevicesPageView({
         />
       )}
 
-      {visibleHealthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {visibleHealthHistory === true && unlinkedHealth.length === 0 && !mine.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">
               <IconTile><HeartPulse size={18} /></IconTile>
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-medium text-foreground">{t('devices.capability.health')}</div>
-                <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.capability.healthOff')} /></div>
+                {healthOffered && <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.capability.healthOff')} /></div>}
               </div>
             </div>
             <Button
@@ -1391,7 +1406,7 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} owner={owner} proposed={proposal?.addOption} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthOffered={healthOffered} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}
