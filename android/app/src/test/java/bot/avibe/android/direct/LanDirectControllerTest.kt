@@ -33,6 +33,7 @@ class LanDirectControllerTest {
     private val links = mutableListOf<FakeLink>()
     private val loads = mutableListOf<String>()
     private val handovers = mutableListOf<WorkbenchRouteReady>()
+    private var document = 0
     private var now = 1_000L
 
     private fun offer(
@@ -76,7 +77,10 @@ class LanDirectControllerTest {
             DirectMain(main::add),
             DirectDelay(delays::add),
             { now },
-            { { ready -> handovers.add(ready) } },
+            {
+                val captured = document
+                { ready: WorkbenchRouteReady -> if (captured == document) handovers.add(ready) }
+            },
         ).also { it.start { loads.add("tunnel") } }
     }
 
@@ -281,6 +285,33 @@ class LanDirectControllerTest {
         work.runNext()
         main.runNext()
         assertEquals(1, handovers.size)
+    }
+
+    @Test fun lateDirectUpgradeReachesTheDocumentThatReplacedThePublicPageDuringRetry() {
+        var directAvailable = false
+        val controller = controller(connect = { offer ->
+            if (directAvailable) FakeLink(offer.serverEndpointId).also(links::add) else null
+        })
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        route.complete()
+
+        controller.reprobe(NetworkChange.HANDOVER)
+        work.runNext()
+        main.runNext()
+        assertTrue(handovers.isEmpty())
+        document++
+        directAvailable = true
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertTrue(handovers.isEmpty())
+        route.complete()
+        assertTrue(handovers.single().direct)
+        assertTrue(handovers.single().isCurrent())
+        assertEquals(listOf("tunnel"), loads)
     }
 
     @Test fun committedHandoverWaitsForTheCurrentProxyAndNotifiesOnce() {

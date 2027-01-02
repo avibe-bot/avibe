@@ -484,11 +484,11 @@ internal class LanDirectController(
                 allPaths.add(replacement)
                 activePath.getAndSet(replacement)?.retireWhenIdle()
             }
-            // The initial deadline or a failed startup probe may have loaded the public
-            // document while this probe was running or waiting for a retry. Capture it
-            // before switching routes, and keep that document bound to the proxy callback.
-            if (handover == null && pendingLoad == null && route?.mode == RouteMode.DEFAULT) {
-                handover = captureHandover()?.let { Handover(it, fallbackPending = false) }
+            // A public document may have loaded or replaced the captured one during a retry.
+            // Bind the upgrade to the current document before the proxy acknowledgement.
+            if (pendingLoad == null && route?.mode == RouteMode.DEFAULT) {
+                val fallbackPending = handover?.fallbackPending == true
+                handover = captureHandover()?.let { Handover(it, fallbackPending) }
             }
             installDirectRoute()
             scheduleRenewal(checkNotNull(result.offer).deadlineElapsedMillis)
