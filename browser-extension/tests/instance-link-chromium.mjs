@@ -176,6 +176,12 @@ async function verifyLink() {
       if (evidence) await popup.screenshot({ path: join(evidence, `staging-${name}.png`) });
     };
     await photo('connected');
+    // An Agent finds this Chrome only by the list, and the list only by what the regular account check leaves behind. So Chrome
+    // stays connected and untouched here until that check has come round by itself.
+    const streams = (await control()).local_gets;
+    assert.deepEqual(await control({ age_link: true, list_browsers: true }), ['none']);
+    await expect.poll(() => control({ list_browsers: true }), { timeout: 65_000, intervals: [2_000] }).toEqual(['live']);
+    assert.equal((await control()).local_gets, streams, 'The list must not need a new connection');
     const tabUrl = () => worker.evaluate(async () => {
       const [active] = await chrome.tabs.query({ active: true, windowType: 'normal' });
       return active?.url;
