@@ -1,0 +1,61 @@
+name: Synthetic writer profile
+on:
+  push:
+    branches: [test/short-write-synthetic]
+permissions:
+  contents: read
+jobs:
+  trial:
+    timeout-minutes: 100
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, reader]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.variant == 'reader'
+        with:
+          persist-credentials: false
+          ref: 81fc6e8f93339d2edaf7cffbc23561b5dbb9b05e
+          path: reader-code
+          sparse-checkout: |
+            core
+            storage
+      - name: Apply only the candidate modules
+        if: matrix.variant == 'reader'
+        run: |
+          for file in core/{scheduled_tasks_store,watches}.py storage/{background,background_definitions,db,loop_writers}.py; do
+            cp "reader-code/$file" "$file"
+          done
+          rm storage/definition_invalidation.py
+          git diff --stat
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Verify instrumentation
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-install-project --python "$(command -v python3.12)" -q
+          gcc -shared -fPIC -O2 -Wall -o "$RUNNER_TEMP/wal.so" scripts/wal_time.c -lsqlite3 -ldl
+          LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --service-gc
+          LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --mix idle --service-gc --label dry
+      - name: Invented history, quiet writes and two bursts
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/letter-bench-writer"
+          function trial() { LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py run --repo . --root "$root" "$@"; }
+          .venv/bin/python -IB scripts/test_letters.py seed --repo . --root "$root"
+          trial --label quiet --mix idle --service-gc
+          trial --label letters-default
+          trial --label letters-service --service-gc
+      - name: Invented hour with quiet periods and bursts, real clock
+        run: |
+          LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py run --repo . --root "$RUNNER_TEMP/letter-bench-writer" --service-gc --mix hour --pressure 1 --label synthetic-hour
