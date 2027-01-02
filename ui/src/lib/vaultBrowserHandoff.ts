@@ -1,6 +1,9 @@
 import { useSyncExternalStore } from 'react';
 
-import { canRunDesktopVaultPasskey, desktopVaultPages, isDesktopShell } from './desktopShell';
+import {
+  canRunDesktopVaultPasskey, desktopVaultPages, desktopVaultPasskeyQuestion, isDesktopShell,
+  type DesktopVaultPasskeyWord,
+} from './desktopShell';
 import { openLinkInNewContext } from './pwaNavigation';
 import { noteVaultHandoff } from './vaultHandoffReturn';
 import { getProtectedVaultCopies } from './vaultPasskeys';
@@ -126,12 +129,14 @@ const notWhereItRuns = (code: string): boolean =>
  * step reports an in-app failure as the cancel it ended with, so that cancel counts like
  * `passkey_cancelled` (see `cancelsInARow`). `immediateFallback`: the client proved the failure
  * cannot be a user cancel (for example, a reserved window still sitting open on `authorization_window_closed`),
- * so it switches to the browser on the first occurrence. Returns true when this step caused the handoff.
+ * so it switches to the browser on the first occurrence. `staysInApp`: the app asked the Mac and it did
+ * not say `confirmed` (see {@link macOnPasskeyFailure}). Returns true when this step caused the handoff.
  */
 export function recordVaultPasskeyOutcome(
   error: unknown,
   cancelMayBeFailure = false,
   immediateFallback = false,
+  staysInApp = false,
 ): boolean {
   if (!canRunDesktopVaultPasskey() || fallbackReason) return false;
   if (error == null) {
@@ -149,7 +154,7 @@ export function recordVaultPasskeyOutcome(
       return false;
     }
   }
-  if (code !== 'passkey_prf_unavailable' && workedInApp()) return false;
+  if (code !== 'passkey_prf_unavailable' && (staysInApp || workedInApp())) return false;
   fallbackReason = code === 'passkey_prf_unavailable' ? 'prf' : 'other';
   if (typeof error === 'object') movedBy.add(error);
   for (const listener of [...listeners]) listener();
@@ -157,11 +162,30 @@ export function recordVaultPasskeyOutcome(
 }
 
 /**
- * Whether passkey steps keep ending as a cancel in an app where they have worked. The system may be
+ * What the Mac says about the app when a passkey step failed in a way that may be its refusal; null where
+ * the app cannot ask, or the failure says by itself that it is none. A Mac that has not confirmed the app
+ * ends every step like a cancel. That passes by itself and says nothing about the passkey, so the step
+ * stays in the app and says so. Only `confirmed` leaves the browser on offer: the passkey may live there.
+ */
+export async function macOnPasskeyFailure(
+  error: unknown,
+  cancelMayBeFailure = false,
+  immediateFallback = false,
+): Promise<DesktopVaultPasskeyWord | null> {
+  const ask = desktopVaultPasskeyQuestion();
+  const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'sandbox_error';
+  // Without PRF the passkey itself has answered in the app.
+  if (!ask || fallbackReason || code === 'passkey_prf_unavailable' || notWhereItRuns(code)) return null;
+  if (!immediateFallback && !cancelMayBeFailure && CANCELLED.has(code)) return null;
+  return ask();
+}
+
+/**
+ * Whether passkey steps keep ending as a cancel although the app keeps them. The system may be
  * refusing without ever showing its sheet, so calling it a cancel once more would explain nothing.
  */
 export function passkeyKeepsBeingRefused(): boolean {
-  return cancelsInARow >= CANCELS_BEFORE_BROWSER && workedInApp();
+  return cancelsInARow >= CANCELS_BEFORE_BROWSER && !fallbackReason;
 }
 
 /**

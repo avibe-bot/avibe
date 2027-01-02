@@ -43,8 +43,10 @@ import {
   VAULT_SANDBOX_REQUIRED_RESOURCE_PATHS,
 } from './vaultSandboxManifest';
 import { assertVaultEntryAvailable } from './vaultEntry';
-import { passkeyKeepsBeingRefused, recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
-import { canRunDesktopVaultPasskey, desktopVaultPages } from './desktopShell';
+import {
+  macOnPasskeyFailure, passkeyKeepsBeingRefused, recordVaultPasskeyOutcome, vaultPasskeyHandoff,
+} from './vaultBrowserHandoff';
+import { canRunDesktopVaultPasskey, desktopVaultPages, desktopVaultPasskeyQuestion } from './desktopShell';
 import {
   parseVaultPasskeySandboxDiagnostics,
   reportVaultPasskeyHandoff,
@@ -792,7 +794,12 @@ export function openVaultAuthorizationWindow(
     // A desktop shell that hosts these windows refused one: its passkey steps can't run here.
     const error = new VaultSandboxError('authorization_popup_blocked', 'The app did not open the sandbox window');
     reportVaultPasskeyUnlockFailure(error.code, { flow });
-    if (recordVaultPasskeyOutcome(error)) reportVaultPasskeyHandoff('approval', 'window_open', error.code);
+    const settle = (staysInApp: boolean) => {
+      if (recordVaultPasskeyOutcome(error, false, false, staysInApp)) reportVaultPasskeyHandoff('approval', 'window_open', error.code);
+    };
+    // The click is over; where the app asks the Mac first, the browser is offered when it has answered.
+    if (desktopVaultPasskeyQuestion()) void macOnPasskeyFailure(error).then((word) => settle(word !== 'confirmed'));
+    else settle(false);
     return null;
   }
   showWindowLoading(popup);
@@ -1340,9 +1347,16 @@ export class VaultSandboxClient {
       }
       const openPairingFailed = openWindowPairingFailed(reserved, error);
       if (openPairingFailed) reserved?.close();
+      const noWindow = openPairingFailed || code === 'authorization_popup_blocked' || code === 'setup_popup_blocked';
+      const word = await macOnPasskeyFailure(error, cancelMayBeFailure(op, error), openPairingFailed);
+      if (word === 'unconfirmed' && !noWindow) {
+        throw new VaultSandboxError('passkey_app_unconfirmed', 'macOS has not confirmed the app for the sandbox');
+      }
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
         reportVaultPasskeyHandoff('setup', 'present', code);
-      } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, error), openPairingFailed)) {
+      } else if (recordVaultPasskeyOutcome(
+        error, cancelMayBeFailure(op, error), openPairingFailed, word !== null && word !== 'confirmed',
+      )) {
         const operation = op === 'setup' || op === 'unlock' ? op : op === 'seal' ? 'static_seal' : 'approval';
         if (op !== 'seal' || staticSeal) {
           reportVaultPasskeyHandoff(operation, stage, code);
@@ -1350,7 +1364,7 @@ export class VaultSandboxClient {
       } else if (desktopVaultPages()) {
         // The step stays in the app: say what helps there, not what a browser would need, and never
         // nothing.
-        if (openPairingFailed || code === 'authorization_popup_blocked' || code === 'setup_popup_blocked') {
+        if (noWindow) {
           throw new VaultSandboxError('sandbox_app_unavailable', 'The app did not show the sandbox window');
         }
         if ((code === 'passkey_cancelled' || cancelMayBeFailure(op, error)) && passkeyKeepsBeingRefused()) {

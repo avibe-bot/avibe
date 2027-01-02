@@ -115,6 +115,30 @@ export function desktopVaultPages(): readonly string[] | null {
   return Array.isArray(pages) ? pages : null;
 }
 
+/** `confirmed`: macOS lets the app use the sandbox's passkeys, and only the one it asked for (made up) is
+ *  not here. `unconfirmed`: it has not checked the app with Apple since the app was installed or updated. */
+export type DesktopVaultPasskeyWord = 'confirmed' | 'unconfirmed' | 'unknown';
+
+/**
+ * The app's question to the Mac, which shows nothing and ends by itself (`passkey_question.rs`), or null
+ * where the app cannot ask. Not a command of the shell: the page of an Avibe on another computer has none.
+ */
+export function desktopVaultPasskeyQuestion(): (() => Promise<DesktopVaultPasskeyWord>) | null {
+  if (!desktopVaultPages()) return null;
+  const handler = (window as unknown as {
+    webkit?: { messageHandlers?: { avibeVaultPasskey?: { postMessage?: (body: null) => Promise<unknown> } } };
+  }).webkit?.messageHandlers?.avibeVaultPasskey;
+  if (typeof handler?.postMessage !== 'function') return null;
+  return async () => {
+    try {
+      const word = await handler.postMessage?.(null);
+      return word === 'confirmed' || word === 'unconfirmed' ? word : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  };
+}
+
 /** Probe the native desktop notification settings contract before rendering its switch. */
 export function canConfigureDesktopNotifications(): boolean {
   return isDesktopShell() && window.__AVIBE_DESKTOP_NOTIFICATIONS__ === true;

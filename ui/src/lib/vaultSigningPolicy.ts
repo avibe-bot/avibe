@@ -26,6 +26,7 @@ export type PolicyTurnOffFailure =
   | 'popup_blocked'
   | 'app_unavailable'
   | 'passkey_refused'
+  | 'app_unconfirmed'
   | 'passkey_wrong_credential'
   | 'passkey_uv_missing'
   | 'passkey_prf_mismatch'
@@ -66,6 +67,7 @@ const SANDBOX_REASONS: Record<string, PolicyTurnOffFailure> = {
   authorization_popup_blocked: 'popup_blocked',
   sandbox_app_unavailable: 'app_unavailable',
   passkey_refused_in_app: 'passkey_refused',
+  passkey_app_unconfirmed: 'app_unconfirmed',
   // The window never connected in time: the neutral timed-out line, as for an expired context.
   authorization_window_timeout: 'expired',
   policy_context_expired: 'expired',

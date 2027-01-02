@@ -11,6 +11,7 @@ const FAILURE_KEYS = {
   popup_blocked: 'vaults.askOff.popupBlocked',
   app_unavailable: 'errors.sandbox_app_unavailable',
   passkey_refused: 'errors.passkey_refused_in_app',
+  app_unconfirmed: 'errors.passkey_app_unconfirmed',
   passkey_wrong_credential: 'errors.passkey_wrong_credential',
   passkey_uv_missing: 'errors.passkey_uv_missing',
   passkey_prf_mismatch: 'errors.passkey_prf_mismatch',
@@ -62,6 +63,7 @@ export function AskTurnOffNote({ state, onSetup, className }: { state: AskTurnOf
     state.failure === 'failed'
     || state.failure === 'app_unavailable'
     || state.failure === 'passkey_refused'
+    || state.failure === 'app_unconfirmed'
     || state.failure === 'passkey_wrong_credential'
     || state.failure === 'passkey_uv_missing'
     || state.failure === 'passkey_prf_mismatch';

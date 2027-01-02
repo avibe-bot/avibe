@@ -518,6 +518,75 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     });
   });
 
+  // The app asks the Mac, without a window, whether it may use the sandbox's passkeys at all.
+  describe('in an app that asks the Mac before it offers the browser', () => {
+    async function askingPage(...words: string[]) {
+      vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PAGES__', [VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
+      const ask = vi.fn(() => Promise.resolve(words.length > 1 ? words.shift() : words[0]));
+      vi.stubGlobal('webkit', { messageHandlers: { avibeVaultPasskey: { postMessage: ask } } });
+      window.localStorage.clear();
+      const page = await freshPage('in-app');
+      const fail = async (code: string, op = 'unlock') => {
+        let seen: unknown;
+        await page.step(op, failure(code), {}, undefined, () => {
+          const result = page.instance.request(op, {}, {});
+          result.catch((error: { code?: unknown }) => { seen = error.code; });
+          return result;
+        });
+        return seen;
+      };
+      return { ...page, fail, ask };
+    }
+    afterEach(() => { window.localStorage.clear(); });
+
+    it('says at once that the Mac has not confirmed the app, and never offers the browser', async () => {
+      const page = await askingPage('unconfirmed');
+      for (const code of ['passkey_cancelled', 'passkey_cancelled', 'sandbox_error', 'passkey_cancelled']) {
+        expect(await page.fail(code)).toBe('passkey_app_unconfirmed');
+        expect(page.handoff()).toBeNull();
+      }
+      expect(await page.fail('authorization_cancelled', 'sealHdWallet')).toBe('passkey_app_unconfirmed');
+      expect(page.handoff()).toBeNull();
+    });
+
+    it('does not count what the Mac refused as cancels of the user', async () => {
+      const page = await askingPage('unconfirmed', 'unconfirmed', 'confirmed');
+      await page.fail('passkey_cancelled');
+      await page.fail('passkey_cancelled');
+      expect(await page.fail('passkey_cancelled')).toBe('passkey_cancelled');
+      expect(page.handoff()).toBeNull();
+    });
+
+    it('offers the browser after a second cancel once the Mac has confirmed the app', async () => {
+      const page = await askingPage('confirmed');
+      expect(await page.fail('passkey_cancelled')).toBe('passkey_cancelled');
+      expect(page.handoff()).toBeNull();
+      await page.fail('passkey_cancelled');
+      expect(page.handoff()).toBe('fallback');
+    });
+
+    it('stays in the app when the Mac gives no answer it knows', async () => {
+      const page = await askingPage('unknown');
+      expect(await page.fail('passkey_cancelled')).toBe('passkey_cancelled');
+      expect(await page.fail('passkey_cancelled')).toBe('passkey_refused_in_app');
+      expect(await page.fail('sandbox_error')).toBe('sandbox_error');
+      expect(page.handoff()).toBeNull();
+    });
+
+    it('calls a window that did not open what it is, whatever the Mac says', async () => {
+      const page = await askingPage('unconfirmed');
+      expect(await page.fail('authorization_popup_blocked')).toBe('sandbox_app_unavailable');
+      expect(page.handoff()).toBeNull();
+    });
+
+    it('still offers it at once for a passkey without PRF, without a question', async () => {
+      const page = await askingPage('unknown');
+      await page.fail('passkey_prf_unavailable');
+      expect(page.handoff()).toBe('fallback');
+      expect(page.ask).not.toHaveBeenCalled();
+    });
+  });
+
   it('reports one allowlisted event when a protected static seal switches to the browser', async () => {
     const page = await freshPage('in-app');
     const attempt = () => (page.instance as unknown as VaultSandboxClient)

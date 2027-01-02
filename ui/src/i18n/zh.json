@@ -4581,6 +4581,7 @@
     "passkey_wrong_credential": "这不是这个保险库的通行密钥。再试一次，换一把。",
     "passkey_uv_missing": "验证没有完成，再试一次。",
     "passkey_refused_in_app": "通行密钥没有用上。再试一次；要是总这样，退出 Avibe 再打开。这不表示你的通行密钥坏了。",
+    "passkey_app_unconfirmed": "Avibe 更新以后，这台 Mac 要先联网向苹果核对一次。连上网，稍等一下再试。这不表示你的通行密钥坏了。",
     "passkey_prf_mismatch": "这台设备打不开保险库：验证成功了，但通行密钥算出的结果变了。先用你的其他设备打开。",
     "vault_already_initialized": "保险库刚在别处有改动，请重新解锁。",
     "vault_secret_access_denied": "只有实例所有者可以执行此保险库操作。",
