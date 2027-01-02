@@ -231,10 +231,28 @@ class VaultServiceError(Exception):
 
 
 class SourceError(VaultServiceError):
-    def __init__(self, code: str, retry_after_secs: int | None = None):
+    """Project only known codes and a bounded retry hint, never provider text."""
+
+    def __init__(self, code: str, retry_after_secs: int | None = None, *, operation: str = ""):
+        from vibe.i18n import t
+
         self.code = code if code in vault_sources.CODES else "failed"
-        self.retry_after_secs = retry_after_secs
-        super().__init__(self.code)  # TODO(op-words)
+        self.retry_after_secs = retry_after_secs if type(retry_after_secs) is int and 0 <= retry_after_secs <= 2**31 - 1 else None
+        self.message_args = {}
+        key = "failed" if self.code == "busy" else self.code
+        if key == "limit" and self.retry_after_secs is not None:
+            key = "limit_time"
+            self.message_args["time"] = (datetime.now() + timedelta(seconds=self.retry_after_secs)).strftime("%H:%M")
+        elif key == "token_refused" and operation != "source.connect":
+            key = "revoked"
+        elif key == "too_large" and operation in {"source.list", "source.status"}:
+            key = "list_too_large"
+        elif key == "wrong_kind" and operation == "totp":
+            key = "not_totp"
+        elif key == "wrong_kind" and operation in {"run", "fetch", "inject", "deliver.run", "deliver.fetch", "deliver.inject"}:
+            key = "use_totp"
+        self.message_key = "vault.onepassword." + key
+        super().__init__(t(self.message_key, "en", **self.message_args))
 
 
 class InvalidSecretNameError(VaultServiceError):
@@ -1134,7 +1152,7 @@ def _resolve_record_ref(
                 if delivery_mode in {"run", "inject", "fetch", "totp"} and (
                     (field_type_for(row, selected) == "totp") != (delivery_mode == "totp")
                 ):
-                    raise SourceError("wrong_kind")
+                    raise SourceError("wrong_kind", operation=delivery_mode)
                 return row, entry
         raise FieldNotFoundError(f"{secret_name}; fields: {', '.join(secret_field_names(row))}")
     default_field = _default_field_name(row)
@@ -1264,6 +1282,8 @@ def resolve_totp_record_ref(
     entries = _record_entries(row, strict=True)
     totp_entries = [entry for entry in entries if field_type_for(row, str(entry["field"])) == "totp"]
     if not totp_entries:
+        if vault_sources.is_source(row):
+            raise SourceError("wrong_kind", operation="totp")
         raise InvalidRequestError(f"secret '{secret_name}' has no TOTP field")
     if len(totp_entries) > 1:
         names = ", ".join(str(item["field"]) for item in totp_entries)
@@ -5227,7 +5247,7 @@ def _require_standard_reveal_entries(
     if str(row.get("protection") or "") != "standard":
         raise StandardRevealError("tier_unsupported", "Only Standard-tier entries use this reveal flow", status=400)
     if vault_sources.is_source(row):
-        raise StandardRevealError("wrong_kind", "wrong_kind", status=400)  # TODO(op-words)
+        raise StandardRevealError("wrong_kind", str(SourceError("wrong_kind")), status=400)
     if str(row.get("kind") or "") != "static":
         raise StandardRevealError("kind_unsupported", "Signing keys cannot be revealed", status=400)
     if _is_temporary(row):
@@ -5514,7 +5534,7 @@ def _require_standard_upgrade_entries(
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Validate that a secret is an eligible Standard static/TOTP record and return all fields."""
     if vault_sources.is_source(row):
-        raise StandardUpgradeError("wrong_kind", "wrong_kind", status=400)  # TODO(op-words)
+        raise StandardUpgradeError("wrong_kind", str(SourceError("wrong_kind")), status=400)
     protection = str(row.get("protection") or "")
     if protection == "protected":
         raise StandardUpgradeError("already_protected", "This secret is already Protected", status=409)
@@ -10576,12 +10596,14 @@ def expand_value_delivery_selector(
     env_by_record: dict[str, str] = {}
     record_by_env: dict[str, str] = {}
 
-    def add_selection(row: dict[str, Any], entry: dict[str, Any], env_name: str) -> None:
+    def add_selection(row: dict[str, Any], entry: dict[str, Any], env_name: str, *, bulk: bool) -> None:
         _require_secret_resource_access(conn, row, context)
         secret_name = str(row["name"])
         _reject_keypair_value_delivery(row, secret_name)
-        if vault_sources.is_source(row) and field_type_for(row, entry["field"]) == "totp":
-            return  # Source Totp is never a bulk delivery input.
+        # Explicit records must survive approval expansion. _resolve_record_ref
+        # rejects explicit non-TOTP delivery of a code before it gets here.
+        if bulk and vault_sources.is_source(row) and field_type_for(row, entry["field"]) == "totp":
+            return
         record = str(entry["name"])
         existing_env = env_by_record.get(record)
         if existing_env is not None:
@@ -10609,7 +10631,7 @@ def expand_value_delivery_selector(
     for env_spec in selector.get("env") or []:
         env_name, record_ref = _parse_env_selector(str(env_spec))
         row, entry = _resolve_record_ref(conn, record_ref, user_context=context, delivery_mode=delivery_mode)
-        add_selection(row, entry, env_name)
+        add_selection(row, entry, env_name, bulk=False)
 
     for raw_secret_name in selector.get("env_from") or []:
         secret_name = str(raw_secret_name or "").strip()
@@ -10627,7 +10649,7 @@ def expand_value_delivery_selector(
         for entry in _record_entries(row, strict=True):
             field = str(entry["field"])
             env_name = field.upper()
-            add_selection(row, entry, env_name)
+            add_selection(row, entry, env_name, bulk=True)
 
     for tag in selector.get("tags") or []:
         normalized = _normalize_tag(str(tag))
@@ -10641,7 +10663,7 @@ def expand_value_delivery_selector(
             for entry in _record_entries(row, strict=True):
                 field = str(entry["field"])
                 env_name = str(row["name"]) if entry["name"] == row["name"] else f"{row['name']}_{field.upper()}"
-                add_selection(row, entry, env_name)
+                add_selection(row, entry, env_name, bulk=True)
 
     return {"source_selector": selector, "secrets": selections}
 

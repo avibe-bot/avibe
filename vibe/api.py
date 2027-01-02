@@ -2848,9 +2848,11 @@ class VaultApiError(ValueError):
     """A vault REST error carrying a stable code + HTTP status for the route layer."""
 
     def __init__(self, message: str, *, code: str = "vault_error", status: int = 400, message_key: str | None = None,
-                 minimum_version: str | None = None):
+                 minimum_version: str | None = None, message_args: dict | None = None, retry_after_secs: int | None = None):
         # str(exc) stays English for CLI callers; only the Web boundary localizes it.
         super().__init__(message)
+        self.message_args = message_args or {}
+        self.retry_after_secs = retry_after_secs
         self.code = code
         self.status = status
         self.minimum_version = minimum_version
@@ -3031,7 +3033,8 @@ def _vault_field_service_error(exc: Exception) -> VaultApiError:
     from storage import vault_service
 
     if isinstance(exc, vault_service.SourceError):
-        return VaultApiError(str(exc), code=exc.code, status=409)
+        return VaultApiError(str(exc), code=exc.code, status=404 if exc.code == "not_found" else 409,
+                             message_key=exc.message_key, message_args=exc.message_args, retry_after_secs=exc.retry_after_secs)
     mappings: tuple[tuple[type[Exception], str, int], ...] = (
         (vault_service.InvalidFieldNameError, "invalid_field_name", 400),
         (vault_service.FieldExistsError, "field_exists", 409),
@@ -4163,14 +4166,14 @@ def generate_vault_totp_code(
             raise VaultApiError("min_ttl_secs must be an integer between 0 and 60", code="invalid_request")
         min_ttl_secs = raw_min_ttl
 
+    from storage import vault_sources
+
     engine = _vault_engine()
     try:
-        from vibe import vault_sources
-        try:
-            vault_sources.prepare(engine, [ref], user_context=user_context)
-        except AvaultError as exc:
-            raise _vault_api_error_from_avault(exc, prefix="avault") from exc
-        with engine.begin() as conn:
+        # One read snapshot from the access check through capture: a replacement
+        # cannot turn a local code into a source delivery. No remote field lookup.
+        with engine.connect() as conn, conn.begin_nested():
+            vault_sources.require_local(vault_service.require_secret_access(conn, secret_name, user_context=user_context))
             row, entry = vault_service.resolve_totp_record_ref(conn, ref, user_context=user_context, delivery_mode="totp")
             if str(row.get("protection") or "standard") != "standard":
                 raise VaultApiError(
@@ -4200,8 +4203,6 @@ def generate_vault_totp_code(
 
     try:
         totp_result = avault_totp(record_name, captured.envelope, min_ttl_secs=min_ttl_secs)
-    except vault_service.SourceError as exc:
-        raise _vault_field_service_error(exc) from exc
     except AvaultError as exc:
         raise _vault_api_error_from_avault(exc, prefix="avault totp failed") from exc
 
@@ -4529,6 +4530,8 @@ def complete_vault_signing_policy_downgrade(name: str, payload: dict, *, origin:
 
 
 def _vault_standard_reveal_api_error(exc) -> VaultApiError:
+    if exc.code == "vault_standard_reveal_wrong_kind":
+        return VaultApiError(str(exc), code=exc.code, status=exc.status, message_key="vault.onepassword.wrong_kind")
     return VaultApiError(
         str(exc),
         code=exc.code,
@@ -4637,6 +4640,8 @@ def complete_vault_standard_reveal(
 
 
 def _vault_standard_upgrade_api_error(exc) -> VaultApiError:
+    if exc.code == "vault_standard_upgrade_wrong_kind":
+        return VaultApiError(str(exc), code=exc.code, status=exc.status, message_key="vault.onepassword.wrong_kind")
     if exc.code == "vault_standard_upgrade_passkey_change_in_flight":
         return VaultApiError(str(exc), code="passkey_change_in_flight", status=409, message_key="vault.policy.factor_unavailable")
     return VaultApiError(

@@ -32,7 +32,7 @@ SOURCE_ID = re.compile(r"[0-9a-f]{32}")
 REMOTE_ID = re.compile(r"[a-z0-9]{26}")
 FIELD = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CODES = frozenset({
-    "unreachable", "limit", "token_refused", "revoked", "vault_gone", "too_many_vaults",
+    "unreachable", "limit", "busy", "token_refused", "revoked", "vault_gone", "too_many_vaults",
     "not_found", "too_large", "failed", "agent_required", "helper_unavailable", "cannot_open", "wrong_kind",
 })
 

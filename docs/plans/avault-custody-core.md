@@ -27,6 +27,10 @@ one-shot fallback. The release pin and browser changes ship independently.
   for reported HTTP requests even on failure. Never log upstream error text.
 - Resolve references through the existing delivery, approval and use audit paths;
   never through reveal, local value edits, export, signing or tier conversion.
+  Only CLI TOTP may issue a source code, under the entry's approval policy.
+  Exclude code fields from bulk selectors, not explicit approval membership.
+  Browser TOTP refuses references before loading fields. A mixed delivery must
+  distinguish a missing Protected grant from a source failure.
 - Check with a fake socket peer: owner/session and nonce checks, replacement
   atomicity, incremental sync and tombstones, restricted projections, grants,
   selected field ids, sanitized errors and counting. Verify migration round trip,

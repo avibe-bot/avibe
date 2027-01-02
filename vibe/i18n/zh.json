@@ -621,6 +621,25 @@
     }
   },
   "vault": {
+    "onepassword": {
+      "unreachable": "1Password 现在连不上，这个条目暂时用不了。",
+      "limit_time": "1Password 今天的次数用完了，{time} 恢复。",
+      "limit": "1Password 今天的次数用完了，过一阵再试。",
+      "revoked": "1Password 不再接受这个授权了，需要主人换令牌。",
+      "token_refused": "1Password 不认这串令牌，看看有没有贴全，或者重新开一个。",
+      "vault_gone": "1Password 那边不再给这个保险库了。",
+      "cannot_open": "换了电脑，原来的令牌用不了了，需要主人换令牌。",
+      "not_found": "这个条目在 1Password 里找不到了。",
+      "too_many_vaults": "这把令牌能打开的保险库超过 64 个，请换一把少一些的。",
+      "too_large": "这个值太大，用不了。",
+      "list_too_large": "这个保险库的条目太多，列不出来。",
+      "helper_unavailable": "这台电脑上的 Avibe 还不能连接 1Password，需要先更新。",
+      "agent_required": "1Password 的条目现在用不了：Avibe 的保险库服务没有在运行。",
+      "use_totp": "这个字段是动态码，用 vibe vault totp 取。",
+      "not_totp": "这个字段不是动态码。",
+      "wrong_kind": "这是 1Password 里的条目，它的值在 1Password 里看和改。",
+      "failed": "向 1Password 取这个条目时出了问题，过一阵再试。"
+    },
     "policy": {
       "invalid_request": "此签名策略请求无效，请刷新后重试。",
       "authz_required": "关闭签名前询问需要重新通过通行密钥确认。",

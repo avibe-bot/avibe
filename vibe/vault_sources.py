@@ -6,7 +6,7 @@ import json
 import logging
 import secrets
 import time
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -14,7 +14,7 @@ from sqlalchemy.engine import Engine
 from storage import vault_crypto, vault_service as vs, vault_sources as store
 from storage.models import state_meta, vault_secrets, vault_sources as accounts, vault_source_vaults as vaults
 from vibe import api
-from vibe.avault_agent import AvaultAgentError, KEYCHAIN_AUTHORIZATION_REQUIRED_CODE
+from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError, KEYCHAIN_AUTHORIZATION_REQUIRED_CODE
 
 log = logging.getLogger(__name__)
 SourceError = vs.SourceError
@@ -35,7 +35,7 @@ def _id(sid: Any) -> str:
 
 
 def _available() -> None:
-    _require(api.avault_supports_onepassword(), "agent_required")
+    _require(api.avault_supports_onepassword(), "helper_unavailable")
 
 
 def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
@@ -46,7 +46,11 @@ def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
         manager.ensure_current_binary(on_mismatch=api._fail_closed_resident_agent_after_release_failure)
         timeout = None if payload["type"] == "deliver.run" else 180
         frame = manager.direct_client(timeout=timeout).request_frame(payload)
-    except (AvaultAgentError, OSError, ValueError):
+    except AvaultAgentAuthorizationRequiredError:
+        raise api._avault_authorization_required(KEYCHAIN_AUTHORIZATION_REQUIRED_CODE) from None
+    except (AvaultAgentError, OSError):
+        raise SourceError("agent_required") from None
+    except ValueError:
         raise SourceError("failed") from None
     costs = frame.get("requests_by_source")
     if not isinstance(costs, dict) and len(ids) == 1:
@@ -67,8 +71,22 @@ def _exchange(engine: Engine, ids: set[str], payload: dict) -> dict:
         code = frame.get("code")
         if code == KEYCHAIN_AUTHORIZATION_REQUIRED_CODE:
             raise api._avault_authorization_required(KEYCHAIN_AUTHORIZATION_REQUIRED_CODE)
+        if not payload["type"].startswith("source."):
+            if code == "delivery_failed":
+                # Only this discriminator carries the ordinary local delivery
+                # error. Never classify grants from a provider or unknown frame.
+                detail = frame.get("error")
+                verb = payload["type"].removeprefix("deliver.")
+                if isinstance(detail, str) and detail:
+                    if payload.get("grant_id") and api._avault_agent_error_is_missing_grant(detail, verb=verb):
+                        raise api.AvaultPreHandoffError("grant is missing or expired")
+                    raise api.AvaultError(detail)
+            if not isinstance(code, str) or code not in store.CODES:
+                raise api.AvaultError("avault agent request failed")
+        if not isinstance(code, str):
+            code = "failed"
         retry = frame.get("retry_after_secs")
-        raise SourceError(code if isinstance(code, str) else "failed", retry if _number(retry) else None)
+        raise SourceError(code, retry if _number(retry) else None, operation=payload["type"])
     result = frame.get("result")
     _require(isinstance(result, dict))
     return result
@@ -281,22 +299,27 @@ def prepare_selection(engine: Engine, selector: dict | None, *, name: str = "", 
 
 
 def prepare(engine: Engine, refs: list[str], *, tags: list[str] | None = None, user_context: Any = None,
-            opening: bool = False) -> None:
-    """Demand load before opening delivery/approval transactions; never on a bulk list."""
+            opening: bool = False, open_writer: Callable[[], Engine] | None = None) -> None:
+    """Demand load before delivery/approval. Keep local and cached find read-only."""
     names = {ref.split(".", 1)[0] for ref in refs if vault_crypto.is_valid_secret_name(ref.split(".", 1)[0])}
     with engine.connect() as conn:
         if not conn.scalar(select(accounts.c.source_id).limit(1)):
             return
-        missing = names.difference(conn.scalars(select(vault_secrets.c.name).where(vault_secrets.c.name.in_(names))))
+        c = vault_secrets.c
+        matches = conn.execute(select(c.name, c.source, c.public_meta, c.ciphertext.is_not(None).label("has_value"))
+                               .where(c.name.in_(names))).mappings()
+        missing = names.difference(r["name"] for r in matches if r["has_value"] or not store.gone(r))
     if missing:
+        if open_writer:
+            engine, open_writer = open_writer(), None
         sync(engine, reason="miss", user_context=user_context)
     with engine.connect() as conn:
         if tags:
             for row in vs.list_secrets(conn, user_context=user_context):
                 if store.is_source(row) and set(tags).intersection(row["tags"]):
                     names.add(row["name"])
-        candidates = list(conn.scalars(select(vault_secrets.c.name).where(
-            vault_secrets.c.source == store.REFERENCE, vault_secrets.c.name.in_(names))))
+        candidates = [r["name"] for r in conn.execute(select(c.name, c.source, c.public_meta).where(
+            c.source == store.REFERENCE, c.ciphertext.is_(None), c.name.in_(names))).mappings() if not store.gone(r)]
     for name in candidates:
         with engine.connect() as conn:
             before = vs.require_secret_access(conn, name, user_context=user_context)
@@ -304,6 +327,8 @@ def prepare(engine: Engine, refs: list[str], *, tags: list[str] | None = None, u
             if not store.is_source(before) or store.fields_known(meta):
                 continue
             sealed = store.envelope(conn, meta["source_id"])
+        if open_writer:
+            engine, open_writer = open_writer(), None
         if opening and not vs.resolve_resource_access_context(user_context).is_instance_owner:
             with engine.begin() as conn:
                 _require(store.begin_look(conn, meta["source_id"], "item"), "limit")

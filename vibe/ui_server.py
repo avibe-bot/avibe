@@ -7552,8 +7552,10 @@ def _vault_error_response(exc):
     if isinstance(exc, api.VaultApiError):
         message = str(exc)
         if exc.message_key:
-            message = t(exc.message_key, settings_service.load_config_or_default().language)
+            message = t(exc.message_key, settings_service.load_config_or_default().language, **exc.message_args)
         payload = {"ok": False, "code": exc.code, "message": message}
+        if exc.retry_after_secs is not None:
+            payload["retry_after_secs"] = exc.retry_after_secs
         if exc.minimum_version is not None:
             payload["minimum_version"] = exc.minimum_version
         return jsonify(payload), exc.status
@@ -7578,16 +7580,17 @@ def vault_secrets_get():
     from vibe import api
 
     try:
-        return jsonify(
-            api.get_vault_secrets(
-                user_context=getattr(g, "authorization_context", None),
-                tag=request.args.get("tag") or None,
-                tags=request.args.getlist("tag"),
-                query=request.args.get("q") or None,
-                kind=request.args.get("kind") or None,
-                protection=request.args.get("protection") or None,
-            )
+        context, binding = _vault_owner_session_binding()
+        result = api.get_vault_secrets(
+            user_context=context,
+            tag=request.args.get("tag") or None,
+            tags=request.args.getlist("tag"),
+            query=request.args.get("q") or None,
+            kind=request.args.get("kind") or None,
+            protection=request.args.get("protection") or None,
         )
+        result["capabilities"]["onepassword_manage"] = bool(binding)
+        return jsonify(result)
     except ValueError as exc:
         return _vault_error_response(exc)
 
@@ -7641,11 +7644,7 @@ async def _vault_source_request(starlette_request: FastAPIRequest, operation: st
             # Do not echo input, raw agent diagnostics, SQL parameters or foreign titles.
             code = "not_found" if isinstance(exc, vs.SecretNotFoundError) else "failed"
             error = exc if isinstance(exc, vs.SourceError) else vs.SourceError(code)
-            payload = {"ok": False, "code": error.code, "message": str(error)}  # TODO(op-words)
-            if error.retry_after_secs is not None:
-                payload["retry_after_secs"] = error.retry_after_secs
-            response = jsonify(payload)
-            status = 404 if error.code == "not_found" else 409
+            return _vault_no_store_error(api._vault_field_service_error(error))
         response.headers["Cache-Control"] = "no-store"
         return response, status
 

@@ -5698,6 +5698,14 @@ def test_every_web_field_error_code_has_english_and_chinese_translations():
     translated = set()
     for error_type in vars(vault_service).values():
         if isinstance(error_type, type) and issubclass(error_type, vault_service.VaultServiceError):
+            if error_type is vault_service.SourceError:
+                # Unlike local field classes, source failures carry a code and
+                # backend catalog key chosen at construction, not by type.
+                from storage import vault_sources
+                for code in vault_sources.CODES:
+                    result = api._vault_field_service_error(error_type(code))
+                    assert result.code == code and result.message_key.startswith("vault.onepassword.")
+                continue
             error = Exception.__new__(error_type)
             Exception.__init__(error, "metadata error")
             translated.add(api._vault_field_service_error(error).code)

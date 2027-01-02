@@ -6946,9 +6946,9 @@ def cmd_vault_find(args):
         from vibe import vault_sources
         tags = _vault_tag_filters(args)
         query = _vault_query_arg(args, help_command=help_command)
-        engine = _open_vault_engine(read_only=not query)
+        engine = _open_vault_engine(read_only=True)
         if query:
-            vault_sources.prepare(engine, [query])
+            vault_sources.prepare(engine, [query], open_writer=_open_vault_engine)
         with engine.connect() as conn:
             secrets = vault_service.list_secrets(
                 conn,
