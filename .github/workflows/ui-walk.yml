@@ -1,4 +1,4 @@
-name: UI walk, how long a spoken message stands twice
+name: UI walk, case c with its honest limit
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -16,8 +16,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: Measure-rc8-1, kind: part2, browser: chromium, device: desktop, only: 'c', hold_engine: '0', pages: rc8 }
-          - { label: Measure-rc8-2, kind: part2, browser: chromium, device: phone, only: 'c', hold_engine: '0', pages: rc8 }
           - { label: Measure-master-1, kind: part2, browser: chromium, device: desktop, only: 'c', hold_engine: '0', pages: master }
           - { label: Measure-master-2, kind: part2, browser: chromium, device: phone, only: 'c', hold_engine: '0', pages: master }
     steps:
@@ -60,7 +58,6 @@ jobs:
           FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
           P2_DEVICE: ${{ matrix.device }}
           P2_LABEL: ${{ matrix.label }}
-          P2_MEASURE: '1'
           P2_ONLY: ${{ matrix.only }}
         run: |
           case "${{ matrix.kind }}" in

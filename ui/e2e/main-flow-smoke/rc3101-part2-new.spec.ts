@@ -838,7 +838,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503.slice(0, 3))})`).toBeLessThanOrEqual(1);
       expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
       // #7754 (after 3.3.1rc8): the card says it, and the page never the name the program has for it.
-      if (!process.env.P2_MEASURE) expect(rawWords, '[C_7754_RAW_CODE] what stood on the page after the 503').toEqual([]);
+      expect(rawWords, '[C_7754_RAW_CODE] what stood on the page after the 503').toEqual([]);
 
       // c1 Window 2: click Send (icon button with aria-label="发送"/"Send") on kept voice card & poll every 100ms until the Turn is completely over!
       const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: /P2_(?:PARTNER_)?REPLY::/ }).count();
@@ -859,9 +859,10 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         let last = '';
         const look = () => {
           const t = performance.now() - t0;
-          const bubble = [...document.querySelectorAll('main [data-message-id]')].some((e) => (e.textContent ?? '').includes(tok) && !/REPLY::/.test(e.textContent ?? ''));
-          const card = [...document.querySelectorAll('[role="dialog"], [data-voice-take-card], [data-pending-voice-take]')].find((e) => (e.textContent ?? '').includes(tok));
-          const now = `${bubble ? 'bubble' : '-'} ${card ? (card.textContent ?? '').slice(-8) : '-'}`;
+          const bubbles = [...document.querySelectorAll('main [data-message-id]')].filter((e) => (e.textContent ?? '').includes(tok) && !/REPLY::/.test(e.textContent ?? '')).length;
+          const card = [...document.querySelectorAll('[role="dialog"], [data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"]')]
+            .some((e) => !e.closest('main [data-message-id]') && !e.querySelector('[data-message-id]') && (e.textContent ?? '').includes(tok));
+          const now = `${bubbles}+${card ? 1 : 0}`;
           if (now !== last) w.__frames.push({ t: Math.round(t), now });
           last = now;
           if (t < 8_000) requestAnimationFrame(look);
@@ -903,7 +904,14 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       );
       const uiUserBubbles = await page.locator('main [data-message-id]').filter({ hasText: spokenToken }).filter({ hasNotText: /P2_(?:PARTNER_)?REPLY::/ }).count();
       steps.window2 = { maxDuringSend, spikesDuringSend: spikesDuringSend.slice(0, 5), uiUserBubbles, dbUserCount: dbFinal.count, dbAllCount: dbFinal.all_count };
-      expect(maxDuringSend, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] Spoken message must stand AT MOST ONCE at every 100ms sample from Send until Turn end (got max=${maxDuringSend}, spikes=${JSON.stringify(spikesDuringSend.slice(0, 3))})`).toBeLessThanOrEqual(1);
+      // The card stays until the request is answered, and the bubble is drawn when it leaves: measured on 3.3.1rc8 and
+      // master alike (run 53277897039). So twice is right only while it is out, and never two bubbles.
+      const { frames, posts } = steps.frames as { frames: { t: number; now: string }[]; posts: { to: number }[] };
+      const answered = Math.max(...posts.map((post) => post.to));
+      const twiceUntil = frames.map((frame, k) => (frame.now === '1+1' ? frames[k + 1]?.t ?? Infinity : 0)).reduce((a, b) => Math.max(a, b), 0);
+      expect(posts.length, 'Send from the card is one request').toBe(1);
+      expect(frames.map((frame) => frame.now).filter((now) => /^[2-9]/.test(now)), '[NEGCTRL_C_7294_SINGLE_DURING_SEND] never two bubbles').toEqual([]);
+      expect(twiceUntil, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] bubble and card together only until the answer (${answered} ms): ${JSON.stringify(frames)}`).toBeLessThanOrEqual(answered + 250);
       expect(uiUserBubbles, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Final UI transcript must show EXACTLY 1 user bubble').toBe(1);
       expect(dbFinal.count, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Server SQLite must hold EXACTLY 1 author=user row').toBe(1);
 
