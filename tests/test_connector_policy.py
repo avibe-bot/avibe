@@ -1086,7 +1086,7 @@ def test_failed_comparison_reclaims_only_its_launch_without_a_second_try(ordinar
         assert remote._read_pid() == 44 and remote._state_connector('active')['network_policy']['state'] == 'applied'
     assert 'passed_at' not in runtime.read_json(paths.get_state_dir() / 'connector-comparison.json')
     assert not comparison.available(str(serving.binary)) and len(launch.comparisons) == 1
-    elapsed = ctx.clock.now - ctx.begin_at
+    elapsed = round(ctx.clock.now - ctx.begin_at, 6)  # 0.2 s steps do not add up to exactly 120.
     if failure in ('wrong_port', 'changed_at_commit', 'no_config', 'not_ready', 'no_answer'):
         ctx.clock.sleep(601)
         assert not comparison.available(str(serving.binary))
