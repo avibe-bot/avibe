@@ -223,6 +223,11 @@ class App:
                 for table in [name for kind, name, _sql in shapes[path] if kind == "table"]:
                     columns = database.execute("select * from pragma_table_info(?)", (table,))
                     shapes[path] |= {("column", f"{table}.{name}", repr(rest)) for _place, name, *rest in columns}
+                    unique = database.execute(
+                        "select name, (select group_concat(coalesce(name, '')) from pragma_index_info(l.name)),"
+                        " (select sql from sqlite_master where name = l.name) from pragma_index_list(?) l where \"unique\"", (table,)
+                    )
+                    shapes[path] |= {("unique index", f"{table}.{name}", repr(rest)) for name, *rest in unique}
                 shapes[path] |= {("version", str(number), "") for number, in database.execute("pragma user_version")}
                 for table, what in (("alembic_version", "version_num"), ("state_meta", "value_json")):
                     if any(name == table for kind, name, _sql in shapes[path] if kind == "table"):
@@ -231,17 +236,19 @@ class App:
         return shapes
 
     def proves_additive(self, layer: Path, work: Path) -> None:
-        """Every migration the layer brings only adds: proven by its own policy, which knows literal operations and no rewritten row."""
+        """Every migration the layer brings only adds: proven by the policy of the released app, since a layer could loosen its own."""
 
-        there = {path.name for path in (self.site / "storage/alembic/versions").glob("*.py")}
         with zipfile.ZipFile(layer) as source:
-            source.extractall(work, [name for name in source.namelist() if name.startswith(("storage/", "core/", "config/", "vibe/")) and name.endswith(".py")])
-        new = sorted(path for path in (work / "storage/alembic/versions").glob("*.py") if path.name not in there)
+            new = sorted(
+                name for name in source.namelist()
+                if name.startswith("storage/alembic/versions/") and name.endswith(".py") and not (self.site / name).exists()
+            )
+            source.extractall(work, new)
         said = run(
             self.python, "-I", "-B", "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); from storage.migration_policy import classify_migration\n"
             "for path in sys.argv[2:]: found = classify_migration(path); print(found.permitted, path.rsplit('/', 1)[-1], found.reason or '')",
-            work, *new,
+            self.site, *(work / name for name in new),
         ).splitlines()
         print("\n".join(said), flush=True)
         if not new or len(said) != len(new) or any(line.split(" ", 1)[0] != "additive" for line in said):
@@ -291,7 +298,8 @@ def gone(before: set[tuple[str, ...]], after: set[tuple[str, ...]]) -> list[str]
     """What an older program would miss in a database that was only meant to gain something.
 
     The text of a table changes when it gains a column, and its columns are
-    compared one by one. An index that is no longer there costs time and no row.
+    compared one by one. An index that is no longer there costs time and no row,
+    unless it is unique: an older program's ON CONFLICT fails without it.
     """
 
     tables = {name for kind, name, _sql in after if kind == "table"}

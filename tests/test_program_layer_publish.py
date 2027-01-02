@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import zipfile
-from contextlib import closing
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -198,6 +198,8 @@ def test_an_app_that_does_not_know_the_kind_is_offered_no_change_of_its_database
     ("statement", "lost"),
     [
         ("CREATE TABLE more (a)", []), ("ALTER TABLE lines ADD COLUMN more TEXT", []), ("DROP INDEX by_n", []),
+        ("DROP INDEX one_key", ["unique index state_meta.one_key"]),
+        ("DROP INDEX one_key; CREATE UNIQUE INDEX one_key ON state_meta (key) WHERE key > 'a'", ["unique index state_meta.one_key"]),
         ("UPDATE alembic_version SET version_num = '0002'", []),
         ("DROP TABLE lines", ["column lines.n", "table lines"]), ("ALTER TABLE lines DROP COLUMN old", ["column lines.old"]),
         ("DROP TRIGGER t", ["trigger t"]), ("PRAGMA user_version = 2", ["version 0"]),
@@ -214,12 +216,33 @@ def test_the_check_tells_what_a_database_gained_from_what_it_lost(tmp_path, stat
             "CREATE TABLE lines (n INTEGER, old TEXT); CREATE INDEX by_n ON lines (n);"
             "CREATE TRIGGER t AFTER INSERT ON lines BEGIN SELECT 1; END; CREATE TABLE alembic_version (version_num);"
             "INSERT INTO alembic_version VALUES ('0001'); CREATE TABLE state_meta (key, value_json);"
+            "CREATE UNIQUE INDEX one_key ON state_meta (key);"
             "INSERT INTO state_meta VALUES ('compatibility_epoch', '3');"
         )
         (before,) = App.shape(SimpleNamespace(home=tmp_path)).values()
         database.executescript(statement)
     (after,) = App.shape(SimpleNamespace(home=tmp_path)).values()
     assert before != after and set(lost) <= set(gone(before, after)) and bool(lost) == bool(gone(before, after))
+
+
+@pytest.mark.parametrize("released, permitted", [("breaking", False), ("additive", True)])
+def test_a_layer_is_judged_by_the_released_policy_and_not_by_its_own(tmp_path, released, permitted):
+    from scripts.program_layer_check import App
+
+    def policy(says):
+        return f"from types import SimpleNamespace\ndef classify_migration(path): return SimpleNamespace(permitted={says!r}, reason='')\n"
+
+    site = tmp_path / "site"
+    (site / "storage/alembic/versions").mkdir(parents=True)
+    (site / "storage/migration_policy.py").write_text(policy(released))
+    (site / "storage/alembic/versions/0001.py").write_text("")
+    with zipfile.ZipFile(tmp_path / "layer.zip", "w") as layer:
+        layer.writestr("storage/migration_policy.py", policy("breaking" if permitted else "additive"))
+        layer.writestr("storage/alembic/versions/0001.py", "")
+        layer.writestr("storage/alembic/versions/0002.py", "")
+    app = SimpleNamespace(site=site, python=sys.executable)
+    with nullcontext() if permitted else pytest.raises(SystemExit, match="not proven"):
+        App.proves_additive(app, tmp_path / "layer.zip", tmp_path / "work")
 
 
 @pytest.mark.parametrize("path", ["storage/alembic/env.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py"])

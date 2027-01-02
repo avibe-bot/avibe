@@ -109,8 +109,10 @@ migration files beside untouched old ones, each declared
 `MIGRATION_COMPATIBILITY = "additive"`, and the models that go with them. An
 older program opens such a database by its epoch; every release candidate is
 walked there and back that way. `check` proves the declaration with the
-program's own `storage/migration_policy.py`, which accepts literal operations
-alone and no SQL of an author. It then compares a real database (`gone`), goes
+released app's own `storage/migration_policy.py`, never with the layer's, which
+could have been loosened by the same merges: it accepts literal operations
+alone and no SQL of an author. What only a newer policy can prove waits for the
+next release candidate. It then compares a real database (`gone`), goes
 back, and lets the older program answer once more with the newer database. The
 layer's list names the kind `database`. An app whose `TOUCHES` does not hold
 that word is offered no such layer: it would neither say so nor insist on the
