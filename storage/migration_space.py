@@ -237,7 +237,8 @@ def plan_space(
         main = source.stat().st_size
         journals = _file_size(source.with_name(source.name + "-wal")) + _file_size(source.with_name(source.name + "-journal"))
         logical_db_bytes = main + journals
-        backup = 0 if clone_backed else logical_db_bytes
+        # Only the backup role duplicates the independent DELETE-mode archive.
+        backup = 0 if clone_backed else logical_db_bytes + _file_size(source.with_name('archive.sqlite'))
         database_workspace, temporary = journals, 0
         rows = None
         temporary_dir = None

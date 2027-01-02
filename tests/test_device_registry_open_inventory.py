@@ -42,6 +42,8 @@ SITES = {
     ('storage/source_filter_log.py', '_transaction', 'sqlite', "path.absolute().as_uri() + '?mode=rw'"),
     ('storage/backups.py', '_create_sqlite_migration_backup_locked', 'sqlite', 'temp_db'),
     ('storage/backups.py', '_restore_sqlite_backup_locked', 'sqlite', 'staged'),
+    ('storage/archive_backup.py', 'capture', 'sqlite', 'cold_copy (not URI)'),
+    ('storage/archive_backup.py', 'stage', 'sqlite', 'restored (not URI)'),
     ('vibe/device_cutover_handoff.py', '_marker_writer', 'bound', 'sqlite3.connect'),
     ('storage/device_cutover.py', '_connect', 'sqlite', "path.as_uri() + '?mode=' + mode"),
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),

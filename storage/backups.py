@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Iterable
 if TYPE_CHECKING:
     from storage.db import RegistryBinding
 
+from storage import session_archive
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 
 
@@ -232,6 +233,8 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
             return None
         database = path / "vibe.sqlite"
         if _plain_file(database) is None and (require_database or os.path.lexists(database)):
+            return None
+        if 'archive_generations' in manifest and _plain_file(path / 'archive.sqlite') is None:
             return None
         kind = "sqlite"
 
@@ -474,6 +477,11 @@ def _finish_sqlite_directory(
             sync()
         # Older binaries require the original manifest. Keep the retirement
         # receipt until the copy is durably gone so a restart can finish it.
+        # An older manifest does not own an arbitrary file named archive.sqlite.
+        retirement = _read_manifest(path / _PRUNING_MANIFEST, limit=_SQLITE_MANIFEST_LIMIT) or {}
+        if failed_creation or 'archive_generations' in retirement:
+            for suffix in (*_SQLITE_SIDECARS, ''):
+                unlink_regular('archive.sqlite' + suffix)
         for name in _COPY_FILES:
             unlink_regular(name)
         sync()
@@ -688,9 +696,13 @@ def prune_sqlite_startup_backups(db_path: Path, *, cancel_event=None) -> str:
                 return "cancelled"
             # Restore staging is never promoted until the displaced generation
             # is durable; it is neither the live DB nor the displaced copy.
-            staged = target.with_name("vibe.sqlite.restoring")
-            for suffix in (*_SQLITE_SIDECARS, ""):
-                _unlink_regular(staged.with_name(staged.name + suffix))
+            from storage import archive_backup
+
+            if archive_backup.pending(target):
+                return 'not_due'
+            for name in ('vibe.sqlite.restoring', 'archive.sqlite.restoring'):
+                for suffix in (*_SQLITE_SIDECARS, ''):
+                    _unlink_regular(target.with_name(name + suffix))
             if not _plain_directory(root):
                 return "not_due"
             limit = _startup_sqlite_limit(target)
@@ -986,7 +998,7 @@ def create_sqlite_migration_backup(
 ) -> Path:
     binding = _backup_binding(db_path, binding)
     source = binding.path if binding is not None else db_path
-    with MigrationFileLock(migration_lock_path_for(source), timeout_seconds=None):
+    with MigrationFileLock(migration_lock_path_for(source), timeout_seconds=None), session_archive.pair_lock(source):
         return _create_sqlite_migration_backup_locked(
             source,
             backups_dir=backups_dir,
@@ -1127,6 +1139,15 @@ def _create_sqlite_migration_backup_locked(
         os.chmod(temp_db, 0o600)
         _fsync_file(temp_db)
         temp_db.replace(backup_db)
+        from storage import archive_backup
+
+        generations = archive_backup.capture(source_path, backup_db, backup_dir / 'archive.sqlite',
+                                             clone=_clone_file if cloned else None)
+        if binding is not None:
+            binding.check()
+        # A durable receipt may name only files whose directory entries are already durable.
+        if generations is not None:
+            _fsync_directory(backup_dir)
         position = _normalized_position(from_revisions)
         manifest = {
             "schema_version": BACKUP_MANIFEST_VERSION,
@@ -1145,6 +1166,8 @@ def _create_sqlite_migration_backup_locked(
             "copy_method": "filesystem_clone" if cloned else "sqlite_online_backup",
             "verification": verification,
         }
+        if generations is not None:
+            manifest['archive_generations'] = generations
         manifest_path = backup_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         _fsync_file(manifest_path)
@@ -1497,16 +1520,19 @@ def expire_sqlite_migration_backups(
                     continue
                 # Restored/displaced data and user-added files are not temporary
                 # upgrade copies. Never remove them through the new age policy.
+                expected = {'manifest.json', 'vibe.sqlite'}
+                if 'archive_generations' in manifest:
+                    expected.add('archive.sqlite')
                 with os.scandir(candidate.root) as entries:
-                    names = {entry.name for _, entry in zip(range(3), entries)}
-                if names != {"manifest.json", "vibe.sqlite"}:
+                    names = {entry.name for _, entry in zip(range(len(expected) + 1), entries)}
+                if names != expected:
                     continue
                 if candidate.root.name == proof_name and removal_failed:
                     return {"status": "deferred", "removed": removed}
                 if budget == 0:
                     return {"status": "more", "removed": removed}
                 budget -= 1
-                logical_bytes = (candidate.root / "vibe.sqlite").lstat().st_size
+                logical_bytes = sum((candidate.root / name).lstat().st_size for name in expected if name.endswith('.sqlite'))
                 if _remove_candidate(candidate):
                     removed.append(candidate.root.name)
                     logger.info(
@@ -1878,7 +1904,16 @@ def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
         raise ValueError("Restore requires the selected Avibe home's state/vibe.sqlite. Set AVIBE_HOME to the target home.")
     with runtime.offline_maintenance():
         target.parent.mkdir(parents=True, exist_ok=True)
-        with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=None):
+        with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=None), session_archive.pair_lock(target):
+            from storage import archive_backup
+
+            if archive_backup.pending(target):
+                from storage.db import dispose_cached_sqlite_engines
+
+                dispose_cached_sqlite_engines(target)
+                replaced = archive_backup.finish(target, backup_dir.expanduser().resolve())
+                _complete_restore(target)
+                return replaced
             # Do not confuse a retention hold with permission to restore.
             # A failure even to publish the verification receipt must leave the
             # previous expiry clock unable to remove the requested backup.
@@ -1911,11 +1946,14 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     point's upgrade copy.
     """
 
+    from storage import archive_backup
+
     source_db = backup_dir.expanduser().resolve() / "vibe.sqlite"
     target = db_path.expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     staged = target.with_name(target.name + ".restoring")
-    staged_paths = (staged, *(staged.with_name(staged.name + suffix) for suffix in ("-wal", "-shm")))
+    staged_paths = tuple(target.with_name(name + '.restoring' + suffix)
+                         for name in ('vibe.sqlite', 'archive.sqlite') for suffix in (*_SQLITE_SIDECARS, ''))
 
     for stale in staged_paths:
         stale.unlink(missing_ok=True)
@@ -1928,7 +1966,8 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
                 check = destination.execute("PRAGMA quick_check").fetchone()
                 if check != ("ok",):
                     raise sqlite3.DatabaseError(f"SQLite rollback point quick_check failed: {check!r}")
-                check_passed = True
+        archive_backup.stage(source_db, staged)
+        check_passed = True
         os.chmod(staged, 0o600)
         _fsync_file(staged)
     except (sqlite3.Error, OSError) as error:
@@ -1974,17 +2013,25 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     from storage.db import dispose_cached_sqlite_engines
 
     dispose_cached_sqlite_engines(target)
-    replaced = _swap_live_database(target, staged, into=source_db.parent)
+    if (os.path.lexists(target.with_name('archive.sqlite.restoring')) or
+            any(os.path.lexists(target.with_name('archive.sqlite' + s)) for s in ('', *_SQLITE_SIDECARS))):
+        replaced = archive_backup.swap(target, source_db.parent)
+    else:
+        replaced = _swap_live_database(target, staged, into=source_db.parent)
     # Only the live directory, because the swap already synced the rollback point
     # it displaced into -- it has to, in the middle of its own sequence rather
     # than after it, and a second sync out here would suggest the ordering is
     # decided in two places when the whole reason that function exists is that it
     # is decided in one.
     _fsync_directory(target.parent)
+    _complete_restore(target)
+    return replaced
+
+
+def _complete_restore(target: Path) -> None:
     try:
         _set_restore_expiry_phase(target, completed=True)
     except OSError:
         # The swap finished durably. Its expiry hold remains conservative;
         # callers must not retry a completed swap to repair bookkeeping.
         logger.warning("Restore completed but its retention receipt was not finalized", exc_info=True)
-    return replaced
