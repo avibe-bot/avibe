@@ -234,12 +234,8 @@ export async function untilAnswered(
   let tooLong = 0;
   try {
     const response = await first();
-    if (TOOK_TOO_LONG(response.status)) {
-      tooLong = 1;
-      // Others wait for the same read: what the gateway gave up on counts for all of them.
-      const others = waiting.get(key);
-      if (others && (others.tooLong += 1) >= TOO_LONG_TIMES) return response;
-    }
+    // Not counted for others who wait for the same: the browser may have shared one question among them.
+    if (TOOK_TOO_LONG(response.status)) tooLong = 1;
     if (await isAnswer(response, startingUpIsAnswer)) return await readWhole(response);
   } catch (error) {
     if (signal?.aborted || !isLost(error)) throw error;

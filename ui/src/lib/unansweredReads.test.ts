@@ -132,14 +132,21 @@ describe('a read nobody answers', () => {
     expect(reads('/api/models')).toBe(2);
   });
 
-  it('counts what the gateway gave up on for everybody who waits for the same', async () => {
-    script = ['cut', page(504), page(504), json({ never: true })];
-    const first = follow(apiFetch('/api/models').then((answer) => answer.status));
+  it('goes on after one that took too long, also when it was shared with somebody who had come later', async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(answerLine).mockImplementationOnce((input, init) => {
+      void answerLine(input, init);
+      return new Promise((resolve) => { answer = resolve; });
+    });
+    script = ['cut'];
+    const first = follow(apiFetch('/api/models').then((response) => response.json()));
+    await wait(300);
+    const second = follow(apiFetch('/api/models').then((response) => response.json()));
     await wait(0);
-    const second = follow(apiFetch('/api/models').then((answer) => answer.status));
+    script = [json({ late: 1 }), json({ late: 1 })];
+    answer(page(504));
     await wait(5_000);
-    expect([first.value, second.value]).toEqual([504, 504]);
-    expect(reads('/api/models')).toBe(3);
+    expect([first, second]).toEqual([{ value: { late: 1 } }, { value: { late: 1 } }]);
   });
 
   it('takes Cloudflare\'s own JSON for no answer, and Avibe that starts for one that follows', async () => {
