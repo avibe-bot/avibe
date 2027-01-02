@@ -42,12 +42,17 @@ export const SettingsServicePage: React.FC = () => {
     }
   }, [location.hash, navigate]);
   // Land focus on the section heading (never the immediate Restart button) when linked here.
+  // Defer by one animation frame so SettingsOverlayDialog's Radix onOpenAutoFocus runs first
+  // and freezes the initiating link as its Escape return target.
   useEffect(() => {
-    if (location.hash !== `#${SERVICE_RUNTIME_ANCHOR}`) return;
-    const heading = runtimeHeadingRef.current;
-    if (!heading) return;
-    heading.scrollIntoView?.({ block: 'start' });
-    heading.focus({ preventScroll: true });
+    if (location.hash !== `#${SERVICE_RUNTIME_ANCHOR}`) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      const heading = runtimeHeadingRef.current;
+      if (!heading) return;
+      heading.scrollIntoView?.({ block: 'start' });
+      heading.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [location.hash, location.key]);
   const [config, setConfig] = useState<any>(null);
   const [uiSaving, setUiSaving] = useState(false);

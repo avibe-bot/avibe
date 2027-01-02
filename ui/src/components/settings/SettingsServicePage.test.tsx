@@ -5,7 +5,9 @@ import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, Route, useLocation } from 'react-router-dom';
+import { useEffect, useRef } from 'react';
+import { SettingsOverlayDialog } from './SettingsOverlayDialog';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
@@ -585,6 +587,80 @@ describe('database migrating state in Settings > Service', () => {
       expect(document.activeElement).not.toBe(restartButton);
       fireEvent.keyDown(heading, { key: 'Enter' });
       expect(statusContext.control).not.toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('returns focus to the initiating restart link when closing SettingsOverlayDialog with Escape', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    const scrollIntoView = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const i18n = createInstance();
+    void i18n.use(initReactI18next).init({
+      lng: 'en',
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+      initImmediate: false,
+    });
+
+    function Harness() {
+      const location = useLocation();
+      const lastFocusRef = useRef<HTMLElement | null>(null);
+      const settingsSurfaceOpenRef = useRef(false);
+      const locationRef = useRef(location);
+      const settingsVisitRef = useRef(0);
+      const focusFrameRef = useRef<number | null>(null);
+      const open = location.pathname.startsWith('/settings');
+      useEffect(() => {
+        settingsSurfaceOpenRef.current = open;
+        locationRef.current = location;
+      }, [open, location]);
+      return (
+        <div>
+          <button type="button" data-settings-toggle="true">Settings</button>
+          <Link
+            to="/settings/service#service-runtime"
+            onFocus={(event) => { lastFocusRef.current = event.currentTarget; }}
+          >
+            Restart Avibe once
+          </Link>
+          {open && (
+            <SettingsOverlayDialog
+              origin={{ location: { pathname: '/', search: '', hash: '' } }}
+              lastFocusRef={lastFocusRef}
+              settingsSurfaceOpenRef={settingsSurfaceOpenRef}
+              locationRef={locationRef}
+              settingsVisitRef={settingsVisitRef}
+              focusFrameRef={focusFrameRef}
+              fallbackElement={<div />}
+            >
+              <Route path="/settings/service" element={<SettingsServicePage />} />
+            </SettingsOverlayDialog>
+          )}
+        </div>
+      );
+    }
+
+    try {
+      const user = userEvent.setup();
+      render(
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={['/']}>
+            <Harness />
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+      const link = screen.getByRole('link', { name: 'Restart Avibe once' });
+      link.focus();
+      await user.keyboard('{Enter}');
+
+      const heading = await screen.findByRole('heading', { level: 2, name: en.settings.serviceRuntimeTitle });
+      await waitFor(() => expect(document.activeElement).toBe(heading));
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(document.activeElement).toBe(link));
     } finally {
       Element.prototype.scrollIntoView = originalScrollIntoView;
     }
