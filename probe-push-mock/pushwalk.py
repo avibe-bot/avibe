@@ -95,6 +95,16 @@ def write(text: str) -> None:
     time.sleep(1)
 
 
+def hide_keyboard() -> None:
+    """It covers the lower half of the page, and a press there would hit the keyboard."""
+    for _ in range(3):
+        if "mInputShown=true" not in adb("shell", "dumpsys", "input_method"):
+            return
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        time.sleep(1)
+    raise Stop("the keyboard does not go away")
+
+
 # --- the App ------------------------------------------------------------------------------------------------------
 def start() -> None:
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -127,6 +137,7 @@ def sign_in(address: str) -> None:
     press(first_page())
     press(wait("", 30, "the field for the address", "EditText"))
     write(address)
+    hide_keyboard()
     button = wait("^Send verification code$", 30, "the button that sends the code")
     request = Request(CODES_MAX)
     row("note", "asks for code {count} of at most {count}", request.number, CODES_MAX)
@@ -135,9 +146,7 @@ def sign_in(address: str) -> None:
     wait(r"^Check your inbox\.$", 60, "the page for the code")
     press(wait("", 30, "the field for the code", "EditText"))
     ready(("code1", "code2")[request.number - 1], "the field for the code is there")
-    write(code(request))
-    if button := find("^Verify and sign in$"):
-        press(button)
+    write(code(request))  # The page sends the sixth digit off by itself.
     wait(re.escape(CURRENT), 90, "the list with the Avibe of this walk")
     check(True, "signed in with code {count}", request.number)
 
@@ -149,7 +158,16 @@ def open_avibe(name: str, what: str) -> None:
 
 
 def switch_to(name: str, what: str) -> None:
-    press(wait("current instance", 60, "the name of the Avibe at the top"))
+    """The name at the top stands on the main pages only; the App may come back in a conversation or in the settings."""
+    time.sleep(5)
+    for _ in range(5):
+        if node := find(r"current instance\. Switch instance"):
+            press(node)
+            break
+        if find("^Add an instance$"):
+            break
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        time.sleep(3)
     open_avibe(name, what)
 
 
