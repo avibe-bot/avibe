@@ -6,6 +6,7 @@ import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from config.v2_config import VibeCloudRemoteAccessConfig
 from storage import device_registry, known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_known_devices
@@ -58,7 +59,7 @@ def signs_in(monkeypatch, config, browser, *, who="owner", **more):
 
 def older(monkeypatch):
     """As a version before the marks gave its numbers."""
-    monkeypatch.setattr(ui_server, "_new_device_id", lambda _secret, number=None: number or ui_server.secrets.token_urlsafe(24))
+    monkeypatch.setattr(ui_server, "_new_device_id", lambda _cloud, number=None: number or ui_server.secrets.token_urlsafe(24))
     monkeypatch.setattr(ui_server, "_own_device_id", lambda *_a: ui_server._oauth_device_id())
 
 
@@ -172,6 +173,21 @@ def test_an_older_versions_number_stays_where_it_is_written_down(install, monkey
     # Another account in the same browser takes nobody's place.
     assert signs_in(monkeypatch, install, confirmed, who="guest").startswith("/new-device/wait")
     assert signs_in(monkeypatch, install, confirmed) == "/inbox" and number(confirmed) == numbers[1]
+
+
+@pytest.mark.parametrize("list_first", [False, True], ids=["no number without a mark yet", "the list is written"])
+def test_who_was_known_stays_known_when_another_key_signs(install, monkeypatch, his, list_first):  # noqa: F811
+    """A week after an update the keys are sealed: another one signs from then on, the devices stay filed under the old one."""
+    if list_first:
+        signs_in(monkeypatch, install, bring(new_browser()), **DESKTOP)
+    browser = new_browser()
+    signs_in(monkeypatch, install, browser)
+    answer(his, entered(browser)[0]["key"], True)
+    assert signs_in(monkeypatch, install, browser) == "/inbox"
+    had = number(browser)
+    monkeypatch.setattr(VibeCloudRemoteAccessConfig, "_session_signing", ("another-key-from-here-on", int(time.time()) + 90 * 86400))
+    assert ui_server.resolve_remote_access(install)[0].signing_secret == "another-key-from-here-on"
+    assert signs_in(monkeypatch, install, browser) == "/inbox" and number(browser) == had
 
 
 @pytest.mark.parametrize("written_down", [True, False])

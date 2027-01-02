@@ -2213,10 +2213,13 @@ def _oauth_device_id() -> str:
     return getattr(g, "device_id_here", None) or request.cookies.get(REMOTE_OAUTH_DEVICE_COOKIE_NAME) or ""
 
 
-def _new_device_id(secret: str, number: str | None = None) -> str:
-    """A number of this Avibe's own. It knows it again by the mark, also while nothing is written down about the browser."""
+def _new_device_id(cloud, number: str | None = None) -> str:
+    """A number of this Avibe's own. It knows it again by the mark, also while nothing is written down about the browser.
+
+    The key is the one devices are filed under, as long as the pairing lasts: the one that signs changes when it is sealed."""
     number = number or secrets.token_urlsafe(24)
-    return f"{number}.{_b64url_encode(hmac.digest(secret.encode('utf-8'), f'known-device-number:v1:{number}'.encode('utf-8'), 'sha256')[:16])}"
+    signed = hmac.digest(cloud.session_secret.encode("utf-8"), f"known-device-number:v1:{number}".encode("utf-8"), "sha256")
+    return f"{number}.{_b64url_encode(signed[:16])}"
 
 
 def _own_device_id(config: V2Config) -> str:
@@ -2231,7 +2234,7 @@ def _own_device_id(config: V2Config) -> str:
     from vibe import device_metadata
 
     brought = _oauth_device_id()
-    marked = _new_device_id(resolve_remote_access(config)[0].signing_secret, brought.rpartition(".")[0] or "-")
+    marked = _new_device_id(resolve_remote_access(config)[0], brought.rpartition(".")[0] or "-")
     if not brought or hmac.compare_digest(brought.encode("utf-8"), marked.encode("utf-8")):
         return brought
     ensure_sqlite_state()
@@ -2265,13 +2268,13 @@ def _use_device_pass(config: V2Config, value: str) -> None:
     now = int(time.time())
     if not match or not now < int(match[2]) <= now + _DEVICE_PASS_SECONDS:
         return
-    secret = resolve_remote_access(config)[0].signing_secret
+    cloud = resolve_remote_access(config)[0]
     try:
-        token = _own_device_id(config) or _new_device_id(secret)
+        token = _own_device_id(config) or _new_device_id(cloud)
         with get_cached_sqlite_engine().begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             browser = conn.scalar(select(known.c.browser).where(known.c.key == match[1])) or ""
-            expected = _device_pass(secret, (match[1], browser), int(match[2]))
+            expected = _device_pass(cloud.signing_secret, (match[1], browser), int(match[2]))
             if hmac.compare_digest(value, expected) and known_devices.move(
                     conn, binding=remote_access.device_binding(config), key=match[1], from_browser=browser,
                     to_browser=known_devices.browser_hash(token), now=now):
@@ -2449,7 +2452,7 @@ def _redirect_to_vibe_cloud_login(
     # unlike the handshake state), generating one only on first use and in the place of
     # one that another Avibe gave at this address.
     try:
-        device_id = _own_device_id(config) or _new_device_id(cloud.signing_secret)
+        device_id = _own_device_id(config) or _new_device_id(cloud)
         proves = True
     except (OSError, SQLAlchemyError):
         # Nothing is entered here, and it is asked again at the return. Until then it proves no browser to the handshake store.
@@ -2564,8 +2567,8 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
             token = _own_device_id(config)
             if not token:
                 # The same for every request of this session, however many arrive before the first cookie is stored.
-                secret = resolve_remote_access(config)[0].signing_secret
-                token = _new_device_id(secret, _b64url_encode(hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")))
+                cloud = resolve_remote_access(config)[0]
+                token = _new_device_id(cloud, _b64url_encode(hmac.digest(cloud.signing_secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")))
                 g.new_device_cookie = token
             with engine.connect() as conn:
                 if not try_reserve_write_lock(conn):
@@ -10999,7 +11002,7 @@ def remote_access_auth_callback():
         return _oauth_callback_error_response("invalid_oauth_nonce", next_target=next_target)
     from vibe.account_session_revoke import verified_reference
     try:
-        device_id = _own_device_id(config) or _new_device_id(cloud.signing_secret)
+        device_id = _own_device_id(config) or _new_device_id(cloud)
         session_cookie = remote_access.make_session_cookie(
             config,
             str(claims.get("email", "")),
