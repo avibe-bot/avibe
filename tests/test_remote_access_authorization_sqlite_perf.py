@@ -450,7 +450,7 @@ def test_revoke_browser_session_retries_commit_then_runs_finish_pending_once(
         fresh=True,
     )
     assert svc.browser_session_is_revoked(
-        "sid-contended", now=now, binding=binding, subject=subject, auth_time=now
+        "sid-contended", now=now, binding=binding, subject=subject, auth_time=now, road=None
     ) is False
     _force_zero_busy_timeout(engine)
 
@@ -459,7 +459,7 @@ def test_revoke_browser_session_retries_commit_then_runs_finish_pending_once(
     def _spy_finish_pending(call_engine, pending):
         # Tombstone MUST already be committed and visible to readers before finish_pending runs.
         already_revoked = svc.browser_session_is_revoked(
-            "sid-contended", now=now, binding=binding, subject=subject, auth_time=now
+            "sid-contended", now=now, binding=binding, subject=subject, auth_time=now, road=None
         )
         finish_calls.append((call_engine, list(pending), already_revoked))
         return False
@@ -490,7 +490,7 @@ def test_revoke_browser_session_retries_commit_then_runs_finish_pending_once(
     assert len(finish_calls) == 1
     assert finish_calls[0][2] is True
     assert svc.browser_session_is_revoked(
-        "sid-contended", now=now, binding=binding, subject=subject, auth_time=now
+        "sid-contended", now=now, binding=binding, subject=subject, auth_time=now, road=None
     ) is True
 
 
