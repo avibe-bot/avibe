@@ -364,32 +364,6 @@
         "sha256": "0d6a65c3b1d2632fdc6695a8481672c4ebc90c5cc9d65384993b5a0567198ef6",
         "size": 3782656
       }
-    },
-    "0.1.23": {
-      "linux-arm64": {
-        "sha256": "ae32466e54c4a4f5400f431ffbdc66a88ece3b0932de81aa554acc02138a27aa",
-        "size": 8496864
-      },
-      "linux-x64": {
-        "sha256": "ae2964d96ba0a1e6f4e27e4db0d8c890296ca37cb982771593f2647028060d29",
-        "size": 9984888
-      },
-      "macos-arm64": {
-        "sha256": "8b8c74a1a6a52256f253eab99006d811b5bab01177daebf492c312b09b0ae6cd",
-        "size": 4303104
-      },
-      "macos-x64": {
-        "sha256": "5e5a06867bd562166ae70547aae1cac38f200ae957a149b25fc8496e997886dc",
-        "size": 4814944
-      },
-      "windows-arm64": {
-        "sha256": "d56b2b02e97f589e3f87971a1357c82c99d2c95c4a5030f9d1b287423671f33b",
-        "size": 3204608
-      },
-      "windows-x64": {
-        "sha256": "50e00fa4f4913b9f19a5afbceeb0f1bed0d1c12ea42ddd029c0f084cc6c84999",
-        "size": 3830784
-      }
     }
   }
 }
