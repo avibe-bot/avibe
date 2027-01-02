@@ -625,11 +625,34 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         if (signalAsked) invalidateInFlightGets();
         // A replayed shell is not a confirmed one: its first check keeps the replay's own rules.
         const behindShell = signalAsked && guardStatusRef.current === 'ready' && !provisionalRef.current;
+        // Whether this check runs behind the replayed shell (it clears the
+        // flag as soon as the session answers, before the setup check).
+        const behindReplay = provisionalRef.current;
+        const readerOf = (raw: string) => {
+            try {
+                const parsed = JSON.parse(raw || '{}') as { home_mark?: unknown; author_id?: unknown; sub?: unknown; email?: unknown };
+                const home = typeof parsed.home_mark === 'string' ? parsed.home_mark : '';
+                const person = typeof parsed.author_id === 'string' && parsed.author_id
+                    ? parsed.author_id
+                    : (typeof parsed.sub === 'string' && parsed.sub
+                        ? parsed.sub
+                        : (typeof parsed.email === 'string' ? parsed.email : ''));
+                return `${home}\u0000${person}`;
+            } catch {
+                return '';
+            }
+        };
+        let remountedForReaderSwitch = false;
         const settleReady = (session: SessionInfo) => {
             // Mounted again only where what it rendered may no longer hold: the
-            // authority differs, or an outage its reads failed in has ended.
+            // authority differs, an outage its reads failed in has ended, or a
+            // replayed shell's first live answer names a different reader.
             const authority = authorityOf(session);
-            if (behindShell && (remountOwedRef.current || authority !== mountedAuthorityRef.current)) {
+            const otherReaderThanReplayed =
+                behindReplay
+                && !remountedForReaderSwitch
+                && readerOf(authority) !== readerOf(mountedAuthorityRef.current);
+            if (otherReaderThanReplayed || (behindShell && (remountOwedRef.current || authority !== mountedAuthorityRef.current))) {
                 setShellEpoch((epoch) => epoch + 1);
             }
             remountOwedRef.current = false;
@@ -639,14 +662,24 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         if (!provisionalRef.current && !behindShell) setGuardStatus('loading');
         setSetupModelHubAllowed(false);
         setAwaitingReconnect(false);
-        // Whether this check runs behind the replayed shell (it clears the
-        // flag as soon as the session answers, before the setup check).
-        const behindReplay = provisionalRef.current;
 
         const commitAuthorizationSession = (session: SessionInfo): void => {
             provisionalRef.current = false;
             setProvisional(false);
             setAuthorizationSession(session);
+            // If a replayed boot shell was painted for one person and the live
+            // session answer names another reader (who is staying in the shell),
+            // remount immediately so the earlier person's open composer/state is
+            // never carried across while setup checks finish.
+            if (
+                behindReplay
+                && !remountedForReaderSwitch
+                && (!session.remote || (session.authenticated && session.authorization_state === 'current'))
+                && readerOf(authorityOf(session)) !== readerOf(mountedAuthorityRef.current)
+            ) {
+                remountedForReaderSwitch = true;
+                setShellEpoch((epoch) => epoch + 1);
+            }
         };
 
         checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
