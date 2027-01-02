@@ -25,6 +25,7 @@ import { matchesVaultQuery, vaultSearchTerms } from '../../lib/vaultSearch';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { SearchBox } from '../ui/search-box';
+import { InfoHint } from '../ui/info-hint';
 import { Select } from '../ui/select';
 import { SegmentedRadio } from '../ui/segmented';
 import { VaultFilterTag, VaultRowTags, VaultTagDropdown } from './VaultListTags';
@@ -2241,6 +2242,13 @@ export const VaultsPage: React.FC = () => {
               accountState === 'error'
                 ? onePasswordAccountErrorMessage(t, source.last_code)
                 : null;
+            const errorHint =
+              source.last_code === 'pipe_untrusted' ? (
+                <InfoHint
+                  label={t('vaults.onepassword.errors.pipe_untrusted_hint_label')}
+                  content={t('vaults.onepassword.errors.pipe_untrusted_hint')}
+                />
+              ) : null;
             const allSourceVaultLabels = source.vaults.map(
               (v) => vaultDisplayTitles.get(`${source.source_id}:${v.id}`) ?? v.title,
             );
@@ -2256,6 +2264,7 @@ export const VaultsPage: React.FC = () => {
                 state={accountState}
                 until={until}
                 errorMessage={fallbackError}
+                errorHint={errorHint}
                 canReplace={canConnectOnePassword}
                 onReplace={() => onOpenOpReplace(source.source_id)}
               >

@@ -161,6 +161,8 @@ export function onePasswordAccountErrorMessage(
   code: string | null | undefined,
 ): string {
   if (code === 'too_large') return t('vaults.onepassword.errors.list_too_large');
+  if (code === 'pipe_untrusted') return t('vaults.onepassword.errors.pipe_untrusted');
+  if (code === 'session_unavailable') return t('vaults.onepassword.errors.session_unavailable');
   if (code === 'helper_unavailable') return t('vaults.onepassword.errors.helper_unavailable');
   if (code === 'agent_required') return t('vaults.onepassword.errors.agent_required');
   if (code === 'avault_authorization_required') {
@@ -208,6 +210,10 @@ export function onePasswordEntryErrorMessage(
       return t('vaults.onepassword.errors.helper_unavailable');
     case 'agent_required':
       return t('vaults.onepassword.errors.agent_required');
+    case 'pipe_untrusted':
+      return t('vaults.onepassword.errors.pipe_untrusted');
+    case 'session_unavailable':
+      return t('vaults.onepassword.errors.session_unavailable');
     case 'vault_gone':
       return t('vaults.onepassword.vaultGone');
     case 'wrong_kind':
@@ -247,6 +253,10 @@ export function onePasswordConnectErrorMessage(
       return t('vaults.onepassword.errors.helper_unavailable');
     case 'agent_required':
       return t('vaults.onepassword.errors.agent_required');
+    case 'pipe_untrusted':
+      return t('vaults.onepassword.errors.pipe_untrusted');
+    case 'session_unavailable':
+      return t('vaults.onepassword.errors.session_unavailable');
     case 'unreachable':
       return t('vaults.onepassword.connectUnreachable');
     default:

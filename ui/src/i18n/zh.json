@@ -8919,6 +8919,10 @@
         "busy": "现在等着用 1Password 的太多了，过一会儿再试。",
         "memory_limit": "这台电脑给不出更多受保护的内存：同时在用的 1Password 字段太多了，少用几个再试。",
         "member_limit": "今天成员查看 1Password 的次数用完了，这台 Avibe 的所有者还可以打开。",
+        "pipe_untrusted": "这台电脑上的另一个帐户占用了 Avibe 的连接，这些条目暂时用不了。",
+        "pipe_untrusted_hint": "没有把任何东西交给它。",
+        "pipe_untrusted_hint_label": "有没有东西交给它",
+        "session_unavailable": "Avibe 是远程启动的，这样打不开 1Password 的令牌；在这台电脑上登录后重新启动 Avibe 就好。",
         "failed": "向 1Password 取这个条目时出了问题，过一阵再试。"
       }
     },

@@ -579,4 +579,49 @@ describe('VaultsPage 1Password groups, sync, and permissions', () => {
     });
     expect(apiMock.syncVaultSources).toHaveBeenLastCalledWith({ force: true });
   });
+
+  it('shows pipe_untrusted sentence with ⓘ hint and no button above dimmed groups', async () => {
+    const pipeUntrustedSources: VaultSourceSummary[] = [
+      { ...SOURCES_OK[0], last_code: 'pipe_untrusted' },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: pipeUntrustedSources });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: pipeUntrustedSources,
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.errors.pipe_untrusted')).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
+    const infoBtn = screen.getByRole('button', { name: 'vaults.onepassword.errors.pipe_untrusted_hint_label' });
+    fireEvent.click(infoBtn);
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.errors.pipe_untrusted_hint')).toBeTruthy();
+    });
+  });
+
+  it('shows session_unavailable sentence above dimmed groups with no New token button even for owner', async () => {
+    const sessionUnavailableSources: VaultSourceSummary[] = [
+      { ...SOURCES_OK[0], last_code: 'session_unavailable' },
+    ];
+    apiMock.syncVaultSources.mockResolvedValue({ ok: true, sources: sessionUnavailableSources });
+    apiMock.listVaultSecrets.mockResolvedValue({
+      ok: true,
+      secrets: [LOCAL_SECRET, OP_SECRET_1, OP_SECRET_2],
+      capabilities: { onepassword: true, onepassword_manage: true },
+      sources: sessionUnavailableSources,
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('vaults.onepassword.errors.session_unavailable')).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: 'vaults.onepassword.menuNewToken' })).toBeNull();
+  });
 });

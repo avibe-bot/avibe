@@ -301,6 +301,48 @@ describe('VaultOnePasswordConnectDialog (Item 2 client sealing)', () => {
     });
   });
 
+  it.each([
+    ['pipe_untrusted', 'vaults.onepassword.errors.pipe_untrusted'],
+    ['session_unavailable', 'vaults.onepassword.errors.session_unavailable'],
+  ])('maps Windows code %s in connect dialog and opened entry dialog to the same ruled sentence', async (code, expectedKey) => {
+    const v = externalSourceVector.blind_box;
+    apiMock.createVaultSourceChallenge.mockResolvedValue({
+      ok: true,
+      public_key: v.public_key,
+      fingerprint: v.fingerprint,
+      nonce: v.context.approval.nonce,
+      expires_at_unix: v.context.approval.expires_at_unix,
+    });
+    apiMock.connectVaultSource.mockResolvedValue({ ok: false, code });
+
+    render(<VaultOnePasswordConnectDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} />);
+
+    const input = screen.getByLabelText('vaults.onepassword.tokenLabel') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'ops_fake_windows_code' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.onepassword.connectAction' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(expectedKey);
+    });
+    cleanup();
+
+    apiMock.openVaultSourceItem.mockResolvedValue({ ok: false, code });
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(expectedKey);
+    });
+  });
+
   it('keeps the 1Password form while VaultEnvImportDialog closes and resets to .env only on reopen', () => {
     const onOpenChange = vi.fn();
     const { rerender } = render(

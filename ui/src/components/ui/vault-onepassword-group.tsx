@@ -62,6 +62,8 @@ export type VaultOnePasswordAccountProps = {
   until?: string | null;
   /** Plain message from the backend when `state === 'error'`. */
   errorMessage?: string | null;
+  /** Optional `ⓘ` hint shown inline beside the account notice when `state === 'error'`. */
+  errorHint?: ReactNode;
   /** Shown on `refused` and `cannot-open` when the current user may replace the token. */
   canReplace?: boolean;
   onReplace?: () => void;
@@ -76,6 +78,7 @@ export function VaultOnePasswordAccount({
   state,
   until,
   errorMessage,
+  errorHint,
   canReplace = false,
   onReplace,
   children,
@@ -120,6 +123,7 @@ export function VaultOnePasswordAccount({
         return {
           icon: AlertTriangle,
           line: errorMessage || t('vaults.onepassword.noticeUnreachable'),
+          hint: errorHint ?? null,
           action: false,
           role: 'status' as const,
         };
@@ -136,7 +140,10 @@ export function VaultOnePasswordAccount({
           className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-gold/40 bg-gold/10 px-4 py-3"
         >
           <NoticeIcon className="size-4 shrink-0 text-gold-ink" />
-          <span className="min-w-0 flex-1 basis-60 text-sm font-medium text-foreground">{notice.line}</span>
+          <span className="inline-flex min-w-0 flex-1 basis-60 flex-wrap items-center gap-1.5 text-sm font-medium text-foreground">
+            <span>{notice.line}</span>
+            {'hint' in notice && notice.hint ? notice.hint : null}
+          </span>
           {notice.action && canReplace && onReplace ? (
             <Button type="button" variant="secondary" size="sm" onClick={onReplace}>
               {t('vaults.onepassword.menuNewToken')}
