@@ -410,8 +410,8 @@ export function ConnectionPageView({
         const releaseMs = each.releaseAt ? Date.parse(each.releaseAt) : NaN;
         const rowText = Number.isFinite(releaseMs)
           ? releaseMs <= clockMs
-            ? t('devices.rename.pastDue', { host: each.hostname })
-            : t('devices.rename.keptRow', { host: each.hostname, date: longDay(each.releaseAt!, i18n.language) })
+            ? t('devices.rename.keptRowPastDue')
+            : t('devices.rename.keptRow', { date: longDay(each.releaseAt!, i18n.language) })
           : t('devices.rename.keptRowPlain');
         return (
           <div key={each.hostname} className="flex items-center gap-3 border-t border-border px-5 py-2.5">

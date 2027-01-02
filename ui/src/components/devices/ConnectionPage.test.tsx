@@ -1263,7 +1263,7 @@ describe('ConnectionPageView', () => {
   it('shows names still kept for the account with their real days, and never calls the list clean', () => {
     const retired = { hostname: 'studio-app.avibe.bot', releaseAt: '2028-02-01T12:00:00.000Z', devices: [{ id: 'd1', name: 'Chrome', kind: 'browser' as const, cleanup: 'cleared' as const }] };
     view({ address: address({ retired: [retired] }), rename: { step: 'cleanup', retired }, now: Date.parse('2028-01-02T12:00:00.000Z') });
-    expect(screen.getByText(said('studio-app.avibe.bot 给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
+    expect(screen.getByText(said('给你留到 2月1日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
     const dialog = screen.getByRole('dialog');
     expect(dialog.textContent).toContain('前提是运行 Avibe 的这台电脑开着');
     expect(dialog.textContent).toContain('清单全部打勾也不代表没有残留');
@@ -1336,10 +1336,20 @@ describe('ConnectionPageView', () => {
     const undated = { hostname: 'nodate-app.avibe.bot', devices: [] };
 
     const settingsRun = view({ address: address({ retired: [past, future, undated] }), now: nowMs });
-    expect(screen.getByText(said('old-app.avibe.bot 的 30 天已经过了，随时可能给别人用。现在还能拿回来。'))).toBeTruthy();
-    expect(screen.getByText(said('later-app.avibe.bot 给你留到 3月1日。这期间只有你能拿回来，之后别人也能用。'))).toBeTruthy();
+    expect(screen.getByText(said(/^30 天已经过了，随时可能给别人用。现在还能拿回来。$/))).toBeTruthy();
+    expect(screen.getByText(said(/^给你留到 3月1日。这期间只有你能拿回来，之后别人也能用。$/))).toBeTruthy();
     expect(screen.getByText(said('为你的账号保留着'))).toBeTruthy();
     settingsRun.unmount();
+
+    // Box (`done` dialog) still includes the hostname when past due.
+    const pastDone = view({
+      host: 'maxwell-app.avibe.bot',
+      address: address({ hostname: 'maxwell-app.avibe.bot', retired: [past] }),
+      rename: { step: 'done', hostname: 'maxwell-app.avibe.bot', previous: past.hostname, retired: past },
+      now: nowMs,
+    });
+    expect(screen.getByRole('dialog').textContent).toContain('old-app.avibe.bot 的 30 天已经过了，随时可能给别人用。现在还能拿回来。');
+    pastDone.unmount();
 
     // Limit refusal uses `limit` (10), not `held` (11), and omits earliest date when already past.
     await i18n.changeLanguage('en');

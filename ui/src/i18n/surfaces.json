@@ -892,6 +892,7 @@
     "devices.rename.earlierFailed",
     "devices.rename.keptRow",
     "devices.rename.keptRowPlain",
+    "devices.rename.keptRowPastDue",
     "devices.rename.pastDue",
     "devices.rename.showCleanup",
     "devices.rename.howOther",

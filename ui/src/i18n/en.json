@@ -10599,8 +10599,9 @@
       "takeBackAction": "Take this name back",
       "until": "· until {{date}}",
       "earlierFailed": "The last change did not complete: {{reason}}",
-      "keptRow": "{{host}} is kept for you until {{date}}. Until then only you can take it back; after that anybody can use it.",
+      "keptRow": "Kept for you until {{date}}. Until then only you can take it back; after that anybody can use it.",
       "keptRowPlain": "Kept for your account",
+      "keptRowPastDue": "The 30 days are over, so it can go to someone else at any time. You can still take it back now.",
       "pastDue": "The 30 days for {{host}} are over, so it can go to someone else at any time. You can still take it back now.",
       "showCleanup": "Clean-up",
       "refused": {
