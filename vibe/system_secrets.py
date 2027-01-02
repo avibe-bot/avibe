@@ -21,7 +21,7 @@ from typing import Any, Iterator, Mapping
 
 from config import paths
 from config.atomic_io import read_snapshot, write_atomic
-from config.credential_fields import BY_KEY, FIELDS, CredentialField, mask_secret_value, valid_generation
+from config.credential_fields import BY_KEY, FIELDS, HOME_SIGNING_KEY, CredentialField, mask_secret_value, valid_generation
 from config.v2_config import (
     AntigravityConfig, V2Config, VibeCloudRemoteAccessConfig, config_file_lock, config_file_locked,
     config_recovery_refusal, own_config_copies, try_config_file_lock,
@@ -37,6 +37,9 @@ REMOTE_ACCESS_SEALING_ENABLED = True
 REMOTE_ACCESS_MOVE_WAIT_SECONDS = 7 * 24 * 3600
 REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
+# The optional signer shares custody but never joins the mandatory pairing triple.
+REMOTE_CUSTODY = (*REMOTE_FIELDS, HOME_SIGNING_KEY)
+_STORED = {**BY_KEY, HOME_SIGNING_KEY.key: HOME_SIGNING_KEY}
 
 
 @dataclass(frozen=True)
@@ -93,7 +96,7 @@ def _drop_unusable_key() -> None:
 
 
 def _store_of(key: str) -> dict[str, Path]:
-    return {"home": remote_key_home()} if BY_KEY.get(key) in REMOTE_FIELDS else {}
+    return {"home": remote_key_home()} if _STORED.get(key) in REMOTE_CUSTODY else {}
 
 
 def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
@@ -210,7 +213,7 @@ class SystemSecretStore:
         return REMOTE_ACCESS_SEALING_ENABLED and _move_is_due() if self._allowed is None else self._allowed
 
     def path(self, key: str, generation: str) -> Path:
-        item = BY_KEY[key]
+        item = _STORED[key]
         if not valid_generation(generation):
             raise ValueError("invalid system credential generation")
         return self.root / item.group / f"default.{item.field}.{generation}.envelope.json"
@@ -223,7 +226,7 @@ class SystemSecretStore:
             _drop_unusable_key()
         result = {}
         for key, value in updates.items():
-            item = BY_KEY[key]
+            item = _STORED[key]
             if value is None or value == "":
                 result[key] = None
                 continue
@@ -234,7 +237,7 @@ class SystemSecretStore:
             if item.group.startswith("im."):
                 get_platform_descriptor(item.section).create_config({item.field: value})
             generation = secrets.token_hex(16)
-            masked = '****' if key == _INSTANCE_KEY and _is_document(value) else mask_secret_value(value)
+            masked = '****' if item == HOME_SIGNING_KEY or (key == _INSTANCE_KEY and _is_document(value)) else mask_secret_value(value)
             result[key] = Prepared(key, generation, _verify(key, value.encode()), masked)
         return result
 
@@ -261,9 +264,10 @@ class SystemSecretStore:
     ) -> Iterator[None]:
         """Caller holds config_file_lock, passes a lock-fresh base, and commits inside this scope."""
         published, deleted = [], []
+        retired_signer = None
         try:
             for key, update in prepared.items():
-                item = BY_KEY[key]
+                item = _STORED[key]
                 target = item.owner(config)
                 if target is None:
                     if update is None:
@@ -281,7 +285,7 @@ class SystemSecretStore:
                 if update:
                     # Start the reader grace period at retirement, not at the
                     # (possibly years-earlier) publication of the old envelope.
-                    if previous is not None:
+                    if previous is not None and item != HOME_SIGNING_KEY:
                         try:
                             # Windows refuses the call outright when asked not to follow links.
                             os.utime(previous, follow_symlinks=os.utime not in os.supports_follow_symlinks)
@@ -301,7 +305,15 @@ class SystemSecretStore:
                     }
                     write_atomic(path, json.dumps(doc))
                     published.append(path)
-                elif previous is not None:
+                if item == HOME_SIGNING_KEY:
+                    # No general reader holds this generation. Remove the old envelope
+                    # after commit; a failed unlink is left to ordinary collection.
+                    target.home_signing_key_ref = key if update else None
+                    target.home_signing_key_generation = update.generation if update else None
+                    if previous is not None:
+                        retired_signer = previous
+                    continue
+                if not update and previous is not None:
                     deleted.append(previous)
                 if isinstance(target, AntigravityConfig):
                     # Only a stale-checked migration can carry the old authority.
@@ -319,6 +331,11 @@ class SystemSecretStore:
                 for path in published:
                     path.unlink(missing_ok=True)
             raise
+        if retired_signer is not None:
+            try:
+                retired_signer.unlink(missing_ok=True)
+            except OSError:
+                pass
         for path in deleted:
             path.unlink(missing_ok=True)
 
@@ -330,7 +347,7 @@ class SystemSecretStore:
             return False
         except (OSError, ValueError, RecursionError):
             return True
-        return any(update and _section(live, BY_KEY[key]).get(BY_KEY[key].field + "_generation") == update.generation
+        return any(update and _section(live, _STORED[key]).get(_STORED[key].field + "_generation") == update.generation
                    for key, update in prepared.items())
 
     def put_and_commit(
@@ -407,7 +424,7 @@ class SystemSecretStore:
                     return None, "corrupt_envelope"
                 return (generation, doc["envelope"]), None
             except FileNotFoundError:
-                if item in REMOTE_FIELDS:
+                if item in REMOTE_CUSTODY:
                     return None, 'envelope_missing'  # Never substitute a different pairing generation.
                 try:
                     live_owner = item.owner(V2Config.load(self.config_path))
@@ -475,7 +492,7 @@ class SystemSecretStore:
         return result
 
     def gc_unreferenced_envelopes(self, grace_seconds: float = 600) -> int:
-        managed = FIELDS if self.allow_remote_access_sealing else ACTIVE_FIELDS
+        managed = (*FIELDS, HOME_SIGNING_KEY) if self.allow_remote_access_sealing else ACTIVE_FIELDS
         with config_file_lock(self.config_path):
             # A partially unreadable config can have its own recoverable refs.
             # Validate under the writer lock without making recovery backups,

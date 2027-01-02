@@ -4437,6 +4437,10 @@ class VibeCloudRemoteAccessConfig:
     session_secret_generation: Optional[str] = None
     session_secret_masked: Optional[str] = None
 
+    # Local signing identity: only a reference, never a value or a mask.
+    home_signing_key_ref: Optional[str] = field(default=None, repr=False)
+    home_signing_key_generation: Optional[str] = field(default=None, repr=False)
+
     # Internal publication receipt. Old installations have no pending handover.
     _health_handover: str = field(default='', repr=False)
 
@@ -4502,6 +4506,10 @@ class VibeCloudRemoteAccessConfig:
         """
         if self.instance_kind not in ("personal", "organization"):
             self.instance_kind = ""
+        # A damaged optional reference is not an absent key, or a damaged binding.
+        for name in ('home_signing_key_ref', 'home_signing_key_generation'):
+            if not isinstance(getattr(self, name), (str, type(None))):
+                setattr(self, name, '')
         _refuse_values_naming_nothing("remote_access.vibe_cloud", self)
         for key in ("direct_choice", "public_relay_choice"):
             if getattr(self, key) not in {"default", "on", "off"}:

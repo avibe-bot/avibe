@@ -65,6 +65,24 @@ def _enable_browser_for_reset(monkeypatch):
     return setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
 
 
+def test_reset_drops_even_an_unreadable_home_signing_key(paired_reset_base):
+    from config.credential_fields import HOME_SIGNING_KEY
+    from vibe.system_secrets import SystemSecretStore
+
+    config, _, _ = paired_reset_base
+    cloud = config.remote_access.vibe_cloud
+    cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
+    cloud.home_signing_key_generation = '01' * 16
+    path = SystemSecretStore().path(HOME_SIGNING_KEY.key, cloud.home_signing_key_generation)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('damaged')
+    config.save()
+    with gate.admitted('reset'), config_file_lock():
+        reset._seal(config)
+    assert reset.resume() == {'state': 'unpaired'}
+    assert not path.exists() and V2Config.load().remote_access.vibe_cloud.home_signing_key_ref is None
+
+
 def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset_base, monkeypatch):
     from core import device_channel_release
     from core.mobile_health_contract import MobileError

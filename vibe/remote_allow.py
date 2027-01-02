@@ -53,21 +53,27 @@ def remembered(config) -> dict | None:
         return None
 
 
+def by_hand() -> bool:
+    from vibe.local_caller import CallerGone, agent_at_terminal
+    from vibe.remote_rebind import _interactive
+
+    try:
+        if _interactive() and not agent_at_terminal():
+            return True
+    except CallerGone:
+        pass
+    print(TEXT["not_interactive"], file=sys.stderr)
+    return False
+
+
 def run() -> int:
     from config.v2_config import V2Config
     from storage import device_guard
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from vibe.local_caller import CallerGone, agent_at_terminal
     from vibe.remote_access import device_binding, end_confirmed_device
-    from vibe.remote_rebind import _interactive
 
-    try:
-        by_hand = _interactive() and not agent_at_terminal()
-    except CallerGone:
-        by_hand = False
-    if not by_hand:
-        print(TEXT["not_interactive"], file=sys.stderr)
+    if not by_hand():
         return 1
     config = V2Config.load()
     if not config.remote_access.vibe_cloud.is_runtime_paired():

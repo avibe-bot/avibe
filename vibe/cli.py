@@ -17560,6 +17560,8 @@ def build_parser(*, account_browser: bool = False):
     from vibe.remote_allow import TEXT as _allow_text
     from vibe.remote_rebind import TEXT as _rebind_text
 
+    key_help = "Make a new key for this computer. Devices that remember this computer must be confirmed here again."
+    remote_subparsers.add_parser("new-key", help=key_help, description=key_help)
     remote_subparsers.add_parser(
         "allow",
         help=_allow_text["help"],
@@ -20701,6 +20703,9 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_remote_pair(args))
         if args.remote_command == "rebind":
             sys.exit(cmd_remote_rebind(args))
+        if args.remote_command == "new-key":
+            from vibe.home_signing import new_key
+            sys.exit(new_key())
         if args.remote_command == "allow":
             sys.exit(cmd_remote_allow(args))
         if args.remote_command == "reset":

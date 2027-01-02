@@ -831,6 +831,12 @@ vibe remote allow
 
 It shows each device that waits, with its account, the time and where it came from, and asks for `yes` or `no`. It does not run from an Agent, a Task, a script or a pipe. `vibe remote status` says how many devices wait.
 
+```bash
+vibe remote new-key
+```
+
+Make a new key for this computer. Devices that remember this computer must be confirmed here again.
+
 ### `vibe screenshot`
 
 Capture the local desktop as a PNG file.
