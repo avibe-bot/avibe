@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from core.handlers.model_hub.retry import NAMED_QUOTA_LEAST
 from tests.test_model_hub_person_asks import Hub, _refusal, _team
 from tests.test_model_hub_person_asks import hub as hub  # noqa: PLC0414
 
@@ -43,7 +42,7 @@ async def test_a_provider_that_names_no_time_rests_five_minutes_as_before(hub):
 
 async def test_refused_again_at_the_end_it_is_asked_ever_more_rarely(hub):
     """And the chat names the longer time too. An answer starts the count anew."""
-    for least in (*NAMED_QUOTA_LEAST, NAMED_QUOTA_LEAST[-1]):
+    for least in (120, 300, 600, 1200, 1800, 1800):
         hub.script.append(_refusal(seconds=30))
         _status, cut = await hub.say("auto")
         assert _wait(hub) == pytest.approx(least, abs=0.5)
@@ -65,7 +64,7 @@ async def test_a_longer_word_of_the_provider_holds_at_every_step(hub):
 
 async def test_a_persons_question_is_no_refusal_at_the_end_of_a_rest(hub):
     """It is asked at once, as before. Who writes three times does not make everybody wait longer."""
-    for least in NAMED_QUOTA_LEAST[:2]:
+    for least in (120, 300):
         hub.script.append(_refusal(seconds=30))
         await hub.say("auto")
         hub.clock.advance(least + 1)
