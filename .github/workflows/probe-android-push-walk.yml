@@ -1,0 +1,117 @@
+name: Probe Android push walk
+
+# Runs only on this throwaway branch, never merged. Its log is public: pushwalk.py prints only its own sentences.
+on:
+  push:
+    branches: [probe/android-push-walk-sesx7sv9v367x]
+
+permissions:
+  contents: read
+
+env:
+  APP_SHA: 'd7ebf819d8f8a40b7112d5ae7871db815bee06bb'         # The commit the App is built from.
+  WALK_MODE: dry  # rehearsal | whole
+  WALK_API: '35'
+  WALK_CURRENT: none      # The name of the current test Avibe.
+  WALK_OLDER: ''        # The name of the one on 3.3.0.
+  WALK_CODES: '1'
+  WALK_BOX: probe/android-push-box
+
+jobs:
+  walk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Only once, never again with the same key
+        run: '[ "$GITHUB_RUN_ATTEMPT" = 1 ]'
+      - run: sudo chmod 666 /dev/kvm; echo "ANDROID_USER_HOME=$RUNNER_TEMP/ah" >> "$GITHUB_ENV"; echo "ANDROID_AVD_HOME=$RUNNER_TEMP/ah/avd" >> "$GITHUB_ENV"; mkdir -p "$RUNNER_TEMP/ah/avd"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.APP_SHA }}
+          path: app
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: walk
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build the App as it is released, under a throwaway key
+        working-directory: app
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;35.0.0" platform-tools emulator "system-images;android-$WALK_API;google_apis;x86_64"
+          npm ci --prefix ui
+          ./android/gradlew --project-dir android --no-daemon :app:assembleRelease
+          t="$ANDROID_HOME/build-tools/35.0.0"
+          "$t/zipalign" -P 16 -f 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/a.apk"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/t.jks" -storetype PKCS12 -alias t -keyalg RSA -keysize 2048 -validity 5 -storepass throwaway123 -keypass throwaway123 -dname CN=Test
+          "$t/apksigner" sign --ks "$RUNNER_TEMP/t.jks" --ks-key-alias t --ks-pass pass:throwaway123 --key-pass pass:throwaway123 --out "$RUNNER_TEMP/app.apk" "$RUNNER_TEMP/a.apk"
+      - name: Start the phone
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name b --package "system-images;android-$WALK_API;google_apis;x86_64" --device pixel_6
+          nohup emulator -avd b -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 300 adb wait-for-device
+          for i in $(seq 1 150); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; sleep 2; done; sleep 30
+          adb shell settings put global hide_error_dialogs 1
+          for i in $(seq 1 12); do adb install "$RUNNER_TEMP/app.apk" && break; sleep 10; done
+          adb shell dumpsys package com.google.android.gms | grep -m1 versionName
+      - name: A key for this run alone; what opens the code stays on this machine
+        run: |
+          set -eo pipefail; umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/walk.pem" 2>/dev/null
+          mkdir -p "$RUNNER_TEMP/public"; openssl pkey -in "$RUNNER_TEMP/walk.pem" -pubout -out "$RUNNER_TEMP/public/pubkey.pem"
+          echo "the public key $(sha256sum "$RUNNER_TEMP/public/pubkey.pem" | cut -d' ' -f1)"
+          (cd walk && sha256sum .github/workflows/probe-android-push-walk.yml probe-android-push/pushwalk.py probe-android-push/box.py)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-push-pubkey-${{ github.run_id }}
+          path: ${{ runner.temp }}/public/pubkey.pem
+          if-no-files-found: error
+      # The walk runs beside the steps. A log can be read only after its run, a step's state at once:
+      # each step below ends when the walk is ready for what its name says.
+      - name: Start the walk
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH" WALK_KEY="$RUNNER_TEMP/walk.pem" WALK_SIGNALS="$RUNNER_TEMP/signals"
+          mkdir -p "$WALK_SIGNALS" "$RUNNER_TEMP/pictures"
+          nohup python3 -u walk/probe-android-push/pushwalk.py "$WALK_MODE" > "$RUNNER_TEMP/walk.log" 2>/dev/null &
+      - name: The address is there
+        if: env.WALK_MODE != 'first'
+        run: bash walk/probe-android-push/until.sh address
+      - name: Ready for code 1
+        if: env.WALK_MODE != 'first'
+        run: bash walk/probe-android-push/until.sh code1
+      - name: Ready for 1 to 10
+        if: env.WALK_MODE == 'whole'
+        run: bash walk/probe-android-push/until.sh 1-10
+      - name: Ready for 11, message 10 is read
+        if: env.WALK_MODE == 'whole'
+        run: bash walk/probe-android-push/until.sh 11
+      - name: Ready for 21 to 23
+        if: env.WALK_MODE == 'whole' && env.WALK_OLDER != ''
+        run: bash walk/probe-android-push/until.sh 21-23
+      - name: Ready for code 2
+        if: env.WALK_MODE == 'whole'
+        run: bash walk/probe-android-push/until.sh code2
+      - name: Ready for 31
+        if: env.WALK_MODE == 'whole'
+        run: bash walk/probe-android-push/until.sh 31
+      - name: Ready for 41
+        if: env.WALK_MODE == 'whole'
+        run: bash walk/probe-android-push/until.sh 41
+      - name: The result
+        if: always()
+        run: |
+          for _ in $(seq 1 1200); do [ -e "$RUNNER_TEMP/signals/end" ] && break; pgrep -f pushwalk.py >/dev/null || break; sleep 3; done; sleep 2
+          cat "$RUNNER_TEMP/walk.log"; grep -q ' 0 bad ===$' "$RUNNER_TEMP/walk.log"
+      - name: Pictures, of a dry run only, which knows no account
+        if: always() && (env.WALK_MODE == 'dry' || env.WALK_MODE == 'first')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-pictures
+          path: ${{ runner.temp }}/pictures
+          if-no-files-found: ignore
