@@ -1,5 +1,7 @@
 """Who comes from a version that cannot open the moved form is moved after a week, so that going back works until then."""
+from contextlib import contextmanager
 from pathlib import Path
+import threading
 import time
 
 import pytest
@@ -185,3 +187,86 @@ def test_a_home_that_was_there_before_waits():
             assert not system._move_is_due()
     finally:
         runtime.release_service_instance_lock()
+
+
+@contextmanager
+def _desktop_asks_for_the_binding():
+    """What the App does in its first seconds: a shared lease, held by another thread of control."""
+    from vibe import binding_admission
+
+    held, done = threading.Event(), threading.Event()
+
+    def ask():
+        with binding_admission.admitted("desktop"):
+            held.set()
+            done.wait(10)
+
+    thread = threading.Thread(target=ask)
+    thread.start()
+    try:
+        assert held.wait(5)
+        yield
+    finally:
+        done.set()
+        thread.join(5)
+
+
+def _said(caplog):
+    return [r.getMessage() for r in caplog.records if "plaintext_deferred" in r.getMessage()]
+
+
+def test_a_move_that_finds_the_binding_in_use_is_tried_again_soon(ready, caplog):
+    system._write_move_note(0)
+    before = paths.get_config_path().read_bytes()
+    with caplog.at_level("INFO", logger=system.logger.name):
+        with _desktop_asks_for_the_binding():
+            assert not system.maintain_config_credentials() and not system.maintain_config_credentials()
+            assert paths.get_config_path().read_bytes() == before
+        assert system.maintain_config_credentials() and _moved()
+    assert _said(caplog) == [f"plaintext_deferred reason=remote_binding_busy try={n}" for n in (1, 2)]
+
+
+def test_what_stays_in_the_way_is_looked_at_with_the_ordinary_pace_again(ready, monkeypatch, caplog):
+    fetched = []
+    from vibe import api
+
+    monkeypatch.setattr(api, "avault_supports_system_secrets", lambda: False)
+    monkeypatch.setattr(api, "ensure_avault_installed", lambda force: fetched.append(force))
+    system._write_move_note(0)
+    with caplog.at_level("INFO", logger=system.logger.name):
+        soon = [not system.maintain_config_credentials() for _ in range(system._QUICK_MOVE_TRIES + 2)]
+    assert soon == [True] * system._QUICK_MOVE_TRIES + [False, False]
+    assert len(fetched) == 3  # The first look and the two ordinary ones. The quick ones only look.
+    assert _said(caplog) == [f"plaintext_deferred reason=remote_avault_missing try={n}" for n in range(1, 15)]
+
+
+def test_a_quick_look_finds_the_avault_another_process_has_installed(ready, monkeypatch):
+    from vibe import api
+
+    system._write_move_note(0)
+    with monkeypatch.context() as absent:
+        absent.setattr(api, "avault_supports_system_secrets", lambda: False)
+        absent.setattr(api, "ensure_avault_installed", lambda force: None)
+        assert not system.maintain_config_credentials()
+    assert system.maintain_config_credentials() and _moved()
+
+
+def test_a_binding_that_changes_meanwhile_is_not_overwritten_and_moves_with_the_next_look(ready, monkeypatch, caplog):
+    system._write_move_note(0)
+    prepare, changed = system.SystemSecretStore.prepare, []
+
+    def change(store, values):
+        prepared = prepare(store, values)
+        if not changed:
+            config = V2Config.load()
+            config.remote_access.vibe_cloud.public_url = "https://other.avibe.bot"
+            config.save()
+            changed.append(True)
+        return prepared
+
+    monkeypatch.setattr(system.SystemSecretStore, "prepare", change)
+    with caplog.at_level("INFO", logger=system.logger.name):
+        assert not system.maintain_config_credentials() and not _moved()
+        assert system.maintain_config_credentials() and _moved()
+    assert V2Config.load().remote_access.vibe_cloud.public_url == "https://other.avibe.bot"
+    assert _said(caplog) == ["plaintext_deferred reason=remote_settings_changed try=1"]

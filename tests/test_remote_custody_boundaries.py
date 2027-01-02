@@ -476,7 +476,7 @@ def test_remote_migration_failure_does_not_stop_slack(paired, monkeypatch):
         return original(store, values)
 
     monkeypatch.setattr(system.SystemSecretStore, 'prepare', prepare)
-    assert system.maintain_config_credentials()
+    assert not system.maintain_config_credentials()  # The move failed: another look soon.
     assert attempts[0] == {item.key for item in system.REMOTE_FIELDS}
     assert V2Config.load().slack.bot_token_ref == SLACK
 

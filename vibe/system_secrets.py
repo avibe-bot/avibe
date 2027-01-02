@@ -1042,7 +1042,8 @@ def _session_document(cloud: VibeCloudRemoteAccessConfig) -> str:
                        "filing_key_verifies_until": until})
 
 
-def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig, cancel_event) -> None:
+def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig, cancel_event) -> str | None:
+    """Move the binding, or say in one fixed word what was in the way."""
     from vibe import binding_admission, remote_access
     from vibe.runtime import service_credential_migration_ready
 
@@ -1055,16 +1056,18 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
     # admission over IPC and take it again for the actual publication.
     with binding_admission.admitted('credential_migration'):
         if blocked():
-            return
-    if not _custody_installed() or blocked():
-        return
+            return 'binding_changing'
+    if not _custody_installed():
+        return 'avault_missing'
+    if blocked():
+        return 'binding_changing'
     # Release N can rotate just the session back to plaintext. Reverify the
     # other generations directly; never replace a missing or locked reference.
     resolved = cloud
     if cloud.has_sealed_credentials():
         resolved, status = resolve_remote_access(cloud, bypass_agent=True)
         if status.error:
-            return
+            return 'not_opened'
     # A partial migration must not overwrite a sealed pair with its filing name.
     updates = {item.key: getattr(resolved, item.field) for item in REMOTE_FIELDS}
     if getattr(resolved, '_instance_proof', None):
@@ -1072,14 +1075,45 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
     updates[_SESSION_KEY] = _session_document(resolved)
     prepared = store.prepare(updates)
     if not all(prepared.get(key) for key in updates):
-        return
+        return 'not_sealed'
     # Recheck the full snapshot with exclusive binding admission held.
     with binding_admission.admitted('credential_migration'), config_file_lock(store.config_path):
         config = V2Config.load(store.config_path, recover=False)
-        if config.remote_access.vibe_cloud != cloud or blocked():
-            return
+        if config.remote_access.vibe_cloud != cloud:
+            return 'settings_changed'
+        if blocked():
+            return 'binding_changing'
         with store.publishing(config, config, prepared):
             config.save(store.config_path)
+    return None
+
+
+_QUICK_MOVE_TRIES = 12
+_move_tries = 0  # In a row, by this run of the service.
+
+
+def _move_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig, cancel_event) -> bool:
+    """Whether to look again soon: what is in the way right after a start is mostly gone seconds later."""
+    global _move_tries
+    from vibe import api, binding_admission
+
+    _move_tries += 1
+    quick = _move_tries <= _QUICK_MOVE_TRIES
+    try:
+        # A quick look finds the avault another process has installed by then; it does not fetch one again itself.
+        if quick and _move_tries > 1 and not api.avault_supports_system_secrets():
+            reason = 'avault_missing'
+        else:
+            reason = _migrate_remote(store, cloud, cancel_event)
+    except binding_admission.OperationBusy:
+        reason = 'binding_busy'
+    except Exception:
+        reason = 'group_not_committed'
+    if reason is None:
+        _move_tries = 0
+        return False
+    logger.info('plaintext_deferred reason=remote_%s try=%d', reason, _move_tries)
+    return quick
 
 
 _old_copies_blanked = False
@@ -1126,12 +1160,12 @@ def _blank_old_copies(config: V2Config, path: Path) -> None:
 
 
 def maintain_config_credentials(cancel_event=None) -> bool:
-    """Service-owned worker pass. False means readiness needs another check."""
+    """Service-owned worker pass. False means it needs another look soon."""
     from vibe.runtime import service_credential_migration_ready
 
     if not service_credential_migration_ready() or (cancel_event and cancel_event.is_set()):
         return False
-    store = SystemSecretStore()
+    store, again = SystemSecretStore(), False
     try:
         # Recovery normally secures a copy of the original config. A
         # migrator must not make plaintext backups, even on a bad read.
@@ -1150,10 +1184,7 @@ def maintain_config_credentials(cancel_event=None) -> bool:
                 _write_move_note(int(time.time()) + REMOTE_ACCESS_MOVE_WAIT_SECONDS)
         if (store.allow_remote_access_sealing and any(getattr(cloud, item.field) for item in REMOTE_FIELDS)
                 and all(cloud.has_credential(item.field) for item in REMOTE_FIELDS)):
-            try:
-                _migrate_remote(store, cloud, cancel_event)
-            except Exception:
-                logger.info('plaintext_deferred reason=remote_group_not_committed')
+            again = _move_remote(store, cloud, cancel_event)
         if _automatic_sealing_allowed():
             plaintext = {
                 item.key: value for item in ACTIVE_FIELDS
@@ -1193,4 +1224,4 @@ def maintain_config_credentials(cancel_event=None) -> bool:
             _blank_old_copies(V2Config.load(store.config_path, recover=False), store.config_path)
         except Exception:
             logger.info("Older copies of the settings keep their remote access credentials for now")
-    return True
+    return not again
