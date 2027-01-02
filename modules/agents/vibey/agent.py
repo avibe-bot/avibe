@@ -448,25 +448,26 @@ class VibeyAgent(BaseAgent):
             return
         turn = _Run(request, session_id, turn_id, self._instance)
 
-        owner = asyncio.current_task()
+        cancelled = False
         cleanup_retry = True
+
+        def interrupted() -> bool:
+            return cancelled or getattr(self.controller, "shutdown_requested", False) is True
 
         async def wait_for_writer(delay: float) -> None:
             nonlocal cleanup_retry
             # After the run ended, recording interrupted tools and returned
             # inputs can race the Stop receipt writer. Allow one short retry
             # across all cleanup, never extend an active run's wait on Stop.
-            if cleanup_retry and turn.stop_requested and (turn.reason == "aborted" or turn.settled):
+            if cleanup_retry and turn.stop_requested and (turn.reason == "aborted" or turn.settled) and not interrupted():
                 cleanup_retry = False
-                if getattr(self.controller, "shutdown_requested", False) is not True:
-                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.05)
+                if not interrupted():
                     return
             # Stop has an event; service shutdown has a flag. Check the latter
             # without making another SQLite attempt on each check.
             until = time.monotonic() + delay
-            while not turn.stop_event.is_set() and not self._service_stopping(turn):
-                if getattr(owner, "cancelling", lambda: 0)():
-                    raise asyncio.CancelledError
+            while not turn.stop_event.is_set() and not interrupted():
                 remaining = until - time.monotonic()
                 if remaining <= 0:
                     return
@@ -476,13 +477,15 @@ class VibeyAgent(BaseAgent):
                     pass
             raise RunAborted()
 
-        async with self._held(session_id, run=turn) as runtime, self._transcript.turn_writes(session_id, wait_for_writer):
+        async def execute(runtime: _SessionRuntime) -> None:
             try:
                 with capture_model_requests(
                     self.request_artifacts, session_id=session_id, turn_id=turn_id, version=self._version
                 ):
                     await self._run_turn(runtime, turn, input_id)
             except RunAborted:
+                if cancelled:
+                    raise asyncio.CancelledError
                 # Resume can write before Agent.run owns the abort. Shutdown
                 # leaves this Turn open for the restart, like a cut model call.
                 if self._service_stopping(turn):
@@ -517,6 +520,22 @@ class VibeyAgent(BaseAgent):
                 if turn.router is not None:
                     await turn.router.aclose()
                 self._prune_jobs_soon()
+
+        async with self._held(session_id, run=turn) as runtime, self._transcript.turn_writes(session_id, wait_for_writer):
+            # RunScope joins admitted writes even on cancellation. Signal their
+            # backoff *before* cancelling the run, then join through any second
+            # cancellation without releasing the Session under a transaction.
+            task = asyncio.create_task(execute(runtime))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+                task.cancel()
+                joined = asyncio.gather(task, return_exceptions=True)
+                while not joined.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(joined)
+                raise
 
     async def _run_turn(self, runtime: _SessionRuntime, turn: _Run, input_id: str) -> None:
         request, session_id = turn.request, turn.session_id

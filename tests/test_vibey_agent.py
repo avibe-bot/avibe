@@ -1388,7 +1388,7 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
 
 
 @pytest.mark.usefixtures("the_old_way")
-@pytest.mark.parametrize("outcome", ["answer", "stop", "shutdown"])
+@pytest.mark.parametrize("outcome", ["answer", "stop", "shutdown", "cancel"])
 async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
     engine, session, tmp_path, published, monkeypatch, outcome,
 ) -> None:
@@ -1425,7 +1425,17 @@ async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
 
     event.listen(engine, "checkout", no_wait)
     event.listen(engine, "handle_error", on_busy)
-    running = asyncio.create_task(harness.agent.handle_message(request))
+
+    class LegacyTask(asyncio.Task):
+        # Backend disable cancels the owner, without Stop or shutdown. Python
+        # 3.10 has no cancellation count for a shielded writer to inspect.
+        @property
+        def cancelling(self):
+            raise AttributeError("cancelling")
+
+    running = LegacyTask(harness.agent.handle_message(request)) if outcome == "cancel" else asyncio.create_task(
+        harness.agent.handle_message(request)
+    )
     try:
         await asyncio.wait_for(busy.wait(), 5)
         assert not running.done()
@@ -1444,11 +1454,12 @@ async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
             assert harness.controller.terminals == [{"turn": _turn(request.context), "is_error": False, "settled_by": "stopped"}]
             assert not harness.rows("result")
         else:
-            harness.controller.shutdown_requested = True
+            harness.controller.shutdown_requested = outcome == "shutdown"
             running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(running, 1)
+            done, _ = await asyncio.wait({running}, timeout=1)
+            assert running in done and running.cancelled()
             assert not harness.controller.terminals and not harness.rows("result")
+            assert [entry.kind for entry in await harness.context_rows()] == ["input"]
         assert len(harness.provider.requests) == 1
     finally:
         holder.close()
