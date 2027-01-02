@@ -126,20 +126,27 @@ function clearLegacyNewTopicUncertain(partner: string | null, projectId: string 
 function readLegacyNewTopicDraft(
   partner: string | null,
   projectId: string | null,
-): string | null {
+): { text: string; isLegacyScope: boolean } | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
     const remoteScope = activeRemoteScope();
     if (!remoteScope && isRemoteHostContext()) return null;
-    const saved =
-      (remoteScope ? window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, remoteScope)) : null)
-      ?? (
-        !remoteScope || unmarkedWorkDisposition() === 'legacy-passthrough'
-          ? window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null))
-          : null
-      );
+    if (remoteScope) {
+      const marked = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, remoteScope));
+      if (typeof marked === 'string' && marked.length > 0) {
+        return { text: marked, isLegacyScope: false };
+      }
+      if (unmarkedWorkDisposition() === 'legacy-passthrough') {
+        const legacy = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null));
+        if (typeof legacy === 'string' && legacy.length > 0) {
+          return { text: legacy, isLegacyScope: true };
+        }
+      }
+      return null;
+    }
+    const saved = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId, null));
     if (typeof saved === 'string' && saved.length > 0) {
-      return saved;
+      return { text: saved, isLegacyScope: false };
     }
   } catch {
     // Restricted storage environments carry no draft to migrate.
@@ -147,14 +154,26 @@ function readLegacyNewTopicDraft(
   return null;
 }
 
-function savePendingDraftForRecovery(partner: string | null, projectId: string | null, text: string): void {
+function savePendingDraftForRecovery(
+  partner: string | null,
+  projectId: string | null,
+  text: string,
+  useLegacyScope = false,
+): void {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return;
     const remoteScope = activeRemoteScope();
     if (!remoteScope && isRemoteHostContext()) return;
-    const key = draftStorageKeyFor(partner, projectId, remoteScope);
+    const preserveLegacy = useLegacyScope && unmarkedWorkDisposition() === 'legacy-passthrough';
+    const key = draftStorageKeyFor(partner, projectId, preserveLegacy ? null : remoteScope);
     if (!text.trim()) {
       window.sessionStorage.removeItem(key);
+      if (remoteScope) {
+        window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, remoteScope));
+        if (unmarkedWorkDisposition() === 'legacy-passthrough') {
+          window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId, null));
+        }
+      }
     } else {
       window.sessionStorage.setItem(key, text);
     }
@@ -194,6 +213,8 @@ export interface PendingTopicEntry {
   epoch: number;
   /** Originating home+person captured at creation; checked before creating/uploading. */
   origin: HomeIdentity | null;
+  /** True when initialDraft was loaded from an unmarked pre-update v1 key. */
+  legacyDraftScope: boolean;
   partner: string | null;
   projectId: string | null;
   initialDraft: string | null;
@@ -434,7 +455,8 @@ export function updatePendingTopicDraft(pendingId: string, text: string): void {
   // Persist every edit immediately so a hard page reload mid-create or after a failure never loses words.
   // While an optimistic submission is in flight, ignore blank clears so the submitted words stay durable.
   if (!entry.sending || text.trim().length > 0) {
-    savePendingDraftForRecovery(entry.partner, entry.projectId, text);
+    savePendingDraftForRecovery(entry.partner, entry.projectId, text, entry.legacyDraftScope);
+    if (!text.trim()) entry.legacyDraftScope = false;
   }
 }
 
@@ -477,7 +499,7 @@ export function seedPendingTopicCarriedDraft(
   const next = entry.draftText ? `${entry.draftText}${text}` : text;
   entry.draftText = next;
   entry.initialDraft = next;
-  savePendingDraftForRecovery(entry.partner, entry.projectId, next);
+  savePendingDraftForRecovery(entry.partner, entry.projectId, next, entry.legacyDraftScope);
   if (entry.adopted && entry.session && api) {
     api.cacheSessionDraft?.(entry.session.id, next);
     void api.setSessionDraft?.(entry.session.id, next)?.catch(() => undefined);
@@ -507,7 +529,7 @@ export function setPendingTopicSending(
   if (!entry) return;
   entry.sending = sending;
   if (sending && submittedText && submittedText.trim().length > 0) {
-    savePendingDraftForRecovery(entry.partner, entry.projectId, submittedText);
+    savePendingDraftForRecovery(entry.partner, entry.projectId, submittedText, entry.legacyDraftScope);
   }
   notify();
 }
@@ -667,7 +689,7 @@ function runCreate(
       }
       if (entry.discarded) {
         if (entry.draftText.trim().length > 0) {
-          savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+          savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText, entry.legacyDraftScope);
         }
         entries.delete(entry.id);
         notify();
@@ -692,7 +714,9 @@ export function startPendingTopicCreate({
 }: StartOptions): PendingTopicEntry {
   const id = `${PENDING_TOPIC_PREFIX}${++seq}`;
   const legacyUncertain = readLegacyNewTopicUncertain(partner, projectId);
-  const savedDraft = readLegacyNewTopicDraft(partner, projectId);
+  const savedDraftRecord = readLegacyNewTopicDraft(partner, projectId);
+  const savedDraft = savedDraftRecord?.text ?? null;
+  const legacyDraftScope = savedDraftRecord?.isLegacyScope ?? false;
   const migratedDraft =
     savedDraft && initialDraft && initialDraft.length > 0
       ? `${savedDraft}${savedDraft.endsWith('\n') ? '\n' : '\n\n'}${initialDraft}`
@@ -702,6 +726,7 @@ export function startPendingTopicCreate({
     id,
     epoch: readerEpoch,
     origin: getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()),
+    legacyDraftScope,
     partner,
     projectId,
     initialDraft: seededDraft,
@@ -796,7 +821,7 @@ export function discardPendingTopic(
     // If still creating, runCreate().then() will persistAbandonedEdits instead of discarding.
     // If failed, persist unsent words into sessionStorage so reopening the same place restores them.
     else if (entry.status === 'failed') {
-      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText, entry.legacyDraftScope);
       entries.delete(pendingId);
     }
     notify();
@@ -812,7 +837,7 @@ export function discardPendingTopic(
     entries.delete(pendingId);
   } else if (entry.status === 'failed') {
     if (entry.legacyUncertain && entry.draftText.trim().length > 0) {
-      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText, entry.legacyDraftScope);
     }
     entries.delete(pendingId);
   }

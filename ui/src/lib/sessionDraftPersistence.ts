@@ -147,6 +147,18 @@ export class SessionDraftPersistence {
     this.invalidations.clear();
   }
 
+  /** Flush and drop provisional in-memory entries whose originating owner does
+   *  not match `expected` (e.g. boot snapshot displayed Alice before first live
+   *  /api/session confirmed Bob on the same home). */
+  reconcileInMemoryForIdentity(expected: HomeIdentity): void {
+    for (const entry of this.entries.values()) {
+      if (entry.origin && !sameHomeIdentity(entry.origin, expected)) {
+        this.dropInMemoryForIdentityChange();
+        return;
+      }
+    }
+  }
+
   /** Synchronously flush any coalesced localStorage write for one session (or all). */
   flushLocalCache(sessionId?: string): void {
     if (sessionId !== undefined) {

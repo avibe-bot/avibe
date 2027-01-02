@@ -943,4 +943,109 @@ describe('H3 home + person identity contract', () => {
     );
     stop();
   });
+
+  it('preserves recovered legacy v1 new-topic draft storage scope through edits and clears so old words never resurrect', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    // Seed an unmarked pre-update v1 new-topic draft in sessionStorage.
+    const legacyKey = 'avibe:new-topic-draft:v1:remote:alice::with:main';
+    window.sessionStorage.setItem(legacyKey, 'old legacy topic draft');
+
+    const entry = docA.pendingTopic.startPendingTopicCreate({
+      api: {
+        createSession: vi.fn().mockRejectedValue(new Error('offline')),
+        discardEmptySession: vi.fn(),
+      },
+      partner: 'main',
+      projectId: null,
+    });
+    await entry.promise;
+    expect(entry.initialDraft).toBe('old legacy topic draft');
+
+    // Edit and then clear the composer -> v1 key is updated in place and then removed cleanly.
+    docA.pendingTopic.updatePendingTopicDraft(entry.id, 'edited legacy topic draft');
+    expect(window.sessionStorage.getItem(legacyKey)).toBe('edited legacy topic draft');
+    docA.pendingTopic.updatePendingTopicDraft(entry.id, '');
+    expect(window.sessionStorage.getItem(legacyKey)).toBeNull();
+
+    // Reopening a fresh pending topic must NOT resurrect the cleared legacy draft.
+    const reopened = docA.pendingTopic.startPendingTopicCreate({
+      api: {
+        createSession: vi.fn().mockRejectedValue(new Error('offline')),
+        discardEmptySession: vi.fn(),
+      },
+      partner: 'main',
+      projectId: null,
+    });
+    await reopened.promise;
+    expect(reopened.initialDraft).toBeNull();
+  });
+
+  it('reconciles provisional Alice in-memory draft when first live /api/session confirms Bob on the same home', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { createSessionDraftsController } = await import('./apiClient/sessionDrafts');
+    const transportPut = vi.fn().mockResolvedValue({
+      ok: true,
+      draft: { text: 'bobs fresh draft', updated_at: '2027-01-02T10:00:01Z' },
+    });
+    const controller = createSessionDraftsController({
+      requestJson: vi.fn().mockResolvedValue({
+        res: new Response(
+          JSON.stringify({ ok: true, draft: { text: 'bobs fresh draft', updated_at: '2027-01-02T10:00:01Z' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+        payloadJson: { ok: true, draft: { text: 'bobs fresh draft', updated_at: '2027-01-02T10:00:01Z' } },
+      }),
+      getJson: vi.fn(),
+      getCachedJson: vi.fn(),
+      postJson: vi.fn(),
+      deleteJson: vi.fn(),
+      patchJson: vi.fn(),
+      putJson: transportPut,
+      clearReadCache: vi.fn(),
+      clearReadCacheMatching: vi.fn(),
+      deleteReadCacheKey: vi.fn(),
+      rememberCsrfToken: vi.fn(),
+    } as unknown as Parameters<typeof createSessionDraftsController>[0]);
+    const unmount = controller.mountDraftSignOutLifecycle();
+    try {
+      // Boot snapshot displayed Alice before first live /api/session arrives.
+      docA.localSnapshots.setLocalSnapshotPrincipal(
+        docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+      );
+      expect(docA.homeIdentity.getConfirmedHomeIdentity()).toBeNull();
+      controller.persistence.cache('ses_shared', 'alice provisional draft');
+
+      // First live /api/session confirms Bob on the SAME home!
+      docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+      docA.localSnapshots.setLocalSnapshotPrincipal(
+        docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+      );
+
+      // Alice's provisional draft was flushed to Alice's v2 key and dropped from memory.
+      expect(controller.persistence.peek('ses_shared')).toBeNull();
+      const encA = encodeURIComponent(HOME_A);
+      const aliceKeys = Object.keys(window.localStorage).filter((k) =>
+        k.startsWith(`avibe.session-draft-mutation.v2.${encA}:remote%3Aalice:`),
+      );
+      expect(aliceKeys.length).toBeGreaterThan(0);
+
+      // Bob edits the same conversation -> binds to Bob (not Alice!), is visible via peek(), and syncs cleanly!
+      controller.persistence.cache('ses_shared', 'bobs fresh draft');
+      expect(controller.persistence.peek('ses_shared')).toBe('bobs fresh draft');
+      const saved = await controller.persistence.save(
+        'ses_shared',
+        'bobs fresh draft',
+        (write) => controller.writeSessionDraft('ses_shared', write),
+      );
+      expect(saved.ok).toBe(true);
+      // Alice's stored mutation was NOT overwritten by Bob's draft.
+      expect(window.localStorage.getItem(aliceKeys[0])).toContain('alice provisional draft');
+    } finally {
+      unmount();
+    }
+  });
 });

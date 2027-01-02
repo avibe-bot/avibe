@@ -3,6 +3,7 @@ import {
   canSendWorkForOrigin,
   isOriginMismatchRejection,
   originHeadersFor,
+  parseOwnerKey,
   quarantineRefusedWork,
   sameHomeIdentity,
   subscribeConfirmedHomeIdentity,
@@ -236,15 +237,23 @@ export function createSessionDraftsController(transport: ApiTransport) {
     recheckSealedReader = recheckReader;
     let lastConfirmed: HomeIdentity | null = null;
     const stopConfirmed = subscribeConfirmedHomeIdentity((next) => {
-      if (next && lastConfirmed && !sameHomeIdentity(next, lastConfirmed)) {
+      if (!next) return;
+      if (lastConfirmed && !sameHomeIdentity(next, lastConfirmed)) {
         // Switched to another home or person: drop in-memory drafts without deleting storage.
         sessionDraftPersistence.dropInMemoryForIdentityChange();
+      } else {
+        // First confirmation: flush & drop any provisional entries owned by another person/home.
+        sessionDraftPersistence.reconcileInMemoryForIdentity(next);
       }
-      if (next) lastConfirmed = next;
+      lastConfirmed = next;
     });
     const stopForget = subscribeLocalSnapshotForget(discardDrafts);
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
       if (!next) return;
+      const parsed = parseOwnerKey(next);
+      if (parsed) {
+        sessionDraftPersistence.reconcileInMemoryForIdentity(parsed);
+      }
       sessionDraftPersistence.reopen();
       sessionDraftAttachmentsCache.reopen();
     });
