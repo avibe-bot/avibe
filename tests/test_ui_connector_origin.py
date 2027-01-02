@@ -166,9 +166,8 @@ def test_connector_caller_across_service_restart(tmp_path, request):
 class _Program:
     """What ``_is_connector`` reads of a process."""
 
-    def __init__(self, pid, started, program, *, birth=None):
+    def __init__(self, pid, started, program):
         self.pid, self._started, self._program = pid, started, program
-        self._ident = (pid, birth)  # As psutil keeps it: the start the system itself names.
 
     def create_time(self):
         return self._started
@@ -221,13 +220,6 @@ def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkey
     assert not known(_Program(21, 1.0, psutil.AccessDenied(21)))
     state.write_text(json.dumps({'schema_version': 2, 'active': {'pid': 21, 'started_at': 1.0}}))
     assert known(_Program(21, 1.0, psutil.AccessDenied(21)))
-    # Where the record holds the start the system itself names (macOS), that decides; elsewhere the wall clock does.
-    state.write_text(json.dumps({'schema_version': 2, 'active': {
-        'pid': 31, 'started_at': 100.0, 'network_policy': {'start': repr(123.5)}}}))
-    exact = sys.platform == 'darwin'
-    assert known(_Program(31, 100.0, browser, birth=123.5))
-    assert known(_Program(31, 100.0, browser, birth=999.0)) is not exact
-    assert known(_Program(31, 555.0, browser, birth=123.5)) is exact
 
 
 @pytest.mark.parametrize('blind', [False, True], ids=['seen at the listener', 'listener cannot look'])

@@ -151,13 +151,13 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
     "switches at his own device": (
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
-        r"|\w+ /api/devices/host/.+|PUT /api/devices/guard|\w+ /api/settings/experimental/voicebox(/.+)?",
+        r"|\w+ /api/devices/host/.+|PUT /api/devices/guard|\w+ /api/devices/passkeys(/.+)?|\w+ /api/settings/experimental/voicebox(/.+)?",
         (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
          ("device",), ("remote", "allow"), ("remote", "direct", "relay", "public-trial"),
          ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),
     "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
     "his phone and its health data": (
-        r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(unlinked-health/)?[^/]+/(health/)?revoke", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.
+        r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(?:self/health-connect|(?:unlinked-health/)?[^/]+/(?:health/)?revoke)", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.
     "no person at all": (r"POST /api/internal/.+|POST /api/remote-access/direct/(suspend|release)", ()),
 }
 _OWNER_ONLY_HTTP = re.compile("|".join(requests for requests, _ in OWNER_ONLY.values()))

@@ -7,6 +7,7 @@ import type { WorkbenchEventConnectionState } from '../../workbenchEventConnecti
 import type { VibeAgentBrief } from './botsAgents';
 import type { HarnessRunStatus } from './harness';
 import type { SessionSpeed, TunnelQualitySnapshot } from './settings';
+import type { ArchiveUnavailableSummary } from './todos';
 
 // Workbench project — a scope row with platform='avibe' / scope_type='project'.
 // ``folder_path`` mirrors ``scope_settings.workdir`` and is what Agent runs
@@ -493,6 +494,7 @@ export type MessageSearchSession = {
   archived: boolean;
   // Partner handle when this group is a partner's topic.
   partner?: string | null;
+  archive_unavailable?: boolean;
   matches: MessageSearchMatch[];
 };
 
@@ -509,6 +511,7 @@ export type MessageSearchResult = {
   sessions: MessageSearchSession[];
   total: number;
   session_count: number;
+  archive_unavailable?: ArchiveUnavailableSummary | null;
 };
 
 // Union item for the background-work banner. Backend activities (from the
@@ -625,6 +628,7 @@ export type InboxSession = {
   unread: boolean;
   /** Bot conversation or ordinary Session, by the server's Bot registry. */
   category?: InboxCategory;
+  archive_unavailable?: boolean;
 };
 
 /** A stranger's first letter that rang and has not been seen yet (owner only). */
@@ -663,6 +667,7 @@ export type InboxFeedResult = {
   unread_by_category?: Record<InboxCategory, number>;
   /** Unread in the caller's loud categories: the worker's and the desktop app's badge. */
   badge_total?: number;
+  archive_unavailable?: ArchiveUnavailableSummary | null;
 };
 
 // =============================================================================

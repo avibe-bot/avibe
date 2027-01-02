@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { cloneElement, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -87,6 +88,14 @@ vi.mock('./appLicenses', async (importOriginal) => ({
 }));
 
 vi.mock('react-i18next', () => ({
+  Trans: ({ i18nKey, components }: { i18nKey: string; components?: Record<string, ReactElement> }) => (
+    <>
+      <span>{i18nKey}</span>
+      {components
+        ? Object.entries(components).map(([name, element]) => cloneElement(element, { key: name }, `${i18nKey}.${name}`))
+        : null}
+    </>
+  ),
   useTranslation: () => ({
     i18n: { language: 'en' },
     t: (key: string, options?: Record<string, unknown>) => {
@@ -3072,5 +3081,48 @@ describe('Account Apple Health row', () => {
     await screen.findByRole('heading', { name: 'mobileApp.account.title' });
     expect(mobile.readHealthStatus).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /mobileApp\.account\.health/ })).toBeNull();
+  });
+});
+
+describe('sign-in Terms of Use and Privacy Policy line', () => {
+  it('stays hidden and keeps original Welcome spacing on iPhone sign-in', async () => {
+    mobile.platform.mockReturnValue('ios');
+    mobile.bootstrap.mockResolvedValueOnce({ status: 'signedOut', providers: ['google', 'github', 'apple'], passkey: true });
+    const view = render(<MobileOnboarding />);
+    expect(await screen.findByRole('button', { name: 'mobileApp.welcome.continueWithEmail' })).toBeTruthy();
+    expect(screen.queryByText('signIn.legal')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'signIn.legal.terms' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'signIn.legal.privacy' })).toBeNull();
+    expect(view.container.querySelector('.py-8')).toBeTruthy();
+    expect(view.container.querySelector('.py-4')).toBeNull();
+  });
+
+  it('opens Terms and Privacy as native pages on Android Welcome, ignores busy retries, and hides on later steps', async () => {
+    mobile.platform.mockReturnValue('android');
+    mobile.bootstrap.mockResolvedValueOnce({ status: 'signedOut' });
+    const view = render(<MobileOnboarding />);
+    const terms = await screen.findByRole('button', { name: 'signIn.legal.terms' });
+    const privacy = screen.getByRole('button', { name: 'signIn.legal.privacy' });
+    expect(view.container.querySelector('.py-4')).toBeTruthy();
+    expect(view.container.querySelector('.py-8')).toBeNull();
+
+    fireEvent.click(terms);
+    await waitFor(() => expect(mobile.openPage).toHaveBeenCalledWith('termsOfUse'));
+
+    fireEvent.click(privacy);
+    await waitFor(() => expect(mobile.openPage).toHaveBeenCalledWith('privacyPolicy'));
+    expect(mobile.refresh).not.toHaveBeenCalled();
+
+    // A second press while the Custom Tab is opening answers "busy" and is absorbed silently.
+    mobile.openPage.mockRejectedValueOnce({ code: 'busy', message: 'busy' });
+    fireEvent.click(terms);
+    await waitFor(() => expect(mobile.openPage).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Later sign-in steps do not repeat the line.
+    fireEvent.click(screen.getByRole('button', { name: 'mobileApp.welcome.continueWithEmail' }));
+    expect(screen.getByLabelText('mobileApp.email.label')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'signIn.legal.terms' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'signIn.legal.privacy' })).toBeNull();
   });
 });

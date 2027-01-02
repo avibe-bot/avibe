@@ -1,11 +1,12 @@
 // What the Devices views decide from their data, kept apart from the markup so the containers can
 // ask the same questions (does this need a confirmation?) before they open one.
+import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
 import { dayText, healthText, recordFrom, timeParts } from './format';
 import { instanceUrl } from './paths';
-import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, RenameDevice, TunnelSetting } from './types';
+import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, TunnelSetting } from './types';
 
 /** The Avibe App's TestFlight invitation; TestFlight lists the App as 「Avibe OS」. */
 export const TESTFLIGHT_INVITE_URL = 'https://testflight.apple.com/join/HXqwMqeX';
@@ -80,7 +81,12 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
     }
+    case 'passkeyCounts': {
+      const name = vaultPasskeyPlaceName(event.name, t);
+      return name ? t('devices.guard.activity.passkeyCounts', { name }) : t('devices.guard.activity.passkeyCountsPlain');
+    }
     case 'letIn':
+      if (event.passkey) return t('devices.guard.activity.letInPasskey', { device: device ?? t('devices.kindName.other') });
       return event.actor
         ? t('devices.guard.activity.letInBy', { device: device ?? t('devices.kindName.other'), actor: event.actor })
         : t('devices.guard.activity.letIn', { device: device ?? t('devices.kindName.other') });
@@ -146,17 +152,6 @@ const settingNameKeys = {
 } as const satisfies Record<TunnelSetting, TranslationKey>;
 export const settingName = (t: TFunction, setting: TunnelSetting) => t(settingNameKeys[setting]);
 
-/** The devices a rename lists before it happens: the viewer's own, each with how to sign out there. */
-export const renameDevices = (devices: Device[]): RenameDevice[] => devices
-  .filter((each) => each.group === 'mine')
-  .map((each) => ({
-    id: each.id,
-    name: each.name,
-    kind: each.client.kind === 'homeScreen' ? 'homeScreen' : each.kind,
-    self: each.self,
-    pushOnly: each.pushOnly,
-  }));
-
 export { instanceUrl };
 
 /** Who said yes. */
@@ -164,6 +159,7 @@ export const recordYes = (t: TFunction, record: DeviceRecord): string | null => 
   const { yes } = record;
   if (!yes) return null;
   if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device ?? t('devices.kindName.other') });
+  if (yes.by === 'passkey') return t('devices.guard.yesBy.passkey');
   return t(yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
 };
 

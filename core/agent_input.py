@@ -310,7 +310,7 @@ def harness_source(
     marked = speaks_by_send or spec.get("speaks_by_send") is True
     trigger = _token(spec.get("task_trigger_kind"))
     if trigger == "quota_continuation":
-        return "continuation after a quota stop"
+        return "continuation after a cut"  # Its first line says what cut it.
     run_id = _token(spec.get("task_execution_id"))
     definition = _token(spec.get("task_definition_id"))
     name = _token(spec.get("task_definition_name")).replace('"', "'")
@@ -578,7 +578,10 @@ SPEAKING_TRANSITION_LINE = f"{SPEAKING_AGAIN_LINE} Your earlier final messages w
 SPEAKING_NEWS = (SPEAKING_TRANSITION_LINE, SPEAKING_AGAIN_LINE)
 #: System-authored Harness triggers whose own body is never quoted as untrusted user/agent text.
 _SYSTEM_AUTHORED_TRIGGERS = frozenset({"quota_continuation", "mail"})
-_SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation after a quota stop"})
+_SYSTEM_AUTHORED_LABELS = frozenset({
+    RETRY_HARNESS_SOURCE, "Mail", "continuation after a cut",
+    "continuation after a quota stop",  # Until 3.3.1.
+})
 #: Body lines matching one of Avibe's own input/inbox headers (quoted with ``> `` under ``speaks_by_send`` and in ``vibe inbox read``).
 FORGED_INBOX_HEADER_RE = re.compile(
     r"^\[(?:"

@@ -81,6 +81,7 @@ import {
   ForgotPassword,
   PasskeySignIn,
   SecondFactor,
+  type SignInLegalLinks,
   SignInStart,
   WeakPasswordNotice,
 } from '@/sign-in/screens';
@@ -293,12 +294,12 @@ function RecoveryCard({
  * mobile-app/welcome/providers-row). Email is the one primary action; Google, GitHub and Apple
  * follow below avibe.bot's 「或」 as one row of marks.
  */
-function WelcomeHero({ children }: { children: ReactNode }) {
+function WelcomeHero({ hasLegal = false, children }: { hasLegal?: boolean; children: ReactNode }) {
   const { t } = useTranslation();
   return (
     <CloudScreen>
       <Brand />
-      <SignInWelcome subtitle={[t('mobileApp.welcome.bodyLine1'), t('mobileApp.welcome.bodyLine2')]}>
+      <SignInWelcome hasLegal={hasLegal} subtitle={[t('mobileApp.welcome.bodyLine1'), t('mobileApp.welcome.bodyLine2')]}>
         {children}
       </SignInWelcome>
     </CloudScreen>
@@ -313,6 +314,7 @@ export function WelcomeScreen({
   onContinue,
   onProvider,
   onPasskey,
+  legal,
 }: {
   locked: boolean;
   errorKey?: MobileErrorKey | null;
@@ -322,9 +324,11 @@ export function WelcomeScreen({
   onProvider?: (provider: SignInProvider) => void;
   /** Passkey sign-in with no email first, below the marks (ui/design: mobile-app/passkey/passkey-link). */
   onPasskey?: () => void;
+  /** Terms of Use and Privacy Policy line below the sign-in options. */
+  legal?: SignInLegalLinks;
 }) {
   return (
-    <WelcomeHero>
+    <WelcomeHero hasLegal={Boolean(legal)}>
       <SignInStart
         locked={locked}
         errorKey={errorKey}
@@ -332,6 +336,7 @@ export function WelcomeScreen({
         onContinue={onContinue}
         onProvider={onProvider}
         onPasskey={onPasskey}
+        legal={legal}
       />
     </WelcomeHero>
   );
@@ -1341,6 +1346,16 @@ function MobileOnboardingScreens() {
       setHealthBusy(false);
     });
   }, [accountId, healthBusy, isOperationLocked]);
+
+  // Keep the line hidden on iPhone until the build in App Store review settles and `AvibePage`
+  // adds `termsOfUse` + language query; Android opens both pages in a Custom Tab.
+  const signInLegal: SignInLegalLinks | undefined = mobilePlatform() === 'android'
+    ? {
+      kind: 'actions',
+      onTerms: () => openSignInLegal('termsOfUse'),
+      onPrivacy: () => openSignInLegal('privacyPolicy'),
+    }
+    : undefined;
   // The sign-in steps are the shared flow's (#3946); this page keeps the session and what follows.
   const signIn = useSignInFlow<MobileSessionState, BusyAction>({
     adapter: mobileSignInAdapter,
@@ -1366,6 +1381,7 @@ function MobileOnboardingScreens() {
     },
     onDifferentAccount: () => void logout(),
     onOpenSecurity: () => openAccountSecurity(),
+    legal: signInLegal,
   });
   const { follow: followSignIn, reset: resetSignIn } = signIn;
   // The start step asks again when it appears and whenever the App returns to the foreground on
@@ -1662,6 +1678,11 @@ function MobileOnboardingScreens() {
     }
   };
 
+  const openSignInLegal = (page: 'termsOfUse' | 'privacyPolicy') => {
+    if (isOperationLocked()) return;
+    void openMobilePage(page).catch(() => {});
+  };
+
   const openPrivacyPolicy = () => {
     if (isOperationLocked()) return;
     void openMobilePage('privacyPolicy').then(() => {
@@ -1724,7 +1745,7 @@ function MobileOnboardingScreens() {
     );
   }
   if (screen === 'signIn' || !signedIn) {
-    return signIn.render((actions) => <WelcomeHero>{actions}</WelcomeHero>);
+    return signIn.render((actions) => <WelcomeHero hasLegal={Boolean(signInLegal)}>{actions}</WelcomeHero>);
   }
   if (screen === 'weakPassword') {
     return (

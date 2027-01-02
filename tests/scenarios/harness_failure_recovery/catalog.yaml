@@ -4642,6 +4642,17 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_quota_cut_after_output_is_one_new_input_not_a_replay
+  - id: HFR-519
+    name: a provider that is away ends no chat, which waits, says so once and goes on by itself when it is back
+    status: covered
+    kind: failure_recovery
+    layer: contract
+    backend: shared
+    test: tests/test_provider_away.py::test_a_chat_goes_on_by_itself_and_says_once_that_it_waits
+    related_tests:
+      - tests/test_provider_away.py::test_ten_chats_share_one_try_that_comes_soon_at_first_and_ever_more_rarely
+      - tests/test_provider_away.py::test_a_chat_that_alone_fails_while_others_get_through_ends_as_before
+      - tests/test_model_hub_quota_cut.py::test_a_quota_cut_names_the_hop_whose_own_verdict_ended_the_turn
   - id: HFR-515
     name: only an independently routed workspace failure pushes to the verified instance Owner
     status: covered

@@ -2,6 +2,12 @@
 // Binding shape: GET /api/todos, PUT /api/sessions/<room>/messages/<message_id>/todo,
 // GET /api/keeps, PUT /api/sessions/<room>/messages/<message_id>/keep.
 
+export type ArchiveUnavailableSummary = {
+  code: 'archive_unavailable';
+  affected_session_ids: string[];
+  recovery_action: string;
+};
+
 export type TodoHurry = 'urgent' | 'later' | null;
 
 /** `ending` comes with PR D; PR B keeps the type seam and ignores `ending` rows. */
@@ -30,21 +36,22 @@ export type TodoItem = {
   n: number;
   session_id: string;
   /** The partner whose chat or topic it stands in; null in an ordinary chat. */
-  partner: string | null;
-  topic: string | null;
+  partner?: string | null;
+  topic?: string | null;
   /** The chat's title, which names an ordinary chat's row, and the program that answers there, for its face. */
   title?: string | null;
   agent_backend?: string | null;
-  kind: TodoKind;
-  line: string;
-  words: TodoWords | null;
-  hurry: TodoHurry;
-  by: TodoWho;
+  kind?: TodoKind;
+  line: string | null;
+  words?: TodoWords | null;
+  hurry?: TodoHurry;
+  by?: TodoWho;
   at: string;
-  answered_at: string | null;
+  answered_at?: string | null;
   answered_by?: TodoWho | null;
   /** Partner's one-sentence summary for `kind: 'ending'` rows. */
   note?: string | null;
+  archive_unavailable?: boolean;
 };
 
 export type EndTopicContent = {
@@ -70,6 +77,7 @@ export type TodosResult = {
   todos: TodoItem[];
   struck_today: StruckTodoItem[];
   server_time: string;
+  archive_unavailable?: ArchiveUnavailableSummary | null;
 };
 
 export type PutTodoRequest = {
@@ -87,18 +95,21 @@ export type PutTodoResult = {
 export type KeepItem = {
   id: string;
   message_id: string;
-  session_id: string;
-  partner: string | null;
-  topic: string | null;
-  title: string | null;
+  session_id?: string | null;
+  partner?: string | null;
+  topic?: string | null;
+  title?: string | null;
   agent_backend?: string | null;
-  line: string;
-  words: TodoWords | null;
+  line: string | null;
+  words?: TodoWords | null;
   at: string;
+  archive_unavailable?: boolean;
+  not_found?: boolean;
 };
 
 export type KeepsResult = {
   keeps: KeepItem[];
+  archive_unavailable?: ArchiveUnavailableSummary | null;
 };
 
 export type PutKeepRequest = {

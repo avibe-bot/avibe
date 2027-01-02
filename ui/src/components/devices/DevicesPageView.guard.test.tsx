@@ -28,8 +28,8 @@ afterEach(cleanup);
 it('shows the switch to whoever may turn it, and to nobody else', () => {
   const turned = vi.fn();
   page({ guard: { on: false }, onGuardChange: turned });
-  // Before he turns it on he reads what is left when every device is lost.
-  expect(document.querySelector('[data-guard]')!.textContent).toContain(zh('devices.guard.lastWay'));
+  // One line says what it does. The other stands there only while one of his desktop apps is too old for it.
+  expect(document.querySelector('[data-guard]')!.textContent).toBe(['title', 'lead', 'desktopFirst'].map((each) => zh(`devices.guard.${each}`)).join(''));
   fireEvent.click(screen.getByRole('switch', { name: zh('devices.guard.title') }));
   expect(turned).toHaveBeenCalledWith(true);
   cleanup();

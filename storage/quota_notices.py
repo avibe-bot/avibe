@@ -77,11 +77,13 @@ def plain_text(conn: Connection, sid: str, mid: str, metadata: Row, content: Row
                             content["retry_done"] = True
                     except Exception:
                         logger.warning("Could not check completion for Message=%s", mid)
-                    notice: Row = {"source": cut["source_label"], "waiting": False}
+                    notice: Row = {"source": cut["source_label"], "waiting": False,
+                                   **({"away": True} if cut.get("away") else {})}
                     if not content.get("retry_done") and future_reset(cut):
                         notice["reset_at"] = cut["reset_at"]
                     content["quota_notice"] = notice
-                return t("modelHub.recovery.quota", cut.get("notice_language", "en"), source=cut["source_label"])
+                return t("modelHub.recovery.away" if cut.get("away") else "modelHub.recovery.quota",
+                         cut.get("notice_language", "en"), source=cut["source_label"])
     except Exception:
         logger.warning("Could not read quota ending for Message=%s", mid)
     meta_notice = metadata.get("quota_notice")
@@ -153,9 +155,10 @@ def _projection(conn: Connection, sid: str, *, timed: bool = True) -> tuple[str,
     ids = [cut["notice_id"]] if cut.get("notice_id") else _notice_ids(conn, turn)
     if not ids:
         return None
+    away = {"away": True} if cut.get("away") else {}
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
-             "source": cut["source_label"], "since": cut["at"]}
-    notice: Row = {"source": cut["source_label"], "waiting": True}
+             "source": cut["source_label"], "since": cut["at"], **away}
+    notice: Row = {"source": cut["source_label"], "waiting": True, **away}
     reset = future_reset(cut)
     if reset:
         field["reset_at"] = cut["reset_at"]
@@ -168,6 +171,8 @@ def waiting_text(cut: Row, reset: datetime | None) -> str:
     from core.handlers.model_hub.provenance import quota_reset_duration
 
     language = cut.get("notice_language", "en")
+    if cut.get("away"):
+        return t("modelHub.recovery.away_continue", language, source=cut["source_label"])
     duration = (
         quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language)
         if reset and reset.tzinfo is not None else None
@@ -188,6 +193,8 @@ def send_plain_text(cut: Any) -> str | None:
         from core.handlers.model_hub.provenance import quota_reset_duration
 
         language = cut.get("notice_language") or cut.get("language") or "en"
+        if cut.get("away"):
+            return t("modelHub.recovery.away", language, source=source)
         reset = future_reset(cut)
         duration = quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language) if reset else None
         if duration:

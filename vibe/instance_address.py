@@ -1439,6 +1439,7 @@ def describe() -> dict[str, Any]:
         operation = {
             "state": "pending" if journal.get("phase") == "intent" and not _accepted(journal) else "applying",
             "hostname": journal.get("target_hostname"),
+            "is_return": bool(journal.get("is_return")),
             "error": None,
         }
         held = journal.get("held")

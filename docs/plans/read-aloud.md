@@ -55,6 +55,10 @@ bubble, the page says so to the same route with `{"soon": true}`, at most once i
 allowed. The host looks who may as for a piece, then fetches one file from avibe.bot, with no credential and no word of the
 message, and keeps that line for a minute. A press within about 0.7 s of the bar opens its own, as does anything that fails.
 
+If no sound of the first piece has come after 8 seconds, because the way out of the home is dead or the voice stands still, the
+host gives up, the corner says so, and the next press goes over a new line. A later piece is waited for as long as avibe.bot
+may take: what has begun to sound goes on by itself when the way is back.
+
 A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
 the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and
 the rest stays for the voice box. The answer names the first day of the next month in UTC, when it begins anew.
