@@ -689,6 +689,7 @@ impl Cases {
             pinned.ready()
         );
         self.opens_in_its_window(pinned);
+        self.asks_the_mac();
 
         assert_eq!(self.strayed(), 0, "nothing may ask for the name elsewhere");
 
@@ -787,6 +788,28 @@ impl Cases {
         assert_eq!(
             self.ask("in a frame", &format!("return frame({page:?}, 4000)")),
             json!([])
+        );
+    }
+
+    /// The Workbench asks whether this Mac lets the app use the page's passkeys.
+    /// This probe carries nobody's signature, so the Mac must never say yes.
+    fn asks_the_mac(&self) {
+        let ask = "window.webkit.messageHandlers.avibeVaultPasskey.postMessage(null)";
+        let answer = self.ask("may the app", &format!("return {ask}"));
+        assert!(answer == "unconfirmed" || answer == "unknown", "{answer}");
+        assert_eq!(
+            self.ask("asked twice at once", &format!("return Promise.all([{ask}, {ask}])")),
+            json!([answer, answer]),
+            "everybody who waits is answered"
+        );
+        let framed = format!(
+            "const f = document.createElement('iframe'); document.body.append(f); return f.contentWindow.{}",
+            ask.trim_start_matches("window.")
+        );
+        assert_eq!(
+            self.ask("from a frame", &framed),
+            "unknown",
+            "only the page itself is answered"
         );
     }
 

@@ -56,6 +56,9 @@ mod macos_vault_window;
 #[path = "../src/macos_web_inspector.rs"]
 mod macos_web_inspector;
 #[cfg(target_os = "macos")]
+#[path = "../src/passkey_question.rs"]
+mod passkey_question;
+#[cfg(target_os = "macos")]
 #[path = "../src/store_routes.rs"]
 mod store_routes;
 #[cfg(target_os = "macos")]

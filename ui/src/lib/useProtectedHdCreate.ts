@@ -28,6 +28,7 @@ export type ProtectedHdLaunchFailure =
   | 'blocked'
   | 'app_unavailable'
   | 'passkey_refused'
+  | 'app_unconfirmed'
   | 'cancelled'
   | 'closed'
   | 'timeout'
@@ -82,6 +83,7 @@ const LAUNCH_FAILURES: Record<string, ProtectedHdLaunchFailure> = {
   authorization_popup_blocked: 'blocked',
   sandbox_app_unavailable: 'app_unavailable',
   passkey_refused_in_app: 'passkey_refused',
+  passkey_app_unconfirmed: 'app_unconfirmed',
   authorization_cancelled: 'cancelled',
   authorization_window_closed: 'closed',
   authorization_window_timeout: 'timeout',

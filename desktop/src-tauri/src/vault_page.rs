@@ -513,6 +513,7 @@ pub(crate) fn install(window: &Webview) {
             change(|state| state.broken = true);
         }
         clear_leftovers(&webview, &app);
+        crate::passkey_question::install(&webview, HOST, mtm);
         let builds = answerer
             .filter(|_| !shut())
             .map(|answerer| answerer.service.pages.builds.as_slice());

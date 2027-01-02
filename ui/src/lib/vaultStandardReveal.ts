@@ -28,6 +28,7 @@ export type StandardRevealFailure =
   | 'popup_blocked'
   | 'app_unavailable'
   | 'passkey_refused'
+  | 'app_unconfirmed'
   | 'browser_fallback'
   | 'passkey_wrong_credential'
   | 'passkey_uv_missing'
@@ -85,6 +86,7 @@ const SANDBOX_REASONS: Record<string, StandardRevealFailure> = {
   authorization_popup_blocked: 'popup_blocked',
   sandbox_app_unavailable: 'app_unavailable',
   passkey_refused_in_app: 'passkey_refused',
+  passkey_app_unconfirmed: 'app_unconfirmed',
   authorization_window_timeout: 'expired',
   standard_reveal_context_expired: 'expired',
   standard_reveal_context_clock_skew: 'clock_skew',

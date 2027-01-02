@@ -83,6 +83,8 @@ mod macos_vault_window;
 #[cfg(acceptance_web_inspector)]
 mod macos_web_inspector;
 #[cfg(target_os = "macos")]
+mod passkey_question;
+#[cfg(target_os = "macos")]
 mod store_routes;
 #[cfg(target_os = "macos")]
 mod vault_page;

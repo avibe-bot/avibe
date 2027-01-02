@@ -478,8 +478,18 @@ provider handles PRF requests from a WKWebView child.
 | `reply` with `sandbox_request_timeout` | The Workbench posted the request but did not receive a terminal reply before its deadline. |
 
 An explicit `passkey_prf_unavailable` switches to the browser on the first
-failure with a message about this passkey. A generic refusal keeps the
-existing retry and handoff behavior.
+failure with a message about this passkey. After a generic refusal the
+Workbench first asks the app, which asks macOS without showing anything
+(`src-tauri/src/passkey_question.rs`): a request for a passkey with a made-up
+id, only among those at hand on this Mac.
+
+| macOS answers | Meaning | The Workbench |
+| --- | --- | --- |
+| `AuthorizationError` 1001 with a sentence of its own | It lets the app use the site's passkeys; that one is not here | Respects one cancel; offers the browser after a second in a row |
+| 1004 | It has not confirmed the app for the site, as right after an update without a network | Says so at once and stays in the app |
+| Anything else, or nothing in 15 seconds | Not known; the app's log names the error | Stays in the app |
+
+An app without this question keeps the retry and handoff behavior it had.
 
 See [1Password's browser passkey guide](https://support.1password.com/save-use-passkeys/),
 [Apple's PRF request input](https://developer.apple.com/documentation/authenticationservices/aspasskeyassertioncredentialextensioninput-swift.struct/prf),
