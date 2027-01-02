@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 import secrets
 import threading
 import time
@@ -572,4 +573,27 @@ def test_self_health_connect_creates_and_reuses_one_open_request_for_owners_ipho
     # And the phone can claim it through the existing flow.
     claimed = native.post(routes.CLAIM_PATH, headers=bearer(p), json={**POLL, 'request_id': req['id']}).json()['requests']
     assert [c['id'] for c in claimed] == [req['id']]
+
+
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
+def test_self_health_connect_does_not_reuse_subset_pending_refresh(delivery, install):
+    store, p, _ = delivery
+    # Grant all metrics without completing initial sync so health.connect converts into a full health.refresh.
+    claim = p.claim(p.enqueue())
+    p.consume(claim, list(METRICS), p.approve(claim, list(METRICS)))
+    # Enqueue a narrower pending refresh for only one metric.
+    subset_rid = p.enqueue('health.refresh', ['steps'], session='origin')
+    signed = client(login(install, 'member', 'owner', installation='target'))
+    headers = csrf_headers(signed, ORIGIN)
+    reply = signed.post(routes.SIGNED_HEALTH_CONNECT_PATH, base_url=ORIGIN, headers=headers, json={})
+    assert reply.status_code == 200, reply.text
+    req = reply.json()['request']
+    assert req['operation'] == 'health.refresh'
+    assert req['id'] != subset_rid
+    with store.transaction(read_only=True) as db:
+        row = queue.lookup(db, p.epoch, req['id'])
+        assert set(json.loads(row['args'])['metrics']) == set(METRICS)
+    # Repeating the full-coverage call now reuses the full-coverage refresh.
+    again = signed.post(routes.SIGNED_HEALTH_CONNECT_PATH, base_url=ORIGIN, headers=headers, json={})
+    assert again.status_code == 200 and again.json()['request']['id'] == req['id']
 

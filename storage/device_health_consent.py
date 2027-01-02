@@ -172,8 +172,10 @@ class _HealthWriter:
         target = self._reconcile_displacement(link)
         if reuse_open and session is None and operation in wire.HEALTH:
             queue.expire(self.private, target, self.now, health_only=True)
+            needed = set(args.get('metrics', ()))
             for existing in queue.pending_health_at_revision(self.private, target, operation, target.grant_revision):
-                if eligible is None or eligible(link, existing):
+                existing_metrics = set(json.loads(existing['args']).get('metrics', ()))
+                if needed.issubset(existing_metrics) and (eligible is None or eligible(link, existing)):
                     return existing, False
         req, created = queue.create(self.private,target,operation,args,session,self.now,**kwargs)
         if created:
