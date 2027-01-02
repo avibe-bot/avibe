@@ -4,7 +4,7 @@ import type { InstancePin, KnownPin } from '../lib/manifest-trust';
 import type { PopupCommand, Snapshot } from '../lib/popup-state';
 import { ChannelError } from '../lib/secure-frame';
 
-const account = vi.hoisted(() => ({ directory: vi.fn(), manifest: vi.fn(), assertion: vi.fn(), signOut: vi.fn() }));
+const account = vi.hoisted(() => ({ signIn: vi.fn(), directory: vi.fn(), manifest: vi.fn(), assertion: vi.fn(), signOut: vi.fn() }));
 const channel = vi.hoisted(() => ({ beginRestore: vi.fn(), finishRestore: vi.fn(), existing: vi.fn(), adopt: vi.fn(), open: vi.fn() }));
 vi.mock('../lib/account', () => ({ AccountClient: class { constructor() { return account; } }, ExpiredAccountError: class extends Error {} }));
 vi.mock('../lib/channel', () => ({ BrowserChannel: channel }));
@@ -117,6 +117,20 @@ describe('instance identity confirmation through the background worker', () => {
     expect(view.issue).toBe(updated ? 'extension-updated' : 'consent-lost');
     expect(f.old.send).toHaveBeenCalledWith({ type: 'hold.recover', state: 'none' });
     expect(f.old.send).not.toHaveBeenCalledWith(expect.objectContaining({ state: 'present' }));
+  });
+
+  it('says nothing of a tab when the sign-in window was closed, and the next sign-in goes through', async () => {
+    const f = fixture();
+    f.storage.hold = undefined;
+    Object.assign(f.storage.account, { session: undefined, links: {}, pins: {}, confirmed: false, expectsConsent: false });
+    channel.existing.mockResolvedValue([]);
+    account.signIn.mockRejectedValueOnce(new Error('The user did not approve access.')).mockResolvedValueOnce(session);
+    const worker = f.boot();
+    await worker.send({ type: 'sign-in' });
+    expect(await worker.snapshot()).toMatchObject({ issue: 'action-failed' });
+    await worker.send({ type: 'sign-in' });
+    expect((await worker.snapshot()).issue).toBeUndefined();
+    expect(f.storage.account.session).toEqual(session);
   });
 
   it('keeps a same-key channel and its existing handover during a routine manifest refresh', async () => {
