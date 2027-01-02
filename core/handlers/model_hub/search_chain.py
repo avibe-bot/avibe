@@ -185,6 +185,10 @@ class SearchChain:
             if not attempt.moves_on:
                 break
         last = self.tried[-1] if self.tried else None
+        if last is not None and last.record["status"] == "failed":
+            # One that searched and brought only addresses, or nothing, was passed over for more. There was no more, and
+            # what it has is worth more than an error: the model can open the pages, or hear that nothing was found.
+            last = next((attempt for attempt in self.tried if attempt.record["status"] == "completed"), last)
         record = last.record if last is not None else None
         if last is None or last.record["status"] == "failed":
             reason = self.terminal_reason()
@@ -209,7 +213,7 @@ class SearchChain:
         answer = {"record": record}
         if last is not None:
             execution = last.execution()
-            earlier = [attempt.failed_attempt() for attempt in self.tried[:-1] if attempt.billable]
+            earlier = [attempt.failed_attempt() for attempt in self.tried if attempt is not last and attempt.billable]
             if earlier:
                 execution["failed_attempts"] = earlier
             answer["execution"] = execution

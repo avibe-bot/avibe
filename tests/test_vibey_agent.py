@@ -1514,6 +1514,45 @@ async def test_committed_rows_keep_the_agent_that_ran_the_turn(engine, session, 
     assert backends == {"vibey"}
 
 
+async def test_input_reads_its_lists_off_the_controller_loop(engine, session, tmp_path, published, monkeypatch) -> None:
+    # A correct block can still stall every other Session. Observe the real reads, not their duration.
+    from core.watches import ManagedWatchStore
+    from storage import matters
+
+    loop = threading.get_ident()
+    reads = []
+
+    def observe(owner, name):
+        read = getattr(owner, name)
+
+        def observed(*args, **kwargs):
+            reads.append((name, threading.get_ident() == loop))
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, observed)
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("{}"))]])
+    store = ManagedWatchStore()
+    harness.controller.watch_service = SimpleNamespace(store=store)
+    request = harness.request("status?")
+    request.context.platform_specific["speaks_by_send"] = True
+    # The test controller also accepts the delivery synchronously; measure transcript consumption only.
+    consume = harness.agent.store.consume_input
+
+    async def measured(*args, **kwargs):
+        observe(store, "list_watches")
+        observe(matters, "in_hand")
+        observe(matters, "waits")
+        return await consume(*args, **kwargs)
+
+    monkeypatch.setattr(harness.agent.store, "consume_input", measured)
+    await harness.agent.handle_message(request)
+
+    block = (await harness.context_rows())[0].message.content[0].text
+    assert all(f"\n{name}: none\n" in block for name in ("watches", "matters", "waits"))
+    assert set(reads) == {("in_hand", False), ("waits", False), ("list_watches", False)}
+
+
 async def test_the_environment_names_at_most_twenty_watches_without_their_commands(
     engine, session, tmp_path, published
 ) -> None:

@@ -63,6 +63,21 @@ def waits_for_real(hub, monkeypatch):
     monkeypatch.setattr(hub.service.recovery, "sleep", lambda _seconds: asyncio.Event().wait())
 
 
+@pytest.fixture
+def one_refusal_settled(hub, monkeypatch):
+    """Call it after each refusal that was let go: it returns when the Hub has done with that one, saved state included."""
+    settle, done = hub.service._settle_fallback_source, asyncio.Semaphore(0)
+
+    async def settled(*args, **kwargs):
+        try:
+            return await settle(*args, **kwargs)
+        finally:
+            done.release()
+
+    monkeypatch.setattr(hub.service, "_settle_fallback_source", settled)
+    return lambda: asyncio.wait_for(done.acquire(), 5)
+
+
 @pytest.mark.parametrize("order", [(0, 1), (1, 0), (0, 1, 2, 3, 4), (4, 3, 2, 1, 0), (2, 0, 4, 1, 3)])
 async def test_chats_whose_refusals_cross_ask_once_each_and_then_it_rests(hub, order):
     """MH-CROSSING-001: and the first of them already knows when it goes on."""
@@ -80,12 +95,12 @@ async def test_chats_whose_refusals_cross_ask_once_each_and_then_it_rests(hub, o
 
 
 @pytest.mark.parametrize("refusal, least", [(LIMIT, 60), (DOWN, 30)], ids=["rate_limit", "outage"])
-async def test_an_outage_that_hits_five_chats_together_is_one_step_too(hub, waits_for_real, refusal, least):
+async def test_an_outage_that_hits_five_chats_together_is_one_step_too(hub, waits_for_real, one_refusal_settled, refusal, least):
     gates = Gates(hub)
     chats = await gates.crowd(5, *[refusal] * 5)
     for event in gates.events:
         event.set()
-        await asyncio.sleep(0.05)
+        await one_refusal_settled()
         assert _rest(hub) == pytest.approx(least, abs=0.5)
     assert len(gates.events) == 5 and not any(chat.done() for chat in chats)
     for chat in chats:
@@ -118,16 +133,17 @@ async def test_a_rest_is_never_shortened_by_the_other_refusal(hub, longer):
         assert cut.reset_at == datetime.fromisoformat(hub.saved().retry_at)
 
 
-async def test_a_straggler_does_not_take_the_slot_of_the_one_that_tries_it_again(hub, waits_for_real):
+async def test_a_straggler_does_not_take_the_slot_of_the_one_that_tries_it_again(hub, waits_for_real, one_refusal_settled):
     gates = Gates(hub)
     first, straggler = await gates.crowd(2, _refusal(seconds=30), _refusal(seconds=30), ANSWER, ANSWER)
     gates.events[0].set()
+    await one_refusal_settled()
     await _ends(first)
     hub.clock.advance(121)
     trial = asyncio.create_task(hub.say("auto-trial"))
     await gates.until(3)
     gates.events[1].set()  # Out since before the rest, and heard only now.
-    await asyncio.sleep(0.05)
+    await one_refusal_settled()
     assert len(gates.events) == 3 and hub.service.recovery.on_trial("src_team00001", hub.model)
     gates.events[2].set()
     assert (await _ends(trial))[0] == 200

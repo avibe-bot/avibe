@@ -17,6 +17,8 @@
     <string name="account">Account</string>
     <string name="switch_instance">Switch instance</string>
     <string name="account_webview_required">Update Android System WebView to sign in to Avibe.</string>
+    <string name="update_webview">Update</string>
+    <string name="could_not_open">Avibe could not open. Close it completely, then open it again.</string>
     <string name="webview_support_notice_message">Your system WebView is outdated. Some pages may not display correctly.</string>
     <string name="webview_support_notice_acknowledge">Got it</string>
     <string name="loading_workbench">Loading Workbench</string>

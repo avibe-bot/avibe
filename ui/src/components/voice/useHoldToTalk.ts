@@ -480,8 +480,16 @@ const reportHold = (
           event.realtime = metrics.realtime;
           event.stopToFinalMs = metrics.stopToFinalMs;
         }
+        if (metrics.asrFinishMs !== undefined) event.asrFinishMs = metrics.asrFinishMs;
+        if (metrics.cleanupMs !== undefined) event.cleanupMs = metrics.cleanupMs;
         if (metrics.firstPreviewMs !== undefined) {
           event.firstPreviewMs = metrics.firstPreviewMs;
+        }
+        if (metrics.legacyFirstPreviewMs !== undefined) {
+          event.legacyFirstPreviewMs = metrics.legacyFirstPreviewMs;
+        }
+        if (metrics.firstSpeechMs !== undefined) {
+          event.firstSpeechMs = metrics.firstSpeechMs;
         }
         if (metrics.tokenMs !== undefined) event.tokenMs = metrics.tokenMs;
         if (metrics.wsOpenMs !== undefined) event.wsOpenMs = metrics.wsOpenMs;

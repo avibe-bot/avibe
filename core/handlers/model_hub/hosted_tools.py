@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Final, Literal, Mapping, Optional
+from urllib.parse import urlsplit
 
 from config.v2_config import (
     KEYLESS_EXA_SOURCE_ID,
@@ -675,40 +676,51 @@ def _model_uses_own_source_google_search(model_id: str | None) -> bool:
 def _forgets_its_search(
     source: ModelHubSourceConfig, model_id: str, *, evidence: HostedEvidence, spec_for: SpecLookup,
 ) -> bool:
-    """Whether only the answer that searched sees what it found. OpenAI returns the pages' addresses and no content.
+    """Whether a chat is better off when this Source searches apart.
 
-    The model then takes back what it has just said rightly, or searches again, as soon as it goes on working; and an
-    agent goes on after each search, for it speaks by a tool. A Source that refuses to search apart keeps its own.
+    OpenAI returns the pages' addresses and no content, so only the answer that searched sees what it found. The model
+    then takes back what it has just said rightly, or searches again, as soon as it goes on working; and an agent goes
+    on after each search, for it speaks by a tool. A Source that refuses to search apart keeps its own.
+
+    A relay of Gemini may serve ``googleSearch`` alone and drop it without a word beside functions, which every chat
+    has. Nothing refuses, so nothing is learned, and the model tells people that it cannot search.
     """
 
     if evidence.searches_itself and identity_digest(source) in evidence.searches_itself:
         return False
     spec = runs_on(source, model_id, "web_search", spec_for=spec_for)
-    return spec is not None and not spec.results_in_history
+    return spec is not None and (not spec.results_in_history or (source.protocol == "google" and _at_no_vendors_own(source)))
+
+
+def _at_no_vendors_own(source: ModelHubSourceConfig) -> bool:
+    """Whether the Source's host belongs to no vendor. Google's own address stays Google's when somebody enters it."""
+
+    from vibe.model_hub_runtime.api_key_vendors import official_api_key_hosts
+
+    return bool(source.base_url) and (urlsplit(source.base_url).hostname or "").lower() not in official_api_key_hosts()
 
 
 def _own_source_executor(
-    candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None, *,
-    evidence: HostedEvidence, spec_for: SpecLookup,
+    config: ModelHubConfig, candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None,
+    *, evidence: HostedEvidence, spec_for: SpecLookup,
 ) -> Optional[ExecutorCandidate]:
     """The turn's own Source as its search executor, where its model cannot search itself or would forget what it found."""
 
     if source_id is None or not primary_model_id or not _model_uses_own_source_google_search(primary_model_id):
         return None
-    for candidate in candidates:
-        if (
-            candidate.source.id != source_id or candidate.kind != "model"
-            or not (candidate.settings or {}).get("enabled", True)
-        ):
-            continue
-        if _antigravity(candidate.source):
-            return candidate
-        if _forgets_its_search(candidate.source, primary_model_id, evidence=evidence, spec_for=spec_for):
-            # It searches with the model that would have searched. The light one brought an older version home as the
-            # newest in three of six searches, this one in none, and the chat can only repeat what it is given.
-            own = executor_candidate(candidate.source, primary_model_id, "web_search", evidence=evidence, spec_for=spec_for)
-            return candidate if own is None else replace(own, settings=candidate.settings)
-    return None
+    listed = next((item for item in candidates if item.source.id == source_id and item.kind == "model"), None)
+    source = listed.source if listed is not None else next((item for item in config.sources if item.id == source_id), None)
+    # Turned off as a searcher, it is not asked, whether or not it lists one of the light models that make a candidate.
+    if source is None or source_id in hosted_tool_setting(config, "web_search").executors:
+        return None
+    if _antigravity(source):
+        return listed
+    if not _forgets_its_search(source, primary_model_id, evidence=evidence, spec_for=spec_for):
+        return None
+    # It searches with the model that would have searched. The light one brought an older version home as the newest in
+    # three of six searches, this one in none, and the chat can only repeat what it is given.
+    own = executor_candidate(source, primary_model_id, "web_search", evidence=evidence, spec_for=spec_for)
+    return listed if own is None else replace(own, settings={"enabled": True})
 
 
 def freeze_turn_tools(
@@ -726,7 +738,7 @@ def freeze_turn_tools(
     for tool in tools:
         candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
         preferred = (
-            _own_source_executor(candidates, primary_source_id, primary_model_id, evidence=evidence, spec_for=spec_for)
+            _own_source_executor(config, candidates, primary_source_id, primary_model_id, evidence=evidence, spec_for=spec_for)
             if tool == "web_search" and prefer_native
             else None
         )

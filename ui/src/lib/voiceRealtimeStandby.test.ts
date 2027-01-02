@@ -549,4 +549,79 @@ describe('voiceRealtimeStandby and VoiceRealtimeSession standby handoff', () => 
     surface.release();
     await vi.advanceTimersByTimeAsync(0);
   });
+
+  it('re-warms standby on human chat-page activity (wheel/touchmove/pointerdown/keydown) after 85 s idle, ignores programmatic scroll, enforces cross-tab cooldown, and re-warms on signal-cancelled takes', async () => {
+    const { standby, realtime } = await loadModules();
+    const sockets: FakeStandbySocket[] = [];
+    avibeFetchMock.openAvibeWebSocket.mockImplementation(async () => {
+      const socket = new FakeStandbySocket();
+      sockets.push(socket);
+      return { socket, capabilities: [] };
+    });
+    standby.noteVoiceUsed();
+
+    const surface = standby.retainVoiceRealtimeStandbySurface();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.open();
+    expect(sockets).toHaveLength(1);
+
+    // Let the standby socket expire naturally after 85 s idle.
+    await vi.advanceTimersByTimeAsync(standby.VOICE_STANDBY_IDLE_MS);
+    expect(sockets[0]!.readyState).toBe(WebSocket.CLOSED);
+
+    // Programmatic DOM `scroll` (e.g., Agent streaming in an unattended room) opens ZERO sockets.
+    window.dispatchEvent(new Event('scroll'));
+    document.dispatchEvent(new Event('scroll'));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sockets).toHaveLength(1);
+
+    // Human wheel scroll on the chat page opens 1 fresh standby socket.
+    window.dispatchEvent(new Event('wheel'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.open();
+
+    // Cross-tab cooldown: if another tab just nudged (< 15 s ago) and this socket drops,
+    // an immediate human gesture here waits for the shared localStorage cooldown.
+    sockets[1]!.serverClose(1000, 'standby_timeout');
+    window.localStorage.setItem('avibe:voice-standby-nudge:local', String(Date.now()));
+    window.dispatchEvent(new Event('touchmove'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+
+    // Once the 15 s cross-tab cooldown passes, touchmove opens a fresh standby socket.
+    await vi.advanceTimersByTimeAsync(standby.VOICE_STANDBY_NUDGE_COOLDOWN_MS);
+    window.dispatchEvent(new Event('touchmove'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(3);
+    sockets[2]!.open();
+
+    // Signal-first cancellation (abortController.abort() BEFORE session.abort(), matching
+    // Composer's abort path) MUST re-warm one fresh standby socket for the next press.
+    const abortController = new AbortController();
+    const sCancel = new realtime.VoiceRealtimeSession({
+      before: '',
+      after: '',
+      signal: abortController.signal,
+    });
+    sockets[2]!.autoReady = true;
+    await sCancel.start();
+    abortController.abort();
+    sCancel.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(4);
+    expect(avibeFetchMock.openAvibeWebSocket.mock.calls[3]?.[0]).toBe(standby.VOICE_REALTIME_STANDBY_PATH);
+    sockets[3]!.open();
+
+    // Leaving chat closes the socket and detaches listeners: human activity on non-chat pages opens 0 sockets.
+    surface.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[3]!.readyState).toBe(WebSocket.CLOSED);
+    await vi.advanceTimersByTimeAsync(standby.VOICE_STANDBY_NUDGE_COOLDOWN_MS);
+    window.dispatchEvent(new Event('pointerdown'));
+    window.dispatchEvent(new Event('keydown'));
+    window.dispatchEvent(new Event('wheel'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(4);
+  });
 });

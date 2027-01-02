@@ -1065,8 +1065,6 @@ const NON_KEY_LITERALS = [
 
   // Not keys in any sense: a package name, a host, a filename, a sample domain.
   'Thumbs.db',
-  // The file inside a 1Password `.1pux` archive that holds the export.
-  'export.data',
   'opencode.ai',
   'qrcode.react',
   'relay.example',

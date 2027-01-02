@@ -100,10 +100,24 @@ pub trait ClientView: Send + Sync {
     ) -> Result<(), ClientError>;
     /// Erase and destroy every Desktop-owned instance store, including offline.
     async fn signed_out(&self, epoch: Epoch, local: ClientTarget, cleanup_failed: bool) -> Result<(), ClientError>;
+    /// avibe.bot ended the account in answer to something asked here, and the
+    /// sign-out that followed is through; `owner` is its action owner. Said once,
+    /// and only to whoever asked: what they asked from is gone.
+    fn account_ended(&self, _owner: u64) {}
     /// Presentation only, after the cleanup error is readable by get_state.
     async fn signout_failed(&self, _epoch: Epoch) -> Result<(), ClientError> {
         Ok(())
     }
+}
+
+/// What one request did on its way, as action owners; zero for what it did not.
+/// Only that tells its own step from somebody else's in the same moment.
+#[derive(Default)]
+struct Steps {
+    /// It was admitted.
+    became: AtomicU64,
+    /// It signed the account out, because avibe.bot said so.
+    signed_out: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -659,9 +673,18 @@ impl Coordinator {
             return self.request_owned(request, false).await;
         }
         let operation = self.show_operation(false, None);
-        let reply = self.request_owned(request, false).await;
+        let steps = Steps::default();
+        let reply = self.request_noted(request, false, &steps).await;
         operation.settle(self.view.settle_retired().await.err());
+        self.tell_account_ended(&steps);
         reply
+    }
+
+    fn tell_account_ended(&self, steps: &Steps) {
+        match steps.signed_out.load(Ordering::SeqCst) {
+            0 => {}
+            owner => self.view.account_ended(owner),
+        }
     }
 
     /// A native link captures both values before scheduling its local return.
@@ -682,17 +705,10 @@ impl Coordinator {
     }
 
     async fn request_owned(&self, request: ClientRequest, restoring: bool) -> ClientReply {
-        self.request_noted(request, restoring, None).await
+        self.request_noted(request, restoring, &Steps::default()).await
     }
 
-    /// `became` gets the action owner this request was admitted as, if it was:
-    /// only that tells its own step from somebody else's in the same moment.
-    async fn request_noted(
-        &self,
-        mut request: ClientRequest,
-        restoring: bool,
-        became: Option<&AtomicU64>,
-    ) -> ClientReply {
+    async fn request_noted(&self, mut request: ClientRequest, restoring: bool, steps: &Steps) -> ClientReply {
         if request.version != 1 || request.request_id.is_empty() || request.request_id.len() > 128 {
             return self.reply(request.request_id, Err(ClientError::new("invalid_request")));
         }
@@ -823,9 +839,7 @@ impl Coordinator {
         ) {
             match self.advance(Some(request.expected_generation), restoring) {
                 Ok(epoch) => {
-                    if let Some(became) = became {
-                        became.store(epoch.value, Ordering::SeqCst);
-                    }
+                    steps.became.store(epoch.value, Ordering::SeqCst);
                     epoch
                 }
                 Err(error) => return self.reply(request.request_id, Err(error)),
@@ -888,6 +902,9 @@ impl Coordinator {
             let cleanup = self
                 .escape(ClientAction::SignOut { intent_id: None }, Some(epoch.value), None)
                 .await;
+            if let Ok(owner) = cleanup {
+                steps.signed_out.store(owner, Ordering::SeqCst);
+            }
             return self.reply(request.request_id, cleanup.and(result));
         }
         if let Err(error) = &result {
