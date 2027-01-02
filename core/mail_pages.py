@@ -165,7 +165,10 @@ def _question(conn, scope, row) -> dict:
     froms = dict(froms=[f"{name}@{here.removesuffix(mail._SUFFIX)}" for name in own]) if len(own) > 1 else {}
     if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
         return dict(froms, asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
-    return dict(froms, asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=mail_sending.on_card(conn, row.id, row.digest))
+    why = row.why
+    if why == "automatic" and mail_sending.by_themselves(conn, conn.scalar(select(c.thread_id).where(c.id == row.id))) < mail.MAX_HOPS:
+        why = "one_automatic"  # He has pressed Send on another one since, or it waits from before they were counted.
+    return dict(froms, asksWhy=why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=mail_sending.on_card(conn, row.id, row.digest))
 
 
 def _box(rows) -> str:

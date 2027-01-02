@@ -195,7 +195,7 @@ _ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
     "withdrawn": "Not sent: the name it was written from is closed. It is not sent again by itself.",
     "not_offered": "Not sent: ordinary mail cannot go out from this Avibe.",
     "asks_stranger": "{to_addr} is not among your user's contacts, so they see this mail first and press Send, or do not. You are told if it does not go.",
-    "asks_automatic": "It answers an automatic mail, so your user sees it first and presses Send, or does not. You are told if it does not go.",
+    "asks_automatic": "It answers an automatic mail. After six such answers in one thread without your user, they see each further one first and press Send, or do not. You are told if it does not go.",
     "asks_complained": "Somebody has reported a mail from this Avibe as spam. For 30 days your user sees each one first and presses Send, or does not.",
     "declined": "Not sent: your user decided against it. Ask them what should be different before you write it again.",
     "undecided": "Not sent: your user has not decided within seven days.",

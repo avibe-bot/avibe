@@ -157,13 +157,24 @@ def asking(conn, scope: dict, bot: str) -> int:
         letters, letters.c.id == sending.c.row_id).where(letters.c.from_bot == bot).subquery()))
 
 
-def asks(conn, scope: dict, to: str, automatic: bool) -> str | None:
-    """Why his user is to see this very mail before it goes, or None: he stands in Contacts, and that is his yes to all of them."""
+def asks(conn, scope: dict, to: str, thread: str | None = None) -> str | None:
+    """Why his user is to see this very mail before it goes, or None: he stands in Contacts, and that is his yes to all of them.
+    ``thread``: of the automatic mail that it answers. Two machines are stopped there, and nobody before they are two."""
     if not contact(conn, scope, to):
         return "stranger"
-    if automatic:  # A partner and an answering machine would use up the day.
+    if thread and by_themselves(conn, thread) >= mail.MAX_HOPS:
         return "automatic"
     return "complained" if asked_lately(conn) else None
+
+
+def by_themselves(conn, thread: str) -> int:
+    """How many answers to automatic mails have gone in this matter since his user last pressed Send in it. One that did not go is none."""
+    ours, theirs = letters.alias(), letters.alias()
+    seen = conn.scalar(select(func.max(sending.c.approved_at)).join_from(sending, ours, ours.c.id == sending.c.row_id).where(ours.c.thread_id == thread))
+    return conn.scalar(select(func.count()).select_from(ours.join(
+        theirs, and_(theirs.c.thread_id == ours.c.thread_id, theirs.c.message_id == ours.c.in_reply_to)).join(outbox, outbox.c.row_id == ours.c.id)).where(
+        ours.c.thread_id == thread, ours.c.route == "outgoing", ours.c.date > (seen or ""), outbox.c.state != "failed",
+        func.json_extract(theirs.c.outside, "$.auto") == 1))
 
 
 def asked_lately(conn) -> bool:
@@ -177,14 +188,14 @@ def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
     return facts.get("proof") not in SOUND and bool(contact(conn, scope, address))
 
 
-def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
+def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict, thread: str) -> str | None:
     """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
     `unproven`, or for whatever else. `draft` asks the same again when one is written."""
     if not ordinary(address) or mail_names.reserved(name) or not open_by_word(conn) or forbidden(conn, scope, bot, name, address):
         return None
     if _unproven(conn, scope, address, facts):
         return "unproven"
-    return "asks" if asks(conn, scope, address, bool(facts.get("auto"))) else "goes"
+    return "asks" if asks(conn, scope, address, thread if facts.get("auto") else None) else "goes"
 
 
 def _clean(text: str, limit: int, without: str = "") -> str:
@@ -218,7 +229,7 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError(refused)
     if parent is not None and _unproven(conn, scope, address, facts):
         raise MailError("unproven_answer")
-    why = asks(conn, scope, address, bool(facts.get("auto")))
+    why = asks(conn, scope, address, parent.thread_id if facts.get("auto") else None)
     if why:
         mail_asks.crowded(conn, scope, bot)
     if not body.strip() or "\0" in body:
@@ -609,7 +620,7 @@ def _asked(conn, scope: dict, epoch: str, label: str, uid: str):
 
 def _asks_after_all(conn, scope: dict, row, now: datetime) -> bool:
     """He has taken him out of Contacts since it was written, or somebody has complained. His yes to this very mail stands."""
-    why = None if row.approved_at else asks(conn, scope, row.to_addr, False)
+    why = None if row.approved_at else asks(conn, scope, row.to_addr)
     if why and row.attempted_at:  # It may be there already, so there is nothing to ask, and it is not tried again.
         end(conn, row.row_id, "not_confirmed")
     elif why:
