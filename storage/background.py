@@ -7099,18 +7099,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 for row in conn.execute(select(agent_runs).where(agent_runs.c.id.in_(batch))).mappings()
             }
 
-        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
-            active_ids = set(conn.execute(
-                select(agent_runs.c.id)
-                .where(agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE)
-                .where(agent_runs.c.status.in_(_status_query_values("running") + _status_query_values("queued")))
-            ).scalars())
-            missing = active_ids - entries.keys()
-            observed = read_rows(conn, [*entries, *missing])
-
-        pending = {}
-        for run_id, (watch_id, runtime_payload) in entries.items():
-            existing = observed.get(run_id)
+        def changes(run_id, existing):
+            watch_id, runtime_payload = entries[run_id]
             values = self._run_values(
                 {
                     "id": run_id,
@@ -7126,8 +7116,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 }
             )
             if existing is None:
-                pending[run_id] = values
-                continue
+                return values
             changed = {
                 key: value for key, value in values.items()
                 if key not in {"updated_at", "metadata_json"} and existing[key] != value
@@ -7144,28 +7133,36 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 for key in ("updated_at", "metadata_json"):
                     if existing[key] != values[key]:
                         changed[key] = values[key]
-                pending[run_id] = changed
+            return changed
 
+        active = (
+            agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE,
+            agent_runs.c.status.in_(_status_query_values("running") + _status_query_values("queued")),
+        )
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            active_ids = set(conn.execute(select(agent_runs.c.id).where(*active)).scalars())
+            observed = read_rows(conn, entries)
+        missing = active_ids - entries.keys()
+        pending = [key for key in entries if changes(key, observed.get(key))]
         if not (missing or pending):
             return
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
-            current = read_rows(conn, [*pending, *missing])
-            # Compare every input to the diff, including row presence. A writer
-            # that committed since our snapshot wins, even with an equal clock.
-            for batch in _id_batches(key for key in missing if current.get(key) == observed[key]):
+            for batch in _id_batches(missing):
                 conn.execute(
                     update(agent_runs)
-                    .where(agent_runs.c.id.in_(batch))
+                    .where(agent_runs.c.id.in_(batch), *active)
                     .values(status="succeeded", completed_at=updated_at, updated_at=updated_at)
                 )
-            for run_id, changes in pending.items():
-                if current.get(run_id) != observed.get(run_id):
-                    continue
+            # The supervisor owns the process snapshot. Recompute the patch
+            # against the current row, including whether it exists at all.
+            current = read_rows(conn, pending)
+            for run_id in pending:
+                patch = changes(run_id, current.get(run_id))
                 if run_id not in current:
-                    conn.execute(insert(agent_runs).values(**changes))
-                else:
-                    conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(**changes))
+                    conn.execute(insert(agent_runs).values(**patch))
+                elif patch:
+                    conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(**patch))
 
     def load_watch_runtime(self) -> dict[str, Any]:
         with self.engine.connect() as conn:

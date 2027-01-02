@@ -384,7 +384,7 @@ def test_watch_runtime_reserves_writer_only_for_changed_ids(store) -> None:
     assert held[1][1] == ("runtime:7",)
 
 
-def test_watch_runtime_concurrent_writer_wins_during_read(store) -> None:
+def test_watch_runtime_rechecks_candidates_after_concurrent_write(store) -> None:
     first = {"running": True, "pid": 42}
     store.write_watch_runtime(
         {"watches": dict.fromkeys(("changed", "absent", "deleted", "moved", "peer"), first)}, updated_at=NOW,
@@ -400,22 +400,28 @@ def test_watch_runtime_concurrent_writer_wins_during_read(store) -> None:
             other.execute("BEGIN IMMEDIATE")
             other.execute("UPDATE agent_runs SET id='runtime:new' WHERE id='runtime:moved'")
             other.execute("DELETE FROM agent_runs WHERE id='runtime:deleted'")
-            other.execute("UPDATE agent_runs SET pid=99, updated_at=? WHERE id!='runtime:peer'", (later,))
+            other.execute("UPDATE agent_runs SET pid=99 WHERE id='runtime:changed'")
+            other.execute(
+                "UPDATE agent_runs SET status='succeeded', completed_at=? WHERE id='runtime:absent'", (later,)
+            )
             other.commit()
             committed = True
 
     event.listen(store.engine, "after_cursor_execute", compete)
     try:
-        watches = dict.fromkeys(("changed", "deleted", "new", "peer"), first | {"pid": 43})
+        watches = dict.fromkeys(("changed", "deleted", "new", "peer"), first | {
+            "pid": 43, "process_identity": {"pid": 43, "start_time": "fresh"},
+        })
         store.write_watch_runtime({"watches": watches}, updated_at=NOW)
     finally:
         event.remove(store.engine, "after_cursor_execute", compete)
+    assert committed
+    assert store.load_watch_runtime() == {"watches": {
+        key: entry | {"started_at": None, "updated_at": NOW} for key, entry in watches.items()
+    }}
     with store.engine.connect() as conn:
-        rows = conn.execute(select(agent_runs.c.id, agent_runs.c.pid, agent_runs.c.status))
-        assert {key: (pid, status) for key, pid, status in rows} == {
-            "runtime:changed": (99, "running"), "runtime:absent": (99, "running"),
-            "runtime:new": (99, "running"), "runtime:peer": (43, "running"),
-        }
+        assert conn.scalar(select(agent_runs.c.pid).where(agent_runs.c.id == "runtime:changed")) == 43
+        assert conn.scalar(select(agent_runs.c.completed_at).where(agent_runs.c.id == "runtime:absent")) == later
 
 
 def test_process_alive_tells_a_dead_waiter_from_one_never_seen(store) -> None:
