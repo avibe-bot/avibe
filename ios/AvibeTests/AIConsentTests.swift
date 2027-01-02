@@ -1151,6 +1151,8 @@ final class AIConsentTests: XCTestCase {
 
         let linkStore = MemoryDeviceLinkStore()
         let channel = FakeDeviceChannel()
+        // A held poll takes time; answered at once, the poll loop never leaves the main actor.
+        channel.latency = .milliseconds(100)
         let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
         let leaseExpires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(60))
         channel.respond = { request in
@@ -1316,6 +1318,8 @@ final class AIConsentTests: XCTestCase {
             )
         ]
         let channel = FakeDeviceChannel()
+        // A held poll takes time; answered at once, the poll loop never leaves the main actor.
+        channel.latency = .milliseconds(100)
         let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
         let leaseExpires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(60))
         channel.respond = { request in
@@ -1445,6 +1449,8 @@ final class AIConsentTests: XCTestCase {
         ]
 
         let channel = FakeDeviceChannel()
+        // A held poll takes time; answered at once, the poll loop never leaves the main actor.
+        channel.latency = .milliseconds(100)
         let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
         let leaseExpires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(60))
         var claimCount = 0
@@ -1580,12 +1586,37 @@ final class AIConsentTests: XCTestCase {
             )
         ]
 
+        // The home confirms the kept link: only a confirmed one is asked over.
+        let channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(100)
+        channel.respond = { request in
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: [
+                        "device_channel": 1,
+                        "device_id": "dev_1",
+                        "link_epoch": "11111111111111111111111111111111",
+                    ],
+                    retryAfter: nil
+                )
+            case .claim:
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "requests": []], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "ok": true], retryAfter: nil)
+            }
+        }
+
         let appModel = try await makeConsentAppModel(
             discovery: discovery,
             healthAPI: healthAPI,
             deviceLinkStore: linkStore,
+            deviceChannelClient: channel,
             healthDataAvailable: true
         )
+        try await waitUntil { channel.requests.contains { $0.path == .manifest } }
+        try await Task.sleep(for: .milliseconds(300))
         appModel.aiConsentStore.recordConsent(
             accountID: "account-1",
             instanceID: "instance-1",
@@ -1610,6 +1641,7 @@ final class AIConsentTests: XCTestCase {
 
         appModel.confirmAccountHealthConnect()
         _ = await openTask.value
+        try await waitUntil { healthAPI.draftCalls.count == 1 }
         XCTAssertEqual(healthAPI.draftCalls.count, 1)
         XCTAssertEqual(healthAPI.draftCalls.first?.target.instanceID, "instance-1")
         XCTAssertFalse(healthAPI.draftCalls.first?.text.isEmpty ?? true)
