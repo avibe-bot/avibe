@@ -24,6 +24,7 @@ import pytest
 from config.v2_config import (
     KEYLESS_EXA_SOURCE_ID,
     ModelHubBackendModelConfig,
+    ModelHubExecutorSettings,
     ModelHubHostedToolConfig,
     ModelHubModelConfig,
     ModelHubRouteConfig,
@@ -1163,6 +1164,66 @@ async def test_a_gpt_source_that_cannot_search_apart_costs_nobody_his_search(tmp
         assert not any(slot.preferred for slot in turn.executors["web_search"])
     else:
         assert after == before and turn.executors["web_search"][0].preferred
+
+
+@pytest.mark.parametrize("protocol, model", [("openai_responses", "gpt-6-astra"), ("google", "gemini-4-neon-high")])
+def test_a_relay_searches_with_the_chats_model_without_listing_a_light_one(tmp_path, protocol, model):
+    """It is asked first like any other, for a person who prefers the model's own search; turned off, it is not."""
+    relay = _source("src_ownrelay01", "Relay", vendor="custom", protocol=protocol, model_id=model)
+    relay.base_url = "https://relay.example/v1"
+    service = _vibey_service(tmp_path, [relay, _sources()[0]])
+    _chain(service, "web_search", (XAI, "grok-4.6"))
+    config = service.store.config
+
+    def slots():
+        turn = service.freeze_turn_hosted_tools(config, primary_source_id=relay.id, primary_model_id=model)
+        return [(slot.source_id, slot.model_id, slot.preferred) for slot in turn.executors["web_search"]]
+
+    others = slots()[1:]
+    assert slots()[0] == (relay.id, model, True) and not any(preferred for *_, preferred in others)
+    search = config.hosted_tools["web_search"]
+    config.hosted_tools["web_search"] = replace(search, executors={relay.id: ModelHubExecutorSettings(enabled=False)})
+    assert slots() == others
+    config.hosted_tools["web_search"] = replace(search, prefer_native=False)
+    assert slots() == others
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers, served", [("found", "src_geminirelay"), ("did not search", XAI), ("refused", XAI)])
+async def test_gemini_at_a_relay_searches_apart(tmp_path, answers, served):
+    """It serves Google's search alone and drops it without a word beside functions (2027-01-02, a real relay): three of
+    three chats told people that they could not search. At Google itself a chat goes on searching by itself."""
+    from_memory = {"candidates": [{"content": {"parts": [{"text": "From memory."}]}, "finishReason": "STOP"}]}
+    relay = _source("src_geminirelay", "Gemini relay", vendor="custom", protocol="google", model_id="gemini-4-neon-high")
+    relay.base_url = "https://relay.example"
+    handle = {
+        "found": lambda: LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=relay.id), (json.dumps(GEMINI_SEARCH).encode(),)),
+        "did not search": lambda: LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=relay.id), (json.dumps(from_memory).encode(),)),
+        "refused": lambda: InvokeHandle(_refusal(400, "invalid_request_error", relay.id, message="no tools here")),
+    }[answers]
+    service = _vibey_service(tmp_path, [relay, _sources()[0]], handles=[
+        handle(), LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER)),
+    ])
+    _chain(service, "web_search", (XAI, "grok-4.6"))
+
+    def hop(source):
+        turn = service.freeze_turn_hosted_tools(
+            service.store.config, primary_source_id=source.id, primary_model_id="gemini-4-neon-high")
+        return turn, service.hosted_tools_for_hop(source, "gemini-4-neon-high", turn)["web_search"]
+
+    relay = next(item for item in service.store.config.sources if item.id == relay.id)
+    turn, entry = hop(relay)
+    assert entry == {"native": "unsupported", "replay": "unsupported"}
+    first = turn.executors["web_search"][0]
+    assert (first.source_id, first.model_id, first.preferred) == (relay.id, "gemini-4-neon-high", True)
+    status, answer = await _call(service, "web_search", {"arguments": {"query": "CLIProxyAPI latest release"}})
+    assert (status, answer["record"]["status"], answer["execution"]["executor_source_id"]) == (200, "completed", served)
+    assert [entry[0] for entry in service.adapter.invocations] == [relay.id] + ([XAI] if served == XAI else [])
+    request = json.dumps(dict(service.adapter.requests[0]))
+    assert "googleSearch" in request.replace("google_search", "googleSearch") and "functionDeclarations" not in request
+
+    relay.base_url = "https://generativelanguage.googleapis.com"
+    assert hop(relay)[1]["native"] == "assumed"
 
 
 @pytest.mark.asyncio
