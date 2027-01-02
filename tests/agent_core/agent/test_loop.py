@@ -335,6 +335,37 @@ async def test_C1_tool_set_is_captured_per_request_and_unavailable_calls_are_err
     ]
 
 
+async def test_stream_does_not_keep_startup_or_budget_units_alive(monkeypatch):
+    from weakref import ref
+    from core.agent_core.agent import loop
+
+    units = {}
+    startup, prepare = loop._borrowed_context_view, loop.conversation_history
+
+    def observe_startup(rows):
+        view = startup(rows)
+        units['startup'] = ref(view.units[0])
+        return view
+
+    def observe_prepare(rows, anchored):
+        result = prepare(rows, anchored)
+        units['budget'] = ref(result[0].units[0])
+        return result
+
+    async def answer(request, cancel):
+        assert set(units) == {'startup', 'budget'}
+        assert all(unit() is None for unit in units.values())
+        assert user_texts(request) == ['history', 'hello']
+        yield Done(assistant('done'))
+
+    store = InMemoryTranscriptStore()
+    await store.consume_input('session', 'earlier', user('history'))
+    monkeypatch.setattr(loop, '_borrowed_context_view', observe_startup)
+    monkeypatch.setattr(loop, 'conversation_history', observe_prepare)
+    agent = make_agent(ScriptedProvider([answer]), store=store, context=ContextConfig())
+    assert (await collect(agent))[-1].reason == 'completed'
+
+
 async def test_settled_attempt_does_not_keep_its_request_history_alive():
     from weakref import ref
 

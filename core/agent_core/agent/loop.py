@@ -447,6 +447,7 @@ class _PreparedConversation:
     request: ModelRequest
     tools: dict[str, Tool]
     view: ContextView
+    rows: tuple[ContextEntry, ...]
     budget: Budget | None
     measured_tokens: int | None
     image_sizes: Mapping[str, int] = field(default_factory=dict)
@@ -998,6 +999,7 @@ class Agent:
                     attempts = await self._scope.call(lambda: self.store.load_cache_attempts(self.session_id))
                     self._cache_tracker = CacheTracker()
                     self._cache_tracker.restore((), (*runtime.cache_records, *attempts))
+                    del attempts
                     self._cache_tracker.change_seqs = dict(runtime.change_seqs)
                     self._cache_fork = bool(self._rows) and not any(row.session_id == self.session_id for row in self._rows)
                 projection = _borrowed_context_view(self._rows)
@@ -1011,6 +1013,8 @@ class Agent:
                 self._attempts = []
                 # The Session's earlier opaque refusals hold from this run's first request.
                 self._refusals = _Refusals.restored(projection.opaque_refused)
+                # The run owns the rows now. Don't keep the startup units through every model wait.
+                del projection, runtime
                 loaded = True
                 system = self.system
                 self._run_tools = dict(self._tools)
@@ -1279,10 +1283,17 @@ class Agent:
                     return
                 route = selected
                 rendered = self._refusals.render(selected, portable=portable)
-                prepared = None
+                sent_plan = provisional = None
                 if compose is None:
                     prepared = await self._compose(system, rendered, emit, ladder, steerable=steerable)
                     request, tools, measured_tokens = prepared.request, prepared.tools, prepared.measured_tokens
+                    # Only a failed provisional publication needs the view immediately. For a terminal
+                    # overflow keep the exact row references, not a second graph of units for the whole stream.
+                    sent_plan, sent_rows, sent_request = prepared.budget, prepared.rows, request
+                    sent_through = prepared.view.context_seq
+                    if ladder.drop is not None or ladder.edits:
+                        provisional = prepared.view
+                    del prepared
                 else:
                     request, tools, measured_tokens = await compose(rendered)
                 selected, refused, portable = None, None, False
@@ -1401,7 +1412,8 @@ class Agent:
                                               event.partial if isinstance(event, ProviderError) else None)
                                     self._attempts.append(_Attempt(purpose, served, cache=cache))
                                     self._outcome.diagnostic(type(exc).__name__, "Overflow relief write failed")
-                                    raise self._exhausted(prepared.request, prepared.view, prepared.budget, kind="overflow") from exc
+                                    assert provisional is not None and sent_plan is not None
+                                    raise self._exhausted(sent_request, provisional, sent_plan, kind="overflow") from exc
                             if pending_inputs and not isinstance(event, ProviderError):
                                 # Providers without a transport callback: output proves admission.
                                 await uploaded()
@@ -1581,13 +1593,13 @@ class Agent:
                         yield terminal, tools
                         # The caller has committed any partial and fixed the primary cause. A streamed answer or a
                         # one-shot request cannot be replayed. Cut the *sent* view, never the new partial as a unit.
-                        if (prepared is not None and prepared.budget is not None
-                                and isinstance(terminal, ProviderError) and terminal.kind == "overflow"
+                        if (sent_plan is not None and isinstance(terminal, ProviderError) and terminal.kind == "overflow"
                                 and self._outcome.cause is not None and self._outcome.cause.kind == "overflow"
-                                and not self._unanswered_cut(prepared.view.context_seq)):
-                            await self._prefetch_typed(prepared.view)
+                                and not self._unanswered_cut(sent_through)):
+                            view = provisional or await read_in_worker(_borrowed_context_view, sent_rows)
+                            await self._prefetch_typed(view)
                             self._outcome.overflow_relieved = await self._reduce_context(
-                                system, rendered, prepared.request, prepared.view, prepared.budget, emit,
+                                system, rendered, sent_request, view, sent_plan, emit,
                                 refused=ladder, terminal=True,
                             )
                         return
@@ -2465,7 +2477,7 @@ class Agent:
                     or not now - CHECKPOINT_LENGTH_COOLDOWN_S < saved["at"] <= now
                     or saved.get("key") != self._length_key(request, selected, view, plan)):
                 self._checkpoint_lengths = None
-        return _PreparedConversation(request, tools, view, plan, measured_tokens, image_sizes)
+        return _PreparedConversation(request, tools, view, rows, plan, measured_tokens, image_sizes)
 
     def _normal_cut(
         self,
