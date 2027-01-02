@@ -205,6 +205,8 @@ struct View {
     terminal_epoch: Mutex<Option<u64>>,
     loading: Mutex<Option<std::sync::Weak<Coordinator>>>,
     local_view: Mutex<Option<LocalView>>,
+    /// Who was told that avibe.bot ended the account: the sign-out's own owner.
+    told: Mutex<Vec<u64>>,
     /// What the page does on a change, as it runs; `true` once it has acted.
     on_changed: Mutex<Option<ChangeHandler>>,
 }
@@ -228,6 +230,9 @@ impl ClientView for View {
         } else {
             Ok(())
         }
+    }
+    fn account_ended(&self, owner: u64) {
+        self.told.lock().unwrap().push(owner);
     }
     fn desktop_update(&self, action: ClientAction, epoch: Epoch) -> Result<(), ClientError> {
         epoch.check()?;
@@ -1909,6 +1914,8 @@ async fn restore_rejects_expired_or_different_account_and_erases_owned_credentia
         );
         assert_eq!(restored.state().account.status, AccountStatus::SignedOut);
         assert!(restored.state().connection.committed.is_local());
+        // Nobody asked for anything at a start: no sign-in in front of their work.
+        assert!(f.view.told.lock().unwrap().is_empty());
         assert_eq!(
             restored.state().enrollment.error_code.as_deref(),
             Some(error.code.as_str())
@@ -5467,6 +5474,7 @@ async fn a_device_signed_out_from_the_list_ends_signed_out_of_the_account() {
         replies.push(("/api/mobile/session", account_ended()));
         f.http.replies.lock().unwrap().extend(replies);
         assert_eq!(open_again(&f).await.unwrap_err().code, "signed_out", "late: {late}");
+        assert_eq!(*f.view.told.lock().unwrap(), [f.client.presentation_owner()]);
         let state = f.client.state();
         assert_eq!(state.account.status, AccountStatus::SignedOut);
         assert!(state.connection.committed.is_local() && state.instance_switch.is_none());
@@ -5474,6 +5482,84 @@ async fn a_device_signed_out_from_the_list_ends_signed_out_of_the_account() {
         assert!(f.store.load("小明的 Mac").unwrap().last_committed.is_local());
         assert!(f.http.replies.lock().unwrap().is_empty());
     }
+}
+
+/// Whoever pressed something, and hears from avibe.bot that the account ended,
+/// is told once, for the very sign-out their press led to.
+#[tokio::test(start_paused = true)]
+async fn a_press_that_finds_the_account_ended_is_told_so_once() {
+    let account_ended = || Reply::Ready(response(401, json!({"error": "signed_out"}), None));
+    for pressed in ["select", "refresh", "retry"] {
+        let (f, _) = open_and_ended().await;
+        if pressed == "retry" {
+            let out_of_reach = ("/api/mobile/session", Reply::Failure);
+            f.http.replies.lock().unwrap().push_back(out_of_reach);
+            assert!(open_again(&f).await.is_err());
+            assert!(f.view.told.lock().unwrap().is_empty());
+        }
+        let ended = ("/api/mobile/session", account_ended());
+        f.http.replies.lock().unwrap().push_back(ended);
+        let reply = match pressed {
+            "select" => select(&f, "one").await,
+            "refresh" => action(&f.client, ClientAction::RefreshInstances).await,
+            _ => action(&f.client, ClientAction::RetryInstanceSwitch).await,
+        };
+        assert_eq!(reply.error.unwrap().code, "signed_out", "{pressed}");
+        assert_eq!(f.client.state().account.status, AccountStatus::SignedOut);
+        assert_eq!(
+            *f.view.told.lock().unwrap(),
+            [f.client.presentation_owner()],
+            "{pressed}"
+        );
+    }
+}
+
+/// Whoever does something else while that sign-out is still being finished is not
+/// taken from it: what is told names the sign-out, never the newer choice.
+#[tokio::test]
+async fn a_choice_made_during_the_sign_out_is_not_taken_for_it() {
+    let (f, _) = open_and_ended().await;
+    let account_ended = Reply::Ready(response(401, json!({"error": "signed_out"}), None));
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", account_ended));
+    let (release, held) = oneshot::channel();
+    let finishing = Arc::new(Notify::new());
+    *f.view.settlement.lock().unwrap() = Some((finishing.clone(), held));
+    let client = f.client.clone();
+    let pressed = tokio::spawn(async move { action(&client, ClientAction::RefreshInstances).await });
+    finishing.notified().await;
+    let sign_out = f.client.presentation_owner();
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    release.send(()).unwrap();
+    assert_eq!(pressed.await.unwrap().error.unwrap().code, "signed_out");
+    assert_eq!(*f.view.told.lock().unwrap(), [sign_out]);
+    assert_ne!(f.client.presentation_owner(), sign_out);
+}
+
+/// A first factor that avibe.bot refused ends nothing, and its page stays.
+#[tokio::test]
+async fn a_refused_first_factor_is_no_sign_out() {
+    let refused = Reply::Ready(response(401, json!({"error": "signed_out"}), None));
+    let f = fixture(vec![
+        (
+            "/api/config/auth",
+            ok(json!({"supabase_url":"https://provider.test","supabase_anon_key":"fixture"})),
+        ),
+        (
+            "/auth/v1/token",
+            ok(json!({"access_token": "one", "refresh_token": "two"})),
+        ),
+        ("/api/desktop/session", refused),
+    ]);
+    let password = ClientAction::SignInPassword {
+        email: "person@example.test".into(),
+        password: "synthetic".into(),
+    };
+    assert_eq!(action(&f.client, password).await.error.unwrap().code, "signed_out");
+    assert!(f.view.told.lock().unwrap().is_empty());
 }
 
 /// Only avibe.bot ends the account's sign-in. An instance, or what stands
@@ -5622,6 +5708,7 @@ async fn an_account_that_ends_right_after_an_opening_is_signed_out_too() {
             .unwrap()
             .push_back(("/api/mobile/session", account_ended));
         assert_eq!(open_again(&f).await.unwrap_err().code, "signed_out", "late: {late}");
+        assert_eq!(*f.view.told.lock().unwrap(), [f.client.presentation_owner()]);
         let state = f.client.state();
         assert_eq!(state.account.status, AccountStatus::SignedOut);
         assert!(state.instance_switch.is_none());

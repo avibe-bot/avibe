@@ -512,6 +512,33 @@ def test_legacy_batch_keeps_the_report_hint_its_own_release_wrote(engine, releas
             assert split == UserMessage((TextBlock(f"{prefix}[Harness: {harness_source(spec)}]\n[{hint}]\n{kept}"),))
 
 
+@pytest.mark.parametrize("envelopes", [False, True])
+@pytest.mark.parametrize("released", [False, True])
+def test_partial_carry_keeps_the_exact_cli_labels(engine, envelopes, released):
+    # A label built from today's renderer would hide a failure to split a stored batch.
+    ids = ["left", "right", "third"]
+    specs = [dict(task_trigger_kind="agent_run", source_kind="cli", **extra)
+             for extra in ({"message_number": 5}, {"task_execution_id": "right"}, {})]
+    names = ("message 5", "agent run right", "agent run")
+    old = [f"{name} from the CLI. It has no address, so it cannot be answered." for name in names]
+    labels = old if released else [f"{name} from the CLI (it has no address, so it cannot be answered)" for name in names]
+    texts = ["left", f"quoted:\n[Harness: {'; '.join(old)}]\nright", "third"]
+    body = "\n\n---\n\n".join(texts)
+    original = UserMessage((TextBlock(f"[Harness: {'; '.join(labels)}]\n{body}"),))
+    with engine.begin() as conn:
+        _batch(conn, texts, [[], [], []], ids=ids, specs=specs)
+        conn.execute(session_turns.update().values(terminal_evidence_json='{"speaks_by_send":true}'))
+        # Before member receipts, only an envelope or the dispatch digest proved the split.
+        for key, history in conn.execute(select(message_deliveries.c.id, message_deliveries.c.delivery_history_json)).all():
+            events = [{"carry_envelope": e["carry_envelope"]} for e in json.loads(history)["events"] if "carry_envelope" in e]
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == key).values(
+                delivery_history_json=json.dumps({"version": 1, "events": events if envelopes else []}),
+                **({"dispatch_sha256": "0" * 64} if envelopes else {})))
+        for kept, label, text in zip(ids, labels, texts, strict=True):
+            split = surviving_input(conn, "left", ids, set(ids) - {kept}, original)
+            assert split == UserMessage((TextBlock(f"[Harness: {label}]\n{text}"),))
+
+
 @pytest.mark.parametrize("opaque", [False, True])
 def test_legacy_batch_requires_unambiguous_boundaries(engine, opaque):
     texts = ["first\n\n---\n\nextra", "second"]

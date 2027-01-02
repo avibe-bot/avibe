@@ -26,6 +26,10 @@ export type ShellNavItem = {
   icon: React.ComponentType<{ className?: string }>;
   match?: (pathname: string) => boolean;
   badge?: number;
+  /** Things that wait to be done, shown quietly where `badge` shows nothing. */
+  todo?: number;
+  /** What a screen reader calls the tab then: the label, and what the number counts. */
+  spokenName?: string;
   onClick?: () => void;
 };
 
@@ -51,6 +55,15 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
           <span className="absolute -right-2 -top-1.5 min-w-[14px] rounded-full bg-mint px-1 text-center font-mono text-[9px] font-bold leading-[14px] text-primary-foreground">
             {badgeLabel(item.badge)}
           </span>
+        ) : item.todo ? (
+          // The unread pill's shape and place without its colour; the tab's name says what the number counts.
+          // ui/design: inbox/todo-count/phone-todos
+          <span
+            data-nav-todo-count=""
+            className="absolute -right-2 -top-1.5 min-w-[14px] rounded-full border border-muted/60 bg-chrome px-1 text-center font-mono text-[9px] font-bold leading-[12px] text-foreground"
+          >
+            {badgeLabel(item.todo)}
+          </span>
         ) : null}
       </span>
       <span className="max-w-full truncate">{item.label}</span>
@@ -60,7 +73,7 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
   if (item.onClick) {
     return <button type="button" onClick={item.onClick} className={className}>{inner}</button>;
   }
-  return <NavLink to={item.to ?? '#'} className={className}>{inner}</NavLink>;
+  return <NavLink to={item.to ?? '#'} aria-label={item.spokenName} className={className}>{inner}</NavLink>;
 };
 
 export type CenterButton = { label: string; icon: React.ComponentType<{ className?: string }>; to?: string; onClick?: () => void };

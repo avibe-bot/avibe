@@ -876,6 +876,33 @@ describe('InboxPage third tab and bar permissions', () => {
 });
 
 describe('TodosProvider live SSE and Undo toast', () => {
+  it('reads both lists again at the first connection when the read at the start failed', async () => {
+    let handlers: WorkbenchEventHandlers | null = null;
+    const getTodos = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ todos: [], struck_today: [], server_time: '' });
+    const getKeeps = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ keeps: [] });
+    const api = {
+      getTodos, getKeeps, putMessageTodo: vi.fn(), putMessageKeep: vi.fn(),
+      connectWorkbenchEvents: (next: WorkbenchEventHandlers) => { handlers = next; return () => {}; },
+    } as unknown as ApiContextType;
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <ToastProvider>
+          <ApiContext.Provider value={api}>
+            <InstanceAuthorizationContext.Provider
+              value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+            >
+              <TodosProvider><div /></TodosProvider>
+            </InstanceAuthorizationContext.Provider>
+          </ApiContext.Provider>
+        </ToastProvider>
+      </I18nextProvider>,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect([getTodos.mock.calls.length, getKeeps.mock.calls.length]).toEqual([1, 1]);
+    await act(async () => { handlers!.onConnected?.(); await Promise.resolve(); });
+    expect([getTodos.mock.calls.length, getKeeps.mock.calls.length]).toEqual([2, 2]);
+  });
+
   it('coalesces message.updated / message.new for known rooms within 300ms and refreshes on todos.changed / reconnect', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;

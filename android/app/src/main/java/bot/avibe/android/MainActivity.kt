@@ -5,11 +5,13 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
@@ -113,18 +115,18 @@ open class MainActivity : Activity() {
         }
         directFixture = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra("fixture_picker", false)
         if (this is CompatibilityActivity && !CompatibilityWebView.prepare(this, intent.getStringExtra(COMPATIBILITY_SCOPE))) {
-            showAccountUnavailable()
+            showCouldNotOpen()
             return
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
         // Asking for the version starts Chromium, so only the process that needs it anyway asks. WebViews with profiles are newer.
         if (isolatedProcess && webViewCannotSignIn(webViewUserAgent())) {
-            showAccountUnavailable()
+            showWebViewTooOld()
             return
         }
         if (!directFixture && !isolatedProcess) {
             if (!prepareLauncherStorage()) {
-                showAccountUnavailable()
+                showStorageUnavailable()
                 return
             }
             if (webFeatures.storage == AccountStorage.PROCESS) {
@@ -327,7 +329,7 @@ open class MainActivity : Activity() {
             if (resultCode == RESULT_FIRST_USER) {
                 CompatibilityWebView.afterProcessExit(this) { ready ->
                     if (!isDestroyed && !isFinishing) {
-                        if (ready) launchCompatibility() else showAccountUnavailable()
+                        if (ready) launchCompatibility() else showCouldNotOpen()
                     }
                 }
             } else finish()
@@ -416,8 +418,31 @@ open class MainActivity : Activity() {
 
     private fun webViewUserAgent() = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
 
-    private fun showAccountUnavailable() {
-        screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+    private fun showCouldNotOpen() {
+        screen(R.string.app_name).addView(body(getString(R.string.could_not_open)))
+    }
+
+    /** Only a missing WebView feature is mended by an update; saving or switching the storage is not. */
+    private fun showStorageUnavailable() {
+        if (webFeatures.storage == AccountStorage.UNAVAILABLE) showWebViewTooOld() else showCouldNotOpen()
+    }
+
+    private fun showWebViewTooOld() {
+        val content = screen(R.string.app_name)
+        content.addView(body(getString(R.string.account_webview_required)))
+        webViewStorePage()?.let { page ->
+            content.addView(
+                primaryButton(R.string.update_webview) { runCatching { startActivity(page) } },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
+            )
+        }
+    }
+
+    /** The store page of the component that is this phone's WebView, often Chrome. Null without a store. */
+    private fun webViewStorePage(): Intent? {
+        val provider = WebViewCompat.getCurrentWebViewPackage(this)?.packageName ?: return null
+        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$provider")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .takeIf { it.resolveActivity(packageManager) != null }
     }
 
     internal fun closeAccountForRestart() {
@@ -438,7 +463,7 @@ open class MainActivity : Activity() {
         }
         val expectedStorage = if (isolatedProcess) AccountStorage.PROCESS else AccountStorage.PROFILE
         if (webFeatures.storage != expectedStorage || (isolatedProcess && CompatibilityWebView.retired)) {
-            showAccountUnavailable()
+            showStorageUnavailable()
             return
         }
         val session = account ?: MobileAccountSession.get(this, isolatedProcess).also { account = it }
@@ -783,6 +808,19 @@ open class MainActivity : Activity() {
         setText(label)
         isAllCaps = false
         setOnClickListener { action() }
+    }
+
+    private fun primaryButton(label: Int, action: () -> Unit) = button(label, action).apply {
+        textSize = 16f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        minHeight = dp(48)
+        setTextColor(getColor(R.color.primary_foreground))
+        stateListAnimator = null
+        val shape = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(getColor(R.color.primary))
+        }
+        background = RippleDrawable(ColorStateList.valueOf(0x33000000), shape, null)
     }
 
     private fun toast(text: Int) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()

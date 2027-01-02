@@ -633,6 +633,8 @@ def asr_telemetry():
         "totalDurationMs",
         "stopToInsertionMs",
         "firstPreviewMs",
+        "legacyFirstPreviewMs",
+        "firstSpeechMs",
         "stopToFinalMs",
         "wsOpenMs",
         "readyMs",

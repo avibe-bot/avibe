@@ -1021,4 +1021,76 @@ describe('Composer native App Lock cancellation', () => {
     await waitFor(() => expect(restoredBox.value).toBe('after navigation'));
     expect(restoredBox.readOnly).toBe(false);
   });
+
+  it('anchors tap firstPreviewMs and firstSpeechMs to press-down on first non-empty word while preserving legacyFirstPreviewMs', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.setSystemTime(new Date('2027-01-02T02:10:00.000Z'));
+      noteVoiceStatus({ available: true, consent: 'granted' });
+      let resolveFinish!: (value: { text: string; cleanup: 'success' }) => void;
+      voiceMocks.realtimeFinish.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFinish = resolve;
+      }));
+      voiceMocks.pipelineStart.mockImplementationOnce(async () => {
+        vi.advanceTimersByTime(220); // mic startup delay between press-down and startedAt
+        return true;
+      });
+      voiceMocks.finish.mockImplementationOnce(() => {
+        voiceMocks.onSegment?.(new Blob(['speech']), { durationMs: 1_000, final: true });
+        voiceMocks.onStopped?.('finish', { pendingSegmentCount: 1 });
+      });
+
+      renderComposer('unified-tap-metric');
+      const micButton = await screen.findByRole('button', { name: 'Voice input' });
+      // Pointer press-down 120 ms before click release: unified anchor must start at pointerDown!
+      fireEvent.pointerDown(micButton);
+      vi.advanceTimersByTime(120);
+      fireEvent.click(micButton, { detail: 1 });
+      await screen.findByRole('button', { name: en.chat.compose.stopRecording });
+
+      // 100 ms of sustained speech finishes 180 ms after startedAt -> started 80 ms after startedAt
+      // = 120 (down->up) + 220 (mic) + 80 = 420 ms after pointerDown.
+      vi.advanceTimersByTime(180);
+      act(() => {
+        voiceMocks.onPcm?.(pcm(0.05, 100));
+      });
+
+      // Empty preview arrives 260 ms after startedAt -> only legacy counts it.
+      vi.advanceTimersByTime(80);
+      act(() => {
+        voiceMocks.realtimeOptions.at(-1)?.onPreview?.({ text: '', stash: '' });
+      });
+
+      // First non-empty word arrives 560 ms after startedAt = 120 + 220 + 560 = 900 ms after pointerDown.
+      vi.advanceTimersByTime(300);
+      act(() => {
+        voiceMocks.realtimeOptions.at(-1)?.onPreview?.({ text: 'hello', stash: '' });
+      });
+
+      const stopButton = await screen.findByRole('button', { name: en.chat.compose.stopRecording });
+      fireEvent.click(stopButton);
+      await act(async () => {
+        resolveFinish({ text: 'hello world', cleanup: 'success' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        const finalized = apiFetch.mock.calls
+          .filter(([path]) => path === '/api/asr/telemetry')
+          .map(([, init]) => JSON.parse(String((init as RequestInit)?.body ?? '{}')) as Record<string, unknown>)
+          .find((event) => event.event === 'dictation_finalized');
+        expect(finalized).toBeDefined();
+        expect(finalized?.legacyFirstPreviewMs).toBeGreaterThanOrEqual(250);
+        expect(finalized?.legacyFirstPreviewMs).toBeLessThan(400);
+        // Includes the 120 ms pointer-down-to-up interval plus 220 ms mic startup + 560 ms to word.
+        expect(finalized?.firstPreviewMs).toBeGreaterThanOrEqual(880);
+        expect(finalized?.firstSpeechMs).toBeGreaterThanOrEqual(400);
+        expect(finalized?.firstSpeechMs).toBeLessThan(520);
+        expect((finalized?.firstPreviewMs as number) - (finalized?.legacyFirstPreviewMs as number)).toBeGreaterThanOrEqual(620);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

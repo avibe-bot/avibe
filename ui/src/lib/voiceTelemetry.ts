@@ -62,7 +62,13 @@ export type VoiceTelemetryEvent = {
   totalDurationMs?: number;
   stopToInsertionMs?: number;
   realtime?: boolean;
+  /** Unified press-down to first non-empty preview word latency (same definition for tap and hold). */
   firstPreviewMs?: number;
+  /** Temporary 2-week bridge (remove after 2027-01-16) keeping the prior per-entry formula
+   *  (`startedAt`-anchored, and any-preview for tap) for before/after comparisons. */
+  legacyFirstPreviewMs?: number;
+  /** Press-down to first sustained human speech (`VOICE_SPEECH_RMS`, >= 2 readings). */
+  firstSpeechMs?: number;
   stopToFinalMs?: number;
   tokenMs?: number;
   wsOpenMs?: number;
