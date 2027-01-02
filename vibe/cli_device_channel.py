@@ -431,7 +431,8 @@ def _health_verbs(verbs) -> None:
         "connect",
         help="Ask the user to connect Health on the iPhone",
         description=_para(
-            "Ask the user to connect their own Health. It asks on the phone you name with --device, or on the only one "
+            "Ask the user to connect their own Health; anybody else does it with their own account on their own "
+            "iPhone. It asks on the phone you name with --device, or on the only one "
             "that can: they approve in Avibe there, then "
             "choose in iOS which data to share. If another phone of theirs is the source, approving replaces it, and "
             "the data stays. It covers every metric not yet connected; asking again while one is open "
@@ -612,12 +613,12 @@ HEALTH = Capability(
             "should stop."
         ),
         "connect:waiting_for_device": (
-            "Sent to {device}. Ask the user to open Avibe on {device} and approve. {caller} is called back "
-            "when it ends."
+            "Sent to {device}. Ask the user to open Avibe on {device} and approve. If nothing comes up there, the "
+            "Avibe App needs an update. {caller} is called back when it ends."
         ),
         "connect:waiting_for_device+notified": (
-            "Sent to {device} as a notification; the user opens it and approves. {caller} is called back "
-            "when it ends."
+            "Sent to {device} as a notification; the user opens it and approves. If nothing comes up there, the "
+            "Avibe App needs an update. {caller} is called back when it ends."
         ),
         "reason:already_connected": (
             "Another request already connected Health, so this one was not needed. `vibe device health status` "
@@ -636,7 +637,7 @@ HEALTH = Capability(
     error_next={
         "link_revoked": _HEALTH_LINK_ENDED,
         "instance_eligibility_unavailable:legacy_owner_unproven": (
-            "Health has to be reconnected, which deletes the Health data on this instance. Ask the user first; "
+            "Health has to be reconnected, which deletes the user's Health data on this instance. Ask the user first; "
             "if they agree, run `vibe device health disconnect --erase`, then `vibe device health connect`."
         ),
     },
@@ -741,7 +742,8 @@ ERROR_NEXT = {
         "Several people here have that name: {candidates}. Ask the user whom they mean, then rerun with --person ID."
     ),
     "health_person_not_found": (
-        "Nobody with that name or id has connected Health here. `vibe device health people` names who has."
+        "Nobody with that name or id has connected Health here; each person does so with their own account on their "
+        "own iPhone. `vibe device health people` names who has."
     ),
     "health_refresh_self_only": (
         "Nothing was sent: an iPhone is asked for newer data only for its own person. Read without --refresh for "

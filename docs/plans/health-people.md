@@ -38,5 +38,5 @@ self-only refresh and same/different/uncertain owner handover. Existing single-s
 checks cannot detect cross-person displacement, a stale cache endorsing the wrong
 producer, or a retry widening its deletion to a sibling or successor.
 
-The ordered member-access decision and its seven-day retention rule are a separate
-change. No cloud lookup or wider connection permission here.
+The ordered member-access decision and its seven-day retention rule stand in
+`storage/device_health_access.py`.

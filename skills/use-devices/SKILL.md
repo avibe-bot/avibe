@@ -38,7 +38,10 @@ vibe device list
    no iPhone, give the steps above.
 9. Everyone here has their own Health; without `--person` a command is about
    the user you are talking with. `vibe device health people` says who has
-   connected; `--person` reads one of them. To erase the user's, run
+   connected; `--person` reads one of them. Each person connects their own:
+   as a member of this Avibe, with their own account, in the Avibe App on
+   their own iPhone. Approved with the user's account instead, somebody
+   else's iPhone would count as the user's. To erase the user's, run
    `vibe device health disconnect --erase`. It deletes their days stored on
    this Avibe; the iPhone's own Health records stay. Ask the user ONE question
    first, for example "Delete your Health data stored on this Avibe? Your
