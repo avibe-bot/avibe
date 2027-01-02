@@ -63,7 +63,7 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
   const line = {
     scanning: [t('在电脑上打开', 'On your computer, open'), t('设置 › 设备 › 添加设备', 'Settings › Devices › Add a device')],
     wrong: [t(`这不是 ${instance} 的二维码`, `This code isn't ${instance}'s`)],
-    expired: [t('这个码已失效，', 'This code has expired.'), t('请在电脑上重新打开「添加设备」', 'Reopen “Add a device” on your computer')],
+    expired: [t('二维码已失效，', 'This code has expired.'), t('请在电脑上重新打开「添加设备」', 'Reopen “Add a device” on your computer')],
     noCamera: [],
   }[state];
   return (
