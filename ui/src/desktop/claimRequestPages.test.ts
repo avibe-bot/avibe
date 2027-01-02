@@ -23,4 +23,8 @@ it('the shell lists every page that asks it for the claim dialog', () => {
   const shell = readFileSync(join(src, '../../desktop/src-tauri/src/instance_client.rs'), 'utf8');
   const listed = /const CLAIM_ROUTES: [^=]*= \[([^\]]*)\]/.exec(shell)?.[1].match(/"[^"]+"/g)?.map((route) => route.slice(1, -1));
   for (const path of Object.values(PAGES)) expect(listed).toContain(path);
+  // And these pages really stand there.
+  const routes = readFileSync(join(src, 'App.tsx'), 'utf8');
+  expect(routes).toContain(`<Route path="${SETUP_REMOTE_ACCESS_PATH}" element={<SetupRemoteAccess />} />`);
+  expect(routes).toContain(`<Route path="${DEVICES_PATH.replace('/settings/', '')}" element={<DevicesPage />} />`);
 });
