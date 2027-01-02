@@ -1260,6 +1260,7 @@ class ManagedWatchStore:
         metadata_updates: Optional[dict[str, Any]] = None,
         queued_run: Optional[dict[str, Any]] = None,
         require_activation: Optional[str] = None,
+        require_definition: ManagedWatch | None = None,
     ) -> bool:
         """Stamp a cycle's outcome; ``False`` means the store refused the write.
 
@@ -1279,7 +1280,7 @@ class ManagedWatchStore:
         with self._mirror_lock:
             self.maybe_reload()
             watch = self.get_watch(watch_id)
-            if watch is None:
+            if watch is None or (require_definition is not None and watch != require_definition):
                 return False
             if require_activation is not None and (
                 not watch.enabled
@@ -1654,6 +1655,8 @@ class ManagedWatchService:
         self._runtime_state_dirty = True
         self._runtime_state_revision = 0
         self._store_worker_lock = threading.Lock()
+        # Queue behind a stalled binding read on the loop, not in worker threads.
+        self._authority_lock = asyncio.Lock()
         # Runtime snapshots own a separate store. Serialize its writers, but
         # never park definition readers behind a slow snapshot commit.
         self._runtime_write_lock = threading.Lock()
@@ -2435,8 +2438,8 @@ class ManagedWatchService:
 
         terminal_statuses = {"succeeded", "failed", "canceled"}
         future_completion_seen: tuple[str, float] | None = None
-        # The caller just reloaded and checked this activation, with no await
-        # between the authority check and entry. Subsequent polls must reload.
+        # The caller just checked the definition against the authorized one.
+        # Subsequent polls must reload.
         first = True
         while self._running:
             if not self._owns_service_instance():
@@ -2893,7 +2896,8 @@ class ManagedWatchService:
         )
 
     async def _run_watch(self, watch_id: str) -> None:
-        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE
+        from contextlib import nullcontext
+        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, metadata_has_remote_resource_context
 
         lifetime_started: float | None = None
         self._watch_started_at[watch_id] = _utc_now_iso()
@@ -2914,8 +2918,19 @@ class ManagedWatchService:
             watch = self.store.get_watch(watch_id)
             if watch is None or not watch.enabled:
                 return
-            if not watch_allows_runtime(watch):
-                self._watch_store_call(
+            remote = metadata_has_remote_resource_context(watch.metadata)
+            try:
+                async with self._authority_lock if remote else nullcontext():
+                    if not self._running or not self._owns_service_instance():
+                        return
+                    allowed = await self._run_runtime_sync(watch_allows_runtime, watch)
+            except Exception as exc:
+                self._back_off_watch_after_store_error("check authority", exc, watch_id=watch_id)
+                return
+            if not self._running or not self._owns_service_instance():
+                return
+            if not allowed:
+                await self._watch_store_call_async(
                     watch.id,
                     "suspend_remote_origin",
                     lambda: self.store.mark_cycle_result(
@@ -2923,10 +2938,17 @@ class ManagedWatchService:
                         exit_code=None,
                         error=HARNESS_ACCESS_FORBIDDEN_CODE,
                         disable=True,
+                        require_definition=watch,
                     ),
                     guarded=True,
                 )
                 return
+            # An edit can change the author without changing the activation.
+            # Include edits from other processes during a slow binding check.
+            if remote and not await self._watch_store_call_async(watch_id, "reload", self.store.maybe_reload):
+                return
+            if self.store.get_watch(watch_id) != watch:
+                continue
             if lifetime_started is None:
                 lifetime_started = _lifetime_started_monotonic(watch)
 
@@ -2939,9 +2961,8 @@ class ManagedWatchService:
             # Waiting for a previous Run can take arbitrarily long.
             if self._requires_service_lease and not await self._admit():
                 return
-            watch = self.store.get_watch(watch_id)
-            if watch is None or not watch.enabled:
-                return
+            if self.store.get_watch(watch_id) != watch:
+                continue
             if follow_up_slot.state == FOLLOW_UP_SLOT_LIFETIME_EXPIRED:
                 await self._commit_lifetime_timeout_async(
                     watch,

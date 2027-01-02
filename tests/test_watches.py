@@ -433,6 +433,66 @@ def test_malformed_remote_context_disables_watch_before_waiter_spawn(tmp_path: P
     assert saved.last_error == "harness_access_forbidden"
 
 
+@pytest.mark.parametrize("during_check", ["deny", "shutdown", "replace", "error"])
+async def test_watch_waits_off_loop_for_its_own_authority(tmp_path, monkeypatch, during_check):
+    from storage import resource_access_service as access
+
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    watch = _add_recovery_watch(store, command=["never-start"])
+    watch.metadata[access.RESOURCE_USER_CONTEXT_METADATA_KEY] = {"sub": "first"}
+    store.upsert_watch(watch)
+    controller = SimpleNamespace(shutdown_requested=False)
+    service = ManagedWatchService(
+        controller=controller, store=store, request_store=TaskExecutionStore(tmp_path / "requests"),
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+    service._running = True
+    service._requires_service_lease = False
+    entered, release, timed_out = threading.Event(), threading.Event(), threading.Event()
+    starts = []
+
+    def restore(metadata):
+        if metadata[access.RESOURCE_USER_CONTEXT_METADATA_KEY]["sub"] == "replacement":
+            return None
+        entered.set()
+        if not release.wait(3):
+            timed_out.set()
+        if during_check == "error":
+            raise OSError("binding unavailable")
+        if during_check == "deny":
+            return None
+        return SimpleNamespace(has_role=lambda role: role == "member")
+
+    async def unexpected_cycle(*args, **kwargs):
+        starts.append(args)
+        service._running = False
+        raise AssertionError("waiter must not start")
+
+    monkeypatch.setattr(access, "resource_user_context_from_metadata", restore)
+    monkeypatch.setattr(service, "_run_cycle", unexpected_cycle)
+    task = asyncio.create_task(service._run_watch(watch.id))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert not timed_out.is_set(), "binding read blocked the event loop"
+        assert not task.done() and not starts and store.get_watch(watch.id).last_started_at is None
+        if during_check == "shutdown":
+            controller.shutdown_requested = True
+        elif during_check == "replace":
+            from dataclasses import replace
+
+            other = ManagedWatchStore(store.path)
+            other.upsert_watch(replace(watch, metadata={access.RESOURCE_USER_CONTEXT_METADATA_KEY: {"sub": "replacement"}}))
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not starts and store.get_watch(watch.id).last_started_at is None
+    if during_check == "deny":
+        assert store.get_watch(watch.id).last_error == "harness_access_forbidden"
+    if during_check == "error":
+        assert service._watch_store_retry_in(watch.id) > 0
+    assert task.exception() is None
+
+
 def test_managed_watch_exec_uses_stable_supervisor(tmp_path: Path, monkeypatch) -> None:
     captured: dict[str, object] = {}
     store = ManagedWatchStore(tmp_path / "watches.json")
