@@ -895,8 +895,8 @@ class _Round:
         service = self.exchange
         if _future(service.gone_at):
             return
-        ids = self.store.unconfirmed_at()
-        if ids:
+        ids, service.gone_after = self.store.unconfirmed_at(service.gone_after)
+        if ids or service.gone_after:
             service.gone_at = _now() + 3600
         for at in range(0, len(ids), 64):
             try:
@@ -1033,6 +1033,7 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
         self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.faces_at = self.owner_at = self.gone_at = 0.0
+        self.gone_after = ""  # Where the next page of unconfirmed letters begins.
         self.list_at = 0.0
         self.list_pages = 0
         self.list_lied: str | None = None  # The list whose last page was a lie.

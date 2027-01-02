@@ -1915,6 +1915,26 @@ def test_an_avibe_bot_that_does_not_know_the_question_stops_no_mail(homes):
     assert homes.outcome("One", second.letter_id) == "taken" and len(homes.received()) == 2
 
 
+def test_who_is_unconfirmed_is_read_in_pages_by_the_index(homes):
+    homes.start()
+    for _ in range(3):
+        homes.send()
+        homes.relay.advance(1)
+    store = homes.store("One")
+    assert store.unconfirmed_at("", 2) == ([], "")  # Of a minute ago nobody asks.
+    homes.relay.advance(601)
+    ids, after = store.unconfirmed_at("", 2)
+    assert ids == ["Two"] and after and store.unconfirmed_at(after, 2) == (["Two"], "")
+    asked = []
+    with store.store.engine.begin() as conn:
+        conn.execute(models.mail_outbox.update().values(stranger=True))
+    event.listen(store.store.engine, "before_cursor_execute", lambda conn, cursor, sql, args, *_: asked.append((sql, args)) if "FROM mail_outbox" in sql else None)
+    assert store.unconfirmed_at("", 2)[0] == []  # Of a stranger's nothing more is ever told.
+    with store.store.engine.connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + asked[0][0], asked[0][1])]
+    assert len(plan) == 1 and "SEARCH" in plan[0] and "ix_mail_outbox_accepted" in plan[0]  # No sorting, and nothing older than the page.
+
+
 def test_an_answer_about_somebody_else_closes_nothing(homes):
     homes.start()
     sent = homes.send()
