@@ -1,4 +1,4 @@
-name: UI walk, case i: red on rc9, green with the pages of master
+name: "UI walk, case i, rc9 beside the pages of master"
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
