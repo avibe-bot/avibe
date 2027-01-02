@@ -148,7 +148,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        which: [head, rc9]
+        which: [head]
         part: [1, 2, 3]
     env:
       GH_TOKEN: ${{ github.token }}
@@ -429,7 +429,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        row: ["new 503", "new down", "new 429 restart", "3.3.1rc9 503"]
+        row: ["new 503", "new down", "new 429 restart"]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -449,7 +449,9 @@ jobs:
           W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
           sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
-          PYTHONDONTWRITEBYTECODE=1 python3 row17/away.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" $REST
+          R=0; PYTHONDONTWRITEBYTECODE=1 python3 row17/away.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" $REST || R=$?
+          if [ $R != 0 ]; then echo "== what was asked and what broke off"; cat "$RUNNER_TEMP"/work/home/.avibe/logs/vibe_remote.log* 2>/dev/null | grep -E 'finish_attempt|opencode|_log_failure|quota|Retry' | grep -v heartbeat | cut -c1-330 | head -400; fi
+          exit $R
   together:
     if: contains(github.event.head_commit.message, '[together]')
     name: Refused together, ${{ matrix.version }}, ${{ matrix.how }}

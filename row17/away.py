@@ -1,4 +1,4 @@
-"""_tmp/scenes/provider-away-goes-on.md on an installed package: a real outage of five and a half minutes, real programs, real clock.
+"""_tmp/scenes/provider-away-goes-on.md on an installed package: a real outage of seven minutes, real programs, real clock.
 away.py WORK VENV down|503|429 [restart]. down: nobody listens at the provider's address; 503 and 429: it says so."""
 import collections
 import gzip
@@ -14,7 +14,7 @@ sys.path[:0] = ["halfb", "row17"]
 WORK, VENV, HOW, RESTART = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], "restart" in sys.argv
 sys.argv[3] = "1"
 exec(Path("row17/long_wait.py").read_text().split("\nserver = ")[0].replace('"input_tokens": 9', '"input_tokens": 9000'))
-OUTAGE, EFFECTS = 330, WORK / "effects.log"
+OUTAGE, EFFECTS = 420, WORK / "effects.log"
 gate, arrived, away, began, hits, refused, no_tool = threading.Condition(), set(), False, None, [], [], set()
 strict = False  # From then on the second key is refused.
 
@@ -204,7 +204,8 @@ if HOW != "down":
     print(f"    the wrong key is said after {time.time() - asked:.0f} s:", rows("WRONG")[-1], flush=True)
     check(not waiting("WRONG") and time.time() - asked < 60, "a wrong key waits for nobody", "WRONG")
 told = {}
-while time.time() - began < 215:
+six = (*PROGRAMS, "STOPPED", "PRESSED")
+while time.time() - began < 215 and not all(name in told for name in six):
     for name in chats:
         if name not in told and waiting(name):
             told[name] = round(time.time() - began)
@@ -213,12 +214,29 @@ print("    the sentence came after, seconds:", told, flush=True)
 for name in (*PROGRAMS, "STOPPED", "PRESSED"):
     source = "Claude-Relay" if name == "CLAUDE" else "GPT-Relay"
     seen = waiting(name)
+    check(told.get(name, 999) <= 150, f"{name} says it after two minutes: {told.get(name)}", name)
     check([r["text"] for r in seen] == [f"Can't reach {source}. This goes on by itself when it's back."] and not any("has ended" in x for _a, _t, x in rows(name)), f"{name} says that it waits, once", name)
 if waiting("STOPPED"):
     s.api(f"sessions/{chats['STOPPED']}/quota-continuations/{waiting('STOPPED')[0]['content']['quota_continuation']['id']}/cancel", {})
-if waiting("PRESSED"):
-    pressed = s.api(f"sessions/{chats['PRESSED']}/messages", {"retry_for": waiting("PRESSED")[0]["id"]})
-    print("    he presses Retry while it is still away:", {k: pressed.get(k) for k in ("id", "state", "queued", "delivery_state")}, flush=True)
+line = (waiting("PRESSED") or [{}])[0].get("id")
+for press in (1, 2) if line else ():
+    # Twice on the same line: the second time once the first try has failed.
+    before, at = sum(side == "gpt" for _at, side in refused), time.time()
+    for _ in range(80):
+        try:
+            pressed = s.api(f"sessions/{chats['PRESSED']}/messages", {"retry_for": line})
+            break
+        except (OSError, RuntimeError, ValueError) as error:  # While it is being tried, a press is refused.
+            pressed = {"refused": str(error)[:200]}
+            time.sleep(2)
+    print(f"    press {press}, {time.time() - began:.0f} s after it went away (waited {time.time() - at:.0f} s to be taken):", {k: pressed.get(k) for k in ("id", "state", "queued", "delivery_state", "refused") if k in pressed}, flush=True)
+    check("refused" not in pressed, f"press {press} is taken", "PRESSED")
+    if HOW != "down":
+        at = time.time()
+        while time.time() - at < 30 and sum(side == "gpt" for _at, side in refused) == before:
+            time.sleep(0.5)
+        check(sum(side == "gpt" for _at, side in refused) > before, f"press {press} asks the provider at once: after {time.time() - at:.0f} s", "PRESSED")
+    time.sleep(10)
 if RESTART:
     s.vibe("restart")
     s.until(lambda: s.api("version")["current"], 120, "the service answers again")

@@ -19,6 +19,9 @@ gate, active = threading.Condition(), []
 refusing, began, held, refused, packed = False, None, {"claude": set(), "gpt": set()}, [], collections.Counter()
 
 
+MARK = re.compile(r"WORD-(CODEX[A-Z])([0-9])")
+
+
 class Refuses(Provider):  # noqa: F821
     def do_POST(self):
         global began
@@ -31,7 +34,10 @@ class Refuses(Provider):  # noqa: F821
         if "WORD-CODEX" in text:  # What stands in the active user role: behind the last thing anybody else said.
             items = json.loads(text).get("input") or []
             behind = max([n for n, each in enumerate(items) if each.get("role") == "assistant" or str(each.get("type")).endswith(("_call", "_output", "reasoning"))] or [-1])
-            active.append((time.time(), sorted(set(re.findall(r"WORD-(CODEX[A-Z][0-9])", json.dumps([each for each in items[behind + 1:] if each.get("role") == "user"]))))))
+            texts = [part.get("text") or "" for each in items[behind + 1:] if each.get("role") == "user"
+                     for part in ([{"text": each["content"]}] if isinstance(each.get("content"), str) else each.get("content") or [])]
+            # As they stand, each time they stand there, and whose marks are anywhere in the request.
+            active.append((time.time(), [mark for each in texts for mark in MARK.findall(each)], sorted({who for who, _n in MARK.findall(text)})))
         side = "claude" if self.path.split("?")[0].endswith("/messages") else "gpt"
         if not refusing or "count_tokens" in self.path:
             line, self.rfile = self.rfile, io.BytesIO(raw)
@@ -177,12 +183,25 @@ if HOW.startswith("first"):  # Only the first answers, and the whole log of a ch
     time.sleep(8)
     wrong = []
     for name in codex:
-        seen = {n: sum(f"{name}{n}" in marks for _at, marks in active) for n in (1, 2, 3)}
-        order = [n for _at, marks in active for n in (1, 2, 3) if f"{name}{n}" in marks]
-        mine = [text[-9:] for author, _kind, text in rows(name) if author == "user"]
-        errors = [text[:160] for author, kind, text in rows(name) if author != "user" and kind != "result"]
-        ok = all(n == 1 for n in seen.values()) and order == sorted(order) and answers(name, f"{name}1-OK") == 1 and answers(name, f"{name}3-OK") == 1 and len(mine) == 3 and not errors
-        print(("ok  " if ok else "BAD ") + f"{name}: in the active user role {seen}, in the order {order}; his words in the chat: {len(mine)}; answers {[text for author, _k, text in rows(name) if author != 'user']}", flush=True)
+        requests = [[n for who, n in marks if who == name] for _at, marks, _whose in active if any(who == name for who, _n in marks)]
+        sent = [int(n) for each in requests for n in each]
+        mixed = [whose for _at, _marks, whose in active if name in whose and len(whose) > 1]
+        page = s.page(chats[name])  # Whole texts, in the order the page gives them, which must be that of their time.
+        times = [row.get("created_at") or "" for row in page]
+        mine = [row.get("text") or "" for row in page if row["author"] == "user"]
+        written = [f"Answer with the word I send, nothing else: WORD-{name}{n}" for n in (1, 2, 3)]
+        shown = [[int(n) for _who, n in MARK.findall(text)] for text in mine]
+        whole = [sum(text.count(each) for text in mine) for each in written]
+        errors = [(row.get("type"), (row.get("text") or "")[:200]) for row in page if row["author"] != "user" and row.get("type") != "result"]
+        first = sum((row.get("text") or "").count(f"{name}1-OK") for row in page if row["author"] != "user" and row.get("type") == "result")
+        wants = {"at the provider exactly [1, 2, 3]": sent == [1, 2, 3], "no request with marks of two chats": not mixed,
+                 "in the chat exactly [1, 2, 3]": [n for each in shown for n in each] == [1, 2, 3], "each text whole and once": whole == [1, 1, 1],
+                 "only his words on his lines": sum(map(len, mine)) <= sum(map(len, written)) + 8, "the page is in order of time": all(times) and times == sorted(times),
+                 "the first answered once": first == 1, "no error line": not errors}
+        ok = all(wants.values())
+        print(("ok  " if ok else "BAD ") + f"{name}: requests {requests}; lines in the chat {shown}; first answer {first} times; errors {len(errors)}" + ("" if ok else f"; WRONG {[each for each, right in wants.items() if not right]}; mixed {mixed}; lines {mine}; errors {errors}; times {times}"), flush=True)
+        if len(mine) == 2 and name == "CODEXA":
+            print(f"    a joint line, as the page gives it: {mine[1]!r}", flush=True)
         if not ok:
             wrong.append(name)
     print(f"RESULT Codex chats not right: {len(wrong)} of 5 {wrong}", flush=True)
