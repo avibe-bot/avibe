@@ -875,6 +875,9 @@ def test_ra_tq_043_disk_only_drain_survives_damage(monkeypatch, tmp_path, result
         path.unlink()
     else:
         runtime.write_json(path, {**remote_access._read_state(), 'draining': None})
+    # A missing aggregate is recoverable from the two independent owners.
+    # A damaged but present one might name a third process: keep it and refuse.
+    unknown = damage == 'torn'
     if end in ('reset', 'unbind'):
         from contextlib import nullcontext
         from vibe import binding_reset as reset, direct_certificates, instance_address
@@ -884,7 +887,7 @@ def test_ra_tq_043_disk_only_drain_survives_damage(monkeypatch, tmp_path, result
         if end == 'unbind':
             monkeypatch.setattr(reset, '_admitted_reset', nullcontext)
             monkeypatch.setattr(reset, '_read', lambda: {'phase': 'cloud'})
-            reset.stop_sealed_unbind()
+            assert reset.stop_sealed_unbind() == {'state': 'unbinding'}
         else:
             from storage import importer
             monkeypatch.setattr(importer, 'ensure_sqlite_state', lambda: None)
@@ -894,35 +897,46 @@ def test_ra_tq_043_disk_only_drain_survives_damage(monkeypatch, tmp_path, result
                 pass
             stop = remote_access.stop
             def cut(cfg):
-                assert stop(cfg)['ok']
+                assert stop(cfg)['ok'] is not unknown
                 raise Stopped
             monkeypatch.setattr(remote_access, 'stop', cut)
             with pytest.raises(Stopped):
                 reset._advance({'phase': 'retire'})
-        assert not alive
+        if not unknown:
+            assert not alive
     elif end == 'renewal':
         from contextlib import nullcontext
         renewal = remote_access.tunnel_renewal
         monkeypatch.setattr(renewal, '_admit', lambda *a: nullcontext())
-        with renewal._lane(config, {'epoch': 'test'}, None):
-            assert alive == {winner}
+        if unknown:
+            with pytest.raises(renewal._Retry), renewal._lane(config, {'epoch': 'test'}, None):
+                pytest.fail('renewed with an unknown process')
+        else:
+            with renewal._lane(config, {'epoch': 'test'}, None):
+                assert alive == {winner}
     elif end == 'restart':
         assert not remote_access._reconcile_orphan_candidate_when_free(before_listen=True)
         assert len(alive) == 2
-        assert remote_access._reconcile_orphan_candidate_when_free()
-        assert alive == {winner}
+        assert remote_access._reconcile_orphan_candidate_when_free() is not unknown
+        if not unknown:
+            assert alive == {winner}
     elif end == 'shutdown':
-        assert remote_access.stop_connector()['ok'] and not alive
+        assert remote_access.stop_connector()['ok'] is not unknown
     elif end == 'withdrawn':
         from vibe import binding_health
         monkeypatch.setattr(binding_health, 'credential_scope', lambda c: ('test', None))
         monkeypatch.setattr(binding_health, 'withdrawn_at_epoch', lambda *a: 1)
         remote_access._stop_withdrawn_connector('test')
-        assert not alive
     else:
-        assert remote_access.stop(config)['ok']
-        assert not alive
-    assert not remote_access._state_connector('draining')
+        assert remote_access.stop(config)['ok'] is not unknown
+    if unknown:
+        assert path.read_bytes() == b'{' and remote_access._state_connector('draining')['pid'] == loser
+        assert remote_access._speed_owner_path().exists()
+        assert len(alive) == (2 if end in ('restart', 'renewal') else 0)
+    else:
+        assert not remote_access._state_connector('draining')
+        if end not in ('restart', 'renewal'):
+            assert not alive
 
 
 def _holding_speed_drain(monkeypatch, tmp_path):
@@ -986,7 +1000,7 @@ def test_ra_tq_043_no_age_out_or_third_process_on_uncertain_exit(monkeypatch, tm
 
 def test_ra_tq_043_cleanup_busy_retries_rejected_candidate(monkeypatch, tmp_path):
     _, _, pid, alive = _setup_recovery(monkeypatch, tmp_path, _quality(240))
-    candidate = {'pid': pid, 'metrics_url': 'http://127.0.0.1:29002'}
+    candidate = {'pid': pid, 'metrics_url': 'http://127.0.0.1:29002', 'started_at': time.time()}
     remote_access._replace_state_connector('candidate', candidate)
     remote_access._candidate_pid_path().write_text(str(pid))
     with monkeypatch.context() as m:
@@ -1076,7 +1090,8 @@ def test_ra_tq_043_explicit_settings_and_dead_pin_preempt(monkeypatch, tmp_path,
     assert alive == {active} and stopped == [loser]
 
 
-def test_ra_tq_043_lock_free_gauge_and_preemption(monkeypatch, tmp_path):
+@pytest.mark.parametrize('road', ['reconcile', 'latency', 'availability'])
+def test_ra_tq_043_lock_free_gauge_and_preemption(monkeypatch, tmp_path, road):
     from contextlib import contextmanager
     config, active, loser, alive, stopped = _holding_speed_drain(monkeypatch, tmp_path)
     lifecycle = remote_access._connector_lifecycle
@@ -1091,8 +1106,7 @@ def test_ra_tq_043_lock_free_gauge_and_preemption(monkeypatch, tmp_path):
             finally:
                 locks.pop()
     def outside(stage):
-        assert not locks and not remote_access._RECOVERY_LOCK.locked() and not remote_access._CONNECTOR_LOCK._is_owned()
-        checked.append(stage)
+        checked.append((stage, bool(locks), remote_access._RECOVERY_LOCK.locked(), remote_access._CONNECTOR_LOCK._is_owned()))
     def stop(pid, **kw):
         outside('stop')
         alive.remove(pid)
@@ -1102,9 +1116,27 @@ def test_ra_tq_043_lock_free_gauge_and_preemption(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, 'stop_pid', stop)
     assert not remote_access._reconcile_orphan_candidate_when_free(before_listen=True)
     assert not checked
-    remote_access._reconcile_draining_connector()
-    assert remote_access._reconcile_orphan_candidate_when_free()
-    assert checked == ['read', 'stop'] and alive == {active}
+    if road == 'reconcile':
+        remote_access._reconcile_draining_connector()
+        assert remote_access._reconcile_orphan_candidate_when_free()
+        expected = ['read', 'stop']
+    else:
+        if road == 'latency':
+            alive.remove(loser)
+            remote_access._replace_state_connector('draining', None)
+        monkeypatch.setattr(remote_access, '_reconcile_connector_lifecycle', lambda: None)
+        monkeypatch.setattr(remote_access, '_automatic_recovery_enabled', lambda *a: True)
+        monkeypatch.setattr(remote_access, '_public_health_url', lambda *a: None)
+        monkeypatch.setattr(remote_access.tunnel_quality, 'fast_origin', lambda *a: True)
+        monkeypatch.setattr(remote_access._QUALITY_EVALUATOR, 'automatic_decision', lambda *a: (road, _quality(250)))
+        monkeypatch.setattr(remote_access, '_reserve_recovery', lambda *a, **kw: 'remote_access_busy')
+        def stop_tick(seconds):
+            raise _StopMonitor
+        monkeypatch.setattr(remote_access.time, 'sleep', stop_tick)
+        with pytest.raises(_StopMonitor):
+            remote_access._quality_monitor_loop(15, remote_access._quality_state_path())
+        expected = ['read'] if road == 'latency' else ['stop']
+    assert checked == [(stage, False, False, False) for stage in expected] and alive == {active}
 
 
 @pytest.mark.parametrize('bad_pid', [None, 0, -1, True, '111'])
@@ -1114,10 +1146,11 @@ def test_ra_tq_043_unidentified_drain_never_claims_stop(monkeypatch, tmp_path, b
     if bad_pid is not None:
         record['pid'] = bad_pid
     runtime.write_json(remote_access._state_path(), {**remote_access._read_state(), 'draining': record})
+    monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: alive.remove(pid) is None)
     remote_access._preempt_speed()
     assert not remote_access._drain_speed(record)
     assert not remote_access.stop(config)['ok']
-    assert alive == {active, loser} and remote_access._state_connector('draining') == record
+    assert alive == {loser} and runtime.read_json(remote_access._state_path())['draining'] == record
 
 
 def test_ra_tq_043_stale_zero_is_not_idle(monkeypatch):

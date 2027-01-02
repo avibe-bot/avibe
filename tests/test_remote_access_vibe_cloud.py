@@ -2987,7 +2987,7 @@ def test_cloudflared_pid_detection_rejects_non_cloudflared_paths(monkeypatch) ->
 
 
 @pytest.mark.parametrize('case', ['empty', 'whitespace', 'malformed', 'unreadable', 'unlocked', 'unknown', 'active'])
-def test_ra_tq_034_stop_only_discards_a_confirmed_invalid_connector_pid(monkeypatch, tmp_path, case):
+def test_ra_tq_034_stop_preserves_an_unidentified_connector_pid(monkeypatch, tmp_path, case):
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
     config = _config()
     path = remote_access._pid_path()
@@ -2996,36 +2996,37 @@ def test_ra_tq_034_stop_only_discards_a_confirmed_invalid_connector_pid(monkeypa
     contents = {'whitespace': ' \n', 'malformed': 'not a pid', 'unknown': str(pid), 'unreadable': str(pid)}.get(case, '')
     path.write_text(contents, encoding='utf-8')
     monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
-    monkeypatch.setattr(runtime, 'stop_pid', lambda *a, **kw: pytest.fail('no identified process to signal'))
-    monkeypatch.setattr(runtime, 'pid_alive', lambda value: value == pid)
+    ended = []
+    def stop_known(value, **kwargs):
+        assert case == 'active' and value == pid
+        ended.append(value)
+        return True
+    monkeypatch.setattr(runtime, 'stop_pid', stop_known)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda value: value == pid and not ended)
     monkeypatch.setattr(runtime, 'get_process_command', lambda value: 'cloudflared tunnel run' if case == 'active' else None)
     monkeypatch.setattr(remote_access, 'pid_belongs_to_another_home', lambda value: False)
     if case == 'unlocked':
         remote_access._connector_lifecycle_lock_path().mkdir()
     elif case == 'unreadable':
-        read = type(path).read_text
+        from config import connector_records
+        read = connector_records.open_snapshot
 
-        def deny_marker(self, *args, **kwargs):
-            if self == path:
+        def deny_marker(target):
+            if target == path:
                 raise PermissionError
-            return read(self, *args, **kwargs)
+            return read(target)
 
-        monkeypatch.setattr(type(path), 'read_text', deny_marker)
+        monkeypatch.setattr(connector_records, 'open_snapshot', deny_marker)
     elif case == 'active':
         runtime.write_json(remote_access._state_path(), {'pid': pid, 'active': {'pid': pid}})
 
     assert remote_access.status(config)['connector_presence'] == 'unknown'
     assert path.read_bytes() == contents.encode()
     result = remote_access.stop(config)
-    assert result['ok'] is (case != 'unknown')
-    assert result['stopped'] is False
-    if case in {'unreadable', 'unlocked', 'unknown'}:
-        assert path.read_bytes() == contents.encode()
-        expected = 'unknown'
-    else:
-        assert not path.exists()
-        expected = 'running' if case == 'active' else 'stopped'
-    assert result['connector_presence'] == remote_access.status(config)['connector_presence'] == expected
+    assert not result['ok'] and result['error'] == 'cloudflared_process_unknown'
+    assert result['stopped'] is False and path.read_bytes() == contents.encode()
+    assert ended == ([pid] if case == 'active' else [])
+    assert result['connector_presence'] == remote_access.status(config)['connector_presence'] == 'unknown'
 
 
 def test_stop_preserves_pid_file_when_process_stop_fails(monkeypatch, tmp_path) -> None:

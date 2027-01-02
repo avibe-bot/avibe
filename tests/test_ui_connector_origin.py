@@ -214,6 +214,62 @@ def test_speed_drain_is_remote_to_a_fresh_listener_and_caller(bound, monkeypatch
     assert not local_origin._Origin.CONNECTOR.permits
 
 
+@pytest.mark.parametrize('source', ['state', 'active', 'candidate', 'leaving'])
+@pytest.mark.parametrize('payload', [None, b'valid', b'{', b'[]', b'{}', b'null', b'{"speed_drain":true,"pid":"bad"}',
+                                     b'', b'0', b'-1', b'true', b'unreadable'])
+def test_connector_record_contract_across_readers(bound, monkeypatch, source, payload):
+    # A partial inventory may prove a connector, never a local peer or a successful stop.
+    from vibe import install_generations
+    path = dict(state=remote_access._state_path, active=remote_access._pid_path,
+                candidate=remote_access._candidate_pid_path, leaving=remote_access._speed_owner_path)[source]()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    assert path.parent == paths.get_runtime_dir()
+    pid = 4242
+    program = _Program(pid, 1000., '/managed/cloudflared')
+    program._proc = program
+    alive = {pid}
+    monkeypatch.setattr(psutil, 'pids', lambda: [])
+    monkeypatch.setattr(local_origin, '_process', lambda p: program)
+    monkeypatch.setattr(local_origin._Binaries, 'matches', lambda self, name: name == os.path.normcase(program.exe()) and payload == b'valid')
+    monkeypatch.setattr(remote_access, '_cloudflared_pid_state', lambda p: 'cloudflared' if p in alive else 'dead')
+    monkeypatch.setattr(remote_access, '_recorded_connector_pid_is_newer', lambda *a: False)
+    monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, 'stop_pid', lambda p, **kw: alive.remove(p) is None)
+    if payload == b'valid':
+        if source in ('state', 'leaving'):
+            runtime.write_json(path, {'pid': pid, 'started_at': 1000., 'speed_drain': True})
+        else:
+            path.write_text(str(pid))
+    elif payload == b'unreadable':
+        path.mkdir()
+    elif payload is not None:
+        path.write_bytes(payload)
+    table = local_origin._Connectors()
+    candidates, result = table._refresh()
+    presence = remote_access.status(bound)['connector_presence']
+    if payload is None:
+        assert not candidates and not install_generations._connector_pids() and presence == 'stopped'
+        assert not local_caller._is_connector([program]) and remote_access.stop_connector()['ok']
+    elif payload == b'valid':
+        assert program in candidates and local_caller._is_connector([program])
+        assert install_generations._connector_pids() == {pid} and presence == 'running'
+        assert remote_access.stop_connector()['ok'] and not alive
+    else:
+        assert result is local_origin._Origin.UNAVAILABLE and not result.settled
+        with pytest.raises(local_caller.CallerGone):
+            local_caller._is_connector([program])
+        with pytest.raises(ValueError):
+            install_generations._connector_pids()
+        assert presence == 'unknown'
+        assert not remote_access._reconcile_orphan_candidate_when_free()
+        remote_access._reconcile_connector_lifecycle()
+        for stop in (remote_access.stop_connector, lambda: remote_access.stop(bound)):
+            answer = stop()
+            assert not answer['ok'] and not answer['stopped'] and answer['error'] == 'cloudflared_process_unknown'
+            assert path.is_dir() if payload == b'unreadable' else path.read_bytes() == payload
+        assert alive == {pid}
+
+
 def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkeypatch):
     state, browser = remote_access._state_path(), tmp_path / 'Applications' / 'Safari'
     managed = paths.get_runtime_dir() / 'cloudflared' / '2026.12.0' / 'cloudflared'
@@ -239,8 +295,12 @@ def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkey
         state.write_text(unreadable)
         assert known(_Program(21, 1.0, managed))
         assert known(_Program(21, 1.0, remote_access._legacy_cloudflared_path()))
-        assert not known(_Program(21, 1.0, browser))
-        assert not known(_Program(21, 1.0, tmp_path / 'other' / 'cloudflared'))
+        for other in (browser, tmp_path / 'other' / 'cloudflared'):
+            if unreadable in ('{', '[]'):
+                with pytest.raises(local_caller.CallerGone):
+                    known(_Program(21, 1.0, other))
+            else:
+                assert not known(_Program(21, 1.0, other))
     state.unlink()
     assert known(_Program(21, 1.0, managed)) and not known(_Program(21, 1.0, configured))
     state.write_text(json.dumps({'schema_version': 2, 'binary_path': str(configured)}))
@@ -730,7 +790,8 @@ async def test_origin_outcomes_and_lifetime(bound, monkeypatch, case, status, ch
     failure = OSError(errno.EMFILE, 'test')
     files = {'record': remote_access._state_path(), 'pid': remote_access._pid_path(),
              'candidate_pid': remote_access._candidate_pid_path()}
-    paths_open = Path.open
+    from config import connector_records
+    paths_open = connector_records.open_snapshot
     original = psutil.Process.net_connections
     calls = []
     fail = False
@@ -750,7 +811,7 @@ async def test_origin_outcomes_and_lifetime(bound, monkeypatch, case, status, ch
                    'thread': RuntimeError("can't start new thread"), 'memory': MemoryError(), 'process': failure}[case]
         return []
 
-    monkeypatch.setattr(Path, 'open', open_file)
+    monkeypatch.setattr(connector_records, 'open_snapshot', open_file)
     monkeypatch.setattr(psutil.Process, 'net_connections', sockets)
     async with _listener() as client:
         # Finish the first scan on a separate connection before the two requests.

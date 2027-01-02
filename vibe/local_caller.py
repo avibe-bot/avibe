@@ -134,7 +134,7 @@ def _is_connector(line: list[psutil.Process]) -> bool:
 
     local_origin._prepare()
     unread: list = []
-    hints, _ = local_origin._generation(unread, settings=False)
+    hints, (recorded, _) = local_origin._generation(unread, settings=False)
     for process in line:
         starts, _ = hints.get(process.pid, ((), None))
         try:
@@ -142,13 +142,18 @@ def _is_connector(line: list[psutil.Process]) -> bool:
                 return True
         except (psutil.Error, OSError, ValueError):
             continue
-    programs = local_origin._Binaries(local_origin._generation(unread)[1], unread.append)
+    incomplete = bool(unread)
+    programs = local_origin._Binaries((recorded, local_origin._configured_program(unread)), unread.append)
     for process in line:
         try:
             if programs.matches(os.path.normcase(process.exe())):
                 return True
         except (psutil.Error, OSError, ValueError):
             continue  # It does not let us look: what cannot be seen is not taken for the connector.
+    if incomplete:
+        # Positive identification above still counts. Missing evidence cannot
+        # authorize a person at the computer; callers already retry a lost peer.
+        raise CallerGone
     return False
 
 

@@ -392,8 +392,9 @@ def _is_package_service_main(cmdline: str) -> bool:
 def _is_managed_cloudflared(pid: int, cmdline: str) -> bool:
     if not _is_cloudflared_cmd(cmdline):
         return False
-    expected_pid = _parse_pid(_read_text(config_paths.get_runtime_remote_access_pid_path()))
-    if expected_pid == pid:
+    from config import connector_records
+    marker = connector_records.read(config_paths.get_runtime_remote_access_pid_path(), 'pid')
+    if isinstance(marker, dict) and marker['pid'] == pid:
         return True
     for home_dir in _path_variants(config_paths.get_vibe_remote_dir()):
         managed_binary = f"{home_dir}/bin/{_first_cmd_arg(cmdline).split('/')[-1]}"

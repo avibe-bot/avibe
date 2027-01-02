@@ -6,7 +6,6 @@ from collections import Counter
 from enum import Enum, auto
 import errno
 import ipaddress
-import json
 import logging
 import os
 import socket
@@ -16,7 +15,7 @@ import time
 
 import psutil
 
-from config import paths
+from config import connector_records, paths
 from config.v2_config import V2Config
 from core.daemon_pool import DaemonPool
 from core.folder_health import read_folder_sync
@@ -190,56 +189,27 @@ def _unread(sock) -> int:
 
 
 def _generation(errors, *, settings=True):
-    try:
-        state = json.loads(remote_access._state_path().read_bytes())
-        if not isinstance(state, dict):
-            raise ValueError
-    except FileNotFoundError:
-        state = {}
-    except Exception as exc:
-        errors.append(exc)
-        state = {}
-
-    # PID files can be published separately from the three timestamped slots.
+    records = connector_records.Inventory()
+    errors.extend(records.errors)
     hints = {}
-    for path in (remote_access._pid_path, remote_access._candidate_pid_path):
-        try:
-            with path().open('rb') as stream:
-                pid = int(stream.read())
-                if pid <= 0:
-                    raise ValueError
-                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns)
-        except FileNotFoundError:
-            pass
-        except Exception as exc:
-            errors.append(exc)
-    # A speed handoff can last beyond a restart. Keep the independent
-    # process identity even if the aggregate was torn or rewritten.
+    for record in records.records:
+        pid = record['pid']
+        times, stamp = hints.get(pid, ((), None))
+        started = record.get('started_at')
+        if type(started) in (int, float):
+            times += (started,)
+        hints[pid] = (times, record.get('stamp', stamp))
+    return hints, (records.binary, _configured_program(errors) if settings else None)
+
+
+def _configured_program(errors):
     try:
-        leaving = json.loads(remote_access._speed_owner_path().read_bytes())
+        return V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path
     except FileNotFoundError:
-        leaving = None
+        return None
     except Exception as exc:
         errors.append(exc)
-        leaving = None
-    for record in (state, state.get('active'), state.get('candidate'), state.get('draining'), leaving):
-        if not isinstance(record, dict):
-            continue
-        pid = record.get('pid')
-        if type(pid) is int and pid > 0:
-            times, stamp = hints.get(pid, ((), None))
-            started = record.get('started_at')
-            if type(started) in (int, float):
-                times += (started,)
-            hints[pid] = (times, stamp)
-    try:
-        configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path if settings else None
-    except FileNotFoundError:
-        configured = None
-    except Exception as exc:
-        errors.append(exc)
-        configured = None
-    return hints, (state.get('binary_path'), configured)
+        return None
 
 
 def _canonical(path) -> str:

@@ -34,7 +34,7 @@ import psutil
 import requests
 from jwt import PyJWKClient
 
-from config import paths
+from config import connector_records, paths
 from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
@@ -566,10 +566,8 @@ def _same_file(first: Path, second: Path) -> bool:
 
 
 def _read_pid_file(path: Path) -> int | None:
-    try:
-        return int(path.read_text(encoding="utf-8").strip())
-    except Exception:
-        return None
+    record = connector_records.read(path, 'pid')
+    return record['pid'] if isinstance(record, dict) else None
 
 
 def _read_pid() -> int | None:
@@ -835,11 +833,8 @@ def _runtime_signature(config: V2Config, binary: str) -> dict[str, str]:
 
 
 def _read_state() -> dict[str, Any] | None:
-    try:
-        payload = json.loads(_state_path().read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return payload if isinstance(payload, dict) else None
+    record = connector_records.read(_state_path(), 'state')
+    return record if isinstance(record, dict) else None
 
 
 def _normalize_active_hostnames(value: Any) -> tuple[str, ...]:
@@ -1292,12 +1287,17 @@ def _publish_handoff(state: dict) -> None:
     named only in aggregate state, possibly for the lifetime of a socket.
     The second record holds no configuration or credentials.
     """
+    if connector_records.Inventory().errors:
+        raise _ConnectorLifecycleBusy('incomplete connector inventory')
     drain = state.get('draining') or {}
     if drain.get('speed_drain'):
         owner = {key: drain[key] for key in ('pid', 'started_at', 'metrics_url', 'speed_drain', 'signalled') if key in drain}
         birth = runtime.process_create_time(owner['pid'])
         if birth is not None:
             owner['started_at'] = birth
+        if not owner.get('started_at'):
+            # A legacy slot with no birth cannot become an independent owner.
+            raise _ConnectorLifecycleBusy('unknown connector birth')
         runtime.write_json(_speed_owner_path(), owner)
     runtime.write_json(_state_path(), state)
 
@@ -1306,8 +1306,9 @@ def _state_connector(name: str) -> dict[str, Any] | None:
     state = _read_state() or {}
     record = state.get(name)
     if name == 'draining' and not (isinstance(record, dict) and type(record.get('pid')) is int and record['pid'] > 0):
-        owner = runtime.read_json(_speed_owner_path())
-        if isinstance(owner, dict) and type(pid := owner.get('pid')) is int and pid > 0 and owner.get('speed_drain') is True:
+        owner = connector_records.read(_speed_owner_path(), 'leaving')
+        if isinstance(owner, dict):
+            pid = owner['pid']
             # A crash between the writes can leave the process in its prior slot.
             if not any(isinstance(state.get(k), dict) and state[k].get('pid') == pid for k in ('active', 'candidate')):
                 return owner
@@ -1338,7 +1339,7 @@ def _connector_lane_reserved_locked(*, owner: threading.Thread | None = None, pr
     one ownership boundary.
     """
 
-    if _RECOVERY_THREAD is not owner:
+    if _RECOVERY_THREAD is not owner or connector_records.Inventory().errors:
         return True
     with _CONNECTOR_LOCK:
         draining = _state_connector('draining') or {}
@@ -1379,7 +1380,10 @@ def _log_stranded_records(kind: str, pid: int | None) -> None:
 
 
 def _replace_state_connector(name: str, record: dict[str, Any] | None) -> None:
-    state = _read_state() or {}
+    records = connector_records.Inventory()
+    if records.errors:
+        raise _ConnectorLifecycleBusy('incomplete connector inventory')
+    state = records.state
     state["schema_version"] = 2
     state[name] = record
     if name == "active" and record:
@@ -1387,7 +1391,10 @@ def _replace_state_connector(name: str, record: dict[str, Any] | None) -> None:
     if name == 'draining' and record and record.get('speed_drain'):
         _publish_handoff(state)
         return
-    runtime.write_json(_state_path(), state)
+    if any(connector_records.slots(state)):
+        runtime.write_json(_state_path(), state)
+    else:
+        _state_path().unlink(missing_ok=True)
     if name == 'draining' and record is None:
         _speed_owner_path().unlink(missing_ok=True)
 
@@ -1482,28 +1489,11 @@ def _connector_presence(pid: int | None, pid_state: str) -> str:
         # Do not infer absence between spawn and publication. The ordinary
         # best-effort readers conflate unreadable records with missing ones.
         with _connector_lifecycle(timeout=0, required=True):
-            recorded = []
-            for path in (_pid_path(), _candidate_pid_path()):
-                try:
-                    recorded.append(int(path.read_text(encoding='utf-8')))
-                except FileNotFoundError:
-                    pass
-            try:
-                state = json.loads(_state_path().read_text(encoding='utf-8'))
-            except FileNotFoundError:
-                state = {}
-            if not isinstance(state, dict):
-                return 'unknown'
-            if 'pid' in state:  # Also covers records predating the active slot.
-                recorded.append(state['pid'])
-            for slot in ('active', 'candidate', 'draining'):
-                record = state.get(slot)
-                if record is not None:
-                    recorded.append(record['pid'])
-            if any(type(value) is not int or value <= 0 for value in recorded):
+            records = connector_records.Inventory()
+            if records.errors:
                 return 'unknown'
             states = {pid_state}
-            for other in set(recorded) - {pid}:
+            for other in records.pids - {pid}:
                 states.add(_cloudflared_pid_state(other))
             if 'cloudflared' in states:
                 return 'running'
@@ -1671,13 +1661,15 @@ def _discard_exited_connector_records(pid: int) -> None:
 
     try:
         with _connector_lifecycle(timeout=0):
-            if _read_pid() != pid or _cloudflared_pid_state(pid) not in {"dead", "other"}:
+            records = connector_records.Inventory()
+            if records.errors or _read_pid() != pid or _cloudflared_pid_state(pid) not in {"dead", "other"}:
                 return
             _pid_path().unlink(missing_ok=True)
             candidate = _state_connector("candidate") or {}
             candidate_state = _cloudflared_pid_state(candidate.get("pid"))
             if (
                 candidate_state not in {"cloudflared", "unknown"}
+                and all(r['pid'] == pid for r in connector_records.slots(records.state) if r != candidate)
                 # Keep retirement ownership until the monitor reconciles it,
                 # even if the winning connector has already exited.
                 and _state_connector("draining") is None
@@ -4134,6 +4126,7 @@ def _optimization_refused(
 
 def optimize_route(
     config: V2Config | None = None, *, trigger: str = "manual", automatic_snapshot: dict[str, Any] | None = None,
+    sampled_connector: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reserve one evaluation; never put manual intent behind automatic debt."""
 
@@ -4166,6 +4159,8 @@ def optimize_route(
                 effective_trigger = "availability"
             emergency = tunnel_quality.route_unavailable(previous)
             active = _state_connector('active')
+            if sampled_connector is not None and sampled_connector != active:
+                return _optimization_refused(current, 'route_optimization_auto_wait', now)
             if not speed:
                 with _RECOVERY_LOCK:
                     refusal = _recovery_refusal_locked(manual=manual, emergency=emergency, now=now, preempt_speed=True)
@@ -4321,7 +4316,8 @@ def _drain_speed(record: dict) -> bool:
         return False
     sample = _idle_speed_sample(record)
     with _connector_lifecycle(timeout=0), _CONNECTOR_LOCK:
-        if _state_connector('draining') != record or (_state_connector('active') or {}).get('pid') == pid:
+        if (connector_records.Inventory().errors or _state_connector('draining') != record
+                or (_state_connector('active') or {}).get('pid') == pid):
             return False
         if _recorded_connector_pid_is_newer(record, pid):
             _replace_state_connector('draining', None)
@@ -4387,6 +4383,8 @@ def _preempt_speed(*, exited: int | None = None) -> None:
     Some binding transactions already own L and must keep it to fence the
     caller's authorization. Callers recheck the lane before borrowing it.
     """
+    if connector_records.Inventory().errors:
+        return
     if not ((_state_connector('draining') or {}).get('speed_drain') or (_pending_tail_rollback() or {}).get('speed_trial')):
         return
     with _connector_lifecycle(timeout=0), _RECOVERY_LOCK, _CONNECTOR_LOCK:
@@ -4425,6 +4423,8 @@ def _discard_candidate_connector(pid: int, *, grace_seconds: float = 8, expected
         return
     try:
         with _connector_lifecycle(timeout=CLEANUP_LOCK_WAIT_SECONDS), _CONNECTOR_LOCK:
+            if connector_records.Inventory().errors:
+                return
             candidate = _state_connector("candidate") or {}
             if expected_url is not None and (candidate.get('pid') != pid or candidate.get('metrics_url') != expected_url):
                 return
@@ -5287,6 +5287,7 @@ def _quality_monitor_loop(
             previous_probe_tick = connection_settings.journal.clock()
             previous_snapshot = tunnel_quality_snapshot()
             snapshot = None
+            trigger = None
             try:
                 # The active identity may have changed during either scrape or
                 # public probes. Never attach its old protocol/sample to a new PID.
@@ -5312,10 +5313,10 @@ def _quality_monitor_loop(
                             return
                         if automatic and tunnel_quality.fast_origin(origin_sample, time.monotonic()):
                             trigger, recovery_snapshot = _QUALITY_EVALUATOR.automatic_decision(snapshot, sample, matched, profile)
-                            if trigger:
-                                # Admission and generation check share this lifecycle lock. Don't
-                                # substitute status()'s unpaired display window at reservation.
-                                optimize_route(loaded, trigger=trigger, automatic_snapshot=recovery_snapshot)
+                # A re-entrant outer lock would still cover the gauge read or
+                # urgent stop. Pass the generation for revalidation on admission.
+                if trigger:
+                    optimize_route(loaded, trigger=trigger, automatic_snapshot=recovery_snapshot, sampled_connector=active)
             except _ConnectorLifecycleBusy:
                 pass
             except OSError:
@@ -5380,6 +5381,8 @@ def _unknown_connector_timed_out(slot: str, record: dict[str, Any], active_pid: 
 
 
 def _reconcile_draining_connector() -> None:
+    if connector_records.Inventory().errors:
+        return
     initial = _state_connector('draining')
     if not initial:
         return
@@ -5564,18 +5567,19 @@ def _reconcile_exited_candidate() -> None:
             return
         if journal.owns_connector_lane():
             return
-        state = _read_state()
-        if not state or state.get('candidate') != candidate or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+        records = connector_records.Inventory()
+        if (records.errors or records.state.get('candidate') != candidate
+                or _cloudflared_pid_state(pid) not in {'dead', 'other'}):
             return
-        path = _candidate_pid_path()
-        if _read_pid_file(path) == pid:
-            path.unlink(missing_ok=True)
-        state['candidate'] = None
-        runtime.write_json(_state_path(), state)
+        _replace_state_connector('candidate', None)
+        if (records.candidate or {}).get('pid') == pid:
+            _candidate_pid_path().unlink(missing_ok=True)
 
 
 def _reconcile_connector_lifecycle() -> None:
     try:
+        if connector_records.Inventory().errors:
+            return
         retry = _SPEED_RETIRE_RETRY
         if retry and retry[0] == _state_path():
             _retire_speed_candidate(*retry[1:], retry=True)
@@ -5621,6 +5625,8 @@ def _reconcile_orphan_candidate() -> bool:
     """Return False to retry when ownership or an unreadable PID remains unresolved."""
 
     with _connector_lifecycle(timeout=0):
+        if connector_records.Inventory().errors:
+            return False
         marker = _candidate_pid_path()
         recorded_pid = _read_pid_file(marker)
         candidate = _state_connector("candidate")
@@ -5891,30 +5897,12 @@ def _write_device_access_switch(config, enabled):
                                binding=binding,subject=subject,device=device,now=int(time.time()))
 
 
-def _discard_invalid_pid_marker() -> None:
-    """Under the lifecycle lock, distinguish a torn PID from a failed read."""
-    path = _pid_path()
-    try:
-        text = path.read_text(encoding='utf-8')
-    except (OSError, UnicodeError):
-        return
-    try:
-        int(text.strip())
-    except ValueError:
-        # An interrupted write can leave an empty file. Never infer anything
-        # about a process from it; the independent slot records still count.
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            logger.warning('Could not remove invalid tunnel PID marker', exc_info=True)
-
-
 def stop(config: V2Config | None = None) -> dict[str, Any]:
     """Stop the connector and withdraw the request that keeps one running."""
 
     from vibe import binding_admission as gate
     try:
-        with _connector_lifecycle() as locked:
+        with _connector_lifecycle():
             if gate.reset_in_progress() and not gate.owns_reset_admission():
                 return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
             requested = _connector_requested_path().is_file()
@@ -5927,8 +5915,6 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
                 logger.warning("Could not withdraw the tunnel connector request", exc_info=True)
                 result = _stop_connector(config)
                 return {**result, "ok": False, "error": "remote_access_request_withdraw_failed", "detail": str(exc)}
-            if locked:
-                _discard_invalid_pid_marker()
             result = _stop_connector(config)
             if requested and result.get('ok'):
                 _record_device_access_switch(config, False)
@@ -5942,8 +5928,8 @@ def _stop_withdrawn_connector(epoch: str, generation: str | None = None) -> None
     from vibe import binding_health
     from vibe.binding_admission import reset_in_progress
 
-    if (_read_pid() is None and not _state_connector('candidate') and not _state_connector('draining')
-            and _read_pid_file(_candidate_pid_path()) is None):
+    records = connector_records.Inventory()
+    if not records.pids and not records.errors:
         return
     try:
         with _connector_lifecycle(timeout=0, required=True):
@@ -5977,62 +5963,44 @@ def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) 
         config = None
     with _CONNECTOR_LOCK:
         _RECOVERY_CANCEL_EVENT.set()
-        for connector_name in ("candidate", "draining"):
-            connector = _state_connector(connector_name) or {}
-            connector_pid = connector.get("pid")
-            if connector_name == 'candidate' and not isinstance(connector_pid, int):
-                connector_pid = _read_pid_file(_candidate_pid_path())
-            if connector.get('speed_drain') and (type(connector_pid) is not int or connector_pid <= 0):
-                connector_state = 'unknown'
-            elif connector.get('speed_drain') and _recorded_connector_pid_is_newer(connector, connector_pid):
-                connector_state = 'other'
-            else:
-                connector_state = _cloudflared_pid_state(connector_pid)
-            if connector_state == "unknown":
-                result = {**status(config), "ok": False, "error": "cloudflared_process_unknown", "stopped": False}
-                _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_process_unknown")
-                return result
-            if connector_state == "cloudflared" and (
-                not runtime.stop_pid(connector_pid, timeout=8)
-                or (connector.get('speed_drain') and _cloudflared_pid_state(connector_pid) not in {'dead', 'other'})
-            ):
-                result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
-                _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
-                return result
-            if connector_state == 'cloudflared' and reason:
-                logger.info(reason)
-                reason = None  # Only one line even if several slots were running.
-            if _state_path().exists() or connector:
-                _replace_state_connector(connector_name, None)
-            if connector_name == "candidate":
-                _candidate_pid_path().unlink(missing_ok=True)
-        pid = _read_pid()
-        pid_state = _cloudflared_pid_state(pid)
-        if pid is not None and pid_state == "unknown":
-            result = {**status(config), "ok": False, "error": "cloudflared_process_unknown", "stopped": False}
-            _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_process_unknown")
+
+        def failure(error):
+            result = {**status(config), 'ok': False, 'error': error, 'stopped': False}
+            _report_runtime_status_async(config, event='stop_failed', last_error=error)
             return result
-        if pid is not None and pid_state in {"dead", "other"}:
-            _pid_path().unlink(missing_ok=True)
-            _state_path().unlink(missing_ok=True)
-            return {**status(config), "ok": True, "stopped": False, "stale_pid": True}
-        stopped = runtime.stop_pid(pid, timeout=8) if pid is not None else False
-        if stopped:
-            post_stop_state = _cloudflared_pid_state(pid)
-            if post_stop_state in {"cloudflared", "unknown"}:
-                result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
-                _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
-                return result
+
+        records = connector_records.Inventory()
+        # Damage to one record cannot veto stopping independently identified
+        # processes, but does veto success and clearing any of the records.
+        # A crash can leave the winning or staging PID in only one file, or
+        # leave the same process in two slots. Stop the union exactly once,
+        # active last. Keep all the evidence until every exit is confirmed.
+        active = (records.active or records.state.get('active') or records.state).get('pid')
+        stopped = False
+        for pid in sorted(records.pids, key=lambda p: (p == active, p)):
+            if any(r.get('speed_drain') and r['pid'] == pid and _recorded_connector_pid_is_newer(r, pid)
+                   for r in records.records):
+                continue
+            kind = _cloudflared_pid_state(pid)
+            if kind == 'unknown':
+                return failure('cloudflared_process_unknown')
+            if kind != 'cloudflared':
+                continue
+            if not runtime.stop_pid(pid, timeout=8) or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+                return failure('cloudflared_stop_failed')
             if reason:
                 logger.info(reason)
-            _pid_path().unlink(missing_ok=True)
-            _state_path().unlink(missing_ok=True)
-        if pid is not None and not stopped and _is_cloudflared_pid(pid):
-            result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
-            _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
-            return result
-        result = {**status(config), "ok": True, "stopped": stopped}
-        _report_runtime_status_async(config, event="stop")
+                reason = None
+            stopped |= pid == active
+        current = connector_records.Inventory()
+        if records.errors or current.errors or current.records != records.records:
+            return failure('cloudflared_process_unknown')
+        for path in (_candidate_pid_path(), _speed_owner_path(), _pid_path(), _state_path()):
+            path.unlink(missing_ok=True)
+        if active and not stopped:
+            return {**status(config), 'ok': True, 'stopped': False, 'stale_pid': True}
+        result = {**status(config), 'ok': True, 'stopped': stopped}
+        _report_runtime_status_async(config, event='stop')
         return result
 
 
@@ -6139,6 +6107,8 @@ def _start(
     # Only an explicit stop() withdraws the request, so the automatic restart
     # (record_request=False) cleans up without it and the monitor keeps retrying.
     halt = stop if record_request else _stop_connector
+    if connector_records.Inventory().errors:
+        return {**status(fallback_config), 'ok': False, 'error': 'cloudflared_process_unknown', 'started': False}
     if record_request or _cloudflared_pid_state(_read_pid()) in {'dead', 'other'}:
         _preempt_speed()
     with _CONNECTOR_LOCK:
