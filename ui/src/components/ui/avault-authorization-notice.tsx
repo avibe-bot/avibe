@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CheckCircle2, KeyRound, Loader2 } from 'lucide-react';
 
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useAvaultAuthorization } from '@/lib/useAvaultAuthorization';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 import { Button } from './button';
 
@@ -12,16 +13,41 @@ import { Button } from './button';
  * when the backend has recorded that avault needs it, or when `forceVisible` because a
  * Vault call just failed with that code.
  */
-export function AvaultAuthorizationNotice({ forceVisible = false, className }: { forceVisible?: boolean; className?: string }) {
+export function AvaultAuthorizationNotice({
+  forceVisible = false,
+  className,
+  onAuthorized,
+}: {
+  forceVisible?: boolean;
+  className?: string;
+  onAuthorized?: () => void;
+}) {
   const { t } = useTranslation();
   const { capabilities } = useInstanceAuthorization();
   const { status, authorize } = useAvaultAuthorization();
+  const onAuthorizedRef = useLatestRef(onAuthorized);
   // Set once this notice asks; only then does it keep showing that attempt's outcome.
   const [requested, setRequested] = useState(false);
   const attempt = status?.attempt ?? null;
   const running = attempt?.state === 'running';
   const outcome = requested && !running ? attempt : null;
   const staleLoginSession = status?.login_session_state === 'stale_login_session';
+
+  // Notify callers once when Keychain authorization succeeds here or clears elsewhere.
+  const prevRequiredRef = useRef<boolean | undefined>(undefined);
+  const prevSucceededRef = useRef(false);
+  const succeeded = outcome?.state === 'succeeded';
+  const required = status?.required;
+  useEffect(() => {
+    const clearedExternally = prevRequiredRef.current === true && required === false;
+    const justSucceeded = !prevSucceededRef.current && succeeded;
+    prevRequiredRef.current = required;
+    prevSucceededRef.current = succeeded;
+    if (justSucceeded || clearedExternally) {
+      onAuthorizedRef.current?.();
+    }
+  }, [onAuthorizedRef, required, succeeded]);
+
   if (!forceVisible && !status?.required && !running && !outcome && !staleLoginSession) return null;
 
   if (staleLoginSession) {

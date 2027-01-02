@@ -35,6 +35,16 @@ vi.mock('@/context/ApiContext', () => ({
   useApi: () => apiMock,
 }));
 
+vi.mock('@/context/InstanceAuthorizationContext', () => ({
+  useInstanceAuthorization: () => ({
+    capabilities: {
+      is_instance_owner: true,
+      can_manage_instance: true,
+      can_use_vault_secrets: true,
+    },
+  }),
+}));
+
 vi.mock('@/lib/useProtectedVault', () => ({
   useProtectedVault: () => ({
     status: 'locked',
@@ -683,6 +693,49 @@ describe('VaultOnePasswordEntryDialog & DisconnectDialog', () => {
     );
     await waitFor(() => {
       expect(screen.getByText('vaults.onepassword.noFields')).toBeTruthy();
+    });
+  });
+
+  it('automatically retries field loading after avault Keychain authorization succeeds', async () => {
+    apiMock.getAvaultAuthorization.mockResolvedValue({ ok: true, required: true, attempt: null });
+    apiMock.authorizeAvault.mockResolvedValue({
+      ok: true,
+      required: false,
+      attempt: { state: 'succeeded' },
+    });
+    apiMock.openVaultSourceItem
+      .mockResolvedValueOnce({ ok: false, code: 'avault_authorization_required' })
+      .mockResolvedValueOnce({
+        ok: true,
+        secret: {
+          ...SAMPLE_OP_SECRET,
+          default_field: 'password',
+          fields: ['username', 'password'],
+          onepassword: { ...SAMPLE_OP_SECRET.onepassword!, fields_known: true },
+        },
+      });
+
+    render(
+      <VaultOnePasswordEntryDialog
+        open
+        onOpenChange={vi.fn()}
+        secret={SAMPLE_OP_SECRET}
+        vaultTitle="Avibe"
+        existingSecrets={[SAMPLE_OP_SECRET]}
+        canManage
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const authBtn = await screen.findByRole('button', { name: 'vaults.avaultAuthorization.action' });
+    expect(screen.queryByText('vaults.onepassword.noFields')).toBeNull();
+
+    fireEvent.click(authBtn);
+
+    await waitFor(() => {
+      expect(apiMock.openVaultSourceItem).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('username')).toBeTruthy();
+      expect(screen.getByText('password')).toBeTruthy();
     });
   });
 

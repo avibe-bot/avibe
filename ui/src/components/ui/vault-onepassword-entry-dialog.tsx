@@ -324,6 +324,7 @@ export function VaultOnePasswordEntryDialog({
   const [loadingFields, setLoadingFields] = useState(() => Boolean(open && !secret.onepassword?.fields_known));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [needsAvaultAuth, setNeedsAvaultAuth] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [allowHosts, setAllowHosts] = useState<string[]>(() => {
     const hosts = (secret.policy as { allowed_hosts?: unknown } | undefined)?.allowed_hosts;
     return Array.isArray(hosts) ? hosts.filter((h): h is string => typeof h === 'string') : [];
@@ -383,7 +384,7 @@ export function VaultOnePasswordEntryDialog({
     return () => {
       cancelled = true;
     };
-  }, [api, onSecretLoadedRef, open, secret.name, tRef]);
+  }, [api, loadAttempt, onSecretLoadedRef, open, secret.name, tRef]);
 
   useEffect(() => {
     if (!open || !canManage || typeof api.listSkills !== 'function') return;
@@ -458,7 +459,15 @@ export function VaultOnePasswordEntryDialog({
       loadingFields={loadingFields}
       loadError={loadError}
       avaultAuthorizationNotice={
-        needsAvaultAuth ? <AvaultAuthorizationNotice forceVisible /> : undefined
+        needsAvaultAuth ? (
+          <AvaultAuthorizationNotice
+            forceVisible
+            onAuthorized={() => {
+              setNeedsAvaultAuth(false);
+              setLoadAttempt((n) => n + 1);
+            }}
+          />
+        ) : undefined
       }
       allowHosts={allowHosts}
       onAllowHostsChange={setAllowHosts}
