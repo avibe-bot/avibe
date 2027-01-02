@@ -83,6 +83,18 @@ def test_on_its_road_it_signs_in_as_itself(install, monkeypatch, his):  # noqa: 
         before = now
 
 
+@pytest.mark.parametrize("standing", ["gone", "seen"])
+def test_on_its_road_a_device_that_was_signed_out_waits_as_any_other(install, monkeypatch, his, standing):  # noqa: F811
+    keep()
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.update().where(remote_known_devices.c.key == kept()[0]["key"]).values(standing=standing, session_id=None))
+        conn.execute(remote_device_sessions.delete())
+    sent = signs_in(monkeypatch, install, his, ROAD)
+    assert sent.headers["Location"].startswith("/new-device/wait?next=")
+    row, = rows(remote_known_devices)
+    assert (row["standing"], row["road"], row["session_id"]) == ("waiting", None, None)
+
+
 def test_who_waits_with_its_number_reads_nothing_about_it_and_ends_nothing(install, monkeypatch, his):  # noqa: F811
     keep()
     # As after a change of address: for an hour its entry is one that a device which gives up would take along.
@@ -158,7 +170,7 @@ def test_a_sign_out_by_another_way_ends_nothing_of_it(install, monkeypatch, his,
     comer = copy_of(his)
     patch = by(monkeypatch, peer)
     try:
-        for body in ({}, {"account": True}):
+        for body in ({}, {"account": True}, {"account": True, "goes_on": True, "device_id": "any", "endpoint": "https://push.test/x"}):
             out = comer.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(comer, ORIGIN), json=body)
             assert out.status_code == 200 and out.get_json() == {"ok": True}
             comer.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie_of(his), domain=HOST)

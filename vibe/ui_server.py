@@ -13201,7 +13201,9 @@ def remote_access_logout():
             go = way_out(credentials, _effective_request_host())
     elif proof:
         device_proofs.forget_cookie(proof)
-    if signed_in:
+    # Its Push goes with the session this call ended, and where the sign-out could not be recorded. A sign-out that
+    # was recorded and ended nothing, because the session is another road's, leaves it.
+    if signed_in and (ended or not revocation_recorded):
         device_id = body.get("device_id")
         endpoint = body.get("endpoint")
         try:
