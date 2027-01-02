@@ -206,7 +206,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     [bot, focusSectionHeading, mailbox, mountedRef, restoringName, t],
   );
 
-  if (!mailbox.enabled) return null;
+  if (!mailbox.enabled || (mailbox.snapshot?.available === false && mailbox.snapshot.reason === 'not_offered')) return null;
 
   const heading = (
     <div id={sectionHeadingId} ref={headingRef} tabIndex={-1} className="rounded outline-none focus-visible:ring-2 focus-visible:ring-ring">
